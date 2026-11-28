@@ -44,12 +44,15 @@ import {
   describeSyncInPreview,
   describeSyncOutcome,
   expectFromPreview,
+  needsFreshPreview,
+  PREVIEW_REFRESHED_NOTE,
   type SyncActionId,
   type SyncConfirmModel,
   type SyncInOutcome,
 } from '../engine/svnSyncIn'
 import type { SyncState, SyncStateUnreadable } from '../engine/svnJournal'
 import { offerAfterOutcome, opensConflictList } from '../engine/svnConflicts'
+import { toErrorCode } from '../engine/errors'
 import { perfMark, perfSpan } from '../store/perf'
 import type { ConfirmRequest } from './ConfirmDialog'
 import {
@@ -236,6 +239,10 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
    * 预览失败（前置检查不过）直接报错，一个字节都没动。执行走 `action`：
    * 它要跑完整的 svn update（网络），确认完就关框的话界面上几秒毫无动静。
    * 执行出错时对话框留在原地显示错误——后端的错误文案里已经写了回退的结果。
+   *
+   * 例外是「清单变了」（`needsFreshPreview`，事故报告第 ⑦ 条）：留在原地的话再点用的还是旧预览，
+   * 一直报同一句。这时关掉旧框、重新预览、弹新框，用户对着新清单再确认。每一轮都要用户点一次，
+   * 不会自己转起来。
    */
   const svnUpdate = async () => {
     // 顶部错误条是常驻的（点 × 才关）。上一次「更新」被前置检查拒绝留下的那条说的是
@@ -244,32 +251,46 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
     d.clearError()
     // 先于预览：预览要走网络，用户在这里取消的话那几秒白等
     if (!(await d.guardMerge())) return
-    let preview
-    try {
-      preview = await svnSyncInPreview(d.repoPath)
-    } catch (err) {
-      d.reportError(err)
-      if (opensConflictList(err)) d.offerSvnConflicts()
+    for (let refreshed = false; ; refreshed = true) {
+      let preview
+      try {
+        preview = await svnSyncInPreview(d.repoPath)
+      } catch (err) {
+        d.reportError(err)
+        if (opensConflictList(err)) d.offerSvnConflicts()
+        return
+      }
+      // 用盒子而不是 `let outcome`：闭包里的赋值 TS 的控制流分析看不见，
+      // `if (outcome)` 会被收窄成 never
+      const box: { outcome: SyncInOutcome | null; conflicted: boolean; stale: boolean } = {
+        outcome: null,
+        conflicted: false,
+        stale: false,
+      }
+      const model = describeSyncInPreview(preview)
+      await d.confirm({
+        ...model,
+        message: refreshed ? `${PREVIEW_REFRESHED_NOTE}\n\n${model.message}` : model.message,
+        action: () =>
+          watchConflicts(box, async () => {
+            // 确认了才清；前置检查在后端没过时也已经收起了，只收安静的提示，不丢报告
+            d.clearAutoFollowed()
+            try {
+              box.outcome = await svnSyncIn(d.repoPath, expectFromPreview(preview))
+            } catch (err) {
+              // 什么都没动（锁内复核没过），不用刷新：正常收起这个框，下一轮重新预览
+              if (!needsFreshPreview(toErrorCode(err))) throw err
+              box.stale = true
+              return
+            }
+            await afterSync()
+          }),
+      })
+      if (box.stale) continue
+      await showOutcome(box.outcome)
+      if (offerAfterOutcome(box.outcome?.kind ?? null) || box.conflicted) d.offerSvnConflicts()
       return
     }
-    // 用盒子而不是 `let outcome`：闭包里的赋值 TS 的控制流分析看不见，
-    // `if (outcome)` 会被收窄成 never
-    const box: { outcome: SyncInOutcome | null; conflicted: boolean } = {
-      outcome: null,
-      conflicted: false,
-    }
-    await d.confirm({
-      ...describeSyncInPreview(preview),
-      action: () =>
-        watchConflicts(box, async () => {
-          // 确认了才清；前置检查在后端没过时也已经收起了，只收安静的提示，不丢报告
-          d.clearAutoFollowed()
-          box.outcome = await svnSyncIn(d.repoPath, expectFromPreview(preview))
-          await afterSync()
-        }),
-    })
-    await showOutcome(box.outcome)
-    if (offerAfterOutcome(box.outcome?.kind ?? null) || box.conflicted) d.offerSvnConflicts()
   }
 
   /**

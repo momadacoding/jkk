@@ -387,16 +387,15 @@ fn a_gitignore_from_svn_that_hides_a_versioned_w_file_is_still_refused() {
     assert!(msg.contains("TortoiseSVN"), "{msg}");
 }
 
-/// update 被打断（白名单里一个文件被独占占住），用户照提示跑了 `svn cleanup`：白名单根
-/// `Code` 停在 `item="incomplete"`。预检不该拿它去问 `classify`（会报 `svn_dirty_unknown_item`
-/// 「假基线」）——接下来的 svn update 会把它补齐（独立 review 第 2 条，2026-11-25 实测复现）。
+/// 外部 update 先走到 r2，再让一次 update 被打断（白名单子目录里一个文件被独占占住）。
+/// `cleanup` 为真时照提示跑一次 `svn cleanup`：写锁清掉，白名单根 `Code` 与工作副本根停在
+/// `item="incomplete"`（2026-11-25 实测）。为假时写锁也留着。
 #[cfg(windows)]
-#[test]
-fn an_interrupted_update_after_cleanup_does_not_trip_the_include_set_precheck() {
+fn interrupted_update(cleanup: bool) -> svn_fixtures::SvnFixture {
     use std::os::windows::fs::OpenOptionsExt;
     let fx = hybrid_with_colleague();
-    // 按 2026-11-25 复现出问题的形态造：先用外部 update 走到 r2，再让子目录里的文件被占住。
-    // 不先 update、只占住 `Code` 直属文件的形态实测预检本来就放行，测不到这条
+    // 按 2026-11-25 复现出问题的形态造。不先 update、只占住 `Code` 直属文件的形态实测预检本来
+    // 就放行，测不到 `svn_dirty_unknown_item` 那条
     fx.colleague_commits("Code/Sub/C.cs", "c1\n");
     svn_cmd(&fx.wc(), &["update", "--non-interactive"]);
     fx.colleague_commits("Code/A.cs", "a2\n");
@@ -417,11 +416,78 @@ fn an_interrupted_update_after_cleanup_does_not_trip_the_include_set_precheck() 
             .success();
         assert!(!ok, "fixture 前提不成立：被独占占住的文件居然更新成功了");
     }
-    svn_cmd(&fx.wc(), &["cleanup", "--non-interactive"]);
+    if cleanup {
+        svn_cmd(&fx.wc(), &["cleanup", "--non-interactive"]);
+    }
+    fx
+}
 
-    // 改造前预览在这里放行（预检不看脏清单），改造后也该放行
-    let p = preview_sync_in(&fx.wc_str()).expect("被打断又 cleanup 过的工作副本照常能预览");
+/// update 被打断、用户照提示跑了 `svn cleanup`：工作副本停在 incomplete。
+///
+/// 预检不该拿它去问 `classify`（会报 `svn_dirty_unknown_item`「假基线」，独立 review 第 2 条，
+/// 2026-11-25 实测复现）。但这个形态要先把基线跟上（外部已经走到 r2），而没跑完的工作副本
+/// 录不了基线：原来预览放行、点了确认才在重建基线时报 incomplete（2026-11-27 事故报告第 ⑨ 条），
+/// 现在预览就说清楚，并告诉用户对哪个目录跑 TortoiseSVN 的 Update（第 ⑤ 条）。
+#[cfg(windows)]
+#[test]
+fn an_interrupted_update_after_cleanup_is_refused_in_the_preview_with_the_directory_to_update() {
+    let fx = interrupted_update(true);
+
+    let err = preview_sync_in(&fx.wc_str()).expect_err("incomplete 的工作副本录不了基线");
+
+    assert_eq!(err.code, "sync_in_wc_incomplete", "{}", err.message);
+    let msg = &err.message;
+    assert!(msg.contains("TortoiseSVN"), "{msg}");
+    assert!(msg.contains("Update"), "{msg}");
+    assert!(
+        msg.contains(&fx.wc_str().replace('\\', "/")),
+        "要写明对哪个目录做：{msg}"
+    );
+    assert!(msg.contains("Clean up 不够"), "{msg}");
+
+    // 照提示补齐之后照常能预览
+    svn_cmd(&fx.wc(), &["update", "--non-interactive"]);
+    let p = preview_sync_in(&fx.wc_str()).expect("补齐之后照常能预览");
     assert_eq!(p.target_rev, 4);
+}
+
+/// 执行时的锁内复核走同一道检查：预览与确认之间工作副本才变成 incomplete 的，也在动手前拦下。
+#[cfg(windows)]
+#[test]
+fn an_incomplete_working_copy_is_refused_before_anything_moves() {
+    let fx = interrupted_update(true);
+    let base = git(&fx, &["rev-parse", "svn/base"]);
+    let before = head(&fx);
+
+    let err = run_sync_in(
+        &fx.wc_str(),
+        &SyncInExpect {
+            orig_branch: git(&fx, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            orig_head: before.clone(),
+            baseline_oid: base.clone(),
+            confirmed_outside: Vec::new(),
+        },
+    )
+    .expect_err("incomplete 的工作副本不能接着跑");
+
+    assert_eq!(err.code, "sync_in_wc_incomplete", "{}", err.message);
+    assert_eq!(git(&fx, &["rev-parse", "svn/base"]), base, "基线没动");
+    assert_eq!(head(&fx), before);
+}
+
+/// update 被打断、还没 Clean up：写锁还在。原来预览把它报成「基线已经失同步」，
+/// 现在说清是写锁、对哪个目录跑 Clean up。
+#[cfg(windows)]
+#[test]
+fn a_write_locked_working_copy_is_refused_in_the_preview_with_cleanup_advice() {
+    let fx = interrupted_update(false);
+
+    let err = preview_sync_in(&fx.wc_str()).expect_err("带写锁的工作副本更新不了");
+
+    assert_eq!(err.code, "sync_in_wc_locked", "{}", err.message);
+    let msg = &err.message;
+    assert!(msg.contains("Clean up"), "{msg}");
+    assert!(!msg.contains("失同步"), "{msg}");
 }
 
 #[test]

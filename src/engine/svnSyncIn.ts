@@ -205,6 +205,21 @@ export const STAGING_NOTE =
   '「已暂存」的状态不会保留：改动内容都会放回来，只是需要重新暂存。' +
   '暂存的版本与磁盘不同的文件，暂存的那一份会留在 stash 里，结束时会告诉你。'
 
+/**
+ * 执行时后端发现：这次会碰到的文件和确认时看到的不一样（2026-11-27 事故报告第 ⑦ 条）。
+ *
+ * 弹框的 `action` 抛错时框留在原地、按钮还能点，可再点用的仍是打开那一刻的预览，于是一直报同一句。
+ * 这两个错误码只在锁内复核里报，那时什么都还没动（`verify_expect`），所以可以关掉旧框、重新预览、
+ * 让用户对着新清单再确认。`sync_in_state_changed` 不算：它也会在流程半路抛出，那时记录与 stash 还在。
+ */
+export function needsFreshPreview(code: string | null): boolean {
+  return code === 'sync_in_needs_reconfirm' || code === 'sync_out_needs_reconfirm'
+}
+
+/** 重新预览之后的那个框开头加这句，说清为什么又问一次。 */
+export const PREVIEW_REFRESHED_NOTE =
+  '从你上次确认到现在，这次会碰到的文件变了。下面是重新检查的结果，请再看一遍。'
+
 export function describeSyncInPreview(p: SyncInPreview): SyncConfirmModel {
   // 计划 A16：外部整体 update 过时，先跟上的那个 revision 才是这次更新的起点
   const from = p.catchUpRev ?? p.baselineRev

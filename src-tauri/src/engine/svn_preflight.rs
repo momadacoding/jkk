@@ -319,6 +319,37 @@ fn whitelist_roots(whitelist: &[String]) -> Vec<String> {
 /// （白名单落在 external 里时两者不同）。`--depth=empty` 让每次只看一个节点，
 /// 在几万文件的工作副本上也是常数开销。
 fn check_no_operation_in_progress(repo_root: &str, wcs: &[WcIdentity]) -> Result<()> {
+    match find_operation_in_progress(repo_root, wcs)? {
+        None => Ok(()),
+        Some(InProgress::Locked(target)) => Err(operation_in_progress(
+            &target,
+            "工作副本上有一把没释放的写锁（svn status 的 `L`）",
+            "先在 TortoiseSVN 里对这个目录跑一次 Cleanup",
+        )),
+        Some(InProgress::Incomplete(target)) => Err(operation_in_progress(
+            &target,
+            "工作副本处于 incomplete 状态——上一次 svn update 没跑完",
+            "先跑一次完整的 svn update 把它补齐。\
+             ⚠️ 只跑 Cleanup 不够：Cleanup 清掉的是写锁，incomplete 会原样留着",
+        )),
+    }
+}
+
+/// P3 查到的第一处没跑完的 svn 操作，带着出事的那个目录（正斜杠绝对路径）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InProgress {
+    /// 有一把没释放的写锁：要 Clean up。
+    Locked(String),
+    /// 上一次 update 没跑完：要再跑一次完整的 update，Clean up 不够。
+    Incomplete(String),
+}
+
+/// [`check_no_operation_in_progress`] 的判定本身，不组织报错文案：「更新」的预览要用自己的话说
+/// （2026-11-27 事故报告第 ⑤⑨ 条），两处用同一个判定才不会一个放行、一个拦下。
+pub(crate) fn find_operation_in_progress(
+    repo_root: &str,
+    wcs: &[WcIdentity],
+) -> Result<Option<InProgress>> {
     let mut targets: Vec<String> = vec![repo_root.replace('\\', "/")];
     for w in wcs {
         if let Some(abs) = &w.wc_root_abspath {
@@ -344,23 +375,14 @@ fn check_no_operation_in_progress(repo_root: &str, wcs: &[WcIdentity]) -> Result
         )?;
         for e in parse_status_entries(&xml)? {
             if e.wc_locked {
-                return Err(operation_in_progress(
-                    target,
-                    "工作副本上有一把没释放的写锁（svn status 的 `L`）",
-                    "先在 TortoiseSVN 里对这个目录跑一次 Cleanup",
-                ));
+                return Ok(Some(InProgress::Locked(target.clone())));
             }
             if e.item == "incomplete" {
-                return Err(operation_in_progress(
-                    target,
-                    "工作副本处于 incomplete 状态——上一次 svn update 没跑完",
-                    "先跑一次完整的 svn update 把它补齐。\
-                     ⚠️ 只跑 Cleanup 不够：Cleanup 清掉的是写锁，incomplete 会原样留着",
-                ));
+                return Ok(Some(InProgress::Incomplete(target.clone())));
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn operation_in_progress(target: &str, what: &str, how: &str) -> GitError {
