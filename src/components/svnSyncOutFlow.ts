@@ -136,7 +136,7 @@ export function createSvnSyncOutFlow(d: SvnSyncOutFlowDeps) {
               box,
             )
           } catch (err) {
-            // 什么都没动（锁内复核没过）：正常收起这个框，下一轮重新预览。草稿留着
+            // 锁内复核没过，什么都还没动（交付的复核在 D0 落盘之前）：正常收起这个框，下一轮重新预览。草稿留着
             if (!needsFreshPreview(toErrorCode(err))) throw err
             box.stale = true
             return

@@ -278,7 +278,8 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
             try {
               box.outcome = await svnSyncIn(d.repoPath, expectFromPreview(preview))
             } catch (err) {
-              // 什么都没动（锁内复核没过），不用刷新：正常收起这个框，下一轮重新预览
+              // 锁内复核没过，文件和分支都还没动：正常收起这个框，下一轮重新预览。要先跟上基线时
+              // `svn/base` 可能已经跟上了，后端命令返回时补发的 `repo-changed` 会让界面跟着刷新
               if (!needsFreshPreview(toErrorCode(err))) throw err
               box.stale = true
               return

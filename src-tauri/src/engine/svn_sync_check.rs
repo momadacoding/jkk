@@ -16,7 +16,9 @@ use crate::engine::svn_conflict::SvnConflict;
 use crate::engine::svn_dirty::{classify, explained_paths, read_dirty};
 use crate::engine::svn_externals::detect_pinned;
 use crate::engine::svn_include_check::dry_run_include_set_titled;
-use crate::engine::svn_preflight::{check_targets, find_operation_in_progress, InProgress};
+use crate::engine::svn_preflight::{
+    check_targets, find_operation_in_progress, incomplete_in_scan, InProgress,
+};
 use crate::engine::svn_scope::WScope;
 use crate::engine::svn_sync::{check_sync_with_nodes, SyncVerdict};
 use crate::engine::svn_util::short;
@@ -101,6 +103,33 @@ fn check_sync_in_uncached(repo_root: &str) -> Result<SyncInPreview> {
         ));
     }
 
+    // 工作副本上有没跑完的 svn 操作（2026-11-27 事故报告第 ⑤⑨ 条）。与重建基线的 P3 同一套判定：
+    // 各工作副本根（`find_operation_in_progress`），加上白名单全量扫描里的 incomplete
+    // （`incomplete_in_scan`：只对子目录跑的 update 被打断时，根是干净的）。原来这里不查，确认之后
+    // 才在重建基线时被拦下，提示也不说对哪个目录做什么。
+    //
+    // - 写锁：svn update 一定跑不动，一律拦。
+    // - incomplete：要先把基线跟上时才拦（录不了残缺的树），判定不是能接管的那两种时也用这句话说
+    //   （独立 review：原来落进「基线已经失同步」）。不用跟上时放行，接下来的 svn update 正好把它补齐
+    //   （`precheck_include_set` 的「`incomplete` 的目录」一节）。
+    //
+    // 放在判定之前，判定本身的 `WcLocked` 只剩根上没锁、白名单里有锁的形态。两次扫描都在
+    // `with_scan_cache` 里，与判定、预检共用同一遍 `svn status`。锁内复核调的也是本函数，所以
+    // 预览之后才变成这样的，执行时同样在动手前拦下。
+    let wcs = enumerate_wcs(repo_root, scope.whitelist())?;
+    let in_progress = match find_operation_in_progress(repo_root, &wcs)? {
+        Some(p) => Some(p),
+        None => {
+            let dirty = read_dirty(repo_root, &check_targets(scope.roots(), &wcs))?;
+            incomplete_in_scan(repo_root, &dirty).map(InProgress::Incomplete)
+        }
+    };
+    let incomplete = match in_progress {
+        Some(InProgress::Locked(dir)) => return Err(wc_locked(&[dir])),
+        Some(InProgress::Incomplete(dir)) => Some(dir),
+        None => None,
+    };
+
     // 第 2 条（完整 nodeRevs）。SVN 侧有新内容不拒绝，交给执行时接管（计划 A16）：
     // 在 TortoiseSVN 里对项目根点 update、只提交不更新、只更新某个子目录，都是日常，不是异常。
     // 计划 Task 5 起 `rebuild_baseline` 能录混合版本，A16 推广到任何 `ExternallyAdvanced`
@@ -118,38 +147,26 @@ fn check_sync_in_uncached(repo_root: &str) -> Result<SyncInPreview> {
         }),
         // 原来落进下面那条「基线已经失同步」：说法不对，用户也不知道该做什么（事故报告第 ⑥ 条）
         SyncVerdict::WcLocked { dirs } => {
-            return Err(wc_locked(&crate::engine::svn_sync::locked_dirs_text(dirs)))
+            let abs: Vec<String> = dirs.iter().map(|d| abs_dir(repo_root, d)).collect();
+            return Err(wc_locked(&abs));
         }
         _ => {
+            if let Some(dir) = &incomplete {
+                return Err(wc_incomplete(dir));
+            }
             return Err(GitError::new(
                 "sync_in_out_of_sync",
                 format!(
                     "基线已经失同步（白名单 revision {:?}，基线记的是 r{}）。\
-                     工作副本被退回到了基线之前，或 SVN 操作还没做完——这些状态\
-                     「更新」不能自动接管，否则会把外部的改动当成服务器的内容录进基线。\
-                     请先处理顶部的失同步横幅。",
+                     工作副本被退回到了基线之前——这种状态「更新」不能自动接管，\
+                     否则会把外部的改动当成服务器的内容录进基线。请先处理顶部的失同步横幅。",
                     status.node_revs, status.baseline_rev
                 ),
-            ))
+            ));
         }
     };
-
-    // 工作副本上有没跑完的 svn 操作（2026-11-27 事故报告第 ⑤⑨ 条）。与重建基线的 P3 同一个判定
-    // （`find_operation_in_progress`）：原来这里不查，确认之后才在重建基线时被拦下，提示也只说
-    // 「跑一次完整的 update」，不说对哪个目录。
-    //
-    // - 写锁：svn update 一定跑不动，一律拦。
-    // - incomplete：要先把基线跟上时才拦（录不了残缺的树）。不用跟上时放行，接下来的 svn update
-    //   正好把它补齐（`precheck_include_set` 的「`incomplete` 的目录」一节）。
-    //
-    // 锁内复核调的也是本函数，所以预览之后才变成这样的，执行时同样在动手前拦下。
-    let wcs = enumerate_wcs(repo_root, scope.whitelist())?;
-    match find_operation_in_progress(repo_root, &wcs)? {
-        Some(InProgress::Locked(dir)) => return Err(wc_locked(&format!("`{dir}`"))),
-        Some(InProgress::Incomplete(dir)) if catch_up_rev.is_some() => {
-            return Err(wc_incomplete(&dir))
-        }
-        _ => {}
+    if let (Some(dir), Some(_)) = (&incomplete, catch_up_rev) {
+        return Err(wc_incomplete(dir));
     }
 
     // 第 6 条后半：当前磁盘的纳入集合预检（§6.3.1）。放在 update 之前，是为了
@@ -512,25 +529,63 @@ pub(crate) fn precheck_include_set(
     dry_run_include_set_titled(repo_root, headline, versioned_tail, scope, &fixes, &touched)
 }
 
-/// 工作副本上有一把没释放的写锁。`where_` 是给人看的目录清单。
-fn wc_locked(where_: &str) -> GitError {
+/// 判定里的相对目录（`.` 是工作副本根）换成正斜杠绝对路径。
+fn abs_dir(repo_root: &str, rel: &str) -> String {
+    let root = repo_root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    match rel {
+        "" | "." => root.to_string(),
+        d => format!("{root}/{d}"),
+    }
+}
+
+/// 给人看的路径：用户要把它粘进 TortoiseSVN，Windows 上换成反斜杠。
+fn shown(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('/', "\\")
+    } else {
+        path.to_string()
+    }
+}
+
+/// 开头那句。不说「什么都没改动」（独立 review）：要先跟上基线时，锁内复核是在重建基线之后又跑的
+/// 一次，那时 `svn/base` 可能已经跟上了。文件和分支确实都还没动。
+const NOT_STARTED: &str = "这次没有开始更新，你的文件和分支都还没动。";
+
+/// 工作副本上有没释放的写锁。`dirs` 是被锁的目录，正斜杠绝对路径。
+///
+/// 写明是哪个目录、对它跑（独立 review）：锁在嵌套的 external 里时，对项目根 Clean up 不一定
+/// 下沉到 external 里面，只说「对工作副本根目录」用户照做了锁还在。
+fn wc_locked(dirs: &[String]) -> GitError {
+    const SHOWN: usize = 5;
+    let mut list: Vec<String> = dirs
+        .iter()
+        .take(SHOWN)
+        .map(|d| format!("  - {}", shown(d)))
+        .collect();
+    if dirs.len() > SHOWN {
+        list.push(format!("  …还有 {} 个", dirs.len() - SHOWN));
+    }
     GitError::new(
         "sync_in_wc_locked",
         format!(
-            "这次没有更新，什么都没改动。工作副本被 SVN 锁着（{where_}）：上一次 SVN 操作没做完，\
-             或者 TortoiseSVN、IDE（Rider、IDEA）的 SVN 操作还在进行。等它结束；\
-             如果已经没有 SVN 操作在跑，在 TortoiseSVN 里对工作副本根目录跑一次 Clean up，再点「更新」。"
+            "{NOT_STARTED}工作副本被 SVN 锁着：上一次 SVN 操作没做完，或者 TortoiseSVN、\
+             IDE（Rider、IDEA）的 SVN 操作还在进行。等它结束；如果已经没有 SVN 操作在跑，\
+             在 TortoiseSVN 里对下面的目录右键 → Clean up，再点「更新」：\n{}",
+            list.join("\n")
         ),
     )
 }
 
-/// 上一次 svn update 没跑完，而这次要先把基线跟上。`dir` 是停在 incomplete 的那个工作副本根。
+/// 上一次 svn update 没跑完，而这次要先把基线跟上（或判定已经接管不了）。`dir` 是停在
+/// incomplete 的那个目录，正斜杠绝对路径。
 fn wc_incomplete(dir: &str) -> GitError {
+    let dir = shown(dir);
     GitError::new(
         "sync_in_wc_incomplete",
         format!(
-            "这次没有更新，什么都没改动。上一次 svn update 没跑完，`{dir}` 还停在 incomplete：\
-             有些文件没更新到位。这次要先按服务器原版把基线跟上，没跑完的工作副本录不了基线。\n\n\
+            "{NOT_STARTED}上一次 svn update 没跑完，`{dir}` 还停在 incomplete：有些文件没更新到位。\
+             这次要先按服务器原版把基线跟上，没跑完的工作副本录不了基线。\n\n\
              请在 TortoiseSVN 里对 `{dir}` 右键 → SVN Update，让它跑完，再回来点「更新」。\
              只跑 Clean up 不够：它清掉的是锁，incomplete 会原样留着。\n\n\
              补齐之后，对照一下 TortoiseSVN 里显示为修改、而你没有改过的 git 管文件：\

@@ -211,7 +211,7 @@ fn verify_expect(p: &SyncInPreview, e: &SyncInExpect) -> Result<()> {
             "sync_in_needs_reconfirm",
             format!(
                 "从你确认到现在，又多了几个这次更新会碰到、而 git 管不到的文件：\n{}\n\
-                 这次没有做任何修改，请重新点一次「更新」看一下完整清单。",
+                 你的文件和分支都还没动，请重新点一次「更新」看一下完整清单。",
                 list_paths(&unseen)
             ),
         ));

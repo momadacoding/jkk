@@ -387,11 +387,17 @@ fn a_gitignore_from_svn_that_hides_a_versioned_w_file_is_still_refused() {
     assert!(msg.contains("TortoiseSVN"), "{msg}");
 }
 
-/// 外部 update 先走到 r2，再让一次 update 被打断（白名单子目录里一个文件被独占占住）。
-/// `cleanup` 为真时照提示跑一次 `svn cleanup`：写锁清掉，白名单根 `Code` 与工作副本根停在
-/// `item="incomplete"`（2026-11-25 实测）。为假时写锁也留着。
+/// 外部 update 先走到 r2，再让一次对整个工作副本的 update 被打断（白名单子目录里一个文件被
+/// 独占占住）。`cleanup` 为真时照提示跑一次 `svn cleanup`：写锁清掉，白名单根 `Code` 与工作副本根
+/// 停在 `item="incomplete"`（2026-11-25 实测）。为假时写锁也留着。
 #[cfg(windows)]
 fn interrupted_update(cleanup: bool) -> svn_fixtures::SvnFixture {
+    interrupted_update_of(".", cleanup)
+}
+
+/// 同 [`interrupted_update`]，被打断的那次 update 只对 `target` 跑。
+#[cfg(windows)]
+fn interrupted_update_of(target: &str, cleanup: bool) -> svn_fixtures::SvnFixture {
     use std::os::windows::fs::OpenOptionsExt;
     let fx = hybrid_with_colleague();
     // 按 2026-11-25 复现出问题的形态造。不先 update、只占住 `Code` 直属文件的形态实测预检本来
@@ -409,7 +415,7 @@ fn interrupted_update(cleanup: bool) -> svn_fixtures::SvnFixture {
             .unwrap();
         let ok = std::process::Command::new("svn")
             .current_dir(fx.wc())
-            .args(["update", "--non-interactive"])
+            .args(["update", "--non-interactive", "--", target])
             .output()
             .unwrap()
             .status
@@ -440,7 +446,7 @@ fn an_interrupted_update_after_cleanup_is_refused_in_the_preview_with_the_direct
     assert!(msg.contains("TortoiseSVN"), "{msg}");
     assert!(msg.contains("Update"), "{msg}");
     assert!(
-        msg.contains(&fx.wc_str().replace('\\', "/")),
+        msg.contains(&shown(&fx.wc_str())),
         "要写明对哪个目录做：{msg}"
     );
     assert!(msg.contains("Clean up 不够"), "{msg}");
@@ -451,7 +457,58 @@ fn an_interrupted_update_after_cleanup_is_refused_in_the_preview_with_the_direct
     assert_eq!(p.target_rev, 4);
 }
 
-/// 执行时的锁内复核走同一道检查：预览与确认之间工作副本才变成 incomplete 的，也在动手前拦下。
+/// 给人看的路径：用户要把它粘进 TortoiseSVN，Windows 上用反斜杠。
+fn shown(p: &str) -> String {
+    if cfg!(windows) {
+        p.replace('/', "\\")
+    } else {
+        p.to_string()
+    }
+}
+
+/// 只对一个子目录跑的 update 被打断（独立 review 第 2 条）：工作副本根不是 incomplete，只查各工作
+/// 副本根的 P3 看不见，基线会按半截的子树录下去。预览用全量扫描里的 incomplete 拦下，并写明那个子目录。
+///
+/// 2026-11-29 实测：对 `Code` 跑、占住 `Code/Sub/C.cs`，cleanup 之后 `Code` 是 incomplete、根是
+/// normal。对 `Code/Sub` 跑、占住同一个文件的话，cleanup 会把那个文件补装完，什么都不剩，测不到。
+#[cfg(windows)]
+#[test]
+fn an_interrupted_update_of_one_subdirectory_is_refused_with_that_directory() {
+    let fx = interrupted_update_of("Code", true);
+
+    let err = preview_sync_in(&fx.wc_str()).expect_err("半截的子目录录不了基线");
+
+    assert_eq!(err.code, "sync_in_wc_incomplete", "{}", err.message);
+    assert!(
+        err.message
+            .contains(&shown(&format!("{}/Code", fx.wc_str().replace('\\', "/")))),
+        "要写明停在 incomplete 的那个子目录：{}",
+        err.message
+    );
+}
+
+/// 重建基线的 P3 也补上全量扫描（独立 review 第 2 条）：原来只看各工作副本根，子目录停在
+/// incomplete 时照样按半截的子树录基线。
+#[cfg(windows)]
+#[test]
+fn rebuilding_the_baseline_refuses_a_subdirectory_left_incomplete() {
+    let fx = interrupted_update_of("Code", true);
+    let base = git(&fx, &["rev-parse", "svn/base"]);
+
+    let err = app_lib::engine::svn_init::rebuild_baseline(&fx.wc_str())
+        .expect_err("半截的子目录录不了基线");
+
+    assert_eq!(
+        err.code, "svn_preflight_operation_in_progress",
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("/Code"), "{}", err.message);
+    assert_eq!(git(&fx, &["rev-parse", "svn/base"]), base, "基线没动");
+}
+
+/// 执行入口自己也拦：`run_sync_in` 的锁内复核走同一道检查，直接带着一份「确认过」的期望调它，
+/// 也在动手前拦下。这里不覆盖「预览之后才变成 incomplete」的时间差，那条靠两处共用一个函数。
 #[cfg(windows)]
 #[test]
 fn an_incomplete_working_copy_is_refused_before_anything_moves() {
@@ -487,6 +544,10 @@ fn a_write_locked_working_copy_is_refused_in_the_preview_with_cleanup_advice() {
     assert_eq!(err.code, "sync_in_wc_locked", "{}", err.message);
     let msg = &err.message;
     assert!(msg.contains("Clean up"), "{msg}");
+    assert!(
+        msg.contains(&shown(&fx.wc_str())),
+        "要写明对哪个目录做：{msg}"
+    );
     assert!(!msg.contains("失同步"), "{msg}");
 }
 

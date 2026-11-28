@@ -209,8 +209,10 @@ export const STAGING_NOTE =
  * 执行时后端发现：这次会碰到的文件和确认时看到的不一样（2026-11-27 事故报告第 ⑦ 条）。
  *
  * 弹框的 `action` 抛错时框留在原地、按钮还能点，可再点用的仍是打开那一刻的预览，于是一直报同一句。
- * 这两个错误码只在锁内复核里报，那时什么都还没动（`verify_expect`），所以可以关掉旧框、重新预览、
- * 让用户对着新清单再确认。`sync_in_state_changed` 不算：它也会在流程半路抛出，那时记录与 stash 还在。
+ * 这两个错误码只在锁内复核里报（`verify_expect`），那时用户的文件和分支都还没动，也没有记录要收尾，
+ * 所以可以关掉旧框、重新预览、让用户对着新清单再确认。要先跟上基线时，`svn/base` 可能已经在这次
+ * 执行里跟上了（`catch_up` 重建之后又复核一次），重新预览看到的就是跟上之后的现场。
+ * `sync_in_state_changed` 不算：它也会在流程半路抛出，那时记录与 stash 还在。
  */
 export function needsFreshPreview(code: string | null): boolean {
   return code === 'sync_in_needs_reconfirm' || code === 'sync_out_needs_reconfirm'
