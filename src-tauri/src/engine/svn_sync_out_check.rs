@@ -52,6 +52,8 @@ pub struct SyncOutPreview {
 /// 给界面用的入口：锁被拿着、或有未收尾的 journal 时直接拒绝。
 pub fn preview_sync_out(repo: &str) -> Result<SyncOutPreview> {
     svn_lock::assert_not_syncing(repo)?;
+    // 同 `preview_sync_in`：锁外读 wc.db，期间开始的同步拿锁后等它读完
+    let _read = svn_lock::background_read(repo)?;
     if svn_journal::read(repo)?.is_some() {
         return Err(unfinished_error());
     }

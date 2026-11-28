@@ -10,7 +10,7 @@ mod svn_fixtures;
 
 use app_lib::engine::svn_init::InitRequest;
 use app_lib::engine::svn_lock::{
-    acquire, background_read, holder, is_held, lock_path, BackgroundRead,
+    acquire, background_read, holder, is_held, lock_path, sync_generation, BackgroundRead,
 };
 use std::time::{Duration, Instant};
 
@@ -352,6 +352,53 @@ fn a_refused_background_read_does_not_stay_registered() {
     let start = Instant::now();
     drop(acquire(&root, "next").unwrap());
     assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn every_acquisition_advances_the_sync_generation() {
+    // 服务器核对联网途中放开了登记，靠前后两次代数不同认出「这期间开始又结束了一次同步」
+    let fx = git_dir_fixture();
+    let root = fx.path().to_string_lossy().to_string();
+    let before = sync_generation(&root);
+
+    drop(acquire(&root, "sync-in").unwrap());
+
+    assert_eq!(sync_generation(&root), before + 1);
+    assert_eq!(
+        sync_generation(&format!("{}\\", root.replace('/', "\\"))),
+        before + 1,
+        "同一个仓库的不同写法是同一个代数"
+    );
+    let other = git_dir_fixture();
+    assert_eq!(sync_generation(&other.path().to_string_lossy()), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_busy_report_from_acquire_is_not_a_probe_collision_on_a_stale_lock() {
+    // 残锁文件还在时，后台检测的 probe 会独占打开它几毫秒；acquire 撞上那几毫秒不能误报「正忙」
+    // （第二轮独立 review 第 4 条）。用一个短暂独占的句柄模拟那次 probe
+    let fx = git_dir_fixture();
+    let root = fx.path().to_string_lossy().to_string();
+    std::fs::write(lock_path(&root), "{}").unwrap();
+    let stale = lock_path(&root);
+    let brief = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&stale)
+            .unwrap()
+    };
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        drop(brief);
+    });
+
+    let lock = acquire(&root, "sync-in");
+    release.join().unwrap();
+    assert!(lock.is_ok(), "实际：{:?}", lock.err().map(|e| e.message));
 }
 
 #[test]

@@ -198,8 +198,13 @@ fn create_new_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// 拿锁。拿不到**立刻失败**，不排队（spec §5.1：排队会让用户点了没反应、
+/// 拿锁。**别的同步**拿着时立刻失败，不排队（spec §5.1：排队会让用户点了没反应、
 /// 几秒后突然生效，比明确报错更糟）。
+///
+/// 拿到之后**会等**：本进程登记过的后台读（[`background_read`]）做完才返回，最多
+/// [`BACKGROUND_READ_DRAIN`]（2026-11-27 事故报告第 ① 条）。等的是已经在跑的只读检测，平时
+/// 不到两秒、现场最长 8.8 秒，不是排在另一次同步后面；调用方此刻已在执行自己的命令，界面
+/// 显示的是这条命令的进行状态。
 pub fn acquire(repo_root: &str, opid: &str) -> Result<SyncLock> {
     let path = lock_path(repo_root);
     if let Some(dir) = path.parent() {
@@ -211,7 +216,7 @@ pub fn acquire(repo_root: &str, opid: &str) -> Result<SyncLock> {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // 文件在。真有人拿着，还是上次崩溃留下的？
-            match probe(repo_root) {
+            match probe_settled(repo_root) {
                 Liveness::Held => return Err(busy_error(repo_root)),
                 // 判不出来就**不接管**。抢走一把可能真有人在用的锁，比多报一次
                 // 「正忙」危险得多（2026-09-25 独立 review N2）。
@@ -274,7 +279,9 @@ pub fn acquire(repo_root: &str, opid: &str) -> Result<SyncLock> {
     f.write_all(body.as_bytes())?;
     f.flush()?;
 
-    // 锁已经立起来，之后开始的后台读都会被拒；之前开始、还没读完的要等它们做完再动 wc.db
+    // 锁已经立起来，之后开始的后台读都会被拒；之前开始、还没读完的要等它们做完再动 wc.db。
+    // 代数先加：联网途中放开过登记的服务器核对据此认出「这期间有过一次同步」
+    bump_sync_generation(repo_root);
     if !wait_for_background_reads(repo_root, BACKGROUND_READ_DRAIN) {
         log::warn!(
             "等后台检测读完 wc.db 超过 {} 秒，不再等，继续同步：{repo_root}",
@@ -295,9 +302,13 @@ pub fn acquire(repo_root: &str, opid: &str) -> Result<SyncLock> {
 // 所以两边都要看得见对方：
 //
 // - 读：先登记、再探测锁，锁被占就注销并拒绝（[`background_read`]）。
-// - 同步：先立锁、再等登记数归零（[`acquire`] 末尾）。
+// - 同步：先立锁（锁文件建好、句柄独占）、再等登记数归零（[`acquire`] 末尾）。
 //
-// 登记和等待在同一把 mutex 下，于是要么读先登记、同步等它；要么同步先立锁、读探测时看得见。
+// **正确性靠这两个先后，不靠 mutex 本身**（第二轮独立 review）：探测在 mutex 外面。登记数在
+// mutex 下读写，所以「同步读登记数」与「读登记」有先后；读登记在前，同步就等它；读登记在后，
+// 它之后的探测一定晚于同步立锁，看得见。两处先后任何一处倒过来（例如先等再立锁、先探测再
+// 登记），都会有一次读两边都没看见对方。
+//
 // 只管**本进程**的读：另一个 jkk 进程的后台检测登记不到这里，那一侧仍只有命令开头那一次探测。
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -363,6 +374,47 @@ pub fn background_read(repo_root: &str) -> Result<BackgroundRead> {
         return Err(busy_error(repo_root)); // `read` 在这里 Drop，注销
     }
     Ok(read)
+}
+
+fn sync_generations() -> &'static Mutex<HashMap<String, u64>> {
+    static GENERATIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bump_sync_generation(repo_root: &str) {
+    *sync_generations()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(reader_key(repo_root))
+        .or_insert(0) += 1;
+}
+
+/// 本进程在这个仓库上拿过几次同步锁（第二轮独立 review 第 2 条）。
+///
+/// 中途放开过登记的后台读（服务器核对的 `svn ls -R`）重新登记时，只看得见**还在跑**的同步；
+/// 联网那几秒里开始又结束的同步，要靠前后两次读到的代数不同认出来。只算本进程，与登记同一口径。
+pub fn sync_generation(repo_root: &str) -> u64 {
+    sync_generations()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&reader_key(repo_root))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// [`probe`]，报「有人持有」时再看几次，给 [`acquire`] 判残锁用（第二轮独立 review 第 4 条）。
+///
+/// 残锁文件留在磁盘上时，后台检测的 `probe` 会独占打开它几毫秒；`acquire` 恰好在这几毫秒里
+/// 探测，就会把这次「更新」误报成「已经有一次同步正在进行」。真有人持锁时多等约 100 毫秒再报，
+/// 与 `SyncLock` 的 `Drop` 里重试删文件同一个量级。
+fn probe_settled(repo_root: &str) -> Liveness {
+    for _ in 0..5 {
+        match probe(repo_root) {
+            Liveness::Held => std::thread::sleep(Duration::from_millis(20)),
+            other => return other,
+        }
+    }
+    probe(repo_root)
 }
 
 /// 等这个仓库登记过的后台读全部做完。返回 `false` 表示等到超时。

@@ -241,10 +241,17 @@ pub fn svn_follow_mark(path: String) -> Result<(), GitError> {
     }
     // 同步进行中不写（2026-11-27 事故报告第 ① 条）：那时 HEAD 停在基线上、WIP 压在 stash 里，
     // 记下的不是用户的现场。不写只是沿用上一份快照或走「拿不准」，方向是保守的（`shouldMarkOnBlur`）。
-    // 登记活到写完：查锁与读 HEAD、索引之间开始的同步会等它，不会把中间态记进去（独立 review 第 7 条）
+    // 登记活到写完：查锁与读 HEAD、索引之间开始的同步会等它，不会把中间态记进去（独立 review 第 7 条）。
+    //
+    // 判不出锁的状态时也不写（第二轮独立 review 第 1 条）：`background_read` 只在确认有人持锁时拒绝，
+    // 那是给只读检测的；这里**写**的快照会被跟进当成用户的现场，同步途中写下就可能盖掉更新的工作。
+    // 所以登记之后再用保守的 `is_held` 看一次
     let Ok(_read) = svn_lock::background_read(&path) else {
         return Ok(());
     };
+    if svn_lock::is_held(&path) {
+        return Ok(());
+    }
     write_mark(&path)
 }
 

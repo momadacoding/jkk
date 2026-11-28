@@ -2143,6 +2143,10 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     }
     check_git_version(repo)?;
     svn_lock::assert_not_syncing(repo)?;
+    // 预检要跑 `svn status` / `svn info` 读 wc.db，而它在锁外跑：这期间用户点了「更新」，同步拿锁后
+    // 要等它读完再动手（2026-11-27 事故报告第 ① 条，第二轮独立 review 第 3 条）。登记随本函数返回
+    // 注销，调用方之后自己拿锁，不会等到自己身上
+    let _read = svn_lock::background_read(repo)?;
     if svn_journal::read(repo)?.is_some() {
         return Err(unfinished());
     }

@@ -32,7 +32,7 @@ use crate::engine::svn_preflight::check_targets;
 use crate::engine::svn_scope::WScope;
 use crate::engine::svn_wc::{enumerate_wcs, peg_safe, WcIdentity};
 use crate::engine::svn_xml::{parse_lists, parse_trimmed_nodes};
-use crate::error::Result;
+use crate::error::{GitError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 白名单内当前的本地改动分类（spec §16 R2a 的那一份）。
@@ -103,7 +103,8 @@ pub enum ServerAudit {
 /// 这是后台定时核对的入口：读工作副本的几段（判定、枚举、`svn status`、`svn info`）都登记成
 /// 后台读（`svn_lock::background_read`），同步进行中报 `sync_in_progress`，同步拿锁后等登记过的
 /// 读做完。联网的 `svn ls -R` 那段**不登记**：它不读 wc.db，却可能跑很久，登记着会让「更新」
-/// 干等。所以 `svn ls` 回来后重新登记一次，这期间开始的同步在那一刻被看见。
+/// 干等。所以 `svn ls` 回来后重新登记一次：这期间开始、还在跑的同步报 `sync_in_progress`；开始又
+/// 结束了的，前后两次的同步代数对不上，报 `svn_audit_superseded`。前端两种都当后台核对失败处理。
 pub fn audit_server_set_at_baseline(repo_root: &str) -> Result<ServerAudit> {
     let read = svn_lock::background_read(repo_root)?;
     match crate::engine::svn_sync::read_baseline_map(repo_root) {
@@ -235,14 +236,25 @@ fn audit_inner(
             .collect::<Vec<_>>()
             .join("、")
     };
-    let background = read.is_some();
+    // 登记着读代数：同步拿锁时先加代数再等登记做完，所以这里读到的值不会漏掉还没开始等的同步
+    let generation = read.as_ref().map(|_| svn_lock::sync_generation(repo_root));
     drop(read);
     let listed = run_svn_targets(repo_root, &["ls", "-R", "--xml", "--"], &targets);
-    // 之后的 `dirty_fixes`、`trimmed_roots` 又要读 wc.db：联网这段里开始的同步在这里被看见
-    let _read = if background {
-        Some(svn_lock::background_read(repo_root)?)
-    } else {
-        None
+    // 之后的 `dirty_fixes`、`trimmed_roots` 又要读 wc.db。联网这段里开始、还在跑的同步，重新登记时
+    // 被拒；开始又结束了的，代数对不上（第二轮独立 review 第 2 条）：前面读的 floor、枚举、待确认的
+    // 消失文件都是同步之前的，拿去和同步之后的磁盘比会报出假的漏收，这次作废
+    let _read = match generation {
+        Some(before) => {
+            let read = svn_lock::background_read(repo_root)?;
+            if svn_lock::sync_generation(repo_root) != before {
+                return Err(GitError::new(
+                    "svn_audit_superseded",
+                    "核对途中工作副本被同步改过，这次的结论作废，下次核对重跑。",
+                ));
+            }
+            Some(read)
+        }
+        None => None,
     };
     let outputs = match listed {
         Ok(x) => x,
