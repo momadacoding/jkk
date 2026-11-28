@@ -9,7 +9,10 @@
 mod svn_fixtures;
 
 use app_lib::engine::svn_init::InitRequest;
-use app_lib::engine::svn_lock::{acquire, holder, is_held, lock_path};
+use app_lib::engine::svn_lock::{
+    acquire, background_read, holder, is_held, lock_path, sync_generation, BackgroundRead,
+};
+use std::time::{Duration, Instant};
 
 /// 锁只要求 `<repo>/.git` 存在，不需要是完整的混合仓库——
 /// 它在 `init_hybrid` 之外也会被用到。
@@ -288,4 +291,138 @@ fn busy_error_says_how_long_not_a_raw_epoch() {
     assert_eq!(describe_age(1000, 1000 + 2 * 3600 + 60), "已持续 2 小时");
     // 时钟回拨（started_at 在未来）不能 panic，也不能报负数
     assert_eq!(describe_age(2000, 1000), "刚刚开始");
+}
+
+// ---------------------------------------------------------------------------
+// 后台读登记（2026-11-27 事故报告第 ① 条，独立 review 第 1、2 条）
+//
+// 只在命令开头查一次锁不够：检测开跑之后才开始的同步，照样和它一起读写 wc.db。
+// 登记之后两边总有一边看得见另一边：同步拿锁之后等登记过的读做完；没登记上的读看得见锁。
+// ---------------------------------------------------------------------------
+
+/// 起一个线程，`ms` 毫秒后放掉 `read`。
+fn release_after(read: BackgroundRead, ms: u64) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        drop(read);
+    })
+}
+
+#[test]
+fn a_sync_waits_for_a_background_read_that_started_before_it() {
+    let fx = git_dir_fixture();
+    let root = fx.path().to_string_lossy().to_string();
+    let release = release_after(background_read(&root).unwrap(), 400);
+
+    let start = Instant::now();
+    let lock = acquire(&root, "sync-in").unwrap();
+    let waited = start.elapsed();
+
+    release.join().unwrap();
+    assert!(
+        waited >= Duration::from_millis(300),
+        "拿锁之后要等那次读做完再动 wc.db，实际只等了 {waited:?}"
+    );
+    drop(lock);
+}
+
+#[test]
+fn a_background_read_is_refused_once_a_sync_holds_the_lock() {
+    let fx = git_dir_fixture();
+    let root = fx.path().to_string_lossy().to_string();
+    let lock = acquire(&root, "sync-in").unwrap();
+
+    let err = background_read(&root).expect_err("同步拿着锁时后台读不能开始");
+    assert_eq!(err.code, "sync_in_progress", "{}", err.message);
+
+    drop(lock);
+    drop(background_read(&root).expect("锁放开后照常读"));
+}
+
+#[test]
+fn a_refused_background_read_does_not_stay_registered() {
+    // 被拒的那次要注销，否则下一次同步拿锁时会白等到超时
+    let fx = git_dir_fixture();
+    let root = fx.path().to_string_lossy().to_string();
+    {
+        let _lock = acquire(&root, "sync-in").unwrap();
+        assert!(background_read(&root).is_err());
+    }
+
+    let start = Instant::now();
+    drop(acquire(&root, "next").unwrap());
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn every_acquisition_advances_the_sync_generation() {
+    // 服务器核对联网途中放开了登记，靠前后两次代数不同认出「这期间开始又结束了一次同步」
+    let fx = git_dir_fixture();
+    let root = fx.path().to_string_lossy().to_string();
+    let before = sync_generation(&root);
+
+    drop(acquire(&root, "sync-in").unwrap());
+
+    assert_eq!(sync_generation(&root), before + 1);
+    assert_eq!(
+        sync_generation(&format!("{}\\", root.replace('/', "\\"))),
+        before + 1,
+        "同一个仓库的不同写法是同一个代数"
+    );
+    let other = git_dir_fixture();
+    assert_eq!(sync_generation(&other.path().to_string_lossy()), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_busy_report_from_acquire_is_not_a_probe_collision_on_a_stale_lock() {
+    // 残锁文件还在时，后台检测的 probe 会独占打开它几毫秒；acquire 撞上那几毫秒不能误报「正忙」
+    // （第二轮独立 review 第 4 条）。用一个短暂独占的句柄模拟那次 probe
+    let fx = git_dir_fixture();
+    let root = fx.path().to_string_lossy().to_string();
+    std::fs::write(lock_path(&root), "{}").unwrap();
+    let stale = lock_path(&root);
+    let brief = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&stale)
+            .unwrap()
+    };
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        drop(brief);
+    });
+
+    let lock = acquire(&root, "sync-in");
+    release.join().unwrap();
+    assert!(lock.is_ok(), "实际：{:?}", lock.err().map(|e| e.message));
+}
+
+#[test]
+fn reads_of_another_repo_do_not_hold_up_the_sync() {
+    let busy = git_dir_fixture();
+    let idle = git_dir_fixture();
+    let _read = background_read(&busy.path().to_string_lossy()).unwrap();
+
+    let start = Instant::now();
+    drop(acquire(&idle.path().to_string_lossy(), "sync-in").unwrap());
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn the_same_repo_spelled_with_backslashes_is_the_same_reader() {
+    // 前端传的路径与流程内部用的写法可能不同（Windows 反斜杠、末尾分隔符）
+    let fx = git_dir_fixture();
+    let root = fx.path().to_string_lossy().to_string();
+    let other_spelling = format!("{}\\", root.replace('/', "\\"));
+    let release = release_after(background_read(&other_spelling).unwrap(), 400);
+
+    let start = Instant::now();
+    let lock = acquire(&root.replace('\\', "/"), "sync-in").unwrap();
+    release.join().unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(300));
+    drop(lock);
 }

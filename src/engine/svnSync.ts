@@ -694,7 +694,8 @@ export function shouldMarkOnBlur(
  * 没有戳可比（打开仓库之后焦点检测、文件变动检测都还没有记下过戳）时按判定写，
  * 这是唯一会放过这种情形的窗口。
  *
- * @returns 是否写了
+ * @returns 是否请求了写。更新、交付进行中后端什么都不写也返回成功（`svn_follow_mark`），
+ *   所以 `true` 不保证磁盘上有了快照
  */
 export async function markOnBlur(
   verdict: SyncVerdict['kind'] | null,

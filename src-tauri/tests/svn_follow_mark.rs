@@ -7,13 +7,17 @@
 #[path = "common/svn_fixtures.rs"]
 mod svn_fixtures;
 
-use app_lib::commands::svn::{svn_follow_mark, svn_get_user, svn_set_user, svn_wc_db_stamps};
+use app_lib::commands::svn::{
+    svn_follow_mark, svn_get_user, svn_server_audit, svn_set_user, svn_sync_status,
+    svn_wc_db_stamps,
+};
 use app_lib::engine::git_cli::{run_git, run_git_stdin};
 use app_lib::engine::svn_config::{read_config, write_config, SvnConfig};
 use app_lib::engine::svn_follow_mark::{
     clear_mark, mark_path, my_svn_user, parse_svn_auth, read_mark, resolve_svn_user,
     svn_auth_listing, wc_db_stamps, wc_db_stamps_with, write_mark, SvnUserInfo, WcDbStamp,
 };
+use app_lib::engine::svn_lock;
 use app_lib::engine::svn_wc::{enumerate_wcs, WcIdentity};
 use app_lib::error::GitError;
 use std::cell::Cell;
@@ -834,6 +838,141 @@ fn the_commands_work_on_a_hybrid_repo() {
 
     assert!(read_mark(&fx.wc_str()).unwrap().is_some());
     assert_eq!(svn_wc_db_stamps(fx.wc_str()).unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 同步（更新、交付）进行中：后台检测不发 svn 命令（2026-11-27 事故报告第 ① 条）
+//
+// 现场：`svn update` 正在写 wc.db，用户切走窗口，失焦快照比戳发现 wc.db 变了，重新枚举工作副本
+// （`svn info` + `svn status` 读整个 wc.db），update 等锁超时报 E200033、跑到一半退出。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn while_a_sync_holds_the_lock_stamps_report_the_change_without_enumerating() {
+    let fx = hybrid_with_colleague();
+    let repo = fx.wc_str();
+    let before = wc_db_stamps(&repo).unwrap();
+    // 同步里的 svn update 写了 wc.db
+    tortoise_commits(&fx.wc(), "Code/A.cs", "x\n");
+    let calls = Cell::new(0);
+    let enumerate = |r: &str, w: &[String]| -> Result<Vec<WcIdentity>, GitError> {
+        calls.set(calls.get() + 1);
+        enumerate_wcs(r, w)
+    };
+
+    let held = svn_lock::acquire(&repo, "sync-in-test").unwrap();
+    let during = wc_db_stamps_with(&repo, enumerate).unwrap();
+    assert_eq!(calls.get(), 0, "同步进行中不能起 svn 进程去读 wc.db");
+    assert_eq!(during.len(), 1, "实际 {during:?}");
+    assert_ne!(during, before, "变化照样报给前端，前端据此不写失焦快照");
+
+    drop(held);
+    wc_db_stamps_with(&repo, enumerate).unwrap();
+    assert_eq!(calls.get(), 1, "同步期间那次没进缓存：锁放开后要重新枚举");
+}
+
+#[test]
+fn while_a_sync_holds_the_lock_stamps_with_nothing_cached_walk_up_from_the_whitelist() {
+    let fx = hybrid_with_colleague();
+    let repo = fx.wc_str();
+    let _held = svn_lock::acquire(&repo, "sync-in-test").unwrap();
+    let enumerate = |_: &str, _: &[String]| -> Result<Vec<WcIdentity>, GitError> {
+        panic!("同步进行中不能枚举工作副本")
+    };
+
+    let stamps = wc_db_stamps_with(&repo, enumerate).unwrap();
+
+    assert_eq!(stamps.len(), 1, "实际 {stamps:?}");
+    assert!(stamps[0].wc_root.ends_with("/wc1"), "{stamps:?}");
+}
+
+#[test]
+fn while_a_sync_holds_the_lock_the_full_check_and_the_audit_refuse() {
+    let fx = hybrid_with_colleague();
+    let _held = svn_lock::acquire(&fx.wc_str(), "sync-in-test").unwrap();
+
+    let status = svn_sync_status(fx.wc_str()).expect_err("第二档要读整个 wc.db，同步期间不能跑");
+    assert_eq!(status.code, "sync_in_progress", "{}", status.message);
+    let audit = svn_server_audit(fx.wc_str()).expect_err("核对也要跑 svn status");
+    assert_eq!(audit.code, "sync_in_progress", "{}", audit.message);
+}
+
+#[test]
+fn while_a_sync_holds_the_lock_no_blur_mark_is_written() {
+    // 同步途中 HEAD 和索引都是中间态（停在基线上、WIP 压在 stash 里），这时的快照不是用户的现场
+    let fx = hybrid_with_colleague();
+    let held = svn_lock::acquire(&fx.wc_str(), "sync-in-test").unwrap();
+
+    svn_follow_mark(fx.wc_str()).unwrap();
+    assert!(read_mark(&fx.wc_str()).unwrap().is_none());
+
+    drop(held);
+    svn_follow_mark(fx.wc_str()).unwrap();
+    assert!(read_mark(&fx.wc_str()).unwrap().is_some(), "锁放开后照常写");
+}
+
+#[test]
+fn after_the_sync_the_full_check_runs_again() {
+    let fx = hybrid_with_colleague();
+    drop(svn_lock::acquire(&fx.wc_str(), "sync-in-test").unwrap());
+
+    svn_sync_status(fx.wc_str()).unwrap_or_else(|e| panic!("{}", e.message));
+}
+
+/// 造一把「判不出来」的锁：残留的锁文件被设成只读，独占打开（要写权限）报拒绝访问，
+/// 不是共享冲突（`Liveness::Unknown`）。返回时把只读去掉，临时目录才删得掉。
+#[cfg(windows)]
+fn with_unreadable_lock(fx: &SvnFixture, body: impl FnOnce()) {
+    let lock = svn_lock::lock_path(&fx.wc_str());
+    fs::write(&lock, "{}").unwrap();
+    let mut perm = fs::metadata(&lock).unwrap().permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(&lock, perm.clone()).unwrap();
+    assert!(
+        matches!(
+            svn_lock::probe(&fx.wc_str()),
+            svn_lock::Liveness::Unknown(_)
+        ),
+        "测试前提：锁的状态判不出来"
+    );
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+
+    #[allow(clippy::permissions_set_readonly_false)] // 只为让临时目录删得掉，不是放开权限
+    perm.set_readonly(false);
+    fs::set_permissions(&lock, perm).unwrap();
+    if let Err(p) = outcome {
+        std::panic::resume_unwind(p);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn with_an_unreadable_lock_no_blur_mark_is_written() {
+    // 快照会被跟进当成用户的现场，拿不准有没有同步在跑时宁可不写（第二轮独立 review 第 1 条）
+    let fx = hybrid_with_colleague();
+    with_unreadable_lock(&fx, || {
+        svn_follow_mark(fx.wc_str()).unwrap();
+        assert!(read_mark(&fx.wc_str()).unwrap().is_none());
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn with_an_unreadable_lock_the_read_only_checks_still_run() {
+    // 只读检测拿不准时照常跑：锁文件一直判不出来时，失同步横幅不能无声地停下（独立 review 第 6 条）
+    let fx = hybrid_with_colleague();
+    let repo = fx.wc_str();
+    with_unreadable_lock(&fx, || {
+        let calls = Cell::new(0);
+        wc_db_stamps_with(&repo, |r: &str, w: &[String]| {
+            calls.set(calls.get() + 1);
+            enumerate_wcs(r, w)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1, "判不出锁时照常枚举");
+        svn_sync_status(repo.clone()).unwrap_or_else(|e| panic!("{}", e.message));
+    });
 }
 
 // ---------------------------------------------------------------------------

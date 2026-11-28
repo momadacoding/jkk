@@ -18,6 +18,7 @@ use crate::engine::git_read;
 use crate::engine::svn_basemap::read_base_map;
 use crate::engine::svn_cli::{svn_command, with_global};
 use crate::engine::svn_config::{read_config, BASELINE_BRANCH};
+use crate::engine::svn_lock;
 use crate::engine::svn_wc::{enumerate_wcs, WcIdentity};
 use crate::error::{GitError, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -513,6 +514,14 @@ pub fn wc_db_stamps_with(
             return Ok(now);
         }
     }
+    // 同步（更新、交付）进行中不枚举：枚举要读整个 wc.db，正在写库的 `svn update` 等锁超时就报
+    // E200033、跑到一半退出（2026-11-27 事故报告第 ① 条）。wc.db 变了照样报给前端，前端据此不写
+    // 失焦快照、跑第二档时被 `svn_sync_status` 挡回。这次不进缓存，锁放开后的第一次重新枚举。
+    // 登记活到枚举做完：这期间开始的同步拿锁后会等它（`svn_lock::background_read`）
+    let Ok(_read) = svn_lock::background_read(repo) else {
+        let dbs = known.map_or_else(|| dbs_of_whitelist(repo, &cfg.whitelist), |k| k.dbs);
+        return Ok(stat_all(&dbs));
+    };
     let wcs = match enumerate(repo, &cfg.whitelist) {
         Ok(wcs) => wcs,
         Err(e) => {

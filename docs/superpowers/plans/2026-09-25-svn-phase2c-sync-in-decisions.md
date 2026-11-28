@@ -818,3 +818,68 @@
 
 - 交付的「停止收尾」（`svn_sync_out.rs` 里的 `force_back_when_w_clean`）可能有同一形状：PostCommit 阶段 `update_whitelist` 之后 `checkout -f`。没有核对过。
 - 基线发布之后的放弃（`rebase` / `baseline-ready`）会留下「分支落后基线」，这是设计上就有的状态。这时如果绕过 jkk 直接在 TortoiseSVN 里提交，同样会撤掉同事的改动。
+
+---
+
+## 2026-11-29：同步进行中，后台检测不发 svn 命令（事故报告第 ① 条）
+
+来源：同一次 2026-11-27 现场。svn update 正在写 wc.db 时用户切走窗口，失焦快照比戳发现 wc.db 变了，于是重新枚举工作副本（每个一次 `svn info` + `svn status`，读整个 wc.db，平时 1.3 秒，那次 8.8 秒）。update 等 sqlite 锁超时，报 E200033 后跑到一半退出。
+
+### 改成什么
+
+后台读要先**登记**（`svn_lock::background_read`），同步要等登记过的读做完。
+
+- 读：先登记、再探测锁，确认有人持锁就注销并拒绝。
+- 同步：`acquire` 立起锁之后，等这个仓库的登记数归零，最多 30 秒，超时记一条 warn 后继续。
+- 正确性靠这两个**先后**（第二轮 review 第 6 条改正了原来「同一把 mutex」的说法，探测其实在 mutex 外）：读先登记、后探测；同步先立锁、后等。登记数在 mutex 下读写，于是读登记在前，同步就等它；读登记在后，它的探测一定晚于立锁，看得见。任何一处先后倒过来都会漏。
+
+登记的入口：`svn_wc_db_stamps`、`svn_sync_status`、`svn_follow_mark`、服务器核对（分两段），以及第二轮补上的跟进预检 `prepare` 和「更新」「交付」的预览。后两类原来也只在开头查一次锁，跟进预检还是后台自动触发的。它们可能联网，同步最多为它们等 30 秒。
+
+只挡命令入口和后台核对的 engine 入口。同步流程在锁内直接调 engine 层（`check_sync` 等），不受影响。
+
+| 命令 | 锁被占时 | 前端已有的处理（没改） |
+|---|---|---|
+| `svn_wc_db_stamps` | 不枚举，只 `stat` 已知的 wc.db（没有缓存时从白名单往上找），这次不进缓存 | 戳变了：失焦不写快照；检测接着跑第二档 |
+| `svn_sync_status` | `sync_in_progress` | 当成检测失败：横幅保留上一次的结论，不记戳；但 `applySvnSync` 会把 `latestVerdict` 清成 `null`，下一次检测成功之前失焦都不写快照 |
+| `svn_server_audit` | `sync_in_progress`。登记分两段：联网的 `svn ls -R` 前后各登记一次，`svn ls` 本身不登记 | 后台核对失败时保留上一次的结果 |
+| `svn_follow_mark` | 什么都不写，返回 `Ok`（前端 `markOnBlur` 的返回值因此只表示「请求了写」） | — |
+
+### 偏离原设计
+
+- `svn_lock::assert_not_syncing` 的文档写着「读操作不得调用它：同步期间界面还要照常显示状态」。这次挡的是后台检测里**读 wc.db 的 svn 进程**，用的是新的 `background_read`，不是那个写守卫。同步期间界面靠 `svn_sync_state` 显示状态，它只读锁文件和 journal，照常跑。`tests/svn_write_guard.rs` 原样通过。
+
+### 独立 review（`/code-review high`）发现并已修复
+
+- 第 1、2 条（important）：只在命令开头查一次锁，检测开跑之后才开始的同步照样和它撞上。核对里联网的 `svn ls -R` 可能要几秒，正好落进这个窗口。改成上面的登记、等待。
+- 第 6 条：判不出锁的状态（`Liveness::Unknown`）时，读这边原来也按「有人持锁」处理，锁文件一直判不出来时失同步检测会无声停下。改成只在确认有人持锁时拒绝。
+- 第 7 条：失焦快照在查锁和读 HEAD、索引之间可能被同步插进来。登记活到写完，这时开始的同步会等它。
+- 第 3、4 条：`markOnBlur` 的返回值文档、本节对 `latestVerdict` 的描述，按实际行为改正。
+
+### 第二轮独立 review（`/code-review high cbc810d..HEAD`）发现并已修复
+
+- 第 1 条（important）：第一轮把「判不出锁」改成照常读，`svn_follow_mark` 跟着放开了，可它是**写**快照。登记之后再用保守的 `is_held` 看一次，判不出来就不写（`with_an_unreadable_lock_no_blur_mark_is_written`，用只读的残锁文件造出 `Unknown`）。
+- 第 2 条：联网的 `svn ls -R` 期间开始又结束的同步，重新登记时看不见。加了本进程的同步代数（`svn_lock::sync_generation`，每次 `acquire` 加一），核对前后对不上就报 `svn_audit_superseded`，前端当后台核对失败处理。
+- 第 3 条：跟进预检和两个预览补上登记，见上。
+- 第 4 条：残锁文件还在时，后台检测的 `probe` 独占打开它的那几毫秒里 `acquire` 去探测，会把「更新」误报成正忙。`acquire` 判残锁时遇到「有人持有」再看几次（约 100 毫秒），用短暂独占的句柄测过（`a_busy_report_from_acquire_is_not_a_probe_collision_on_a_stale_lock`）。第一轮说「只影响那一轮检测」是错的。
+- 第 5 条：`acquire` 的文档原写「立刻失败、不排队」，补上拿到锁之后会等后台读、最多 30 秒。spec §5.1 说的是别的同步拿着锁时不排队，这一点没变。
+- 第 7 条：补了调用处的用例（判不出锁时只读检测照常跑、快照不写；代数随拿锁前进）。
+
+没有用例的：核对在 `svn ls` 之后重新登记、比代数那一段。要在联网途中插进一次同步，没有可注入的点，靠代码阅读和 `sync_generation` 的用例保证。
+
+### 计划没写的坑
+
+- 更新、交付期间 watcher 本来就挂起了（`with_watch_suspended`），文件事件不会触发检测。留下的入口只有失焦、焦点回来、5 分钟一次的后台核对，这三条都经过上面这几个命令。
+- `is_held` 在持锁的同一个进程里也判得出来：锁文件是以只允许共享读的方式打开的，独占打开会撞上共享冲突。`tests/svn_follow_mark.rs` 的新用例就是在同一个进程里持锁测的。
+
+### 为什么这么改是安全的
+
+- 方向保守：不写快照，跟进就走「拿不准」；第二档不跑，横幅就停在同步之前的结论上。同步命令返回时锁已经放开，`afterSync` 的 `refreshSvnSync` 会强制跑一轮，结论随即跟上。锁被别的进程占着时，锁文件删掉会产生 watcher 事件（`is_relevant` 对锁文件的例外），这时戳和没记下的旧值对不上，会重跑。
+- 同步期间那次的戳不进缓存，锁放开后的第一次重新枚举，external 的增删不会漏掉（`while_a_sync_holds_the_lock_stamps_report_the_change_without_enumerating`）。
+- 只挡后台的只读命令，没有动任何写路径。同步那一侧只多了「拿锁后等登记过的读」，最多 30 秒，等完照常走。被拒的读会注销，不会让下一次同步白等（`tests/svn_lock.rs` 的 `a_refused_background_read_does_not_stay_registered`）。别的仓库的读不会拖住这个仓库的同步，同一个仓库的不同路径写法算同一个（同文件另两个用例）。
+
+### 没修、留作后续
+
+- 「锁被谁占住」还没在 fixture 里复现过：TortoiseSVN 的状态缓存（TSVNCache）同时读 wc.db 的可能没有排除。这次修的是 jkk 自己那一份。
+- 登记只管本进程。另一个 jkk 进程开着同一个工作副本时，它的后台检测只有命令开头那一次探测。
+- 第一轮 review 第 5 条只修了一半：残锁文件还在时，两个后台探测同时独占打开仍会互相看成「有人持锁」，那一轮后台检测被拒、下一次事件重跑。`acquire` 那一侧第二轮已加重试，见上。
+- 别的按需触发、会读 wc.db 的命令（行尾状态、Local-Only 清单、更新冲突列表）没有加这道判断。它们不挂在失焦、焦点、定时器上，现场日志里也没有出现。同步期间界面上能不能点到它们，没有逐个核对。

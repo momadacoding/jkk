@@ -27,11 +27,12 @@ use crate::engine::svn_cli::run_svn_targets;
 use crate::engine::svn_config::{read_config, SvnConfig};
 use crate::engine::svn_dirty::{classify, read_dirty, Fix};
 use crate::engine::svn_include_check::{normalize_roots, server_expected_set};
+use crate::engine::svn_lock;
 use crate::engine::svn_preflight::check_targets;
 use crate::engine::svn_scope::WScope;
 use crate::engine::svn_wc::{enumerate_wcs, peg_safe, WcIdentity};
 use crate::engine::svn_xml::{parse_lists, parse_trimmed_nodes};
-use crate::error::Result;
+use crate::error::{GitError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 白名单内当前的本地改动分类（spec §16 R2a 的那一份）。
@@ -96,16 +97,21 @@ pub enum ServerAudit {
 ///
 /// 基线还没建起来（或记账读不出来）时返回 `NotChecked` 而不是 `Err`：
 /// 调用方是「打开仓库」那条热路径，没有基线是一个正常状态。
+///
+/// # 同步进行中不读 wc.db（2026-11-27 事故报告第 ① 条）
+///
+/// 这是后台定时核对的入口：读工作副本的几段（判定、枚举、`svn status`、`svn info`）都登记成
+/// 后台读（`svn_lock::background_read`），同步进行中报 `sync_in_progress`，同步拿锁后等登记过的
+/// 读做完。联网的 `svn ls -R` 那段**不登记**：它不读 wc.db，却可能跑很久，登记着会让「更新」
+/// 干等。所以 `svn ls` 回来后重新登记一次：这期间开始、还在跑的同步报 `sync_in_progress`；开始又
+/// 结束了的，前后两次的同步代数对不上，报 `svn_audit_superseded`。前端两种都当后台核对失败处理。
 pub fn audit_server_set_at_baseline(repo_root: &str) -> Result<ServerAudit> {
+    let read = svn_lock::background_read(repo_root)?;
     match crate::engine::svn_sync::read_baseline_map(repo_root) {
         Ok(map) => {
             let gone: BTreeSet<String> = map.gone.keys().cloned().collect();
-            audit_inner(
-                repo_root,
-                map.floor,
-                &gone,
-                &removed_since_baseline(repo_root),
-            )
+            let pending = removed_since_baseline(repo_root);
+            audit_inner(repo_root, map.floor, &gone, &pending, Some(read))
         }
         Err(e) => Ok(ServerAudit::NotChecked {
             reason: format!("读不到基线 revision，没法核对服务器内容：{}", e.message),
@@ -180,7 +186,7 @@ fn outside_excluded(pending: &BTreeSet<String>, trimmed: &BTreeSet<String>) -> B
 ///   「服务器上有代码文件不在本地」，指控方向完全反了（分析 §6.4 末条）
 pub fn audit_server_set_map(repo_root: &str, map: &BaseMap) -> Result<ServerAudit> {
     let gone: BTreeSet<String> = map.gone.keys().cloned().collect();
-    audit_inner(repo_root, map.floor, &gone, &BTreeSet::new())
+    audit_inner(repo_root, map.floor, &gone, &BTreeSet::new(), None)
 }
 
 /// 拿服务器在 `rev` 上的文件清单与磁盘上的 W-file 比一次。
@@ -195,7 +201,7 @@ pub fn audit_server_set_map(repo_root: &str, map: &BaseMap) -> Result<ServerAudi
 /// 「服务器有、磁盘没有」的差集在空集上**恒为空** ⇒ 报告「没有漏收」。
 /// 那就是用修 NB-2 的代码重新造一个 NB-2。
 pub fn audit_server_set(repo_root: &str, rev: u64) -> Result<ServerAudit> {
-    audit_inner(repo_root, rev, &BTreeSet::new(), &BTreeSet::new())
+    audit_inner(repo_root, rev, &BTreeSet::new(), &BTreeSet::new(), None)
 }
 
 /// `gone`：墓碑路径，从「服务器有、本地没有」里剔除。`pending`：update 删掉、还没跟进的
@@ -205,6 +211,8 @@ fn audit_inner(
     rev: u64,
     gone: &BTreeSet<String>,
     pending: &BTreeSet<String>,
+    // 后台核对的登记（见 [`audit_server_set_at_baseline`]）。`None`：调用方是持锁的流程，或测试
+    read: Option<svn_lock::BackgroundRead>,
 ) -> Result<ServerAudit> {
     let cfg = read_config(repo_root)?;
     let scope = WScope::for_repo(repo_root, &cfg)?;
@@ -228,7 +236,27 @@ fn audit_inner(
             .collect::<Vec<_>>()
             .join("、")
     };
-    let outputs = match run_svn_targets(repo_root, &["ls", "-R", "--xml", "--"], &targets) {
+    // 登记着读代数：同步拿锁时先加代数再等登记做完，所以这里读到的值不会漏掉还没开始等的同步
+    let generation = read.as_ref().map(|_| svn_lock::sync_generation(repo_root));
+    drop(read);
+    let listed = run_svn_targets(repo_root, &["ls", "-R", "--xml", "--"], &targets);
+    // 之后的 `dirty_fixes`、`trimmed_roots` 又要读 wc.db。联网这段里开始、还在跑的同步，重新登记时
+    // 被拒；开始又结束了的，代数对不上（第二轮独立 review 第 2 条）：前面读的 floor、枚举、待确认的
+    // 消失文件都是同步之前的，拿去和同步之后的磁盘比会报出假的漏收，这次作废
+    let _read = match generation {
+        Some(before) => {
+            let read = svn_lock::background_read(repo_root)?;
+            if svn_lock::sync_generation(repo_root) != before {
+                return Err(GitError::new(
+                    "svn_audit_superseded",
+                    "核对途中工作副本被同步改过，这次的结论作废，下次核对重跑。",
+                ));
+            }
+            Some(read)
+        }
+        None => None,
+    };
+    let outputs = match listed {
         Ok(x) => x,
         Err(e) => {
             // 一个单位没列成就整体判「没验成」（svn 对整条命令 exit 1，实测 M10）。
