@@ -25,8 +25,11 @@
 
 use crate::engine::svn_util::now_secs;
 use crate::error::{GitError, Result};
+use std::collections::HashMap;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 /// 锁文件名。与 journal（`mygitclient-sync.json`）同目录、同前缀，便于人工排查。
 ///
@@ -271,7 +274,106 @@ pub fn acquire(repo_root: &str, opid: &str) -> Result<SyncLock> {
     f.write_all(body.as_bytes())?;
     f.flush()?;
 
+    // 锁已经立起来，之后开始的后台读都会被拒；之前开始、还没读完的要等它们做完再动 wc.db
+    if !wait_for_background_reads(repo_root, BACKGROUND_READ_DRAIN) {
+        log::warn!(
+            "等后台检测读完 wc.db 超过 {} 秒，不再等，继续同步：{repo_root}",
+            BACKGROUND_READ_DRAIN.as_secs()
+        );
+    }
+
     Ok(guard)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 后台读登记（2026-11-27 事故报告第 ① 条）
+//
+// 失焦、焦点、定时核对这些后台检测要起 `svn info` / `svn status` 读整个 wc.db。同步里的
+// `svn update` 正在写库时撞上它们，等 sqlite 锁超时就报 E200033、跑到一半退出。
+//
+// 只在命令开头查一次锁不够（独立 review 第 1、2 条）：检测开跑之后才开始的同步照样和它撞上。
+// 所以两边都要看得见对方：
+//
+// - 读：先登记、再探测锁，锁被占就注销并拒绝（[`background_read`]）。
+// - 同步：先立锁、再等登记数归零（[`acquire`] 末尾）。
+//
+// 登记和等待在同一把 mutex 下，于是要么读先登记、同步等它；要么同步先立锁、读探测时看得见。
+// 只管**本进程**的读：另一个 jkk 进程的后台检测登记不到这里，那一侧仍只有命令开头那一次探测。
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 同步拿锁之后最多等后台读多久。现场一次枚举 8.8 秒（平时约 1.3 秒），留出余量。超时就不等了：
+/// 卡住的 svn 进程不该让更新永远开不了头，真撞上了，PR 214 也能接住半截的 update。
+const BACKGROUND_READ_DRAIN: Duration = Duration::from_secs(30);
+
+/// 一次登记过的后台读。**靠 `Drop` 注销**。
+#[derive(Debug)]
+pub struct BackgroundRead {
+    key: String,
+}
+
+impl Drop for BackgroundRead {
+    fn drop(&mut self) {
+        let (map, done) = background_readers();
+        let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = map.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.key);
+            }
+        }
+        done.notify_all();
+    }
+}
+
+fn background_readers() -> &'static (Mutex<HashMap<String, usize>>, Condvar) {
+    static READERS: OnceLock<(Mutex<HashMap<String, usize>>, Condvar)> = OnceLock::new();
+    READERS.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
+}
+
+/// 同一个仓库的不同写法（反斜杠、末尾分隔符、Windows 上的大小写）归成同一个键：前端传进来的
+/// 路径与流程内部用的不一定是同一种写法。
+fn reader_key(repo_root: &str) -> String {
+    let s = repo_root.replace('\\', "/");
+    let s = s.trim_end_matches('/');
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+/// 后台检测开始读 wc.db 之前调，返回的登记活多久、同步就等多久。同步进行中报 `sync_in_progress`。
+///
+/// 只有确认有人持锁（[`Liveness::Held`]）才拒绝，判不出来照常读（独立 review 第 6 条）：写的守卫
+/// 拿不准时关门，是因为放进去会写坏一次同步；读这边拿不准时关门，锁文件只要一直判不出来
+/// （只读、网络盘），失同步检测就无声地停下、横幅永远不更新。
+///
+/// 流程自己在锁内读 wc.db 时不要调它：会被自己的锁挡回来。
+pub fn background_read(repo_root: &str) -> Result<BackgroundRead> {
+    let key = reader_key(repo_root);
+    {
+        let (map, _) = background_readers();
+        *map.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key.clone())
+            .or_insert(0) += 1;
+    }
+    let read = BackgroundRead { key };
+    if matches!(probe(repo_root), Liveness::Held) {
+        return Err(busy_error(repo_root)); // `read` 在这里 Drop，注销
+    }
+    Ok(read)
+}
+
+/// 等这个仓库登记过的后台读全部做完。返回 `false` 表示等到超时。
+fn wait_for_background_reads(repo_root: &str, timeout: Duration) -> bool {
+    let key = reader_key(repo_root);
+    let (map, done) = background_readers();
+    let map = map.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_map, waited) = done
+        .wait_timeout_while(map, timeout, |m| m.get(&key).is_some_and(|n| *n > 0))
+        .unwrap_or_else(PoisonError::into_inner);
+    !waited.timed_out()
 }
 
 /// 写操作的守卫。**拒绝而不是排队**（spec §5.1）。
