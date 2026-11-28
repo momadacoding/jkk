@@ -7,13 +7,17 @@
 #[path = "common/svn_fixtures.rs"]
 mod svn_fixtures;
 
-use app_lib::commands::svn::{svn_follow_mark, svn_get_user, svn_set_user, svn_wc_db_stamps};
+use app_lib::commands::svn::{
+    svn_follow_mark, svn_get_user, svn_server_audit, svn_set_user, svn_sync_status,
+    svn_wc_db_stamps,
+};
 use app_lib::engine::git_cli::{run_git, run_git_stdin};
 use app_lib::engine::svn_config::{read_config, write_config, SvnConfig};
 use app_lib::engine::svn_follow_mark::{
     clear_mark, mark_path, my_svn_user, parse_svn_auth, read_mark, resolve_svn_user,
     svn_auth_listing, wc_db_stamps, wc_db_stamps_with, write_mark, SvnUserInfo, WcDbStamp,
 };
+use app_lib::engine::svn_lock;
 use app_lib::engine::svn_wc::{enumerate_wcs, WcIdentity};
 use app_lib::error::GitError;
 use std::cell::Cell;
@@ -834,6 +838,85 @@ fn the_commands_work_on_a_hybrid_repo() {
 
     assert!(read_mark(&fx.wc_str()).unwrap().is_some());
     assert_eq!(svn_wc_db_stamps(fx.wc_str()).unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 同步（更新、交付）进行中：后台检测不发 svn 命令（2026-11-27 事故报告第 ① 条）
+//
+// 现场：`svn update` 正在写 wc.db，用户切走窗口，失焦快照比戳发现 wc.db 变了，重新枚举工作副本
+// （`svn info` + `svn status` 读整个 wc.db），update 等锁超时报 E200033、跑到一半退出。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn while_a_sync_holds_the_lock_stamps_report_the_change_without_enumerating() {
+    let fx = hybrid_with_colleague();
+    let repo = fx.wc_str();
+    let before = wc_db_stamps(&repo).unwrap();
+    // 同步里的 svn update 写了 wc.db
+    tortoise_commits(&fx.wc(), "Code/A.cs", "x\n");
+    let calls = Cell::new(0);
+    let enumerate = |r: &str, w: &[String]| -> Result<Vec<WcIdentity>, GitError> {
+        calls.set(calls.get() + 1);
+        enumerate_wcs(r, w)
+    };
+
+    let held = svn_lock::acquire(&repo, "sync-in-test").unwrap();
+    let during = wc_db_stamps_with(&repo, enumerate).unwrap();
+    assert_eq!(calls.get(), 0, "同步进行中不能起 svn 进程去读 wc.db");
+    assert_eq!(during.len(), 1, "实际 {during:?}");
+    assert_ne!(during, before, "变化照样报给前端，前端据此不写失焦快照");
+
+    drop(held);
+    wc_db_stamps_with(&repo, enumerate).unwrap();
+    assert_eq!(calls.get(), 1, "同步期间那次没进缓存：锁放开后要重新枚举");
+}
+
+#[test]
+fn while_a_sync_holds_the_lock_stamps_with_nothing_cached_walk_up_from_the_whitelist() {
+    let fx = hybrid_with_colleague();
+    let repo = fx.wc_str();
+    let _held = svn_lock::acquire(&repo, "sync-in-test").unwrap();
+    let enumerate = |_: &str, _: &[String]| -> Result<Vec<WcIdentity>, GitError> {
+        panic!("同步进行中不能枚举工作副本")
+    };
+
+    let stamps = wc_db_stamps_with(&repo, enumerate).unwrap();
+
+    assert_eq!(stamps.len(), 1, "实际 {stamps:?}");
+    assert!(stamps[0].wc_root.ends_with("/wc1"), "{stamps:?}");
+}
+
+#[test]
+fn while_a_sync_holds_the_lock_the_full_check_and_the_audit_refuse() {
+    let fx = hybrid_with_colleague();
+    let _held = svn_lock::acquire(&fx.wc_str(), "sync-in-test").unwrap();
+
+    let status = svn_sync_status(fx.wc_str()).expect_err("第二档要读整个 wc.db，同步期间不能跑");
+    assert_eq!(status.code, "sync_in_progress", "{}", status.message);
+    let audit = svn_server_audit(fx.wc_str()).expect_err("核对也要跑 svn status");
+    assert_eq!(audit.code, "sync_in_progress", "{}", audit.message);
+}
+
+#[test]
+fn while_a_sync_holds_the_lock_no_blur_mark_is_written() {
+    // 同步途中 HEAD 和索引都是中间态（停在基线上、WIP 压在 stash 里），这时的快照不是用户的现场
+    let fx = hybrid_with_colleague();
+    let held = svn_lock::acquire(&fx.wc_str(), "sync-in-test").unwrap();
+
+    svn_follow_mark(fx.wc_str()).unwrap();
+    assert!(read_mark(&fx.wc_str()).unwrap().is_none());
+
+    drop(held);
+    svn_follow_mark(fx.wc_str()).unwrap();
+    assert!(read_mark(&fx.wc_str()).unwrap().is_some(), "锁放开后照常写");
+}
+
+#[test]
+fn after_the_sync_the_full_check_runs_again() {
+    let fx = hybrid_with_colleague();
+    drop(svn_lock::acquire(&fx.wc_str(), "sync-in-test").unwrap());
+
+    svn_sync_status(fx.wc_str()).unwrap_or_else(|e| panic!("{}", e.message));
 }
 
 // ---------------------------------------------------------------------------

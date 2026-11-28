@@ -204,8 +204,14 @@ pub fn svn_pinned_externals(path: String) -> Result<Vec<PinnedExternal>, GitErro
 ///
 /// 纯本地读（`svn status` / `svn info`），不走网络。时机：打开仓库、HEAD 变了，以及第一档
 /// 的 [`svn_wc_db_stamps`] 报告「有人动过」之后。
+///
+/// 同步（更新、交付）进行中直接报 `sync_in_progress`，不发 svn 命令：`svn status` 要读整个 wc.db，
+/// 正在写库的 `svn update` 等锁超时就报 E200033、跑到一半退出（2026-11-27 事故报告第 ① 条）。
+/// 前端照「检测失败」处理：保留上一次的结论、不记戳，锁放开后下一次检测重跑。只挡这个命令入口，
+/// 同步流程自己在锁内调 `check_sync` 不受影响。
 #[tauri::command(async)]
 pub fn svn_sync_status(path: String) -> Result<SyncStatus, GitError> {
+    svn_lock::assert_not_syncing(&path)?;
     check_sync(&path)
 }
 
@@ -230,6 +236,11 @@ pub fn svn_root_revs(path: String) -> Result<Vec<RootRev>, GitError> {
 #[tauri::command(async)]
 pub fn svn_follow_mark(path: String) -> Result<(), GitError> {
     if detect_repo_kind(&path) != RepoKind::SvnHybrid {
+        return Ok(());
+    }
+    // 同步进行中不写（2026-11-27 事故报告第 ① 条）：那时 HEAD 停在基线上、WIP 压在 stash 里，
+    // 记下的不是用户的现场。不写只是沿用上一份快照或走「拿不准」，方向是保守的（`shouldMarkOnBlur`）
+    if svn_lock::is_held(&path) {
         return Ok(());
     }
     write_mark(&path)
@@ -407,6 +418,9 @@ pub fn svn_fetch_log(path: String, older: bool, limit: u32) -> Result<LogPage, G
 /// 当成「没漏收」，就是用修这个缺陷的代码把它重新造一遍。
 #[tauri::command(async)]
 pub fn svn_server_audit(path: String) -> Result<ServerAudit, GitError> {
+    // 核对里要跑一次 `check_sync`（`svn status`），同步进行中同样不跑，理由见 [`svn_sync_status`]。
+    // 前端的后台核对失败时保留上一次的结果，下一个 5 分钟再试
+    svn_lock::assert_not_syncing(&path)?;
     audit_server_set_at_baseline(&path)
 }
 

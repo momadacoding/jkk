@@ -818,3 +818,36 @@
 
 - 交付的「停止收尾」（`svn_sync_out.rs` 里的 `force_back_when_w_clean`）可能有同一形状：PostCommit 阶段 `update_whitelist` 之后 `checkout -f`。没有核对过。
 - 基线发布之后的放弃（`rebase` / `baseline-ready`）会留下「分支落后基线」，这是设计上就有的状态。这时如果绕过 jkk 直接在 TortoiseSVN 里提交，同样会撤掉同事的改动。
+
+---
+
+## 2026-11-29：同步进行中，后台检测不发 svn 命令（事故报告第 ① 条）
+
+来源：同一次 2026-11-27 现场。svn update 正在写 wc.db 时用户切走窗口，失焦快照比戳发现 wc.db 变了，于是重新枚举工作副本（每个一次 `svn info` + `svn status`，读整个 wc.db，平时 1.3 秒，那次 8.8 秒）。update 等 sqlite 锁超时，报 E200033 后跑到一半退出。
+
+### 改成什么
+
+判据是同步锁（`svn_lock::is_held`），只加在**命令入口**。同步流程在锁内直接调 engine 层（`check_sync` 等），不受影响。
+
+| 命令 | 锁被占时 | 前端已有的处理（没改） |
+|---|---|---|
+| `svn_wc_db_stamps` | 不枚举，只 `stat` 已知的 wc.db（没有缓存时从白名单往上找），这次不进缓存 | 戳变了：失焦不写快照；检测接着跑第二档 |
+| `svn_sync_status` | `sync_in_progress` | 当成检测失败：保留上一次的结论，不记戳 |
+| `svn_server_audit` | `sync_in_progress` | 后台核对失败时保留上一次的结果 |
+| `svn_follow_mark` | 什么都不写，返回 `Ok` | — |
+
+### 计划没写的坑
+
+- 更新、交付期间 watcher 本来就挂起了（`with_watch_suspended`），文件事件不会触发检测。留下的入口只有失焦、焦点回来、5 分钟一次的后台核对，这三条都经过上面这几个命令。
+- `is_held` 在持锁的同一个进程里也判得出来：锁文件是以只允许共享读的方式打开的，独占打开会撞上共享冲突。`tests/svn_follow_mark.rs` 的新用例就是在同一个进程里持锁测的。
+
+### 为什么这么改是安全的
+
+- 方向保守：不写快照，跟进就走「拿不准」；第二档不跑，横幅就停在同步之前的结论上。同步命令返回时锁已经放开，`afterSync` 的 `refreshSvnSync` 会强制跑一轮，结论随即跟上。锁被别的进程占着时，锁文件删掉会产生 watcher 事件（`is_relevant` 对锁文件的例外），这时戳和没记下的旧值对不上，会重跑。
+- 同步期间那次的戳不进缓存，锁放开后的第一次重新枚举，external 的增删不会漏掉（`while_a_sync_holds_the_lock_stamps_report_the_change_without_enumerating`）。
+- 只挡后台的只读命令，没有动任何写路径。
+
+### 没修、留作后续
+
+- 「锁被谁占住」还没在 fixture 里复现过：TortoiseSVN 的状态缓存（TSVNCache）同时读 wc.db 的可能没有排除。这次修的是 jkk 自己那一份。
+- 别的按需触发、会读 wc.db 的命令（行尾状态、Local-Only 清单、更新冲突列表）没有加这道判断。它们不挂在失焦、焦点、定时器上，现场日志里也没有出现。同步期间界面上能不能点到它们，没有逐个核对。
