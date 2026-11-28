@@ -791,7 +791,7 @@
 | 出口 | update 换掉了 git 管的文件时 | 一个都没换时 |
 |---|---|---|
 | S5 失败（`on_update_failed`） | 不回退，journal 停在 `stashed`，`sync_in_update_incomplete`，提示 Clean up 后「继续」 | 照旧回退，`sync_in_update_failed` |
-| S5 冲突（`on_update_conflict`） | 不回退，`sync_in_update_conflict`，提示 TortoiseSVN 解决后「继续」 | 照旧回退 |
+| S5 冲突（`on_update_conflict`；与 PR 213 合并后只剩放行不了的冲突走这里，用例用树冲突） | 不回退，`sync_in_update_conflict`，提示 TortoiseSVN 解决后「继续」 | 照旧回退 |
 | 基线发布前「放弃」（`back_to_orig`） | 原分支提交与 WIP 都没碰过的：回原分支后写回服务器内容；碰过的：拒绝，`sync_in_update_incomplete` | 照旧回退 |
 
 「换掉了的文件」= HEAD 在 `svn/base` 时与基线 commit 对不上的被跟踪文件（含被删），加上服务器新增、原分支也跟踪着的同名路径（`updated_by_svn`）。

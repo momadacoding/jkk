@@ -128,7 +128,7 @@ spec 没有逐条写到、但最可能咬到真实用户的六类输入。每条
 | `sync_in_baseline_stale` | S4：W-file 在 svn 看来有修改 | 已回退 |
 | `sync_in_update_failed` | S5 `svn update` 非零退出，且没换掉任何 W-file | 已回退 |
 | `sync_in_update_incomplete` | S5 失败时 update 已换掉了 W-file；或基线发布前「放弃」时，换掉的 W-file 有原分支提交或 WIP 也改过的（2026-11-28 修订 A5） | 不回退，journal 保留，让用户「继续」 |
-| `sync_in_update_conflict` | S5 产生冲突（A4） | 没换掉 W-file：已回退；换掉了：不回退、journal 保留（2026-11-28 修订 A5）。冲突文件都留给 TortoiseSVN |
+| `sync_in_update_conflict` | S5 产生本应用不能放行的冲突（A4；树冲突、目录上的冲突、git 管的文件等。git 不管的文件上的内容 / 属性冲突自 2026-11-28 起放行，见 `2026-11-28-update-conflict-resolve-in-jkk` 设计） | 没换掉 W-file：已回退；换掉了：不回退、journal 保留（2026-11-28 修订 A5）。冲突文件都留给 TortoiseSVN |
 | `sync_in_unsafe_to_return` | A5 的断言不过：不能 `-f` | journal 保留，未覆盖任何文件 |
 | `sync_in_revision_moved` | S7 录制期间 `nodeRevs` 变了 | journal 停在 `capturing-baseline` |
 | `sync_in_rebase_failed` | rebase 非零且不是冲突 | journal 停在 `rebase` |
