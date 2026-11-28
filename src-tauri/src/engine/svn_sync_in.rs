@@ -17,14 +17,16 @@
 //! 结束后再补发一次 `repo-changed`（`commands/svn_sync.rs`）。
 
 use crate::engine::file_lock::{describe, find_blockers};
-use crate::engine::git_cli::{run_git, run_git_code, run_git_env, run_git_paths, run_git_stdin};
+use crate::engine::git_cli::{
+    run_git, run_git_bytes, run_git_code, run_git_env, run_git_paths, run_git_stdin,
+};
 use crate::engine::svn_baseline::{
     create_baseline_commit, git_dir, move_baseline_ref, read_baseline, refresh_index_stat,
     swap_index_to_tree, TempIndex,
 };
 use crate::engine::svn_basemap::BaseMap;
 use crate::engine::svn_changelist;
-use crate::engine::svn_cli::run_svn_code;
+use crate::engine::svn_cli::{run_svn, run_svn_code};
 use crate::engine::svn_config::{read_config, SvnConfig, BASELINE_BRANCH};
 use crate::engine::svn_conflict::{describe_groups, read_conflicts, SvnConflict};
 use crate::engine::svn_dirty::read_dirty;
@@ -32,7 +34,7 @@ use crate::engine::svn_follow_audit;
 use crate::engine::svn_follow_mark::renew_mark_after_follow;
 use crate::engine::svn_include_check::normalize_roots;
 use crate::engine::svn_init::{rebuild_baseline, record_mixed, record_server_tree_into};
-use crate::engine::svn_journal::{self, Flow, Journal, Phase};
+use crate::engine::svn_journal::{self, Flow, Journal, KeptFile, Phase};
 use crate::engine::svn_lock;
 use crate::engine::svn_preflight::{check_targets, read_node_rev, run_preflight, Preflight};
 use crate::engine::svn_scope::WScope;
@@ -42,8 +44,8 @@ use crate::engine::svn_sync_check::{
 };
 use crate::engine::svn_sync_stash::{self as wip, RestoreOutcome};
 use crate::engine::svn_util::{now_secs, pinned_rebase};
-use crate::engine::svn_wc::enumerate_wcs;
-use crate::engine::svn_xml::StatusEntry;
+use crate::engine::svn_wc::{enumerate_wcs, peg_safe};
+use crate::engine::svn_xml::{parse_status_entries, StatusEntry};
 use crate::error::{GitError, Result};
 use std::path::Path;
 
@@ -279,6 +281,16 @@ pub(crate) fn from_stashed(
             return on_checkout_failed(repo, cfg, j, e);
         }
     }
+    // 从中断处接着走（「继续」）时，上次 update 可能被打断、留下写锁：没换成功的文件 wc.db 里已经
+    // 记成新版，磁盘上还是旧内容，要 Clean up 跑完工作队列才写进去。不先拦下，S4 会把它们当成
+    // 「基线记的内容不对」去回退（第三轮 review 第 5 条实测）
+    if !fresh && wc_root_locked(repo)? {
+        return Err(GitError::new(
+            "sync_in_update_incomplete",
+            "工作副本上还有上一次 svn update 中断留下的写锁，这次什么都没动，记录已保留。\
+             请先在 TortoiseSVN 里对工作副本根目录跑一次 Clean up，再点顶部横幅上的「继续」。",
+        ));
+    }
     // S4：直接问 SVN——revision 比对抓不住「外部手工改了 base 文件」（§7.4）
     let dirty = dirty_w_files(repo, cfg)?;
     if !dirty.is_empty() {
@@ -328,19 +340,54 @@ fn on_stale_baseline(
     rolled_back(repo, cfg, j, disk, stale_error(dirty))
 }
 
+/// S5 失败。update 已经换掉了 git 管的文件时**不回退**（见 [`updated_by_svn`]），记录停在
+/// `stashed`，「继续」会从 S4 起重跑 update。一个都没换时照旧回原分支。
 fn on_update_failed(
     repo: &str,
     cfg: &SvnConfig,
     j: &mut Journal,
     stderr: &str,
 ) -> Result<SyncInOutcome> {
-    rolled_back(
-        repo,
-        cfg,
-        j,
-        Disk::MaybeUpdated,
-        update_failed_error(stderr),
-    )
+    let cause = update_failed_error(stderr);
+    let updated = updated_or_keep(repo, cfg, j, &cause)?;
+    if !updated.is_empty() {
+        return Err(GitError::new(
+            "sync_in_update_incomplete",
+            format!(
+                "svn update 没跑完就失败了。svn 原话：{}\n\n{}",
+                stderr.trim(),
+                kept_for_continue(
+                    &updated,
+                    j,
+                    "请先在 TortoiseSVN 里对工作副本根目录跑一次 Clean up（清掉中断留下的锁），\
+                     等网络、VPN 正常后，点顶部横幅上的「继续」把这次更新跑完。\
+                     先用 TortoiseSVN 的 Update 补齐、再点「继续」也可以。",
+                )
+            ),
+        ));
+    }
+    rolled_back(repo, cfg, j, Disk::MaybeUpdated, cause)
+}
+
+/// [`updated_by_svn`]，失败时**原因在前**（与 [`rolled_back`] 同一条规矩）：核对不成就不回退，
+/// 记录留着，用户先要知道 update 为什么没成。
+fn updated_or_keep(
+    repo: &str,
+    cfg: &SvnConfig,
+    j: &Journal,
+    cause: &GitError,
+) -> Result<Vec<String>> {
+    updated_by_svn(repo, cfg, j).map_err(|e| {
+        // 不用原因自己的错误码：`sync_in_update_failed` 约定的是「已回退」，这里记录是留着的
+        GitError::new(
+            "sync_in_update_incomplete",
+            format!(
+                "{}\n\n另外：没能核对 svn update 换掉了哪些 git 管的文件（{}），所以没有回退，\
+                 记录已保留。处理好之后在顶部横幅上点「继续」或「放弃」。",
+                cause.message, e.message
+            ),
+        )
+    })
 }
 
 fn on_update_conflict(
@@ -349,13 +396,23 @@ fn on_update_conflict(
     j: &mut Journal,
     conflicts: &[SvnConflict],
 ) -> Result<SyncInOutcome> {
-    rolled_back(
-        repo,
-        cfg,
-        j,
-        Disk::MaybeUpdated,
-        update_conflict_error(conflicts),
-    )
+    // update 跑完了才会走到这里，git 管的文件多半已经换成新版：回退同样会把它们写回旧内容
+    let cause = update_conflict_error(conflicts);
+    let updated = updated_or_keep(repo, cfg, j, &cause)?;
+    if !updated.is_empty() {
+        return Err(GitError::new(
+            "sync_in_update_conflict",
+            format!(
+                "svn update 产生了本应用不能放行的冲突，这次没有更新完。\n\n{}\n\n{}",
+                describe_groups(
+                    conflicts,
+                    "请先用 TortoiseSVN 解决（Resolve）这些冲突，再点顶部横幅上的「继续」。",
+                ),
+                kept_for_continue(&updated, j, "")
+            ),
+        ));
+    }
+    rolled_back(repo, cfg, j, Disk::MaybeUpdated, cause)
 }
 
 /// 回退并把结果接在原因后面。**原因永远在前**：用户先要知道为什么没更新成。
@@ -427,6 +484,252 @@ fn update_conflict_error(conflicts: &[SvnConflict]) -> GitError {
             )
         ),
     )
+}
+
+/// HEAD 在基线分支上时，`checkout -f` 回原分支会改写的、update 换掉了的 W-file：
+///
+/// - 与基线 commit 对不上的被跟踪文件（内容变了，或被删了——`-f` 会把它写回来，SVN 却记着已删除）；
+/// - 服务器新增、基线里没有、而原分支恰好也有同名文件的路径（`-f` 会用分支的版本盖掉它，终审
+///   review 第 1 条实测）。
+///
+/// 服务器新增、原分支也没有的文件不算：`-f` 不碰它们，回原分支后原样留在磁盘上，与 SVN 记的一致
+/// （同名 WIP 被它挡住时停在 `applying-stash`，见对应测试）。
+///
+/// # 为什么这就是「`svn update` 换掉了的文件」
+///
+/// S3 切到基线后磁盘 == 基线树，WIP 连同未跟踪文件（`stash -u`）都在 stash 里；S4 又确认过
+/// W-file 在 SVN 看来全部干净。之后能改这些文件的只有 S5 的 update。崩溃后重开、不知道 S5 跑没跑时
+/// 也成立：中断期间有人手改过的文件 SVN 看来不干净，调用方先用 [`dirty_w_files`] 拦下。
+///
+/// # 为什么它们在就不能回原分支（2026-11-27 现场）
+///
+/// 这些文件的磁盘内容与 SVN 记的 revision 一起前进了，而 git 的基线还停在旧版。`checkout -f`
+/// 回原分支会把它们写回旧内容，SVN 却仍记着新版本：同事的改动于是成了「你的本地修改」。之后的
+/// 跟进、重建基线都把它当未提交改动保留（SVN 看来就是本地修改，没有别的证据能分辨），交付时撤掉
+/// 同事的提交。以前的前提「覆盖掉也能从服务器取回」只在有人去取回时成立，而没有任何步骤去取回。
+///
+/// 基线已经发布（`baseline-ready` 之后）时 HEAD 就是新基线、磁盘与它一致，这里返回空：回原分支
+/// 留下的是「分支落后基线」，git 自己记得，下次更新会重放上去。
+fn updated_by_svn(repo: &str, cfg: &SvnConfig, j: &Journal) -> Result<Vec<String>> {
+    if current_branch(repo)?.as_deref() != Some(BASELINE_BRANCH) {
+        return Ok(Vec::new());
+    }
+    let mut out = tracked_changes(repo, cfg)?;
+    out.extend(added_over_branch_files(repo, cfg, j)?);
+    Ok(out)
+}
+
+/// 白名单内的未跟踪文件（此刻只可能是 update 新增的，WIP 的未跟踪文件都在 stash 里）中，
+/// 原分支也跟踪着的那些。
+fn added_over_branch_files(repo: &str, cfg: &SvnConfig, j: &Journal) -> Result<Vec<String>> {
+    let roots = normalize_roots(&cfg.whitelist);
+    if roots.is_empty() {
+        return Ok(Vec::new()); // 空 pathspec 会变成「全部」（§12.2）
+    }
+    // 不带 `--exclude-standard`：原分支可能 `add -f` 跟踪着被 .gitignore 排除的路径，`-f` 一样会
+    // 盖掉服务器新增的同名文件。多列出来的忽略文件下面按原分支的树筛掉
+    let mut args: Vec<&str> = vec!["ls-files", "-z", "--others", "--"];
+    args.extend(roots.iter().map(String::as_str));
+    let others = run_git(repo, &args)?;
+    let others: Vec<&str> = others.split('\0').filter(|p| !p.is_empty()).collect();
+    if others.is_empty() {
+        return Ok(Vec::new());
+    }
+    let orig_head = need(&j.orig_head, "origHead")?;
+    let mut args: Vec<&str> = vec!["ls-tree", "-r", "-z", "--name-only", &orig_head, "--"];
+    args.extend(roots.iter().map(String::as_str));
+    let on_branch = run_git(repo, &args)?;
+    let on_branch: std::collections::HashSet<&str> =
+        on_branch.split('\0').filter(|p| !p.is_empty()).collect();
+    Ok(others
+        .into_iter()
+        .filter(|p| on_branch.contains(p))
+        .map(str::to_string)
+        .collect())
+}
+
+/// 不回退、留给「继续」时接在原因后面的说明。`next` 是用户下一步要做的事。
+fn kept_for_continue(updated: &[String], j: &Journal, next: &str) -> String {
+    // 没有 WIP 时（计划 A7）stash 里什么都没有，不能让用户去 stash 列表里找
+    let wip = if j.stash_oid.is_some() {
+        "未提交的改动还在 stash 里，"
+    } else {
+        ""
+    };
+    format!(
+        "svn update 已经把下面这些 git 管的文件换成了服务器上的新版本：\n{}\n\
+         这时直接回到原分支，会把它们写回旧内容，而 SVN 记的已经是新版本——同事的改动会变成你的\
+         本地修改，交付时被撤掉。所以这次没有回退：分支、基线都没动，{wip}记录已保留。\n{next}",
+        list_paths(updated)
+    )
+}
+
+/// 「放弃」时 update 已经换掉的文件里，原分支的提交或 WIP 也改过的那些（见 [`back_to_orig`]）。
+///
+/// 这些文件回原分支后要的是「你的版本 + 服务器的改动」，得做三方合并，只有「继续」做得了。
+/// 其余的文件在原分支上与旧基线一字不差，保留服务器内容就只多出「服务器的改动」这一份差异。
+///
+/// 改过、但改成了与服务器一模一样（两边都删了、改成同样的字节）的不算碰过：回原分支写下的就是
+/// 服务器内容，没有要合并的（独立 review：否则 update 一直跑不完时，这类文件也会让记录永远清不掉）。
+fn touched_by_branch_or_wip(
+    repo: &str,
+    cfg: &SvnConfig,
+    j: &Journal,
+    updated: &[String],
+) -> Result<Vec<String>> {
+    let roots = normalize_roots(&cfg.whitelist);
+    if roots.is_empty() {
+        return Ok(updated.to_vec()); // 空 pathspec 会变成「全部」（§12.2），宁可全算碰过
+    }
+    let base = need(&j.baseline_oid_before, "baselineOidBefore")?;
+    let orig_head = need(&j.orig_head, "origHead")?;
+    // (起点, 终点)：终点上的版本就是回原分支、放回 WIP 之后这个路径会变成的样子
+    let mut ranges: Vec<(String, String)> = vec![(base, orig_head)];
+    if let Some(oid) = &j.stash_oid {
+        // WIP 的工作区（`^1` → stash 自己）与暂存（`^1` → `^2`）
+        ranges.push((format!("{oid}^1"), oid.clone()));
+        ranges.push((format!("{oid}^1"), format!("{oid}^2")));
+    }
+    // 不用看 `stash -u` 的未跟踪部分（`^3`）：`updated` 里的路径要么在旧基线里被跟踪，要么在原分支
+    // 上被跟踪（[`added_over_branch_files`]）。WIP 要在这样的路径上留一个未跟踪文件，原分支就得
+    // 不跟踪它，即原分支相对旧基线删了它——第一段 diff 已经把它算进来了
+    let mut changed: Vec<(String, std::collections::HashSet<String>)> = Vec::new();
+    for (from, to) in &ranges {
+        let mut args: Vec<&str> = vec!["diff", "--name-only", "-z", "--no-renames", from, to, "--"];
+        args.extend(roots.iter().map(String::as_str));
+        let out = run_git(repo, &args)?;
+        let set = out
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        changed.push((to.clone(), set));
+    }
+    let mut touched = Vec::new();
+    for p in updated {
+        for (to, set) in &changed {
+            if set.contains(p) && !same_as_disk(repo, to, p)? {
+                touched.push(p.clone());
+                break;
+            }
+        }
+    }
+    Ok(touched)
+}
+
+/// `rev` 上的 `p` 与磁盘上此刻（服务器内容）的 `p` 是否一致：两边都没有，或内容相同。
+fn same_as_disk(repo: &str, rev: &str, p: &str) -> Result<bool> {
+    let (code, blob) = run_git_code(
+        repo,
+        &["rev-parse", "-q", "--verify", &format!("{rev}:{p}")],
+    )?;
+    let on_disk = Path::new(repo)
+        .join(p)
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file());
+    match (code == 0, on_disk) {
+        (false, false) => Ok(true),
+        (true, true) => {
+            // `--path` 让磁盘内容走与 `git add` 相同的过滤器，才能与库里的 blob 比
+            let disk = run_git(repo, &["hash-object", &format!("--path={p}"), "--", p])?;
+            Ok(disk.trim() == blob.trim())
+        }
+        _ => Ok(false),
+    }
+}
+
+/// 把 update 换掉的文件此刻的内容（服务器版本）原样存进对象库，返回要记进 journal 的清单。
+///
+/// `--no-filters`：存的是磁盘上的原始字节，写回时一个字节都不变，SVN 看来仍是干净的。
+/// 走 `--stdin-paths` 一次存完，不把内容读进内存（大的美术文件一次几百 MB）。
+fn save_server_content(repo: &str, updated: &[String]) -> Result<Vec<KeptFile>> {
+    let mut kept = Vec::new();
+    let mut present: Vec<&str> = Vec::new();
+    for p in updated {
+        match Path::new(repo).join(p).symlink_metadata() {
+            Ok(m) if m.is_file() => present.push(p),
+            Ok(_) => {
+                return Err(GitError::new(
+                    "sync_in_update_incomplete",
+                    format!(
+                        "{p} 在磁盘上不是普通文件（服务器可能把它换成了目录），没法保留它的内容，\
+                         这次没法放弃。记录已保留，请点「继续」把更新跑完。"
+                    ),
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => kept.push(KeptFile {
+                path: p.clone(),
+                blob: None,
+            }),
+            Err(e) => {
+                return Err(GitError::new(
+                    "sync_in_unsafe_to_return",
+                    format!("读不了 {p}（{e}），没有回原分支，记录已保留。"),
+                ))
+            }
+        }
+    }
+    if !present.is_empty() {
+        let input = present.join("\n") + "\n";
+        let out = run_git_stdin(
+            repo,
+            &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+            input.as_bytes(),
+        )?;
+        let oids: Vec<&str> = out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if oids.len() != present.len() {
+            return Err(GitError::new(
+                "sync_in_unsafe_to_return",
+                "没能把服务器版本的文件存下来，没有回原分支，记录已保留。",
+            ));
+        }
+        for (p, oid) in present.iter().zip(oids) {
+            kept.push(KeptFile {
+                path: (*p).to_string(),
+                blob: Some(oid.to_string()),
+            });
+        }
+    }
+    Ok(kept)
+}
+
+/// 把 [`save_server_content`] 存下的内容写回磁盘，可以重复执行。写不成的指名报出来，记录留着：
+/// 关掉占用的程序后再点一次「放弃」会接着写。
+fn put_back_server_content(repo: &str, kept: &[KeptFile]) -> Result<()> {
+    let mut failed: Vec<String> = Vec::new();
+    for k in kept {
+        let path = Path::new(repo).join(&k.path);
+        let ok = match &k.blob {
+            Some(oid) => run_git_bytes(repo, &["cat-file", "blob", oid]).is_ok_and(|bytes| {
+                path.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&path, bytes))
+                    .is_ok()
+            }),
+            None => match std::fs::remove_file(&path) {
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                Ok(()) => true,
+            },
+        };
+        if !ok {
+            failed.push(k.path.clone());
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(GitError::new(
+        "sync_in_unsafe_to_return",
+        format!(
+            "下面这些文件没能换回服务器上的版本（多半有程序占着它们）：\n{}\n\
+             记录已保留。关掉占用的程序之后，再在顶部横幅上点一次「放弃」，会接着写回。",
+            list_paths(&failed)
+        ),
+    ))
 }
 
 /// S6–S7：录新基线并发布（spec §7.3 S7、§7.6 录制三阶段）。
@@ -1148,6 +1451,24 @@ fn s4_counts_as_modified(e: &StatusEntry) -> bool {
     ) || e.props == "modified"
 }
 
+/// 工作副本根目录上有没有没释放的写锁（svn status 的 `L`）。`svn update` 从根目录起整棵树加锁，
+/// 被打断后根目录一定还锁着，只看根目录（`--depth=empty`）就够，不用遍历整个工作副本。
+fn wc_root_locked(repo: &str) -> Result<bool> {
+    let arg = peg_safe(&repo.replace('\\', "/"));
+    let xml = run_svn(
+        repo,
+        &[
+            "status",
+            "--depth=empty",
+            "--ignore-externals",
+            "--xml",
+            "--",
+            &arg,
+        ],
+    )?;
+    Ok(parse_status_entries(&xml)?.iter().any(|e| e.wc_locked))
+}
+
 pub(crate) fn rebase_in_progress(repo: &str) -> Result<bool> {
     let d = git_dir(repo)?;
     Ok(d.join("rebase-merge").exists() || d.join("rebase-apply").exists())
@@ -1211,6 +1532,16 @@ pub fn continue_sync(repo: &str) -> Result<SyncInOutcome> {
     let (_lock, mut j) = take_over(repo)?;
     let cfg = read_config(repo)?;
     let j = &mut j;
+    // 一次「放弃」已经存下服务器内容、动了手却没走完：往前走会在分支、磁盘半新半旧的现场上
+    // 重跑 update。只能接着放弃（它会把存下的内容写回去）。放回 WIP 那一步之前已经写回了，
+    // `applying-stash` 照常
+    if !j.kept_server.is_empty() && j.phase != Phase::ApplyingStash {
+        return Err(GitError::new(
+            "sync_in_abort_unfinished",
+            "上一次「放弃」还没走完（有些文件还没换回服务器上的版本）。请再点一次「放弃」，\
+             它会接着把这些文件写回去。",
+        ));
+    }
     match j.phase {
         // A10：`start` 的定义就是「还没动任何东西」
         Phase::Start => {
@@ -1344,17 +1675,60 @@ pub(crate) fn back_to_orig(
             )));
         }
         if disk == Disk::MaybeUpdated {
-            force_back_when_w_clean(repo, cfg, &orig, |dirty| {
-                GitError::new(
+            // 上一次放弃已经存下服务器内容、checkout 却没走完（HEAD 还在基线上，可能写了一部分）：
+            // 先写回，磁盘回到放弃之前的样子，下面的判定照常重做
+            if !j.kept_server.is_empty() {
+                put_back_server_content(repo, &j.kept_server)?;
+            }
+            // 先认「不知道是谁改的」，再认「update 换掉了的」：手改过的文件两边都会列出，
+            // 归到后者会把它说成服务器内容
+            let dirty = dirty_w_files(repo, cfg)?;
+            if !dirty.is_empty() {
+                return Err(GitError::new(
                     "sync_in_unsafe_to_return",
                     format!(
                         "要回到分支 `{orig}` 就得覆盖工作区里的文件，而下面这些文件的内容\
                          既不是 git 写的、也不是服务器上的——不知道是谁改的，不能覆盖：\n{}\n\
                          记录已保留。请先确认这些改动（需要的话自己备份），再点「放弃」。",
-                        list_paths(dirty)
+                        list_paths(&dirty)
                     ),
-                )
-            })?;
+                ));
+            }
+            // 基线还没跟上、update 已经换掉了 git 管的文件（2026-11-27 现场）：`-f` 会把它们写回
+            // 旧内容，SVN 却记着新版本。原分支的提交与 WIP 都没碰过的，回去之后保留服务器内容——
+            // 它们在原分支上与旧基线一字不差，留下的差异只有「服务器的改动」，是一份如实的未提交
+            // 改动，下次更新时基线跟上、三方合并自动抵消。碰过的要三方合并，只能「继续」。
+            //
+            // 不一律拒绝放弃（独立 review 第 1 条）：update 一直跑不完时（external 失效、没有
+            // 写权限……），「继续」次次失败，记录就永远清不掉，跟进、更新、交付全被挡住
+            let updated = updated_by_svn(repo, cfg, j)?;
+            if !updated.is_empty() {
+                let touched = touched_by_branch_or_wip(repo, cfg, j, &updated)?;
+                if !touched.is_empty() {
+                    return Err(GitError::new(
+                        "sync_in_update_incomplete",
+                        kept_for_continue(
+                            &touched,
+                            j,
+                            "你的提交或未提交的改动也改过这些文件，回原分支要把两边合起来，\
+                             这次没法放弃。请点「继续」把更新跑完；「继续」时 svn update 报错的话，\
+                             先在 TortoiseSVN 里对工作副本根目录跑一次 Clean up。一直报同一个错\
+                             （比如 external 失效、没有写权限），就先在 TortoiseSVN 里把它解决到 \
+                             Update 能跑通，再点「继续」。",
+                        ),
+                    ));
+                }
+            }
+            // 服务器内容**先落盘再 `-f`**：存进对象库、清单写进 journal。之后不论 checkout、核对
+            // 残留、写回哪一步出错或进程被杀，再点「放弃」都能接着写回（第三轮 review）
+            j.kept_server = if updated.is_empty() {
+                Vec::new()
+            } else {
+                save_server_content(repo, &updated)?
+            };
+            svn_journal::write(repo, j)?;
+            // 上面已确认 W-file 全部干净（与 `force_back_when_w_clean` 同一道判定，不重跑 svn status）
+            checkout_verified(repo, cfg, &orig, true)?;
         } else {
             checkout_verified(repo, cfg, &orig, true)?;
         }
@@ -1364,8 +1738,12 @@ pub(crate) fn back_to_orig(
     if rev_parse(repo, "HEAD")? != orig_head {
         return Err(state_changed(&format!("分支 `{orig}` 的位置变了")));
     }
-    // 上一次切回原分支可能「退出 0 却没切干净」（A15 / C1）；刚才那次 checkout 已经核对过
+    // 上一次切回原分支可能「退出 0 却没切干净」（A15 / C1）；刚才那次 checkout 已经核对过。
+    // 存下的服务器内容不算残留：它们既不是分支的也不是基线的，却是我们自己要写回的
     settle_checkout_residue(repo, cfg, j, &orig)?;
+    // 写回在放回 WIP **之前**：写不成就停在这里，记录与 stash 都原样留着，再点「放弃」接着写。
+    // WIP 没碰过这些文件（`touched_by_branch_or_wip`），放回不会撞上它们。可以重复执行
+    put_back_server_content(repo, &j.kept_server)?;
     // 随 restore_step 进入 applying-stash 时一起落盘（PR #49 review #3）
     j.rolling_back = true;
     restore_step(repo, j)
@@ -1374,8 +1752,9 @@ pub(crate) fn back_to_orig(
 /// 用 `-f` 切回原分支（计划 A5）：能 `-f` 的前提是 W-file 在 svn 看来全部干净 = 磁盘上就是服务器内容，
 /// 覆盖掉也能从服务器取回。有不干净的就用 `dirty_error` 报错、什么都不动。
 ///
-/// 更新的「放弃」与交付的「停止收尾」共用（第 77 号 issue 第二批）。报错由调用方给：两边的错误码、
-/// 横幅按钮名与措辞都不同。
+/// 原本更新的「放弃」与交付的「停止收尾」共用（第 77 号 issue 第二批），现在只剩交付用。更新那边
+/// 「能取回」不够：基线还没跟上时写回旧内容，SVN 记的却是新版本，见 [`updated_by_svn`]
+/// （2026-11-27 现场）。交付的停止收尾是否有同一形状没有核对过。报错由调用方给。
 pub(crate) fn force_back_when_w_clean(
     repo: &str,
     cfg: &SvnConfig,
@@ -1423,6 +1802,8 @@ fn settle_checkout_residue(repo: &str, cfg: &SvnConfig, j: &Journal, orig: &str)
     if let Some(old) = &j.baseline_oid_before {
         bases.push(old.clone());
     }
+    // 放弃时存下的服务器内容（`keptServer`）由调用方随后写回，不算残留
+    let kept: Vec<String> = j.kept_server.iter().map(|k| k.path.clone()).collect();
     settle_residue(
         repo,
         cfg,
@@ -1430,11 +1811,14 @@ fn settle_checkout_residue(repo: &str, cfg: &SvnConfig, j: &Journal, orig: &str)
         orig,
         "sync_in_unsafe_to_return",
         "「继续」或「放弃」",
+        &kept,
     )
 }
 
 /// [`settle_checkout_residue`] 的核心，`sync_out` 的「停止收尾」也用（Task 8–10 里程碑
 /// review 第 2 条）：差异全是 `bases` 里原样存着的字节才写回，否则指名停下。
+///
+/// `skip` 里的路径不看：调用方之后会自己写这些文件（更新放弃时存下的服务器内容）。
 pub(crate) fn settle_residue(
     repo: &str,
     cfg: &SvnConfig,
@@ -1443,9 +1827,12 @@ pub(crate) fn settle_residue(
     unsafe_code: &str,
     // 报错里让用户点的按钮：两个流程的横幅按钮名不同（交付没有「放弃」）
     buttons: &str,
+    skip: &[String],
 ) -> Result<()> {
-    let stale = tracked_changes(repo, cfg)?;
-    let left = untracked_leftovers(repo, cfg, bases)?;
+    let not_skipped =
+        |v: Vec<String>| -> Vec<String> { v.into_iter().filter(|p| !skip.contains(p)).collect() };
+    let stale = not_skipped(tracked_changes(repo, cfg)?);
+    let left = not_skipped(untracked_leftovers(repo, cfg, bases)?);
     if stale.is_empty() && left.is_empty() {
         return Ok(());
     }
@@ -1475,8 +1862,8 @@ pub(crate) fn settle_residue(
         // 删不掉（仍被占着）不在这里报：下面的复核会指名它
         let _ = std::fs::remove_file(Path::new(repo).join(p));
     }
-    let mut remaining = tracked_changes(repo, cfg)?;
-    remaining.extend(untracked_leftovers(repo, cfg, bases)?);
+    let mut remaining = not_skipped(tracked_changes(repo, cfg)?);
+    remaining.extend(not_skipped(untracked_leftovers(repo, cfg, bases)?));
     if !remaining.is_empty() {
         let root = Path::new(repo);
         return Err(GitError::new(
