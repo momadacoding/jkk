@@ -331,14 +331,19 @@ describe('体检三态的显示分类', () => {
     expect(d.detail).toContain('Code/A.cs')
     expect(d.detail).toContain('Code/Deep/D.cs')
     // 不能再出现那句无保留的断言
-    expect(d.detail).not.toBe('磁盘内容与服务器上该 revision 一致。')
+    expect(d.detail).not.toBe('基线内容与服务器上该 revision 一致。')
+    expect(d.detail).toContain('除外')
+    // 没核对到的不能被说成「不影响结论」：它们仍然可能是错的（独立 review M2）
+    expect(d.detail).toContain('仍然未知')
   })
 
   it('未覆盖清单为空时文案一个字都不多', () => {
     // 另一半：干净工作副本上平白多一句「有 0 个文件未覆盖」是纯噪音。
     // 缺了它，一个「永远显示未覆盖」的实现照样能让上面那条通过。
+    // 说「基线内容」不说「磁盘内容」：本地改过的文件被逐个核对过之后不在清单里，
+    // 可它们的磁盘内容并不等于服务器（第 78 号 issue 第 3 条）
     const d = describeHealth({ status: 'verified', rev: 9, unverified: [] })
-    expect(d.detail).toBe('磁盘内容与服务器上该 revision 一致。')
+    expect(d.detail).toBe('基线内容与服务器上该 revision 一致。')
     expect(d.title).toBe('基线已通过体检（r9）')
   })
 
