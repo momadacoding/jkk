@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { commitGate, countConflicts, describeStageConflicts, repoStateBanner } from '../../src/engine/conflicts'
+import { commitGate, countConflicts, describeStageConflicts, operationControls, repoStateBanner } from '../../src/engine/conflicts'
 import type { ConflictInfo, FileChange, FileStatus } from '../../src/engine/types'
 
 const file = (path: string, status: FileStatus): FileChange => ({
@@ -195,5 +195,81 @@ describe('describeStageConflicts', () => {
     const req = describeStageConflicts(['c.txt', 'e.txt'], more, infos)
     expect(req?.message).toMatch(/还有冲突标记[^]*c\.txt/)
     expect(req?.message).toMatch(/还没读到[^]*e\.txt/)
+  })
+})
+
+describe('operationControls（第 51 条）', () => {
+  it('没有进行中的操作：没有按钮', () => {
+    expect(operationControls('normal', 0, null)).toBeNull()
+    // 后端不会报别的值；报了也不猜它的收尾命令
+    expect(operationControls('bisect', 0, null)).toBeNull()
+  })
+
+  it('还有冲突时 Continue 不可用并说明原因，Abort 仍可用', () => {
+    const c = operationControls('merge', 2, null)!
+    expect(c.continueBlocked).toBe('还有 2 个冲突文件未解决，解决并暂存之后才能继续')
+    expect(c.abortBlocked).toBeNull()
+  })
+
+  it('按钮名字跟着操作走', () => {
+    const merge = operationControls('merge', 0, null)!
+    expect(merge.continueLabel).toBe('继续合并')
+    expect(merge.abortLabel).toBe('放弃合并')
+    expect(merge.continueBlocked).toBeNull()
+    expect(operationControls('rebase', 0, null)!.continueLabel).toBe('继续 rebase')
+    expect(operationControls('cherry-pick', 0, null)!.abortLabel).toBe('放弃 cherry-pick')
+    expect(operationControls('revert-sequence', 0, null)!.continueLabel).toBe('继续 revert')
+  })
+
+  it('merge 的 Continue 用 git 生成的说明：提示要自己写说明就用提交框', () => {
+    expect(operationControls('merge', 0, null)!.continueTitle).toContain('提交合并')
+  })
+
+  it('Abort 一律二次确认，默认按钮是取消，说明会丢掉已解决的部分', () => {
+    for (const state of ['merge', 'rebase', 'cherry-pick', 'revert', 'cherry-pick-sequence', 'revert-sequence']) {
+      const m = operationControls(state, 0, null)!.abortConfirm
+      expect(m.danger).toBe(true)
+      expect(m.focusCancel).toBe(true)
+      expect(m.message).toContain('解决过的冲突')
+      expect(m.message).toContain('--abort')
+    }
+  })
+
+  it('一次处理多个提交：放弃会连已经处理完的一起撤掉，要写出来', () => {
+    expect(operationControls('cherry-pick-sequence', 0, null)!.abortConfirm.message).toContain('已经挑过来的提交')
+    expect(operationControls('revert-sequence', 0, null)!.abortConfirm.message).toContain('已经撤销的提交')
+    expect(operationControls('rebase', 0, null)!.abortConfirm.message).toContain('已经重放的提交')
+  })
+
+  it('git am 停下：按钮与确认框说 am，不说 rebase（review 第 5 条）', () => {
+    const c = operationControls('am', 0, null)!
+    expect(c.continueLabel).toBe('继续 am')
+    expect(c.continueTitle).toContain('git am --continue')
+    expect(c.abortConfirm.message).toContain('git am --abort')
+    expect(c.abortConfirm.message).not.toContain('rebase')
+    expect(c.replaysMore).toBe(false)
+  })
+
+  it('merge 开始前就有未提交改动时 git 不保证还原，确认框里说清楚', () => {
+    expect(operationControls('merge', 0, null)!.abortConfirm.message).toContain('不保证')
+  })
+
+  it('SVN 流程没收尾时两个按钮都让位给 SVN 横幅', () => {
+    const c = operationControls('rebase', 0, '上次更新没有收尾，先用上方横幅里的按钮处理')!
+    expect(c.continueBlocked).toBe('上次更新没有收尾，先用上方横幅里的按钮处理')
+    expect(c.abortBlocked).toBe('上次更新没有收尾，先用上方横幅里的按钮处理')
+  })
+
+  it('有冲突又有 SVN 原因时先说 SVN：处理冲突也解决不了它', () => {
+    expect(operationControls('rebase', 3, '有一次同步正在进行，等它结束')!.continueBlocked)
+      .toBe('有一次同步正在进行，等它结束')
+  })
+
+  it('rebase 与一次处理多个提交的 Continue 会接着合并后面的提交，要过 merge driver 检查', () => {
+    expect(operationControls('rebase', 0, null)!.replaysMore).toBe(true)
+    expect(operationControls('cherry-pick-sequence', 0, null)!.replaysMore).toBe(true)
+    expect(operationControls('revert-sequence', 0, null)!.replaysMore).toBe(true)
+    expect(operationControls('merge', 0, null)!.replaysMore).toBe(false)
+    expect(operationControls('cherry-pick', 0, null)!.replaysMore).toBe(false)
   })
 })

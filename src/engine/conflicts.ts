@@ -36,6 +36,119 @@ function spaced(name: string): string {
   return /^[a-z]/i.test(name) ? ` ${name}` : name
 }
 
+/** 有 Continue / Abort 的操作，值是给人看的名字。键与后端 `repo_state` 的取值一一对应。 */
+const OPERATION_NAMES: Record<string, string> = {
+  merge: '合并',
+  rebase: 'rebase',
+  'cherry-pick': 'cherry-pick',
+  revert: 'revert',
+  'cherry-pick-sequence': 'cherry-pick',
+  'revert-sequence': 'revert',
+  am: 'am',
+}
+
+/** git 的子命令名，与后端 `engine::operation::subcommand` 一致。 */
+const OPERATION_COMMANDS: Record<string, string> = {
+  merge: 'merge',
+  rebase: 'rebase',
+  'cherry-pick': 'cherry-pick',
+  revert: 'revert',
+  'cherry-pick-sequence': 'cherry-pick',
+  'revert-sequence': 'revert',
+  am: 'am',
+}
+
+/** Continue 之后还会合并别的提交：要过 merge driver 检查（`guardMerge`）。 */
+const REPLAYS_MORE = new Set(['rebase', 'cherry-pick-sequence', 'revert-sequence'])
+
+/** 放弃时除了解决过的冲突，还会撤掉什么。 */
+const ABORT_ALSO_DROPS: Record<string, string> = {
+  rebase: '已经重放的提交不会留在分支上，',
+  'cherry-pick-sequence': '这一批里已经挑过来的提交也会撤掉，',
+  'revert-sequence': '这一批里已经撤销的提交也会撤掉，',
+  am: '已经应用的补丁不会留在分支上，',
+}
+
+/** 确认框文案，形状同 `ConfirmDialog` 的参数。 */
+export interface DangerConfirmModel {
+  title: string
+  message: string
+  confirmLabel: string
+  danger: true
+  focusCancel: true
+}
+
+/** 横幅上 Continue / Abort 两个按钮的状态（第 51 条）。纯逻辑，组件只负责渲染。 */
+export interface OperationControls {
+  continueLabel: string
+  /** 按钮的 title：Continue 实际做了什么 */
+  continueTitle: string
+  /** 非 null 时 Continue 不可用，这句话放在按钮的 title 上 */
+  continueBlocked: string | null
+  abortLabel: string
+  abortBlocked: string | null
+  /** Abort 一律先确认，默认按钮是取消 */
+  abortConfirm: DangerConfirmModel
+  /** Continue 之后会接着合并后面的提交（rebase、一次处理多个） */
+  replaysMore: boolean
+}
+
+/**
+ * 第 51 条：merge / rebase / cherry-pick / revert 停下之后的整体收尾。
+ *
+ * - 还有冲突时 Continue 不可用。git 也会拒绝，但只给英文原文
+ * - SVN 的更新 / 交付没收尾时两个按钮都不可用：它可能正停在自己发起的 rebase 上，收尾要核对
+ *   journal、放回 WIP，归 SVN 横幅（后端同样会拒绝）。这个原因排在冲突前面：解决冲突也解不开它
+ * - merge 停下时提交框也能收尾（第 74 条，用自己写的说明），Continue 用 git 生成的说明
+ *
+ * @param state `repo_state` 的结果
+ * @param conflicts Unstaged 区里的冲突文件数
+ * @param svnBlocked `svnSyncBlockedReason` 的结果；非 SVN 仓库传 null
+ */
+export function operationControls(state: string, conflicts: number, svnBlocked: string | null): OperationControls | null {
+  const name = OPERATION_NAMES[state]
+  if (!name) return null
+  const cmd = OPERATION_COMMANDS[state]
+  const continueBlocked = svnBlocked
+    ?? (conflicts > 0 ? `还有 ${conflicts} 个冲突文件未解决，解决并暂存之后才能继续` : null)
+  return {
+    continueLabel: `继续${spaced(name)}`,
+    continueTitle: continueTitle(state, cmd),
+    continueBlocked,
+    abortLabel: `放弃${spaced(name)}`,
+    abortBlocked: svnBlocked,
+    abortConfirm: {
+      title: `放弃这次${spaced(name)}？`,
+      message: abortMessage(state, name, cmd),
+      confirmLabel: `放弃${spaced(name)}`,
+      danger: true,
+      focusCancel: true,
+    },
+    replaysMore: REPLAYS_MORE.has(state),
+  }
+}
+
+function continueTitle(state: string, cmd: string): string {
+  const run = `git ${cmd} --continue`
+  if (state === 'merge') return `用 git 生成的说明提交合并（${run}）。要自己写说明，用下方的「提交合并」`
+  if (state === 'rebase') return `提交当前这一个，接着重放剩下的提交（${run}）`
+  if (state === 'am') return `提交当前这个补丁，接着应用剩下的（${run}）`
+  if (REPLAYS_MORE.has(state)) return `提交当前这一个，接着处理剩下的提交（${run}）`
+  return `用原提交的说明提交（${run}）`
+}
+
+function abortMessage(state: string, name: string, cmd: string): string {
+  // 英文名两边都空一格：「回到 cherry-pick 开始之前」
+  const where = state === 'rebase' || state === 'am'
+    ? `分支回到 ${name} 开始之前的提交`
+    : `HEAD、暂存区和工作区回到${spaced(name)}${/^[a-z]/i.test(name) ? ' ' : ''}开始之前`
+  const drops = ABORT_ALSO_DROPS[state] ?? ''
+  const lines = [`${where}（git ${cmd} --abort）。${drops}解决过的冲突都会丢掉。`]
+  // git-merge 文档：合并开始时有未提交的改动，--abort 有时还原不了它们
+  if (state === 'merge') lines.push('合并开始前工作区里就有未提交的改动时，git 不保证能把它们原样还原。')
+  return lines.join('\n\n')
+}
+
 /** 提交按钮的状态。纯逻辑，组件只负责渲染。 */
 export interface CommitGate {
   /** 按钮文字 */

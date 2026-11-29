@@ -269,6 +269,21 @@ const NOT_GIT_ONLY: &[(&str, &str, &str)] = &[
         "resolve_delete_modify",
         "SVN 模式下合并冲突照样会有，二选一是 index 操作",
     ),
+    (
+        "conflict.rs",
+        "resolve_take_side",
+        "同 resolve_delete_modify：index 操作，engine 层自己查同步锁",
+    ),
+    (
+        "conflict.rs",
+        "continue_operation",
+        "engine 层自己查同步锁，SVN 流程没收尾时也拒绝",
+    ),
+    (
+        "conflict.rs",
+        "abort_operation",
+        "engine 层自己查同步锁，SVN 流程没收尾时也拒绝",
+    ),
     ("conflict.rs", "check_merge_drivers", "只读"),
     // 整个文件放行：这些命令不碰 git 写操作
     ("app_settings.rs", "*", "应用设置，不碰仓库"),

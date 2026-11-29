@@ -100,11 +100,9 @@ pub fn state(path: &str) -> Result<&'static str> {
     let repo = Repository::open(path)?;
     Ok(match repo.state() {
         S::Merge => "merge",
-        S::Rebase
-        | S::RebaseInteractive
-        | S::RebaseMerge
-        | S::ApplyMailbox
-        | S::ApplyMailboxOrRebase => "rebase",
+        S::Rebase | S::RebaseInteractive | S::RebaseMerge | S::ApplyMailboxOrRebase => "rebase",
+        // `git am` 停下：收尾是 `am --continue / --abort`，横幅上的按钮与确认框要说对命令（第 51 条）
+        S::ApplyMailbox => "am",
         S::CherryPick => "cherry-pick",
         S::Revert => "revert",
         // 一次挑 / 撤多个提交：提交一下只了结当前这一个，收尾是 `--continue`（第 51 条）。

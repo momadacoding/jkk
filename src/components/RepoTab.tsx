@@ -43,7 +43,8 @@ import {
 import { useSvnConflictsDialog } from './SvnConflictsDialog'
 import type { SvnConflict } from '../engine/svnConflicts'
 import TsvnHooksDialog from './TsvnHooksDialog'
-import { toErrorMessage } from '../engine/errors'
+import { toErrorCode, toErrorMessage } from '../engine/errors'
+import type { ConflictSide, TakeSideResult } from '../engine/conflictView'
 import type { HookHealth, TsvnHooksStatus } from '../engine/tsvnHooks'
 import { createSvnSyncFlow } from './svnSyncFlow'
 import { reportAutoFollowBlocked } from '@/store/attentionStore'
@@ -110,7 +111,7 @@ import { createSingleFlight } from '@/engine/singleFlight'
 import { samePath } from '../engine/path'
 import { isProtectedBaseline, visibleSections } from '../engine/capabilities'
 import { describeDiscard } from '../engine/discardConfirm'
-import { countConflicts, repoStateBanner } from '../engine/conflicts'
+import { countConflicts, operationControls, repoStateBanner, type OperationControls } from '../engine/conflicts'
 import { usePrompt } from './PromptDialog'
 import { MergeDriverBanner } from './MergeDriverBanner'
 import { mergeRiskConfirm, triggersMerge } from '@/engine/mergeDrivers'
@@ -592,6 +593,66 @@ export function RepoTab({
       reportError(err)
     }
   }, [state.path, state.headHash, refreshHead, refreshGraph, refreshStatus, refreshUpstream, refreshStashes, refreshPullRequests, reportError, guardMerge])
+
+  /**
+   * 二进制冲突整个取一边（第 51 条）。不走 `runAndRefresh`：失败也要刷新——`checkout` 成功、紧接着的
+   * `add` 撞上 index.lock 时，工作区已经换了内容、路径还是冲突，列表不刷就停在旧样子（review 第 7 条）。
+   * 后端说工作区和 HEAD 不同（`take_side_overwrite`）时不报错，交回去让界面先确认。
+   */
+  const handleTakeSide = useCallback(async (file: string, side: ConflictSide, overwrite: boolean): Promise<TakeSideResult> => {
+    const path = state.path
+    if (!path) return 'done'
+    let result: TakeSideResult = 'done'
+    try {
+      await invoke('resolve_take_side', { path, file, side, overwrite })
+    } catch (err) {
+      if (toErrorCode(err) === 'take_side_overwrite') result = 'needsConfirm'
+      else reportError(err)
+    }
+    await refreshChanges(path).catch(reportError)
+    return result
+  }, [state.path, reportError, refreshChanges])
+
+  /** 横幅上的 Continue / Abort 在途（第 51 条）。state 管按钮置灰，ref 挡同一帧里的第二次点击 */
+  const [finishing, setFinishing] = useState(false)
+  const finishingRef = useRef(false)
+
+  /**
+   * 横幅上的 Continue / Abort（第 51 条）。`expected` 带上界面看到的状态，后端与执行时的状态核对。
+   *
+   * 不论成败都全量刷新：rebase 的 Continue 可能已经重放了几个提交、再停在下一个冲突上，
+   * HEAD、图、状态都变了。停在下一个冲突上不是错误（后端回 `stopped`），横幅会显示新的冲突数。
+   */
+  const finishOperation = useCallback(async (kind: 'continue' | 'abort', controls: OperationControls) => {
+    const path = state.path
+    if (!path || finishingRef.current) return
+    // 在任何 await 之前占住：`guardMerge` 要走一趟 IPC，晚占的话双击的第二下会钻过去，
+    // 对同一个操作跑两次 `--continue`（review 第 1 条）
+    finishingRef.current = true
+    setFinishing(true)
+    const before = state.headHash
+    try {
+      if (kind === 'abort' && !(await confirm(controls.abortConfirm))) return
+      // 接着重放后面的提交时，那些提交也会经过 merge driver（第 51 条）
+      if (kind === 'continue' && controls.replaysMore && !(await guardMerge())) return
+      try {
+        await invoke(kind === 'continue' ? 'continue_operation' : 'abort_operation', { path, expected: repoState })
+      } catch (err) {
+        reportError(err)
+      }
+      const after = await refreshHead(path)
+      await Promise.all([
+        refreshGraph(path, after, after !== before).catch(reportError),
+        refreshChanges(path).catch(reportError),
+        invoke<string>('repo_state', { path }).then(setRepoState).catch(() => undefined),
+      ])
+    } catch (err) {
+      reportError(err)
+    } finally {
+      finishingRef.current = false
+      setFinishing(false)
+    }
+  }, [state.path, state.headHash, repoState, confirm, guardMerge, reportError, refreshHead, refreshGraph, refreshChanges])
 
   /**
    * 改完「仅本地」标记之后：图上的 commit 都换了 OID，重画并选中改写后的那一个（不是分支末端：改的可能是
@@ -1379,7 +1440,13 @@ export function RepoTab({
   // 别的工具在项目根跑递归 update 会把这些目录退回被钉住的 revision，
   // 而工作副本看起来是干净的。只在向导里显示一次不算常驻。
   const pinnedNotice = describePinned(state.pinned)
-  const stateBanner = repoStateBanner(repoState, countConflicts(state.status.unstaged))
+  const conflictCount = countConflicts(state.status.unstaged)
+  const stateBanner = repoStateBanner(repoState, conflictCount)
+  const stateControls = operationControls(
+    repoState,
+    conflictCount,
+    state.capabilities.vcs === 'svn' ? svnSyncBlockedReason(state.svnSyncState) : null,
+  )
   // 点横幅：切到 Local Changes 并选中第一个冲突文件，右侧随之显示它的冲突说明（第 50 条）
   const conflictSelection = stateBanner ? firstConflictSelection(state.status) : null
   const openFirstConflict = conflictSelection
@@ -1392,7 +1459,16 @@ export function RepoTab({
 
   return (
     <div className="repo-tab">
-      {stateBanner && <RepoStateBanner text={stateBanner} onOpenConflict={openFirstConflict} />}
+      {stateBanner && (
+        <RepoStateBanner
+          text={stateBanner}
+          onOpenConflict={openFirstConflict}
+          controls={stateControls}
+          busy={finishing}
+          onContinue={stateControls ? () => void finishOperation('continue', stateControls) : undefined}
+          onAbort={stateControls ? () => void finishOperation('abort', stateControls) : undefined}
+        />
+      )}
       {pinnedNotice && (
         <div className="banner-pinned">
           <strong>{pinnedNotice.title}</strong>
@@ -1615,6 +1691,7 @@ export function RepoTab({
                 externalTools={externalToolsMenu}
                 conflicts={state.conflicts}
                 onResolveDeleteModify={(file, keep) => runAndRefresh('resolve_delete_modify', { file, keep }, () => refreshChanges(state.path!))}
+                onResolveTakeSide={handleTakeSide}
                 onOpenFileHistory={openFileHistory}
                 repoState={repoState}
               />
