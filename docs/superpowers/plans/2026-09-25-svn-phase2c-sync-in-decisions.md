@@ -883,3 +883,58 @@
 - 登记只管本进程。另一个 jkk 进程开着同一个工作副本时，它的后台检测只有命令开头那一次探测。
 - 第一轮 review 第 5 条只修了一半：残锁文件还在时，两个后台探测同时独占打开仍会互相看成「有人持锁」，那一轮后台检测被拒、下一次事件重跑。`acquire` 那一侧第二轮已加重试，见上。
 - 别的按需触发、会读 wc.db 的命令（行尾状态、Local-Only 清单、更新冲突列表）没有加这道判断。它们不挂在失焦、焦点、定时器上，现场日志里也没有出现。同步期间界面上能不能点到它们，没有逐个核对。
+
+---
+
+## 2026-11-29：确认框里重试用的是旧预览；预览不查写锁与 incomplete（事故报告第 ⑦、⑤⑨ 条）
+
+### ⑦ 改成什么
+
+执行时后端报 `sync_in_needs_reconfirm` / `sync_out_needs_reconfirm`（`needsFreshPreview`）：流程不再把错误抛回弹框，而是正常收起旧框、重新预览、弹新框。这两个码只在锁内复核里报，那时文件和分支都还没动、也没有记录要收尾；要先跟上基线时，`svn/base` 可能已经在这次执行里跟上了（review 第 3 条纠正了原来「什么都还没动」的说法）。新框开头写明「清单变了，请再看一遍」（`PREVIEW_REFRESHED_NOTE`）。交付写好的提交信息在草稿里，新框原样带回。每一轮都要用户点一次，不会自己转起来。
+
+- 原来的形状：`ConfirmDialog` / `DeliverDialog` 的 `action` 抛错时框留在原地、按钮还能点，再点用的仍是打开那一刻的预览。锁内复核每次都和旧预览比，于是一直报同一句。
+- 只接这两个码：它们只在锁内复核的 `verify_expect` 里报。`sync_in_state_changed` 同样写着「请重新点一次更新」，但它也在流程半路抛出（记录与 stash 还在，`state_changed()`），自动重新预览会绕过横幅，所以照旧留在框里。用例钉住了「别的错误不重新预览」。
+- 交付是同一个形状，一起修了（报告只点了更新）。
+
+### ⑤⑨ 改成什么
+
+预览（也就是锁内复核，`check_sync_in`）在判定之前，用重建基线 P3 同一套判定查：各工作副本根（`svn_preflight::find_operation_in_progress`，从 `check_no_operation_in_progress` 拆出来），以及白名单全量扫描里的 incomplete（`incomplete_in_scan`，review 第 2 条补上）：
+
+| 查到 | 处理 | 错误码 |
+|---|---|---|
+| 写锁 | 一律拦：svn update 一定跑不动 | `sync_in_wc_locked`，提示对工作副本根 Clean up |
+| incomplete，且要先把基线跟上 | 拦：残缺的树录不了基线 | `sync_in_wc_incomplete`，写明对哪个目录跑 TortoiseSVN 的 SVN Update，并说明 Clean up 不够 |
+| incomplete，不用跟上 | 放行：接下来的 svn update 正好补齐 | — |
+
+判定结果 `WcLocked` 原来落进「基线已经失同步」那条（事故报告第 ⑥ 条提到的错误提示之一），现在走 `sync_in_wc_locked`。
+
+### 偏离 / 改了原有测试
+
+- `tests/svn_sync_check.rs` 原用例 `an_interrupted_update_after_cleanup_does_not_trip_the_include_set_precheck` 断言这个现场**预览放行**。它要防的是纳入集合预检误报 `svn_dirty_unknown_item`。但同一个现场要先跟上基线，点了确认就在重建基线时被 P3 拦下，那正是第 ⑨ 条。改成断言预览报 `sync_in_wc_incomplete`（不是那条误报），照提示 `svn update` 之后预览照常放行、目标 revision 仍是 4。
+
+### 计划没写的坑
+
+- `precheck_include_set` 的文档早就写着「要接管时重建基线的 P3 也会用它自己的话拦下」：当时就知道这个现场在执行时会被拦，只是没把拦挪到预览。
+- 新增的检查多一次 `enumerate_wcs`，它在 `with_scan_cache` 范围里，与后面的预检共用 `svn status` 的结果；多出来的只有每个工作副本根一次 `svn status --depth=empty`。
+
+### 为什么这么改是安全的
+
+- 两处都只是**更早地拒绝**：⑨ 拦下的现场，原来在执行的第一步（重建基线 P3）也会被拦，那时同样什么都没动。锁内复核走同一个函数，预览之后才变成这样的，执行时也在动手前拦下（`an_incomplete_working_copy_is_refused_before_anything_moves` 核对基线和 HEAD 没动）。
+- ⑦ 只换了「锁内复核没过」之后的界面走向，后端的复核没有放宽。重新预览拿到的是新事实，用户对着它再确认一次。
+
+### 独立 review（`/code-review high master..HEAD`）发现并已修复
+
+- 第 1 条（important）：写锁的提示原写「对工作副本根目录跑 Clean up」。锁在嵌套 external 的工作副本根上时，对项目根 Clean up 不一定下沉进去（review 自述是凭记忆，未核实）。改成列出被锁的目录，让用户对它们跑；路径在 Windows 上换成反斜杠，方便粘进 TortoiseSVN。
+- 第 2 条：P3 只查各工作副本根（`--depth=empty`）。只对 `Code` 跑的 update 被打断、Clean up 之后，`Code` 是 incomplete、根是 normal（2026-11-29 fixture 实测）。新增 `incomplete_in_scan`，用白名单全量扫描里的 incomplete 补上，预览和重建基线的 P3 都用。
+  - 实测纠正了 review 的一处推测：重建基线原来**并不会**按半截的子树录下去，后面的 `classify` 会以 `svn_dirty_unknown_item`（「假基线」）拦下，只是提示让人看不懂。把检查关掉跑一遍，用例拿到的正是这个码。所以这条修的是提示，不是数据。
+  - 只对 `Code/Sub` 跑、占住 `Code/Sub/C.cs` 的形状测不到：cleanup 把没装完的文件补装完了，什么都不剩。用例的注释写了这一点。
+- 第 3 条：要先跟上基线时，`catch_up` 重建基线之后又复核一次，这时报的 `sync_in_needs_reconfirm`、新的写锁 / incomplete 提示，`svn/base` 可能已经跟上了。文案从「什么都没改动」改成「你的文件和分支都还没动」，前端注释同步改正。
+- 第 4 条：写锁 / incomplete 的检查挪到判定之前；判定不是能接管的那两种时，有 incomplete 就说 incomplete，不再落进「基线已经失同步」。那条文案去掉了「或 SVN 操作还没做完」。
+- 第 6 条：`an_incomplete_working_copy_is_refused_before_anything_moves` 的注释原说覆盖「预览之后才变成 incomplete」的时间差，它其实没有先预览。改成如实描述：直接调执行入口也在动手前拦下；时间差靠两处共用一个函数。
+
+没修：第 5 条。改写后的原用例不再走到 `precheck_include_set` 里滤掉 incomplete 的那一行，交付的预检（`svn_sync_out_check.rs`）也依赖它。要走到那一行，得造出「停在 incomplete、却不用先跟上基线」的工作副本：被打断的 update 只要换掉过任何一个 W-file，判定就是需要跟上；一个都没换掉的话，cleanup 往往会把它补完。没找到可靠的造法，没补用例。
+
+### 没修、留作后续
+
+- 用户 Clean up 之后不想跑 TortoiseSVN Update 的话，现在仍然只能去 TortoiseSVN 补齐。让 jkk 自己在这个现场先跑 update 再跟上基线，涉及顺序改动和 SVN 写操作，没有做。
+- `sync_in_state_changed` 在前置复核里报的那几处（分支或基线在确认之后被别的工具改过），弹框里重试仍用旧预览，会再报一次同一句，文案让用户「重新点更新」。要区分它，得给这几处换一个错误码，改动面比这次大，没做。

@@ -22,6 +22,8 @@ import {
 } from '../engine/svnSyncOut'
 import type { SyncState, SyncStateUnreadable } from '../engine/svnJournal'
 import { opensConflictList } from '../engine/svnConflicts'
+import { needsFreshPreview, PREVIEW_REFRESHED_NOTE } from '../engine/svnSyncIn'
+import { toErrorCode } from '../engine/errors'
 import type { ConfirmRequest } from './ConfirmDialog'
 import {
   createAfterSync,
@@ -94,43 +96,61 @@ export function createSvnSyncOutFlow(d: SvnSyncOutFlowDeps) {
   const showOutcome = (o: SyncOutOutcome | null) =>
     showOutcomeNotice(d.confirm, o && describeSyncOutOutcome(o))
 
-  /** 「交付」：预览 → 对话框（写信息、确认）→ 执行。 */
+  /**
+   * 「交付」：预览 → 对话框（写信息、确认）→ 执行。
+   *
+   * 执行时报「内容和确认时不一样了」（`needsFreshPreview`）时，与「更新」同样处理（事故报告第 ⑦ 条）：
+   * 关掉旧框、重新预览、弹新框。写好的提交信息在草稿里，新框原样带回。
+   */
   const svnDeliver = async () => {
     // 同 svnSyncFlow：上一次被前置检查拒绝留下的错误条说的是当时的仓库
     d.clearError()
     // 交付里的 rebase、补丁落回、慢路径的 merge-tree 都会调用 driver；先于预览，理由同 svnSyncFlow
     if (!(await d.guardMerge())) return
-    let preview
-    try {
-      preview = await svnSyncOutPreview(d.repoPath)
-    } catch (err) {
-      d.reportError(err)
-      if (opensConflictList(err)) d.offerSvnConflicts()
+    for (let refreshed = false; ; refreshed = true) {
+      let preview
+      try {
+        preview = await svnSyncOutPreview(d.repoPath)
+      } catch (err) {
+        d.reportError(err)
+        if (opensConflictList(err)) d.offerSvnConflicts()
+        return
+      }
+      // 用盒子而不是 `let outcome`：闭包里的赋值 TS 的控制流分析看不见
+      const box: { outcome: SyncOutOutcome | null; conflicted: boolean; stale: boolean } = {
+        outcome: null,
+        conflicted: false,
+        stale: false,
+      }
+      const model = describeDeliverPreview(preview)
+      await d.deliver({
+        model: refreshed ? { ...model, summary: `${PREVIEW_REFRESHED_NOTE}\n\n${model.summary}` } : model,
+        initialMessage: d.draft.current,
+        onMessageChange: (m) => {
+          d.draft.current = m
+        },
+        action: async (message) => {
+          try {
+            box.outcome = await refreshing(
+              () => svnSyncOut(d.repoPath, expectFromDeliverPreview(preview, message)),
+              box,
+            )
+          } catch (err) {
+            // 锁内复核没过，什么都还没动（交付的复核在 D0 落盘之前）：正常收起这个框，下一轮重新预览。草稿留着
+            if (!needsFreshPreview(toErrorCode(err))) throw err
+            box.stale = true
+            return
+          }
+          // 只在成功后清：失败时草稿留给下一次（spec §13）
+          d.draft.current = ''
+          await afterSync()
+        },
+      })
+      if (box.stale) continue
+      await showOutcome(box.outcome)
+      if (box.conflicted) d.offerSvnConflicts()
       return
     }
-    // 用盒子而不是 `let outcome`：闭包里的赋值 TS 的控制流分析看不见
-    const box: { outcome: SyncOutOutcome | null; conflicted: boolean } = {
-      outcome: null,
-      conflicted: false,
-    }
-    await d.deliver({
-      model: describeDeliverPreview(preview),
-      initialMessage: d.draft.current,
-      onMessageChange: (m) => {
-        d.draft.current = m
-      },
-      action: async (message) => {
-        box.outcome = await refreshing(
-          () => svnSyncOut(d.repoPath, expectFromDeliverPreview(preview, message)),
-          box,
-        )
-        // 只在成功后清：失败时草稿留给下一次（spec §13）
-        d.draft.current = ''
-        await afterSync()
-      },
-    })
-    await showOutcome(box.outcome)
-    if (box.conflicted) d.offerSvnConflicts()
   }
 
   /**

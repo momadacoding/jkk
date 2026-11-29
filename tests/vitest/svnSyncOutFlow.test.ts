@@ -16,6 +16,7 @@ import {
 } from '@/components/svnSyncOutFlow'
 import type { ConfirmRequest } from '@/components/ConfirmDialog'
 import type { SyncOutPreview } from '@/engine/svnSyncOut'
+import { PREVIEW_REFRESHED_NOTE } from '@/engine/svnSyncIn'
 
 const preview: SyncOutPreview = {
   origBranch: 'work',
@@ -353,5 +354,44 @@ describe('补丁落回冲突时的「我已解决，继续」不再弹确认框�
     }).handleSyncOutAction('syncOutContinue')
     expect(log).toContain('confirm:继续交付')
     expect(log.some((l) => l.startsWith('busy:'))).toBe(false)
+  })
+})
+
+describe('「交付」执行时内容变了（2026-11-27 事故报告第 ⑦ 条，交付同一形状）', () => {
+  const fresh: SyncOutPreview = { ...preview, outsideChanges: ['Art/b.png.meta'] }
+  const stale = { code: 'sync_out_needs_reconfirm', message: '内容不一样了' }
+
+  it('关掉旧框、重新预览，新框带着新清单和写好的提交信息；确认后按新预览执行', async () => {
+    const log: string[] = []
+    const asked: DeliverRequest[] = []
+    const d = deps(log)
+    const base = d.deliver
+    d.deliver = (r) => {
+      asked.push(r)
+      return base(r)
+    }
+    vi.mocked(store.svnSyncOutPreview).mockResolvedValueOnce(preview).mockResolvedValueOnce(fresh)
+    vi.mocked(store.svnSyncOut)
+      .mockRejectedValueOnce(stale)
+      .mockResolvedValueOnce({ kind: 'delivered', rev: 2, branch: 'work', localOnlyLeft: 0 })
+
+    await createSvnSyncOutFlow(d).handleSvnDeliver()
+
+    expect(store.svnSyncOutPreview).toHaveBeenCalledTimes(2)
+    expect(asked).toHaveLength(2)
+    expect(asked[1].model.summary).toContain(PREVIEW_REFRESHED_NOTE)
+    expect(asked[1].model.outsideFiles).toEqual(['Art/b.png.meta'])
+    expect(asked[1].initialMessage).toBe('修复跳跃')
+    expect(vi.mocked(store.svnSyncOut).mock.calls[1][1].confirmedOutside).toEqual(['Art/b.png.meta'])
+    expect(log).not.toContain('dialogError:sync_out_needs_reconfirm')
+  })
+
+  it('别的错误照旧留在框里，不重新预览', async () => {
+    vi.mocked(store.svnSyncOutPreview).mockResolvedValueOnce(preview)
+    vi.mocked(store.svnSyncOut).mockRejectedValueOnce({ code: 'sync_out_state_changed' })
+
+    await createSvnSyncOutFlow(deps([])).handleSvnDeliver()
+
+    expect(store.svnSyncOutPreview).toHaveBeenCalledTimes(1)
   })
 })

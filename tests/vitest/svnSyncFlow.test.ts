@@ -17,7 +17,7 @@ import * as store from '@/store/repoStore'
 import { createSvnSyncFlow, type SvnSyncFlowDeps } from '@/components/svnSyncFlow'
 import type { ConfirmRequest } from '@/components/ConfirmDialog'
 import { autoFollowKey, heldBackScene, type SyncAfterFollow } from '@/engine/svnFollow'
-import type { SyncInPreview } from '@/engine/svnSyncIn'
+import { PREVIEW_REFRESHED_NOTE, type SyncInPreview } from '@/engine/svnSyncIn'
 
 const preview: SyncInPreview = {
   origBranch: 'work',
@@ -2105,5 +2105,75 @@ describe('rebase 冲突时的「我已解决，继续」不再弹确认框（202
       setSyncActionBusy: busyLog(log),
     }).handleSyncAction('syncAbort')
     expect(log).toContain('confirm:放弃这次更新')
+  })
+})
+
+describe('「更新」执行时清单变了（2026-11-27 事故报告第 ⑦ 条）', () => {
+  // 原来报错后框不关、按钮还能点，再点用的仍是打开那一刻的预览，于是一直报「又多了几个文件」
+  const fresh: SyncInPreview = { ...preview, outsideChanges: ['Art/b.png.meta'] }
+  const stale = { code: 'sync_in_needs_reconfirm', message: '又多了几个文件' }
+
+  /** 像真弹框一样：action 抛错就留在原地（这里记下错误后当用户关掉了）。 */
+  const dialog = (asked: ConfirmRequest[], answers: boolean[] = []) => async (r: ConfirmRequest) => {
+    asked.push(r)
+    if (answers[asked.length - 1] === false) return false
+    try {
+      await r.action?.()
+    } catch {
+      return false
+    }
+    return true
+  }
+
+  it('关掉旧框、重新预览，新框列出新清单并说明为什么又问一次；确认后按新预览执行', async () => {
+    const log: string[] = []
+    const asked: ConfirmRequest[] = []
+    vi.mocked(store.svnSyncInPreview).mockResolvedValueOnce(preview).mockResolvedValueOnce(fresh)
+    vi.mocked(store.svnSyncIn).mockRejectedValueOnce(stale).mockResolvedValueOnce({ kind: 'done' } as never)
+
+    await createSvnSyncFlow(deps(log, dialog(asked))).handleSvnUpdate()
+
+    expect(store.svnSyncInPreview).toHaveBeenCalledTimes(2)
+    expect(asked).toHaveLength(2)
+    expect(asked[1].message).toContain(PREVIEW_REFRESHED_NOTE)
+    expect(asked[1].warning).toContain('Art/b.png.meta')
+    expect(vi.mocked(store.svnSyncIn).mock.calls[1][1].confirmedOutside).toEqual(['Art/b.png.meta'])
+    expect(log.some((l) => l.startsWith('reportError'))).toBe(false)
+  })
+
+  it('新框取消：不再执行', async () => {
+    const asked: ConfirmRequest[] = []
+    vi.mocked(store.svnSyncInPreview).mockResolvedValueOnce(preview).mockResolvedValueOnce(fresh)
+    vi.mocked(store.svnSyncIn).mockRejectedValueOnce(stale)
+
+    await createSvnSyncFlow(deps([], dialog(asked, [true, false]))).handleSvnUpdate()
+
+    expect(asked).toHaveLength(2)
+    expect(store.svnSyncIn).toHaveBeenCalledTimes(1)
+  })
+
+  it('重新预览被拒（比如这时工作副本被锁了）：报错，不再弹框', async () => {
+    const log: string[] = []
+    const asked: ConfirmRequest[] = []
+    vi.mocked(store.svnSyncInPreview)
+      .mockResolvedValueOnce(preview)
+      .mockRejectedValueOnce({ code: 'sync_in_wc_locked' })
+    vi.mocked(store.svnSyncIn).mockRejectedValueOnce(stale)
+
+    await createSvnSyncFlow(deps(log, dialog(asked))).handleSvnUpdate()
+
+    expect(asked).toHaveLength(1)
+    expect(log).toContain('reportError:sync_in_wc_locked')
+  })
+
+  it('别的错误照旧留在框里，不重新预览：`sync_in_state_changed` 也会在半路抛出，那时记录与 stash 还在', async () => {
+    const asked: ConfirmRequest[] = []
+    vi.mocked(store.svnSyncInPreview).mockResolvedValueOnce(preview)
+    vi.mocked(store.svnSyncIn).mockRejectedValueOnce({ code: 'sync_in_state_changed' })
+
+    await createSvnSyncFlow(deps([], dialog(asked))).handleSvnUpdate()
+
+    expect(store.svnSyncInPreview).toHaveBeenCalledTimes(1)
+    expect(asked).toHaveLength(1)
   })
 })

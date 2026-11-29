@@ -121,6 +121,16 @@ fn preflight_uncached(
     check_no_operation_in_progress(repo_root, &wcs)?; // P3
     let targets = check_targets(&roots, &wcs);
     let dirty = collect_dirty(repo_root, &targets)?; // P1
+                                                     // P3 的全量部分：只看根时漏掉被打断的子目录 update。原来要等后面 `classify` 报
+                                                     // `svn_dirty_unknown_item`（「假基线」，2026-11-29 实测），拦是拦住了，用户看不懂该做什么
+    if let Some(dir) = incomplete_in_scan(repo_root, &dirty) {
+        return Err(operation_in_progress(
+            &dir,
+            "这个目录处于 incomplete 状态——上一次对它的 svn update 没跑完",
+            "先对它跑一次完整的 svn update 把它补齐。\
+             ⚠️ 只跑 Cleanup 不够：Cleanup 清掉的是写锁，incomplete 会原样留着",
+        ));
+    }
     let (node_rev, nodes) = if allow_mixed {
         let nodes = read_node_status(repo_root, whitelist, &wcs)?;
         check_recordable(&dirty, &nodes)?; // R1
@@ -319,6 +329,55 @@ fn whitelist_roots(whitelist: &[String]) -> Vec<String> {
 /// （白名单落在 external 里时两者不同）。`--depth=empty` 让每次只看一个节点，
 /// 在几万文件的工作副本上也是常数开销。
 fn check_no_operation_in_progress(repo_root: &str, wcs: &[WcIdentity]) -> Result<()> {
+    match find_operation_in_progress(repo_root, wcs)? {
+        None => Ok(()),
+        Some(InProgress::Locked(target)) => Err(operation_in_progress(
+            &target,
+            "工作副本上有一把没释放的写锁（svn status 的 `L`）",
+            "先在 TortoiseSVN 里对这个目录跑一次 Cleanup",
+        )),
+        Some(InProgress::Incomplete(target)) => Err(operation_in_progress(
+            &target,
+            "工作副本处于 incomplete 状态——上一次 svn update 没跑完",
+            "先跑一次完整的 svn update 把它补齐。\
+             ⚠️ 只跑 Cleanup 不够：Cleanup 清掉的是写锁，incomplete 会原样留着",
+        )),
+    }
+}
+
+/// P3 的全量部分：白名单扫描里第一个停在 incomplete 的目录，正斜杠绝对路径。
+///
+/// [`find_operation_in_progress`] 只看各工作副本根（`--depth=empty`，常数开销）。只对一个子目录
+/// 跑的 update 被打断、又 Clean up 过之后，根是干净的，只有那个子目录还写着 incomplete
+/// （2026-11-29 fixture 实测）。全量扫描（`read_dirty`，同一个扫描范围里与 P1 共用）看得见它。
+/// 写锁不从这里找：`read_dirty` 把 `normal` 的目录滤掉了，带锁的目录多半就是 `normal`。
+pub(crate) fn incomplete_in_scan(repo_root: &str, dirty: &[StatusEntry]) -> Option<String> {
+    let root = repo_root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    dirty
+        .iter()
+        .find(|e| e.item == "incomplete")
+        .map(|e| match e.path.as_str() {
+            "" | "." => root.to_string(),
+            p => format!("{root}/{p}"),
+        })
+}
+
+/// P3 查到的第一处没跑完的 svn 操作，带着出事的那个目录（正斜杠绝对路径）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InProgress {
+    /// 有一把没释放的写锁：要 Clean up。
+    Locked(String),
+    /// 上一次 update 没跑完：要再跑一次完整的 update，Clean up 不够。
+    Incomplete(String),
+}
+
+/// [`check_no_operation_in_progress`] 的判定本身，不组织报错文案：「更新」的预览要用自己的话说
+/// （2026-11-27 事故报告第 ⑤⑨ 条），两处用同一个判定才不会一个放行、一个拦下。
+pub(crate) fn find_operation_in_progress(
+    repo_root: &str,
+    wcs: &[WcIdentity],
+) -> Result<Option<InProgress>> {
     let mut targets: Vec<String> = vec![repo_root.replace('\\', "/")];
     for w in wcs {
         if let Some(abs) = &w.wc_root_abspath {
@@ -344,23 +403,14 @@ fn check_no_operation_in_progress(repo_root: &str, wcs: &[WcIdentity]) -> Result
         )?;
         for e in parse_status_entries(&xml)? {
             if e.wc_locked {
-                return Err(operation_in_progress(
-                    target,
-                    "工作副本上有一把没释放的写锁（svn status 的 `L`）",
-                    "先在 TortoiseSVN 里对这个目录跑一次 Cleanup",
-                ));
+                return Ok(Some(InProgress::Locked(target.clone())));
             }
             if e.item == "incomplete" {
-                return Err(operation_in_progress(
-                    target,
-                    "工作副本处于 incomplete 状态——上一次 svn update 没跑完",
-                    "先跑一次完整的 svn update 把它补齐。\
-                     ⚠️ 只跑 Cleanup 不够：Cleanup 清掉的是写锁，incomplete 会原样留着",
-                ));
+                return Ok(Some(InProgress::Incomplete(target.clone())));
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn operation_in_progress(target: &str, what: &str, how: &str) -> GitError {
