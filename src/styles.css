@@ -311,6 +311,22 @@ body {
   color: #000;
 }
 
+/* 有冲突时横幅是按钮：去掉按钮默认样式，看起来仍是同一条横幅 */
+.banner-state-link {
+  display: block;
+  width: 100%;
+  border: none;
+  border-radius: 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.banner-state-link:hover,
+.banner-state-link:focus-visible {
+  text-decoration: underline;
+}
+
 .banner-error {
   padding: 8px;
   background: #e57373;

@@ -29,7 +29,7 @@ import {
   type FileSection,
   type FileSelection,
 } from '../engine/fileSelection'
-import { collectDirPaths, treeFilePaths, type TreeNode } from '../engine/fileTree'
+import { collectDirPaths, openAncestors, treeFilePaths, type TreeNode } from '../engine/fileTree'
 import { Chevron, FileIcon, FolderIcon, STATUS_MARK } from './FileTree'
 import { commitKeyAction, type CommitField } from '../engine/commitKeys'
 import { discardShortcut, isSelectAllShortcut } from '../engine/fileListKeys'
@@ -72,11 +72,13 @@ interface FileSectionProps {
   onCollapse: (section: FileSection, visible: string[]) => void
   /** Ctrl+A 按 `visible` 选：看得见的行，收起的文件夹那一行在里面，它里面的行不在。 */
   onKeyDown: (section: FileSection, visible: string[], e: React.KeyboardEvent) => void
+  /** 见 `LocalChangesViewProps.revealSeq` */
+  revealSeq: number
 }
 
 function FileSectionList({
   title, section, files, actionLabel, selection, activePath,
-  onRowClick, onRowContextMenu, onRowMouseDown, onRowMouseEnter, onActivate, onAction, onCollapse, onKeyDown,
+  onRowClick, onRowContextMenu, onRowMouseDown, onRowMouseEnter, onActivate, onAction, onCollapse, onKeyDown, revealSeq,
 }: FileSectionProps) {
   // 与 changesRows / changesPaths 用的是同一棵树，显示顺序和选中、默认项用的顺序一致
   const tree = changesTree(files)
@@ -94,6 +96,22 @@ function FileSectionList({
       return kept.length === cur.size ? cur : new Set(kept)
     })
   }, [tree])
+  // 外面要求把选中的文件露出来（点冲突横幅，第 50 条）：展开它的上层目录，
+  // 等展开后的行画出来，再滚到那一行、把焦点给列表，方向键和 Delete 接着就能用
+  const listRef = useRef<HTMLDivElement>(null)
+  const [revealed, setRevealed] = useState(0)
+  useEffect(() => {
+    if (revealSeq === 0 || selection.section !== section || !activePath) return
+    setCollapsed((cur) => openAncestors(cur, activePath))
+    setRevealed(revealSeq)
+    // 只跟着 revealSeq 走：选中、收起状态之后再变，不该把焦点抢回列表
+  }, [revealSeq])
+  useEffect(() => {
+    if (revealed === 0) return
+    const list = listRef.current
+    list?.querySelector('.changes-file.active')?.scrollIntoView?.({ block: 'nearest' })
+    list?.focus()
+  }, [revealed])
   const toggleDir = (dir: string) => {
     const next = new Set(collapsed)
     if (next.delete(dir)) {
@@ -223,7 +241,7 @@ function FileSectionList({
       </div>
       {/* 可聚焦，点一下行焦点就落在这里：快捷键只在文件列表有焦点时生效，
           挂在 window 上的话 commit 输入框里按 Delete 删字也会被当成丢弃 */}
-      <div className="changes-section-files" tabIndex={0} onKeyDown={(e) => onKeyDown(section, visible, e)}>
+      <div ref={listRef} className="changes-section-files" tabIndex={0} onKeyDown={(e) => onKeyDown(section, visible, e)}>
         {rows(tree, 0, false)}
         {files.length === 0 && <div className="changes-empty">No files</div>}
       </div>
@@ -275,9 +293,14 @@ interface LocalChangesViewProps {
   onOpenFileHistory?: (target: FileHistoryTarget) => void
   /** `repo_state` 的结果（merge / cherry-pick / …）；不传按 normal。决定提交按钮叫什么（第 74 条）。 */
   repoState?: string
+  /**
+   * 每加一次，就把当前选中的文件露出来：展开收起的上层目录、滚到那一行、焦点给文件列表
+   * （点冲突横幅，第 50 条）。0 = 没有请求；挂载时已经大于 0 也照做（从别的视图点横幅切过来）。
+   */
+  revealSeq?: number
 }
 
-export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, onCommit, svnMode, onBaselineBranch, externalTools, conflicts, onResolveDeleteModify, selection: selectionProp, onSelectionChange, onOpenFileHistory, repoState = 'normal' }: LocalChangesViewProps) {
+export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, onCommit, svnMode, onBaselineBranch, externalTools, conflicts, onResolveDeleteModify, selection: selectionProp, onSelectionChange, onOpenFileHistory, repoState = 'normal', revealSeq = 0 }: LocalChangesViewProps) {
   const [ownSelection, setOwnSelection] = useState<FileSelection>(emptyFileSelection)
   const setSelection = onSelectionChange ?? setOwnSelection
   // 文件列表 | diff、Unstaged / Staged 两处分割都记住，所有仓库标签共用
@@ -594,6 +617,7 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
                   onAction={(paths) => { void stage(paths) }}
                   onCollapse={collapseDir}
                   onKeyDown={fileListKeyDown}
+                  revealSeq={revealSeq}
                 />
               </Panel>
               <Separator className="separator-h" />
@@ -613,6 +637,7 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
                   onAction={onUnstage}
                   onCollapse={collapseDir}
                   onKeyDown={fileListKeyDown}
+                  revealSeq={revealSeq}
                 />
               </Panel>
             </Group>

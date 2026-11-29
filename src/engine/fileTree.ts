@@ -122,6 +122,22 @@ export function treeFilePaths(nodes: TreeNode[], isOpen?: (dirPath: string) => b
   return out
 }
 
+/**
+ * 从收起集合里去掉 `filePath` 的各级上层目录，让这个文件露出来；别的收起目录不动。
+ *
+ * 目录 key 是 `buildFileTree` 统一成正斜杠后的路径，文件路径可能带 Windows 反斜杠，先统一再比。
+ * 没有要展开的上层目录时返回同一个集合，免得触发多余的重渲染。
+ */
+export function openAncestors(collapsed: ReadonlySet<string>, filePath: string): ReadonlySet<string> {
+  const segments = filePath.replace(/\\/g, '/').split('/').filter(Boolean)
+  const ancestors: string[] = []
+  for (let i = 1; i < segments.length; i++) ancestors.push(segments.slice(0, i).join('/'))
+  if (!ancestors.some((dir) => collapsed.has(dir))) return collapsed
+  const next = new Set(collapsed)
+  for (const dir of ancestors) next.delete(dir)
+  return next
+}
+
 /** 树里所有目录的路径。用来把树默认全展开。 */
 export function collectDirPaths(nodes: TreeNode[]): string[] {
   const out: string[] = []

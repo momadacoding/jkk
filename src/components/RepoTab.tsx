@@ -70,6 +70,7 @@ import {
 import { readAppSettings } from '@/store/appSettingsStore'
 import SvnInitWizard from './SvnInitWizard'
 import BaselineBanner from './BaselineBanner'
+import { RepoStateBanner } from './RepoStateBanner'
 import { baselineMap, findDelivered, selectionDiffScope } from '../engine/svnGraph'
 import { describeToolExit, toolFor } from '@/engine/externalTools'
 import { currentDiff } from '@/engine/currentDiff'
@@ -82,6 +83,7 @@ import {
   changesRows,
   changesDiffScope,
   emptyFileSelection,
+  firstConflictSelection,
   reconcileSelection,
   type FileSelection,
 } from '@/engine/fileSelection'
@@ -228,6 +230,12 @@ export function RepoTab({
   // （Unstaged 读暂存区对比工作区，Staged 读 HEAD 对比暂存区，第 65 条），读哪个区要在
   // 渲染时就算出来——等子组件挂载后再报上来的话，第一次渲染会先读错一个区
   const [changesSelection, setChangesSelection] = useState<FileSelection>(emptyFileSelection)
+  // 点冲突横幅的请求计数，见 `LocalChangesView` 的 `revealSeq`。离开本地改动就归零：
+  // 之后从侧边栏切回来重新挂载时，不该再展开、滚动、抢焦点一次
+  const [conflictRevealSeq, setConflictRevealSeq] = useState(0)
+  useEffect(() => {
+    if (viewMode !== 'changes') setConflictRevealSeq(0)
+  }, [viewMode])
   // 每次 store 更新都会重渲染，文件可能上万个：只在选中或状态变了时重算
   const changesScope = useMemo(
     () => changesDiffScope(changesSelection, state.status),
@@ -1372,10 +1380,19 @@ export function RepoTab({
   // 而工作副本看起来是干净的。只在向导里显示一次不算常驻。
   const pinnedNotice = describePinned(state.pinned)
   const stateBanner = repoStateBanner(repoState, countConflicts(state.status.unstaged))
+  // 点横幅：切到 Local Changes 并选中第一个冲突文件，右侧随之显示它的冲突说明（第 50 条）
+  const conflictSelection = stateBanner ? firstConflictSelection(state.status) : null
+  const openFirstConflict = conflictSelection
+    ? () => {
+        setChangesSelection(conflictSelection)
+        setViewMode('changes')
+        setConflictRevealSeq((n) => n + 1)
+      }
+    : null
 
   return (
     <div className="repo-tab">
-      {stateBanner && <div className="banner-state">{stateBanner}</div>}
+      {stateBanner && <RepoStateBanner text={stateBanner} onOpenConflict={openFirstConflict} />}
       {pinnedNotice && (
         <div className="banner-pinned">
           <strong>{pinnedNotice.title}</strong>
@@ -1588,6 +1605,7 @@ export function RepoTab({
                 diff={currentDiff(state.diff, state.diffScope, changesScope)}
                 selection={changesSelection}
                 onSelectionChange={setChangesSelection}
+                revealSeq={conflictRevealSeq}
                 onStage={(paths) => void writeIndex('stage', paths)}
                 onUnstage={(paths) => void writeIndex('unstage', paths)}
                 onDiscard={(paths, staged) => void handleDiscard(paths, staged)}

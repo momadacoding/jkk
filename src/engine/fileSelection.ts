@@ -359,6 +359,19 @@ export function changesDiffScope(selection: FileSelection, status: StatusData): 
   return `${active.section}:${active.path}`
 }
 
+/**
+ * 点顶部「N 个文件有冲突」横幅后的选中：Unstaged 里显示在最上面的那个冲突文件。
+ *
+ * 按树的显示顺序挑（`changesTree` 已把冲突文件和含冲突的文件夹排在同层最前），
+ * 「第一个」才和用户在列表里看到的一致。冲突只出现在 Unstaged。没有冲突时为 `null`，横幅不可点。
+ */
+export function firstConflictSelection(status: StatusData): FileSelection | null {
+  const conflicted = new Set(status.unstaged.filter((f) => f.status === 'conflicted').map((f) => f.path))
+  if (conflicted.size === 0) return null
+  const first = changesPaths(status).unstaged.find((path) => conflicted.has(path))
+  return first ? { section: 'unstaged', paths: [first], anchor: first } : null
+}
+
 /** 是不是 `changesDiffScope` 给出的单文件 scope。提交详情的 `commit:` / `range:` 不算。 */
 export function isChangesFileScope(scope: string): boolean {
   return /^(staged|unstaged):./.test(scope)
