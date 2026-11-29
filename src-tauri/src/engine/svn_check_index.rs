@@ -26,7 +26,12 @@
 //! 2. **blob**：stat 没变的条目沿用缓存里的 blob。只有过滤规则与当初相同，它才等于现在重新
 //!    哈希的结果，所以缓存里记着录的时候每个文件的过滤属性（`git check-attr`，各个来源都由
 //!    git 算好）和相关配置：配置变了整份作废，某个文件的属性变了就先把它剔掉、重新哈希。
-//! 3. **mode**：缓存的条目都是 `git add` 新建的，mode 与从空索引录的相同。
+//!    配置与属性都在哈希**之前**读：录的过程中规则被改了，记下的是旧规则，下一次比对不上、
+//!    重新哈希，错只会错向多哈希（独立 review 第 2 条）。
+//! 3. **mode**：普通文件条目由 `git add` 新建，mode 与从空索引录的相同。符号链接与子模块指针
+//!    条目一律先剔掉：`core.symlinks=false` 时 git 对「以前是链接、现在是普通文件」的路径会沿用
+//!    旧条目的 120000（`ce_mode_from_stat`），而从空索引录给的是 100644（独立 review 第 1 条）。
+//!    这类条目很少，重新收一遍不费事。
 //!
 //! 剩下的只有 git 自己对 stat 的信任：内容变了而 size、mtime、ctime 都没变，`git status` 也看不出
 //! 来。缓存复制时保留了索引文件的 mtime，racily clean 的条目照样会重新哈希。
@@ -35,6 +40,9 @@
 //!
 //! 读不出、对不上、写不进都退回从空索引录，不影响体检结论。缓存不是仓库状态，
 //! 删掉它只是下一次体检慢一点。
+//!
+//! 缓存里本地改过的文件的 blob 只有这份索引引用，`git gc` 过了保留期会把它们清掉。那时
+//! `write-tree` 报对象不存在，同样退回从空索引录、重写缓存。
 
 use crate::engine::svn_base_blobs::{config_stamp, read_attrs};
 use crate::engine::svn_baseline::{
@@ -43,8 +51,8 @@ use crate::engine::svn_baseline::{
 use crate::engine::svn_scope::WScope;
 use crate::error::{GitError, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// 缓存的索引，放在 `.git/` 下。
 pub const INDEX_FILE: &str = "mygitclient-check.index";
@@ -52,9 +60,51 @@ pub const INDEX_FILE: &str = "mygitclient-check.index";
 pub const META_FILE: &str = "mygitclient-check.json";
 const VERSION: u32 = 1;
 
-/// 同一进程里两次体检不同时读写缓存。跨进程（同一仓库开两个 jkk）不防：两边写进去的都是
-/// 同一环境下录出的结果，配错了对也不会差到哪里去，最坏是下一次多哈希几个文件。
-static LOCK: Mutex<()> = Mutex::new(());
+/// 每个仓库一把锁：同一进程里对同一仓库的两次体检不同时读写缓存，不同仓库互不等待。
+/// 跨进程（同一仓库开两个 jkk）不防：两边写进去的都是同一环境下录出的结果，配错了
+/// 最坏是下一次多哈希几个文件。
+static LOCKS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+fn repo_lock(repo_root: &str) -> Result<Arc<Mutex<()>>> {
+    let dir = git_dir(repo_root)?;
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(Arc::clone(locks.entry(dir).or_default()))
+}
+
+/// 这次录制前读到的规则与期望集合。
+struct Rules {
+    /// 见 [`stamp`]。
+    config: String,
+    /// 从空索引录会收的文件。
+    expected: BTreeSet<String>,
+    /// `expected` 里每个文件此刻的过滤属性。
+    attrs: BTreeMap<String, String>,
+}
+
+impl Rules {
+    /// 读不出来时 `None`：这次不用也不写缓存，照常从空索引录。
+    fn read(repo_root: &str, whitelist: &[String], hidden: &[String]) -> Option<Self> {
+        let config = stamp(repo_root)?;
+        let read = || -> Result<(BTreeSet<String>, BTreeMap<String, String>)> {
+            // 只走目录、不读内容，与预检的预言同一口径
+            let mut expected = TempIndex::empty(repo_root)?.ls_others(repo_root, whitelist)?;
+            expected.extend(hidden.iter().map(|p| p.replace('\\', "/")));
+            let attrs = attrs_of(repo_root, &expected)?;
+            Ok((expected, attrs))
+        };
+        match read() {
+            Ok((expected, attrs)) => Some(Self {
+                config,
+                expected,
+                attrs,
+            }),
+            Err(e) => {
+                log::warn!("读不出体检缓存要比对的规则，这次不用缓存：{}", e.message);
+                None
+            }
+        }
+    }
+}
 
 /// 录出的磁盘树。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,22 +138,27 @@ impl Meta {
 /// （`WScope::hidden_tracked_on_disk`）。全程只写临时索引和 `.git/` 下的缓存，不碰真实索引、
 /// HEAD 与工作区。
 pub fn record_disk_tree(repo_root: &str, scope: &WScope) -> Result<DiskTree> {
-    let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock = repo_lock(repo_root)?;
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let hidden = scope.hidden_tracked_on_disk()?;
-    let config = stamp(repo_root);
-    if let Some(config) = &config {
-        match reuse(repo_root, scope.whitelist(), &hidden, config) {
+    let rules = Rules::read(repo_root, scope.whitelist(), &hidden);
+    if let Some(rules) = &rules {
+        match reuse(repo_root, scope.whitelist(), &hidden, rules) {
             Ok(Some(tree)) => return Ok(DiskTree { tree, reused: true }),
             Ok(None) => {}
-            Err(e) => log::warn!("体检的缓存索引用不上，这次从空索引录：{}", e.message),
+            Err(e) => log::warn!(
+                "体检的缓存索引用不上（缓存里的对象被 gc 清掉、或录的过程中磁盘变了，都会走到这里），\
+                 这次从空索引录：{}",
+                e.message
+            ),
         }
     }
     let idx = TempIndex::empty(repo_root)?;
     idx.add_all(repo_root, scope.whitelist())?;
     idx.add_paths(repo_root, &hidden)?;
     let tree = idx.write_tree(repo_root)?;
-    if let Some(config) = &config {
-        save(repo_root, &idx, config, None);
+    if let Some(rules) = &rules {
+        save(repo_root, &idx, rules);
     }
     Ok(DiskTree {
         tree,
@@ -116,53 +171,52 @@ fn reuse(
     repo_root: &str,
     whitelist: &[String],
     hidden: &[String],
-    config: &str,
+    rules: &Rules,
 ) -> Result<Option<String>> {
     let dir = git_dir(repo_root)?;
     let cached = dir.join(INDEX_FILE);
     let Some(meta) = read_meta(&dir.join(META_FILE)) else {
         return Ok(None);
     };
-    if meta.version != VERSION || meta.config != config || !cached.is_file() {
+    if meta.version != VERSION || meta.config != rules.config || !cached.is_file() {
         return Ok(None);
     }
-
-    // 期望集合：从空索引录会收的文件。只走目录、不读内容，与预检的预言同一口径
-    let mut expected = TempIndex::empty(repo_root)?.ls_others(repo_root, whitelist)?;
-    expected.extend(hidden.iter().map(|p| p.replace('\\', "/")));
-    let attrs = attrs_of(repo_root, &expected)?;
+    let expected = &rules.expected;
 
     let idx = TempIndex::empty(repo_root)?;
     // 必须保留 mtime：git 判 racily clean 靠条目 mtime 与索引文件自己的 mtime 比
     copy_with_mtime(&cached, idx.path())?;
-    // 剔掉不该在的（白名单收窄、新的忽略规则），和过滤属性变了、旧 blob 不能再信的
+    // 剔掉不该在的（白名单收窄、新的忽略规则）、过滤属性变了旧 blob 不能再信的，
+    // 以及不是普通文件的（mode 会被沿用，见模块说明）
     let stale: Vec<IndexEdit> = idx
-        .ls_files(repo_root)?
+        .stage_modes(repo_root)?
         .into_iter()
-        .filter(|p| {
-            !expected.contains(p) || attrs.get(p).map(String::as_str) != Some(meta.attrs_of(p))
+        .filter(|(p, mode)| {
+            !matches!(mode.as_str(), "100644" | "100755")
+                || !expected.contains(p)
+                || rules.attrs.get(p).map(String::as_str) != Some(meta.attrs_of(p))
         })
-        .map(|path| IndexEdit::Remove { path })
+        .map(|(path, _)| IndexEdit::Remove { path })
         .collect();
     idx.apply_edits(repo_root, &stale)?;
     idx.add_all(repo_root, whitelist)?;
     idx.add_paths(repo_root, hidden)?;
 
     let got = idx.ls_files(repo_root)?;
-    if got != expected {
+    if got != *expected {
         return Err(GitError::new(
             "svn_check_index_mismatch",
             format!(
                 "从缓存起步录出 {} 个文件，从空索引录应当是 {} 个（多：{:?}，少：{:?}）",
                 got.len(),
                 expected.len(),
-                got.difference(&expected).take(5).collect::<Vec<_>>(),
+                got.difference(expected).take(5).collect::<Vec<_>>(),
                 expected.difference(&got).take(5).collect::<Vec<_>>(),
             ),
         ));
     }
     let tree = idx.write_tree(repo_root)?;
-    save(repo_root, &idx, config, Some(attrs));
+    save(repo_root, &idx, rules);
     Ok(Some(tree))
 }
 
@@ -209,25 +263,22 @@ fn read_meta(path: &Path) -> Option<Meta> {
     serde_json::from_str(&text).ok()
 }
 
-/// 把这次录完的索引存成缓存。写失败只记日志。
+/// 把这次录完的索引存成缓存，属性记的是哈希之前读的那份（[`Rules`]）。写失败只记日志。
+///
+/// 索引里的文件与 `rules.expected` 不同（录的过程中磁盘变了）就不存：记下的属性对不上这份索引。
 ///
 /// 先删说明、再换索引、最后写说明：中途失败时没有说明，下一次从空索引录，不会拿新索引配旧说明。
-fn save(repo_root: &str, idx: &TempIndex, config: &str, attrs: Option<BTreeMap<String, String>>) {
-    if let Err(e) = try_save(repo_root, idx, config, attrs) {
+fn save(repo_root: &str, idx: &TempIndex, rules: &Rules) {
+    if let Err(e) = try_save(repo_root, idx, rules) {
         log::warn!("写不进体检的缓存索引，下次体检照常全量哈希：{}", e.message);
     }
 }
 
-fn try_save(
-    repo_root: &str,
-    idx: &TempIndex,
-    config: &str,
-    attrs: Option<BTreeMap<String, String>>,
-) -> Result<()> {
-    let attrs = match attrs {
-        Some(a) => a,
-        None => attrs_of(repo_root, &idx.ls_files(repo_root)?)?,
-    };
+fn try_save(repo_root: &str, idx: &TempIndex, rules: &Rules) -> Result<()> {
+    if idx.ls_files(repo_root)? != rules.expected {
+        log::info!("录的过程中磁盘上的文件变了，这次不存体检的缓存索引");
+        return Ok(());
+    }
     let dir = git_dir(repo_root)?;
     let meta_path = dir.join(META_FILE);
     match std::fs::remove_file(&meta_path) {
@@ -242,13 +293,13 @@ fn try_save(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    let text = serde_json::to_string(&compact(config, attrs))
+    let text = serde_json::to_string(&compact(&rules.config, &rules.attrs))
         .map_err(|e| GitError::new("svn_check_index", e.to_string()))?;
     crate::engine::session::write_atomic(&meta_path, &text)
 }
 
 /// 出现最多的那份属性记成默认值，其余逐个记。
-fn compact(config: &str, attrs: BTreeMap<String, String>) -> Meta {
+fn compact(config: &str, attrs: &BTreeMap<String, String>) -> Meta {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for v in attrs.values() {
         *counts.entry(v.as_str()).or_default() += 1;
@@ -259,8 +310,9 @@ fn compact(config: &str, attrs: BTreeMap<String, String>) -> Meta {
         .map(|(v, _)| v.to_string())
         .unwrap_or_default();
     let attrs = attrs
-        .into_iter()
-        .filter(|(_, v)| *v != default_attrs)
+        .iter()
+        .filter(|(_, v)| **v != default_attrs)
+        .map(|(p, v)| (p.clone(), v.clone()))
         .collect();
     Meta {
         version: VERSION,
@@ -281,7 +333,7 @@ mod tests {
             ("b".to_string(), "text=unset\n".to_string()),
             ("c".to_string(), "filter=x\n".to_string()),
         ]);
-        let m = compact("cfg", attrs);
+        let m = compact("cfg", &attrs);
         assert_eq!(m.default_attrs, "text=unset\n");
         assert_eq!(m.attrs.len(), 1);
         assert_eq!(m.attrs_of("a"), "text=unset\n");
@@ -290,7 +342,7 @@ mod tests {
 
     #[test]
     fn compact_of_nothing_is_empty() {
-        let m = compact("cfg", BTreeMap::new());
+        let m = compact("cfg", &BTreeMap::new());
         assert!(m.default_attrs.is_empty());
         assert!(m.attrs.is_empty());
     }

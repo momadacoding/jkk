@@ -7,7 +7,7 @@
 #[path = "common/svn_fixtures.rs"]
 mod svn_fixtures;
 
-use app_lib::engine::svn_check_index::{record_disk_tree, DiskTree};
+use app_lib::engine::svn_check_index::{record_disk_tree, DiskTree, INDEX_FILE};
 use app_lib::engine::svn_config::{read_config, SvnConfig};
 use app_lib::engine::svn_health::Health;
 use app_lib::engine::svn_init::{check_current_baseline, init_hybrid, InitRequest};
@@ -118,16 +118,66 @@ fn a_reused_index_follows_every_kind_of_disk_change() {
 }
 
 #[test]
-fn a_same_size_rewrite_right_after_the_check_is_still_seen() {
-    // 同样长度、紧接着改：只靠 size 判不出来，要靠 mtime 与 racy 判据。缓存索引复制时丢了
-    // mtime 的话，这种改动会被当成没改。
+fn a_racily_clean_entry_is_rehashed_when_its_stat_still_matches() {
+    // racy git 的形态：文件改了，size、mtime 都与缓存条目相同（ctime 不参与比较），只有
+    // 「条目 mtime 不早于索引文件自己的 mtime」能让 git 起疑、重新读内容。缓存索引复制时丢了
+    // mtime（拿到「现在」），这个条目就会被当成干净的、沿用旧 blob。
+    //
+    // 现场靠手工摆：改内容后把文件 mtime 设回原值，再把缓存索引的 mtime 设成同一时刻。
     let (fx, cfg) = hybrid();
     let wc = fx.wc_str();
+    git_in(&fx.wc(), &["config", "core.trustctime", "false"], None);
     record(&wc, &cfg);
-    std::fs::write(fx.wc().join("Code/A.cs"), "v9\n").unwrap();
+
+    let file = fx.wc().join("Code/A.cs");
+    let m0 = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, "v9\n").unwrap(); // 与 "v1\n" 同长度
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(m0)
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(fx.wc().join(".git").join(INDEX_FILE))
+        .unwrap()
+        .set_modified(m0)
+        .unwrap();
 
     let got = record(&wc, &cfg);
+    assert!(got.reused, "要测的是缓存路径本身，不是退回空索引");
     assert_eq!(got.tree, reference_tree(&fx.wc(), &["Code/"]));
+}
+
+#[test]
+fn a_cached_symlink_entry_does_not_lend_its_mode_to_a_regular_file() {
+    // `core.symlinks=false`（Git for Windows 默认）时，git 对「索引里是链接、磁盘上是普通文件」
+    // 的路径沿用 120000，而从空索引录给 100644。缓存里留着链接条目、之后那个路径换成了普通
+    // 文件，磁盘树就与从空索引录的不同，体检会把一份好基线报成撒谎（独立 review 第 1 条）。
+    //
+    // Windows 上建真符号链接要特权，这里直接把缓存索引里的条目改成 120000 来摆这个现场。
+    let (fx, cfg) = hybrid();
+    let wc = fx.wc_str();
+    git_in(&fx.wc(), &["config", "core.symlinks", "false"], None);
+    record(&wc, &cfg);
+
+    let cached = fx.wc().join(".git").join(INDEX_FILE);
+    let oid = git_in(&fx.wc(), &["hash-object", "Code/A.cs"], None);
+    git_in(
+        &fx.wc(),
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("120000,{oid},Code/A.cs"),
+        ],
+        Some(&cached),
+    );
+
+    let got = record(&wc, &cfg);
+    assert!(got.reused);
+    let want = reference_tree(&fx.wc(), &["Code/"]);
+    assert_eq!(got.tree, want);
 }
 
 #[test]
