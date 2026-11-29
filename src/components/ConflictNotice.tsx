@@ -1,4 +1,4 @@
-import type { ConflictViewModel } from '@/engine/conflictView'
+import type { ConflictSide, ConflictViewModel } from '@/engine/conflictView'
 
 /** 文案里用反引号包住的名字（driver 名）渲染成等宽，其余照原样。 */
 function withInlineCode(text: string) {
@@ -14,10 +14,12 @@ interface ConflictNoticeProps {
   /** ③ 的二选一；不传时不显示这两个按钮。 */
   onKeep?: () => void
   onDelete?: () => void
+  /** ④c 整个取一边（第 51 条）；不传时不显示这两个按钮。 */
+  onTakeSide?: (side: ConflictSide) => void
 }
 
 /** 冲突文件选中时，diff 面板顶部的说明和操作（spec §4.1）。 */
-export function ConflictNotice({ view, mergeToolLabel, onOpenMerge, onStage, onKeep, onDelete }: ConflictNoticeProps) {
+export function ConflictNotice({ view, mergeToolLabel, onOpenMerge, onStage, onKeep, onDelete, onTakeSide }: ConflictNoticeProps) {
   return (
     <div className="conflict-notice">
       <div className="conflict-notice-heading">{withInlineCode(view.heading)}</div>
@@ -37,6 +39,11 @@ export function ConflictNotice({ view, mergeToolLabel, onOpenMerge, onStage, onK
               case 'delete':
                 return onDelete
                   ? <button key={action} className="danger" onClick={onDelete}>删除文件</button>
+                  : null
+              case 'ours':
+              case 'theirs':
+                return onTakeSide && view.sides
+                  ? <button key={action} onClick={() => onTakeSide(action)}>{view.sides[action]}</button>
                   : null
             }
           })}

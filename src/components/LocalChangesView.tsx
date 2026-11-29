@@ -36,7 +36,14 @@ import { discardShortcut, isSelectAllShortcut } from '../engine/fileListKeys'
 import { buildCommitMessage } from '../engine/commitActions'
 import { commitGate, describeStageConflicts } from '../engine/conflicts'
 import { externalDiffItems, externalMergeItems, type ExternalToolsMenu } from './externalToolItems'
-import { canExternalMerge, conflictView, PENDING_CONFLICT_VIEW } from '@/engine/conflictView'
+import {
+  canExternalMerge,
+  conflictView,
+  describeTakeSide,
+  PENDING_CONFLICT_VIEW,
+  sideLabels,
+  type ConflictSide,
+} from '@/engine/conflictView'
 import { toolFor } from '@/engine/externalTools'
 import { ConflictNotice } from './ConflictNotice'
 import { useConfirm } from './ConfirmDialog'
@@ -282,6 +289,8 @@ interface LocalChangesViewProps {
   conflicts?: ConflictInfo[] | null
   /** ③ 一边删一边改的二选一，立即暂存；不传时不显示这两个按钮。 */
   onResolveDeleteModify?: (file: string, keep: boolean) => void
+  /** ④c 二进制冲突整个取一边，立即暂存（第 51 条）；不传时没有这两个按钮和菜单项。 */
+  onResolveTakeSide?: (file: string, side: ConflictSide) => void
   /**
    * 受控的选中（第 65 条）。右侧 diff 按选中文件所在的区读——Unstaged 是暂存区对比工作区，
    * Staged 是 HEAD 对比暂存区——读哪个 scope 由父组件在渲染时从这份选中算出来，
@@ -300,7 +309,7 @@ interface LocalChangesViewProps {
   revealSeq?: number
 }
 
-export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, onCommit, svnMode, onBaselineBranch, externalTools, conflicts, onResolveDeleteModify, selection: selectionProp, onSelectionChange, onOpenFileHistory, repoState = 'normal', revealSeq = 0 }: LocalChangesViewProps) {
+export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, onCommit, svnMode, onBaselineBranch, externalTools, conflicts, onResolveDeleteModify, onResolveTakeSide, selection: selectionProp, onSelectionChange, onOpenFileHistory, repoState = 'normal', revealSeq = 0 }: LocalChangesViewProps) {
   const [ownSelection, setOwnSelection] = useState<FileSelection>(emptyFileSelection)
   const setSelection = onSelectionChange ?? setOwnSelection
   // 文件列表 | diff、Unstaged / Staged 两处分割都记住，所有仓库标签共用
@@ -382,8 +391,27 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
     : null
   const activeConflictInfo = activeConflict ? conflictByPath.get(activeConflict) : undefined
   const activeConflictView = activeConflictInfo
-    ? conflictView(activeConflictInfo, mergeTool)
+    ? conflictView(activeConflictInfo, mergeTool, repoState)
     : PENDING_CONFLICT_VIEW
+
+  /**
+   * 整个取一边（第 51 条）。工作区那一份和 HEAD 不同时会被覆盖、找不回来，先确认（`describeTakeSide`）。
+   * 冲突信息没读到时什么都不做：入口本来就只在读到 ④c 之后才出现。
+   */
+  const takeSide = async (file: string, side: ConflictSide) => {
+    const info = conflictByPath.get(file)
+    if (!onResolveTakeSide || !info) return
+    const request = describeTakeSide(info, side, repoState)
+    if (request && !(await confirm(request))) return
+    onResolveTakeSide(file, side)
+  }
+  /** 这个冲突文件能整个取一边时返回它的两个名字（只有 ④c），否则 null。 */
+  const takeSideLabels = (path: string) => {
+    const info = conflictByPath.get(path)
+    return onResolveTakeSide && info?.case === 'notTextMerged' && info.reason === 'binaryContent'
+      ? sideLabels(repoState)
+      : null
+  }
 
   /** 「删除文件」会丢掉修改过的那一版，先确认；「保留」不弹框（spec §4.1 ③）。 */
   const deleteConflictFile = async (file: string) => {
@@ -426,6 +454,15 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
     )
   }
 
+  const takeSideItems = (path: string): MenuItem[] => {
+    const labels = isDirRowKey(path) || !conflicted.has(path) ? null : takeSideLabels(path)
+    if (!labels) return []
+    return (['ours', 'theirs'] as const).map((side) => ({
+      label: labels[side],
+      onSelect: () => { void takeSide(path, side) },
+    }))
+  }
+
   const contextMenu = (section: FileSection, files: string[], path: string, e: React.MouseEvent) => {
     // 右键点在已选中的项上不该把整片选中缩成一个——那是最容易误删的交互
     const next = nextFileSelection(selection, section, files, path, {
@@ -454,6 +491,8 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
         label: copied.length > 1 ? `Copy paths (${copied.length})` : 'Copy path',
         onSelect: () => { void navigator.clipboard.writeText(copied.join('\n')) },
       },
+      // 二进制冲突整个取一边：只对右键点中的那一个文件，不跟随多选（第 51 条）
+      ...takeSideItems(path),
       // 历史 / Blame 同样只看右键点中的那一个文件；文件夹不给
       ...(isDirRowKey(path) ? [] : historyItems(path)),
       // 外部工具一次只开右键点中的那一个文件，不跟随多选；冲突文件只做 merge，不给对比。
@@ -653,6 +692,7 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
                   onStage={() => { void stage([activeConflict]) }}
                   onKeep={onResolveDeleteModify && (() => onResolveDeleteModify(activeConflict, true))}
                   onDelete={onResolveDeleteModify && (() => { void deleteConflictFile(activeConflict) })}
+                  onTakeSide={onResolveTakeSide && ((side) => { void takeSide(activeConflict, side) })}
                 />
                 {activeConflictView.sameAsHeadNote
                   ? <div className="conflict-same-as-head">{activeConflictView.sameAsHeadNote}</div>

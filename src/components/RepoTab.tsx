@@ -110,7 +110,7 @@ import { createSingleFlight } from '@/engine/singleFlight'
 import { samePath } from '../engine/path'
 import { isProtectedBaseline, visibleSections } from '../engine/capabilities'
 import { describeDiscard } from '../engine/discardConfirm'
-import { countConflicts, repoStateBanner } from '../engine/conflicts'
+import { countConflicts, operationControls, repoStateBanner, type OperationControls } from '../engine/conflicts'
 import { usePrompt } from './PromptDialog'
 import { MergeDriverBanner } from './MergeDriverBanner'
 import { mergeRiskConfirm, triggersMerge } from '@/engine/mergeDrivers'
@@ -592,6 +592,45 @@ export function RepoTab({
       reportError(err)
     }
   }, [state.path, state.headHash, refreshHead, refreshGraph, refreshStatus, refreshUpstream, refreshStashes, refreshPullRequests, reportError, guardMerge])
+
+  /** 横幅上的 Continue / Abort 在途（第 51 条）。state 管按钮置灰，ref 挡同一帧里的第二次点击 */
+  const [finishing, setFinishing] = useState(false)
+  const finishingRef = useRef(false)
+
+  /**
+   * 横幅上的 Continue / Abort（第 51 条）。`expected` 带上界面看到的状态，后端与执行时的状态核对。
+   *
+   * 不论成败都全量刷新：rebase 的 Continue 可能已经重放了几个提交、再停在下一个冲突上，
+   * HEAD、图、状态都变了。停在下一个冲突上不是错误（后端回 `stopped`），横幅会显示新的冲突数。
+   */
+  const finishOperation = useCallback(async (kind: 'continue' | 'abort', controls: OperationControls) => {
+    const path = state.path
+    if (!path || finishingRef.current) return
+    if (kind === 'abort' && !(await confirm(controls.abortConfirm))) return
+    // 接着重放后面的提交时，那些提交也会经过 merge driver（第 51 条）
+    if (kind === 'continue' && controls.replaysMore && !(await guardMerge())) return
+    finishingRef.current = true
+    setFinishing(true)
+    const before = state.headHash
+    try {
+      try {
+        await invoke(kind === 'continue' ? 'continue_operation' : 'abort_operation', { path, expected: repoState })
+      } catch (err) {
+        reportError(err)
+      }
+      const after = await refreshHead(path)
+      await Promise.all([
+        refreshGraph(path, after, after !== before).catch(reportError),
+        refreshChanges(path).catch(reportError),
+        invoke<string>('repo_state', { path }).then(setRepoState).catch(() => undefined),
+      ])
+    } catch (err) {
+      reportError(err)
+    } finally {
+      finishingRef.current = false
+      setFinishing(false)
+    }
+  }, [state.path, state.headHash, repoState, confirm, guardMerge, reportError, refreshHead, refreshGraph, refreshChanges])
 
   /**
    * 改完「仅本地」标记之后：图上的 commit 都换了 OID，重画并选中改写后的那一个（不是分支末端：改的可能是
@@ -1379,7 +1418,13 @@ export function RepoTab({
   // 别的工具在项目根跑递归 update 会把这些目录退回被钉住的 revision，
   // 而工作副本看起来是干净的。只在向导里显示一次不算常驻。
   const pinnedNotice = describePinned(state.pinned)
-  const stateBanner = repoStateBanner(repoState, countConflicts(state.status.unstaged))
+  const conflictCount = countConflicts(state.status.unstaged)
+  const stateBanner = repoStateBanner(repoState, conflictCount)
+  const stateControls = operationControls(
+    repoState,
+    conflictCount,
+    state.capabilities.vcs === 'svn' ? svnSyncBlockedReason(state.svnSyncState) : null,
+  )
   // 点横幅：切到 Local Changes 并选中第一个冲突文件，右侧随之显示它的冲突说明（第 50 条）
   const conflictSelection = stateBanner ? firstConflictSelection(state.status) : null
   const openFirstConflict = conflictSelection
@@ -1392,7 +1437,16 @@ export function RepoTab({
 
   return (
     <div className="repo-tab">
-      {stateBanner && <RepoStateBanner text={stateBanner} onOpenConflict={openFirstConflict} />}
+      {stateBanner && (
+        <RepoStateBanner
+          text={stateBanner}
+          onOpenConflict={openFirstConflict}
+          controls={stateControls}
+          busy={finishing}
+          onContinue={stateControls ? () => void finishOperation('continue', stateControls) : undefined}
+          onAbort={stateControls ? () => void finishOperation('abort', stateControls) : undefined}
+        />
+      )}
       {pinnedNotice && (
         <div className="banner-pinned">
           <strong>{pinnedNotice.title}</strong>
@@ -1615,6 +1669,7 @@ export function RepoTab({
                 externalTools={externalToolsMenu}
                 conflicts={state.conflicts}
                 onResolveDeleteModify={(file, keep) => runAndRefresh('resolve_delete_modify', { file, keep }, () => refreshChanges(state.path!))}
+                onResolveTakeSide={(file, side) => runAndRefresh('resolve_take_side', { file, side }, () => refreshChanges(state.path!))}
                 onOpenFileHistory={openFileHistory}
                 repoState={repoState}
               />

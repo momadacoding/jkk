@@ -306,21 +306,32 @@ body {
 }
 
 .banner-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 8px;
   background: #ff8a65;
   color: #000;
 }
 
-/* 有冲突时横幅是按钮：去掉按钮默认样式，看起来仍是同一条横幅 */
+/* 有冲突时横幅文字是按钮：去掉按钮默认样式，看起来仍是同一条横幅；占满 Continue / Abort 左边的空间 */
 .banner-state-link {
-  display: block;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
   border: none;
   border-radius: 0;
+  background: none;
+  color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
 }
+
+.banner-state > span:first-child { flex: 1; min-width: 0; }
+/* 第 51 条：Continue / Abort。不换行、不被长文案挤走 */
+.banner-state-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.banner-state-actions button.danger:not(:disabled) { color: #7a1010; }
 
 .banner-state-link:hover,
 .banner-state-link:focus-visible {

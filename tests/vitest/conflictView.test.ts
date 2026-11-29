@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import {
   canExternalMerge,
   conflictView,
+  describeTakeSide,
   PENDING_CONFLICT_VIEW,
+  sideLabels,
 } from '@/engine/conflictView'
 import type { ExternalTool } from '@/engine/externalTools'
 import type { ConflictInfo } from '@/engine/types'
@@ -93,11 +95,26 @@ describe('conflictView', () => {
     expect(v.showDiff).toBe(true)
   })
 
-  it('④c 二进制：没有外部 merge 入口，不显示 diff', () => {
+  it('④c 二进制：没有外部 merge 入口，不显示 diff；可以整个取一边（第 51 条）', () => {
     const v = conflictView(info({ case: 'notTextMerged', reason: 'binaryContent' }), bc)
     expect(v.heading).toBe('二进制文件冲突')
-    expect(v.actions).toEqual(['stage'])
+    expect(v.actions).toEqual(['ours', 'theirs', 'stage'])
     expect(v.showDiff).toBe(false)
+    expect(v.sides).toEqual(sideLabels('normal'))
+  })
+
+  it('取一边的按钮名字按 repo_state 起：rebase 里 ours 是上游', () => {
+    const v = conflictView(info({ case: 'notTextMerged', reason: 'binaryContent' }), bc, 'rebase')
+    expect(v.sides).toEqual(sideLabels('rebase'))
+  })
+
+  it('只有 ④c 给取一边：文本冲突交给外部 merge 工具（2026-10-17 范围调整）', () => {
+    for (const i of ALL_CASES.filter((c) => c.reason !== 'binaryContent')) {
+      const v = conflictView(i, bc, 'merge')
+      expect(v.actions).not.toContain('ours')
+      expect(v.actions).not.toContain('theirs')
+      expect(v.sides).toBeNull()
+    }
   })
 
   it('③ 一边删一边改：保留 / 删除', () => {
@@ -149,6 +166,48 @@ describe('conflictView', () => {
   it('冲突信息还没读到时：不给任何操作，也不显示 diff', () => {
     expect(PENDING_CONFLICT_VIEW.actions).toEqual([])
     expect(PENDING_CONFLICT_VIEW.showDiff).toBe(false)
+  })
+})
+
+describe('sideLabels（第 51 条）', () => {
+  it('merge：HEAD 这边 / 合并进来的', () => {
+    expect(sideLabels('merge')).toEqual({ ours: '用 HEAD 这边的版本', theirs: '用合并进来的版本' })
+  })
+
+  it('rebase 与 merge 相反：ours 是上游，theirs 是正在重放的提交', () => {
+    const s = sideLabels('rebase')
+    expect(s.ours).toContain('上游')
+    expect(s.theirs).toContain('正在重放')
+  })
+
+  it('cherry-pick / revert，一次处理多个时同名', () => {
+    expect(sideLabels('cherry-pick').theirs).toBe('用挑过来的提交的版本')
+    expect(sideLabels('cherry-pick-sequence')).toEqual(sideLabels('cherry-pick'))
+    expect(sideLabels('revert').theirs).toBe('用撤销后的版本')
+    expect(sideLabels('revert-sequence')).toEqual(sideLabels('revert'))
+  })
+
+  it('没有进行中的操作（stash 撞出的冲突）：不编造另一边是谁', () => {
+    expect(sideLabels('normal')).toEqual({ ours: '用 HEAD 这边的版本', theirs: '用另一边的版本' })
+  })
+})
+
+describe('describeTakeSide（第 51 条）', () => {
+  const bin = (over: Partial<ConflictInfo>) => info({ path: 'img.png', case: 'notTextMerged', reason: 'binaryContent', ...over })
+
+  it('工作区与 HEAD 相同：两边的内容都还在提交里，不用确认', () => {
+    expect(describeTakeSide(bin({ sameAsHead: true }), 'ours', 'merge')).toBeNull()
+    expect(describeTakeSide(bin({ sameAsHead: true }), 'theirs', 'merge')).toBeNull()
+  })
+
+  it('工作区被换过：会被覆盖，先确认，默认按钮是取消', () => {
+    const m = describeTakeSide(bin({ sameAsHead: false }), 'theirs', 'merge')!
+    expect(m.title).toContain('img.png')
+    expect(m.message).toContain('覆盖')
+    expect(m.message).toContain('立即暂存')
+    expect(m.confirmLabel).toBe('用合并进来的版本')
+    expect(m.danger).toBe(true)
+    expect(m.focusCancel).toBe(true)
   })
 })
 
