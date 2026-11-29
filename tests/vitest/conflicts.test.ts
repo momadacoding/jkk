@@ -1,36 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { commitGate, conflictsFirst, countConflicts, describeStageConflicts, repoStateBanner } from '../../src/engine/conflicts'
+import { commitGate, countConflicts, describeStageConflicts, repoStateBanner } from '../../src/engine/conflicts'
 import type { ConflictInfo, FileChange, FileStatus } from '../../src/engine/types'
 
 const file = (path: string, status: FileStatus): FileChange => ({
   path, status, additions: 0, deletions: 0,
-})
-
-describe('conflictsFirst', () => {
-  it('冲突文件排到最前，其余保持原顺序', () => {
-    const files = [
-      file('a.txt', 'modified'),
-      file('b.txt', 'conflicted'),
-      file('c.txt', 'added'),
-      file('d.txt', 'conflicted'),
-    ]
-    expect(conflictsFirst(files).map((f) => f.path)).toEqual(['b.txt', 'd.txt', 'a.txt', 'c.txt'])
-  })
-
-  it('没有冲突时原样返回同一个数组（不触发多余的重渲染）', () => {
-    const files = [file('a.txt', 'modified'), file('b.txt', 'added')]
-    expect(conflictsFirst(files)).toBe(files)
-  })
-
-  it('空列表', () => {
-    expect(conflictsFirst([])).toEqual([])
-  })
-
-  it('不修改入参', () => {
-    const files = [file('a.txt', 'modified'), file('b.txt', 'conflicted')]
-    conflictsFirst(files)
-    expect(files.map((f) => f.path)).toEqual(['a.txt', 'b.txt'])
-  })
 })
 
 describe('countConflicts', () => {

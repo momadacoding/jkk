@@ -1,20 +1,6 @@
 import type { ConflictInfo, FileChange } from './types'
 
-/**
- * 冲突文件排到最前，其余保持原顺序。
- *
- * 冲突文件和普通改动一起按路径混排时，改动一多就淹没在列表中间，
- * 而它们恰恰是 merge / rebase 停下来之后唯一必须先处理的东西。
- * 没有冲突时返回原数组，免得每次刷新都换一个新引用。
- */
-export function conflictsFirst(files: FileChange[]): FileChange[] {
-  if (!files.some((f) => f.status === 'conflicted')) return files
-  return [
-    ...files.filter((f) => f.status === 'conflicted'),
-    ...files.filter((f) => f.status !== 'conflicted'),
-  ]
-}
-
+// 冲突置顶由文件树排序负责（`fileTree.ts` 的 `sortDeep`），平铺列表时代的 `conflictsFirst` 已删
 export function countConflicts(files: FileChange[]): number {
   return files.filter((f) => f.status === 'conflicted').length
 }
