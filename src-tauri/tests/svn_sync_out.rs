@@ -1356,6 +1356,8 @@ fn a_failed_d6_is_retried_without_committing_again() {
     std::fs::rename(&away, fx.repo()).unwrap();
     assert_eq!(err.code, "sync_out_update_failed", "{}", err.message);
     assert!(err.message.contains("「继续交付」"), "{}", err.message);
+    // 事故报告第 ⑥ 条：原因按错误码给。仓库挪走是 E180001，归「连不上」
+    assert!(err.message.contains("连不上 SVN 服务器"), "{}", err.message);
     assert!(
         err.message.contains("提交已经成功（r2）"),
         "{}",

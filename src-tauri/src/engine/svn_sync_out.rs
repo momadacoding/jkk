@@ -36,6 +36,7 @@ use crate::engine::svn_sync_in::{
     run_checkout_verified, settle_residue, tracked_changes,
 };
 use crate::engine::svn_sync_out_check::{check_sync_out, git_dirty, DeliverChange, SyncOutPreview};
+use crate::engine::svn_update_failure::UpdateFailure;
 use crate::engine::svn_util::{now_secs, pinned_rebase, short};
 use crate::engine::svn_wc::peg_safe;
 use crate::engine::svn_xml::parse_update_status;
@@ -479,17 +480,20 @@ fn update_whitelist(repo: &str, cfg: &SvnConfig, j: &Journal, then: Then) -> Res
     let committed = committed_text(j);
     let up = run_svn_code(repo, &args)?;
     if up.code != 0 {
+        // 原因按错误码说，不再一律「VPN 断了」（2026-11-27 事故报告第 ⑥ 条）
+        let kind = UpdateFailure::classify(&up.stderr);
+        let steps = kind.steps(false);
         let retry = match then {
-            Then::Continue => "网络恢复后在顶部横幅上点「继续交付」，不会重复提交。".to_string(),
+            Then::Continue => format!("{steps}，然后在顶部横幅上点「继续交付」，不会重复提交。"),
             Then::Stop => format!(
-                "{STOP_NEEDS_UPDATE}网络恢复后再点「继续交付」或「停止收尾」都可以，不会重复提交。"
+                "{STOP_NEEDS_UPDATE}{steps}，然后再点「继续交付」或「停止收尾」都可以，不会重复提交。"
             ),
         };
         return Err(GitError::new(
             "sync_out_update_failed",
             format!(
-                "{committed}，但把白名单更新到最新时失败了（常见原因：VPN 断了）。基线还没推进，\
-                 记录已保留。{retry}svn 原话：{}",
+                "{committed}，但{}。基线还没推进，记录已保留。{retry}svn 原话：{}",
+                kind.headline("把白名单更新到最新时失败了"),
                 up.stderr.trim()
             ),
         ));

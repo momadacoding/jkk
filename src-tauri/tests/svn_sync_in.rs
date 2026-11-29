@@ -1463,6 +1463,10 @@ fn update_failure_returns_to_the_original_branch() {
 
     let err = r.unwrap_err();
     assert_eq!(err.code, "sync_in_update_failed");
+    // 仓库不见了（file:// 上是 E180001）就是「连不上」；回退了，所以下一步是再点「更新」
+    assert!(err.message.contains("连不上 SVN 服务器"), "{}", err.message);
+    assert!(err.message.contains("再点「更新」"), "{}", err.message);
+    assert!(err.message.contains("已回到分支"), "{}", err.message);
     assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
     assert_eq!(git(&fx, &["rev-parse", "HEAD"]), j.orig_head.unwrap());
     assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
@@ -1551,6 +1555,15 @@ fn an_update_cut_off_by_a_held_file_keeps_the_record_and_continues_after_cleanup
     let err = r.unwrap_err();
     assert_eq!(err.code, "sync_in_update_incomplete", "{}", err.message);
     assert!(err.message.contains("Code/A.cs"), "{}", err.message);
+    // 事故报告第 ⑥ 条：文件被占跟网络无关，提示要说占用、叫人关程序再 Clean up，不提 VPN
+    assert!(err.message.contains("被别的程序占着"), "{}", err.message);
+    assert!(
+        err.message.contains("关掉占着文件的程序"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("Clean up"), "{}", err.message);
+    assert!(!err.message.contains("VPN"), "{}", err.message);
     assert_eq!(
         read(&fx, "Code/A.cs"),
         "a2\n",

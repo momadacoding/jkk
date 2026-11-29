@@ -170,6 +170,68 @@ fn a_directory_deleted_with_files_git_does_not_manage_is_still_listed() {
     assert_eq!(p.outside_changes, vec!["Code/Solo".to_string()]);
 }
 
+/// 同事在 wc2 里 `svn rm` 掉 `rel` 并提交——「服务器这次删了它」。
+fn colleague_deletes(fx: &svn_fixtures::SvnFixture, rel: &str) {
+    svn_cmd(&fx.wc2(), &["update", "--non-interactive"]);
+    svn_cmd(&fx.wc2(), &["rm", "--non-interactive", rel]);
+    svn_cmd(
+        &fx.wc2(),
+        &[
+            "commit",
+            "-m",
+            &format!("colleague rm {rel}"),
+            "--non-interactive",
+        ],
+    );
+}
+
+#[test]
+fn a_file_deleted_on_both_sides_is_not_listed() {
+    // 2026-11-27 事故报告第 ⑧ 条：Unity 删了孤儿 .meta，服务器这次也删了它。实测 svn status -u：
+    // item=missing、repos-status item=deleted；svn update 先 Restored 再 D，没有冲突，什么都不丢
+    let fx = hybrid_with_colleague();
+    std::fs::remove_file(fx.wc().join("Art/x.psd")).unwrap();
+    colleague_deletes(&fx, "Art/x.psd");
+
+    let p = preview_sync_in(&fx.wc_str()).unwrap();
+    assert!(p.outside_changes.is_empty(), "{:?}", p.outside_changes);
+
+    // 不报是对的：锁内复核也放行，真跑一次更新，文件在两边都没了，SVN 里没有冲突
+    update_to_head(&fx);
+    assert!(!fx.wc().join("Art/x.psd").exists());
+    let st =
+        app_lib::engine::svn_cli::run_svn(&fx.wc_str(), &["status", "--non-interactive"]).unwrap();
+    // `.git` 在 SVN 看来是 `?`，不算
+    assert!(st.lines().all(|l| l.starts_with('?')), "{st}");
+}
+
+#[test]
+fn a_directory_deleted_on_both_sides_is_not_listed() {
+    // 同一种情形落在目录上：整个 `Art` 本地删了、服务器也删了。目录底下丢掉的 `x.psd` 不带
+    // incoming（父目录被删时 svn 只在目录上报 repos deleted），原来靠「丢了非 W-file」把目录列出来
+    let fx = hybrid_with_colleague();
+    std::fs::remove_dir_all(fx.wc().join("Art")).unwrap();
+    colleague_deletes(&fx, "Art");
+
+    let p = preview_sync_in(&fx.wc_str()).unwrap();
+    assert!(p.outside_changes.is_empty(), "{:?}", p.outside_changes);
+
+    update_to_head(&fx);
+    assert!(!fx.wc().join("Art").exists());
+}
+
+#[test]
+fn a_file_changed_locally_and_deleted_on_the_server_is_still_listed() {
+    // 护栏：本地改过、服务器删了，update 会留下树冲突（local file edit, incoming file delete，
+    // 实测），这才是要用户确认的
+    let fx = hybrid_with_colleague();
+    std::fs::write(fx.wc().join("Art/x.psd"), "psd-local\n").unwrap();
+    colleague_deletes(&fx, "Art/x.psd");
+
+    let p = preview_sync_in(&fx.wc_str()).unwrap();
+    assert_eq!(p.outside_changes, vec!["Art/x.psd".to_string()]);
+}
+
 /// 用「更新」本身把 wc1 和基线一起带到服务器最新（直接 `svn update` 会让基线失同步）。
 fn update_to_head(fx: &svn_fixtures::SvnFixture) {
     let p = preview_sync_in(&fx.wc_str()).unwrap();
