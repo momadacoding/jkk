@@ -64,6 +64,7 @@ spec 没有逐条写到、但最可能咬到真实用户的六类输入。每条
 1. **WIP 里有未跟踪文件，服务器恰好新增了同名文件** → 不得半套 apply；stash 原样保留，界面指名撞名的文件。钉在 Task 3 `restore_refuses_when_an_untracked_file_would_collide` 与 Task 5 `untracked_collision_after_update_stops_before_applying`。
 2. **Unity 开着、占着一个 `.cs`，S3 切分支「成功」却没写进去** → 指名文件、回到原分支、WIP 回来。钉在 Task 7 `a_file_held_open_during_checkout_is_named_and_rolled_back`（Windows，A15；用 share=Read 模拟 Unity——share=None 时 S1 的 `stash push` 就读不了那个文件，走不到 S3，那是另一条失败路径）。
 3. **服务器在 S5 途中不可达** → WIP 回来、HEAD 回原分支、基线不动、锁释放。钉在 Task 7 `update_failure_returns_to_the_original_branch`（用「从 `stashed` 继续」制造：先让仓库停在 S3 之后，再把 fixture 仓库改名）。
+   - **2026-11-29 更正（第 75 号 issue，M6）**：这条测试造出的是「S5 一开始就连不上」，不是「途中」，已改名为 `a_server_unreachable_when_s5_starts_returns_to_the_original_branch`。update 换掉一部分文件之后才失败的现场由 `a_half_done_update_that_fails_keeps_the_record_instead_of_writing_old_content_back` 覆盖，按 2026-11-28 的 A5 修订那种现场不回退、保留记录，结局与本条不同。
 4. **冲突期间用户在外面 `git checkout` 到别的分支，再回来点「继续」** → 拒绝，journal 与 stash 原样保留。钉在 Task 6 `continue_refuses_when_the_branch_moved_during_a_conflict`。
 5. **崩溃停在任意 phase** → 重开后继续 / 放弃都走得通、不丢 WIP。钉在 Task 6 的逐 phase 用例（`start` / `stashing` ×2 / `stashed` ×2 / `capturing-baseline` / `publishing-baseline` ×3 / `rebase` ×3 / `applying-stash` ×3）。
 6. **早上先在 TortoiseSVN 里对项目根 update，再打开应用点「更新」**（用户明确说这是每天的第一件事，A16）→ 服务器改动与自己的改动重新分开；同事新增的文件不卡住；自己的未提交改动紧挨服务器改动时停在可解决的 stash 冲突、不丢内容。钉在 Task 7A 的 `an_external_root_update_is_taken_over_and_separated_again`、`a_file_the_server_added_does_not_block_the_catch_up`、`an_external_update_next_to_my_own_edit_stops_as_a_stash_conflict…`。

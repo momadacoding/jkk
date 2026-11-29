@@ -2177,3 +2177,66 @@ describe('「更新」执行时清单变了（2026-11-27 事故报告第 ⑦ 条
     expect(asked).toHaveLength(1)
   })
 })
+
+describe('确认框里执行失败之后也刷新（第 75 号 issue，PR 第 49 条第二轮 review 第 8 条）', () => {
+  /** 与真对话框一样：`action` 抛错时留在原地显示错误。 */
+  const dialog =
+    (log: string[]) =>
+    async (r: ConfirmRequest): Promise<boolean> => {
+      log.push(`confirm:${r.title}`)
+      try {
+        await r.action?.()
+      } catch (e) {
+        log.push(`dialogError:${(e as { code?: string }).code}`)
+        return false
+      }
+      return true
+    }
+  const REFRESH = ['refreshSvnSyncState', 'refreshSvnSync', 'fetchSvnLog']
+  /** 刷新那几项与对话框报错的先后：刷新在前，用户看到错误时横幅与 SVN 日志已经是新的。 */
+  const tail = (log: string[]) =>
+    log.filter((l) => REFRESH.includes(l) || l.startsWith('dialogError'))
+
+  it('更新：接管（重建基线）之后又失败——横幅与 SVN 日志先刷新，错误照旧留在框里', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncInPreview).mockResolvedValue({ ...preview, catchUpRev: 3 })
+    vi.mocked(store.svnSyncIn).mockRejectedValue({ code: 'sync_in_update_failed' })
+
+    await createSvnSyncFlow(deps(log, dialog(log))).handleSvnUpdate()
+
+    expect(tail(log)).toEqual([...REFRESH, 'dialogError:sync_in_update_failed'])
+  })
+
+  it('更新：清单变了要重新预览——不刷新（报这个错时什么都还没动），重新预览之后执行成功才刷新', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
+    vi.mocked(store.svnSyncIn)
+      .mockRejectedValueOnce({ code: 'sync_in_needs_reconfirm' })
+      .mockResolvedValueOnce({ kind: 'done', newRev: 2 })
+
+    await createSvnSyncFlow(deps(log, dialog(log))).handleSvnUpdate()
+
+    expect(tail(log)).toEqual(REFRESH)
+  })
+
+  it('横幅上的放弃（走确认框）失败：先刷新，错误留在框里', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncAbort).mockRejectedValue({ code: 'sync_in_rebase_done_outside' })
+
+    await createSvnSyncFlow(deps(log, dialog(log))).handleSyncAction('syncAbort')
+
+    expect(tail(log)).toEqual([...REFRESH, 'dialogError:sync_in_rebase_done_outside'])
+  })
+
+  it('跟进冲突转手动跟进失败：先刷新，错误留在框里', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnFollow).mockResolvedValue(conflict)
+    vi.mocked(store.svnFollowManual).mockRejectedValue({ code: 'sync_in_checkout_failed' })
+
+    await createSvnSyncFlow(deps(log, dialog(log))).handleFollow()
+
+    // 跟进冲突之前那次刷新不算：只看手动跟进的确认框弹出之后
+    const after = log.slice(log.findLastIndex((l) => l.startsWith('confirm:')))
+    expect(tail(after)).toEqual([...REFRESH, 'dialogError:sync_in_checkout_failed'])
+  })
+})

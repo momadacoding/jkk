@@ -39,8 +39,8 @@ use crate::engine::svn_lock;
 use crate::engine::svn_preflight::{check_targets, read_node_rev, run_preflight, Preflight};
 use crate::engine::svn_scope::WScope;
 use crate::engine::svn_sync_check::{
-    assert_linear, check_sync_in, current_branch, list_paths, rev_parse, unfinished_error,
-    unmerged_paths, SyncInPreview,
+    assert_linear, check_sync_in, current_branch, list_paths, recheck_sync_in_after_catch_up,
+    rev_parse, unfinished_error, unmerged_paths, SyncInPreview,
 };
 use crate::engine::svn_sync_stash::{self as wip, RestoreOutcome};
 use crate::engine::svn_util::{now_secs, pinned_rebase};
@@ -161,7 +161,7 @@ pub fn run_sync_in(repo: &str, expect: &SyncInExpect) -> Result<SyncInOutcome> {
     // §7.2 第 7 条：锁内复核。预览与确认之间可能过了几分钟，什么都可能变。
     // **必须在接管之前**：接管会移动基线指针，复核不过就一个字节都不能动
     let mut p = check_sync_in(repo)?;
-    verify_expect(&p, expect)?;
+    verify_expect(&p, expect, None)?;
     if p.catch_up_rev.is_some() {
         p = catch_up(repo, &p, expect)?;
     }
@@ -189,17 +189,31 @@ pub fn run_sync_in(repo: &str, expect: &SyncInExpect) -> Result<SyncInOutcome> {
     from_stashed(repo, &cfg, &mut j, true)
 }
 
-fn verify_expect(p: &SyncInPreview, e: &SyncInExpect) -> Result<()> {
+/// 锁内复核：此刻的预览与用户确认过的那份比。
+///
+/// `caught_up`：已经接管过（重建基线到了这个 revision）。这时基线动过了，报错不能再说
+/// 「没有做任何修改」（第 75 号 issue，M4）；文件与分支确实还没碰。
+fn verify_expect(p: &SyncInPreview, e: &SyncInExpect, caught_up: Option<u64>) -> Result<()> {
+    let done = match caught_up {
+        None => "这次没有做任何修改，".to_string(),
+        Some(rev) => {
+            format!("基线已经按服务器 r{rev} 的原版重录好了，你的文件和分支都还没有被收起或改动，")
+        }
+    };
     if p.orig_branch != e.orig_branch
         || p.orig_head != e.orig_head
         || p.baseline_oid != e.baseline_oid
     {
         return Err(GitError::new(
             "sync_in_state_changed",
-            "从你确认到现在，分支或基线被改动过（可能是别的 git 工具）。\
-             这次没有做任何修改，请重新点一次「更新」。",
+            format!(
+                "从你确认到现在，分支或基线被改动过（可能是别的 git 工具）。\
+                 {done}请重新点一次「更新」。"
+            ),
         ));
     }
+    // 接管之后走不到这里：复核沿用重建之前那次的清单（`recheck_sync_in_after_catch_up`），
+    // 而它已经在重建之前比过了（独立 review 第 7 条）。所以这句不分接管与否
     let unseen: Vec<String> = p
         .outside_changes
         .iter()
@@ -237,10 +251,22 @@ fn verify_expect(p: &SyncInPreview, e: &SyncInExpect) -> Result<()> {
 /// # 为什么接管之后还要再复核
 ///
 /// 后面 S0 记的 `baselineOidBefore` 必须是**新**基线；同时确认重建期间分支没被动过。
-/// 预览时给用户看过的「会碰到的白名单外文件」照常再比一次。
+/// 预览时给用户看过的「会碰到的白名单外文件」照常再比一次。这次复核不再问服务器，沿用
+/// 重建之前锁内复核的那次答案（[`recheck_sync_in_after_catch_up`]，第 75 号 issue）。
 fn catch_up(repo: &str, before: &SyncInPreview, expect: &SyncInExpect) -> Result<SyncInPreview> {
     let report = rebuild_baseline(repo)?;
-    let p = check_sync_in(repo)?;
+    // 复核本身的拒绝（git 正忙、工作副本被锁、纳入集合预检……）原文写的是「还没开始、什么都没改」，
+    // 这时基线已经动过了：在前面补一句实际状况（独立 review 第 3 条）
+    let p = recheck_sync_in_after_catch_up(repo, before).map_err(|e| {
+        GitError::new(
+            &e.code,
+            format!(
+                "基线已经按服务器 r{} 的原版重录好了，你的文件和分支都还没有被收起或改动。\
+                 接着复核时没通过：\n{}",
+                report.node_rev, e.message
+            ),
+        )
+    })?;
     if report.old_baseline != before.baseline_oid
         || p.catch_up_rev.is_some()
         || p.orig_branch != before.orig_branch
@@ -260,6 +286,7 @@ fn catch_up(repo: &str, before: &SyncInPreview, expect: &SyncInExpect) -> Result
             baseline_oid: p.baseline_oid.clone(),
             ..expect.clone()
         },
+        Some(report.node_rev),
     )?;
     Ok(p)
 }
@@ -894,7 +921,9 @@ pub(crate) fn from_baseline_ready(
     let new_base = published_baseline(repo, j)?;
     // S8
     match current_branch(repo)?.as_deref() {
-        Some(b) if b == BASELINE_BRANCH => checkout_verified(repo, cfg, &orig, false)?,
+        Some(b) if b == BASELINE_BRANCH => {
+            checkout_verified(repo, cfg, &orig, false).map_err(|e| s8_failed(repo, j.flow, e))?
+        }
         Some(b) if b == orig => {}
         other => {
             return Err(state_changed(&format!(
@@ -923,6 +952,36 @@ pub(crate) fn from_baseline_ready(
         Err(e) if e.code == REBASE_TODO_LOST => Err(e),
         Err(e) => conflict_or_error(repo, e),
     }
+}
+
+/// S8 没切干净（[`checkout_verified`] 的报错）之后补上下一步（第 75 号 issue，M5）。
+///
+/// 这时基线已经发布、记录保留，「继续」会从 S8 接着走：上一次留下的基线字节由
+/// `settle_checkout_residue` 认出来写回，所以关掉占着文件的程序之后点「继续」就行。
+///
+/// 手动跟进（`Flow::FollowManual`）也会从这里走：它的基线本来就是已发布的那个，只说下一步，
+/// 按钮的说法换成「跟进」。
+fn s8_failed(repo: &str, flow: Flow, e: GitError) -> GitError {
+    // 只给「没切干净」这一种补：读 HEAD、读索引失败之类的不是有程序占着文件，
+    // 「关掉程序再继续」帮不上（独立 review 第 5 条）
+    if e.code != "sync_in_checkout_failed" {
+        return e;
+    }
+    let next = if flow == Flow::FollowManual {
+        "记录已保留。关掉占着文件的程序之后，点顶部横幅上的「继续」接着把分支重放上去；\
+         不想跟进了就点「放弃」回到跟进前。"
+            .to_string()
+    } else {
+        let rev = match baseline_rev(repo) {
+            Ok(n) => format!("r{n}"),
+            Err(_) => "服务器的新版本".to_string(),
+        };
+        format!(
+            "基线已经更新到 {rev}，记录已保留。关掉占着文件的程序之后，点顶部横幅上的「继续」\
+             接着把分支重放上去；不想更新了就点「放弃」回到更新前。"
+        )
+    };
+    GitError::new(&e.code, format!("{}\n\n{next}", e.message.trim_end()))
 }
 
 /// 手动跟进事先准备的 C' 已被 gc 清掉（见 [`rebase_with_todo`]）。
@@ -1409,7 +1468,16 @@ pub(crate) fn untracked_leftovers(
 
 /// S4：白名单内的 W-file 在 SVN 看来有没有修改。`?` / ignored 不算——它们不是
 /// 「base 文件被改了」，而是 SVN 不认识的文件。判定见 [`s4_counts_as_modified`]。
+///
+/// 白名单为空时报错，不返回空清单（第 75 号 issue，M3）：调用方拿「空清单」当「全部干净」，
+/// 接着就是 `checkout -f`。`read_config` 本身拒绝空白名单，这里挡的是绕过它构造的配置。
 pub(crate) fn dirty_w_files(repo: &str, cfg: &SvnConfig) -> Result<Vec<String>> {
+    if normalize_roots(&cfg.whitelist).is_empty() {
+        return Err(GitError::new(
+            "sync_empty_whitelist",
+            "白名单是空的，查不了哪些文件被改过，不能据此覆盖工作区。请检查混合仓库的配置。",
+        ));
+    }
     let scope = WScope::for_repo(repo, cfg)?;
     let wcs = enumerate_wcs(repo, &cfg.whitelist)?;
     let targets = check_targets(scope.roots(), &wcs);
@@ -1610,6 +1678,18 @@ pub fn abort_sync(repo: &str) -> Result<SyncInOutcome> {
                 // 里已经解决的冲突，不是本次同步发起的就不能碰
                 require_our_rebase(repo, j)?;
                 run_git(repo, &["rebase", "--abort"])?;
+            } else if replayed_outside(repo, j)? {
+                // 回到更新前只能 `reset --hard` 掉重放出来的提交，不替用户做（PR 第 49 条第二轮
+                // review 第 5 条）。「继续」走得通：`continue_rebase` 认这个现场
+                return Err(GitError::new(
+                    "sync_in_rebase_done_outside",
+                    format!(
+                        "这次更新的 rebase 已经在外面走完了：分支 `{}` 已经重放到新基线上，\
+                         回不到更新前。记录已保留，请点顶部横幅上的「继续」收尾，\
+                         它会把未提交的改动放回来。",
+                        need(&j.orig_branch, "origBranch")?
+                    ),
+                ));
             }
             back_to_orig(repo, &cfg, j, Disk::MaybeUpdated)?
         }
@@ -1627,6 +1707,25 @@ pub fn abort_sync(repo: &str) -> Result<SyncInOutcome> {
         _ => return Err(sync_out_unsupported()),
     };
     Ok(back_outcome(step, j.stage_lost))
+}
+
+/// `rebase` 阶段、没有进行中的 rebase：原分支是不是已经在外面重放到本次发布的基线上了。
+///
+/// 与 [`continue_rebase`] 收尾时认的是同一个现场：HEAD 在原分支上、离开了 `origHead`、
+/// 新基线是它的祖先。基线被挪过（对不上本次发布的 OID）时不算，交给后面的复核去报。
+fn replayed_outside(repo: &str, j: &Journal) -> Result<bool> {
+    let (Some(orig), Some(orig_head), Some(base)) =
+        (&j.orig_branch, &j.orig_head, &j.new_baseline_oid)
+    else {
+        return Ok(false);
+    };
+    // 基线被挪过时「继续」也走不通（`published_baseline` 拒绝），不能把用户支过去（独立 review 第 2 条）
+    if &rev_parse(repo, &format!("refs/heads/{BASELINE_BRANCH}"))? != base {
+        return Ok(false);
+    }
+    Ok(current_branch(repo)?.as_deref() == Some(orig.as_str())
+        && &rev_parse(repo, "HEAD")? != orig_head
+        && is_ancestor(repo, base, "HEAD")?)
 }
 
 /// 往回走（放弃 / 回退）那一次 S10–S11 的结局。
@@ -1914,7 +2013,19 @@ fn take_over(repo: &str) -> Result<(svn_lock::SyncLock, Journal)> {
     let lock = svn_lock::acquire(repo, &first.opid)?;
     // 拿锁之前那份只用来取 opid；两次读之间可能被另一个进程推进过
     let j = svn_journal::read(repo)?.ok_or_else(no_unfinished)?;
+    same_record(&first, &j)?;
     Ok((lock, j))
+}
+
+/// 拿锁前后读到的是不是同一条记录（第 75 号 issue；交付侧 `take_over` 一直有这道核对）。
+///
+/// phase 往前推进过不要紧，锁内重读就是为了拿到最新的那份；opid 或 flow 变了，说明中间那一瞬间
+/// 别的会话收掉了旧记录、又开了一次新的，接着走就是拿着别人的锁替别人的记录做决定。
+fn same_record(first: &Journal, now: &Journal) -> Result<()> {
+    if now.opid != first.opid || now.flow != first.flow {
+        return Err(state_changed("记录在拿锁的那一瞬间被换掉了"));
+    }
+    Ok(())
 }
 
 /// A11：从 `stashed` 接着走之前，确认中断期间没人动过。
@@ -2131,6 +2242,85 @@ fn sync_out_unsupported() -> GitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preview() -> SyncInPreview {
+        SyncInPreview {
+            orig_branch: "work".into(),
+            orig_head: "h1".into(),
+            baseline_oid: "b1".into(),
+            baseline_rev: 3,
+            target_rev: 4,
+            catch_up_rev: None,
+            outside_changes: Vec::new(),
+        }
+    }
+
+    fn expect_of(p: &SyncInPreview) -> SyncInExpect {
+        SyncInExpect {
+            orig_branch: p.orig_branch.clone(),
+            orig_head: p.orig_head.clone(),
+            baseline_oid: p.baseline_oid.clone(),
+            confirmed_outside: p.outside_changes.clone(),
+        }
+    }
+
+    /// 第 75 号 issue M4：接管（重建基线）之后的复核没过时，基线已经动过了，不能再说「没有做任何修改」。
+    #[test]
+    fn a_recheck_after_the_catch_up_says_the_baseline_was_rebuilt() {
+        let p = preview();
+        let mut e = expect_of(&p);
+        e.orig_head = "h0".into(); // 重建期间分支被别的工具挪过
+        let err = verify_expect(&p, &e, Some(4)).unwrap_err();
+        assert_eq!(err.code, "sync_in_state_changed");
+        assert_eq!(
+            err.message,
+            "从你确认到现在，分支或基线被改动过（可能是别的 git 工具）。\
+             基线已经按服务器 r4 的原版重录好了，你的文件和分支都还没有被收起或改动，\
+             请重新点一次「更新」。"
+        );
+
+        let fresh = verify_expect(&p, &e, None).unwrap_err();
+        assert!(
+            fresh.message.contains("这次没有做任何修改"),
+            "{}",
+            fresh.message
+        );
+    }
+
+    /// 第 75 号 issue M3：白名单是空的时候一个文件都查不到，「W-file 全部干净」就成了空话，
+    /// A5 / S4 的 `-f` 前提等于没判。要报错，不能返回空清单。
+    #[test]
+    fn dirty_w_files_refuses_an_empty_whitelist() {
+        let cfg: SvnConfig = serde_json::from_str(r#"{"extensions":[".cs"]}"#).unwrap();
+        assert!(cfg.whitelist.is_empty());
+        let err = dirty_w_files("C:/no/such/repo", &cfg).unwrap_err();
+        assert_eq!(err.code, "sync_empty_whitelist", "{}", err.message);
+    }
+
+    fn record(opid: &str, flow: Flow) -> Journal {
+        Journal {
+            opid: opid.into(),
+            flow,
+            ..Default::default()
+        }
+    }
+
+    /// 第 75 号 issue（Phase 3a 里程碑 review 第 8 条）：拿锁前后两次读到的不是同一条记录时停下，
+    /// 与交付侧的 `take_over` 一致。
+    #[test]
+    fn a_record_swapped_while_taking_the_lock_is_refused() {
+        let first = record("op-a", Flow::SyncIn);
+        assert!(same_record(&first, &record("op-a", Flow::SyncIn)).is_ok());
+        let swapped = same_record(&first, &record("op-b", Flow::SyncIn)).unwrap_err();
+        assert_eq!(swapped.code, "sync_in_state_changed");
+        assert!(swapped.message.contains("拿锁"), "{}", swapped.message);
+        // opid 相同、flow 却变了也不是同一条（手写的、损坏的记录）
+        let wrong_flow = same_record(&first, &record("op-a", Flow::SyncOut)).unwrap_err();
+        assert_eq!(wrong_flow.code, "sync_in_state_changed");
+        // 手动跟进的记录也走这对继续 / 放弃
+        let manual = record("op-m", Flow::FollowManual);
+        assert!(same_record(&manual, &record("op-m", Flow::FollowManual)).is_ok());
+    }
 
     /// 更新与交付的「录制期间 revision 被挪了」报错都靠它拼 `r前 → r后`，两个数不能写反。
     #[test]

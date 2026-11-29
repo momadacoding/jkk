@@ -234,6 +234,22 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
   const exclusive = (run: () => Promise<void>) => sharedExclusive(d.running, run)
 
   /**
+   * 确认框里的执行：跑完刷新同步状态、失同步判定与 SVN 日志，**失败也刷新**，再把错误抛回给框。
+   *
+   * 失败也可能动过东西（第 75 号 issue，PR 第 49 条第二轮 review 第 8 条）：「更新」接管外部 update
+   * 时先重建了基线，之后的步骤失败回退，`svn/base` 已经跟上；原来只在成功时刷新，整体前进的横幅与
+   * SVN 日志还是接管之前的。后端补发的 `repo-changed` 只刷图与 git 侧。横幅上直接执行的那条路
+   * （`runOnBanner`）一直是这样做的。`afterSync` 不抛。
+   */
+  const runThenRefresh = async (run: () => Promise<void>) => {
+    try {
+      await run()
+    } finally {
+      await afterSync()
+    }
+  }
+
+  /**
    * 「更新」（spec §7）：预览 → 确认 → 执行。
    *
    * 预览失败（前置检查不过）直接报错，一个字节都没动。执行走 `action`：
@@ -278,9 +294,14 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
             try {
               box.outcome = await svnSyncIn(d.repoPath, expectFromPreview(preview))
             } catch (err) {
-              // 锁内复核没过，文件和分支都还没动：正常收起这个框，下一轮重新预览。要先跟上基线时
-              // `svn/base` 可能已经跟上了，后端命令返回时补发的 `repo-changed` 会让界面跟着刷新
-              if (!needsFreshPreview(toErrorCode(err))) throw err
+              if (!needsFreshPreview(toErrorCode(err))) {
+                // 失败也可能动过东西（接管之后才失败），理由同 `runThenRefresh`
+                await afterSync()
+                throw err
+              }
+              // 锁内复核没过：正常收起这个框，下一轮重新预览。这个错误只出在接管（重建基线）之前的
+              // 那次复核里（接管之后的复核沿用同一份清单，报不出它），什么都还没动，不刷新：紧接着的
+              // 重新预览本来就要再扫一遍（独立 review 第 9 条）
               box.stale = true
               return
             }
@@ -341,11 +362,12 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
     await d.confirm({
       ...model,
       action: () =>
-        watchConflicts(box, async () => {
-          box.outcome =
-            id === 'syncContinue' ? await svnSyncContinue(d.repoPath) : await svnSyncAbort(d.repoPath)
-          await afterSync()
-        }),
+        watchConflicts(box, () =>
+          runThenRefresh(async () => {
+            box.outcome =
+              id === 'syncContinue' ? await svnSyncContinue(d.repoPath) : await svnSyncAbort(d.repoPath)
+          }),
+        ),
     })
     await showOutcome(box.outcome, manual)
     if (offerAfterOutcome(box.outcome?.kind ?? null) || box.conflicted) d.offerSvnConflicts()
@@ -361,8 +383,9 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
       ...model,
       action: async () => {
         d.clearAutoFollowed()
-        box.outcome = await svnFollowManual(d.repoPath)
-        await afterSync()
+        await runThenRefresh(async () => {
+          box.outcome = await svnFollowManual(d.repoPath)
+        })
       },
     })
     await showOutcome(box.outcome, true)
@@ -408,8 +431,9 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
         box.disk = run
         await afterFollow(run.sync, since)
       } else {
-        box.manual = await svnFollowManual(d.repoPath)
-        await afterSync()
+        await runThenRefresh(async () => {
+          box.manual = await svnFollowManual(d.repoPath)
+        })
       }
     })
     if (box.disk) await settleFollow(box.disk)

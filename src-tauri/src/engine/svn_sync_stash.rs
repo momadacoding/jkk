@@ -403,21 +403,71 @@ pub(crate) fn untracked_clashes(repo: &str, untracked: &str) -> Result<Untracked
 ///
 /// `apply` 没把它们写回来（中途失败）时从 HEAD 取回：HEAD 里就是同一个 blob。
 /// `p` 来自 ls-tree，不会是空 pathspec（§12.2）。
+///
+/// # 全拿掉或一个都不拿（第 75 号 issue，M2）
+///
+/// 拿到一半删不掉（被程序以 share=Read 占着，Unity 的方式）时，先把已经拿掉的从 HEAD 放回，
+/// 再报错、不跑 `apply`：磁盘回到调用之前。原来直接 `?` 返回，前面几个文件就从磁盘上消失了。
+/// 放回时逐个试、不在第一个失败处停下，没放回的在报错里点名。
 pub(crate) fn with_same_files_lifted<T>(
     repo: &str,
     same_file: &[String],
     apply: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    for p in same_file {
-        std::fs::remove_file(Path::new(repo).join(p))?;
-    }
-    let result = apply();
-    for p in same_file {
-        if Path::new(repo).join(p).symlink_metadata().is_err() {
-            run_git(repo, &["checkout", "HEAD", "--", p])?;
+    for (i, p) in same_file.iter().enumerate() {
+        if let Err(e) = std::fs::remove_file(Path::new(repo).join(p)) {
+            let lifted = GitError::new(
+                "stash_lift_failed",
+                format!(
+                    "放回改动之前要先从磁盘拿掉 `{p}`（它与 HEAD、备份里的是同一份内容），\
+                     但删不掉，多半被程序占着。这次什么都没放回，stash 条目原样保留：关掉占着它的\
+                     程序再试。系统原话：{e}"
+                ),
+            );
+            return Err(with_put_back(
+                lifted,
+                put_back_lifted(repo, &same_file[..i]),
+            ));
         }
     }
-    result
+    let result = apply();
+    let restored = put_back_lifted(repo, same_file);
+    match result {
+        Ok(v) => restored.map(|()| v),
+        Err(e) => Err(with_put_back(e, restored)),
+    }
+}
+
+/// 磁盘上不见了的从 HEAD 取回。逐个试，返回没取回的那几个组成的报错。
+fn put_back_lifted(repo: &str, paths: &[String]) -> Result<()> {
+    let mut failed = Vec::new();
+    for p in paths {
+        if Path::new(repo).join(p).symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Err(e) = run_git_env(repo, &["checkout", "HEAD", "--", p], &LITERAL) {
+            failed.push(format!("{p}（{}）", e.message.trim()));
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(GitError::new(
+        "stash_lift_restore_failed",
+        format!(
+            "下面这些文件先从磁盘拿掉了，却没能放回。它们与 HEAD 里的内容相同，可以用 \
+             `git checkout HEAD -- <路径>` 取回：\n{}",
+            failed.join("\n")
+        ),
+    ))
+}
+
+/// 主报错之外，放回也失败了时把两件事一起告诉用户。
+fn with_put_back(e: GitError, restored: Result<()>) -> GitError {
+    match restored {
+        Ok(()) => e,
+        Err(r) => GitError::new(&e.code, format!("{}\n\n{}", e.message, r.message)),
+    }
 }
 
 fn apply_plain(repo: &str, oid: &str) -> Result<RestoreOutcome> {
@@ -568,41 +618,104 @@ fn stash_parents(repo: &str, oid: &str) -> Result<Vec<String>> {
     Ok(parents)
 }
 
-/// `oid` 在 stash 栈里的位置（`stash@{n}` 的 n）；不在栈里返回 `None`。
-pub fn stash_position(repo: &str, oid: &str) -> Result<Option<usize>> {
+/// stash 栈从栈顶起的 OID，下标就是 `stash@{n}` 的 n；没有 stash 时为空。
+pub fn stash_oids(repo: &str) -> Result<Vec<String>> {
     if read_stash_ref(repo)?.is_none() {
-        return Ok(None);
+        return Ok(Vec::new()); // 没有 refs/stash 时 `log -g` 会以 128 失败
     }
     let out = run_git(repo, &["log", "-g", "--format=%H", "refs/stash"])?;
-    Ok(out.lines().position(|l| l.trim() == oid))
+    Ok(out.lines().map(|l| l.trim().to_string()).collect())
+}
+
+/// `oid` 在 stash 栈里的位置（`stash@{n}` 的 n）；不在栈里返回 `None`。
+pub fn stash_position(repo: &str, oid: &str) -> Result<Option<usize>> {
+    Ok(stash_oids(repo)?.iter().position(|o| o == oid))
 }
 
 /// 按 OID drop 我们那一条，再删钉住的 ref。
 pub fn drop_wip(repo: &str, opid: &str, oid: &str) -> Result<()> {
-    if let Some(n) = stash_position(repo, oid)? {
-        let dropped = run_git(repo, &["stash", "drop", &format!("stash@{{{n}}}")])?;
-        // 输出形如 `Dropped stash@{1} (<oid>)`（2026-09-25 实测）。
-        // 定位与 drop 之间若有外部工具又压了一条，位置会错开——核对一下，
-        // 丢错了就把它塞回去，宁可报错也不吃掉别人的 WIP。
-        if !dropped.contains(oid) {
-            if let Some(other) = dropped
-                .rsplit_once('(')
-                .and_then(|(_, r)| r.split_once(')'))
-                .map(|(o, _)| o.trim().to_string())
-            {
-                let _ = run_git(
-                    repo,
-                    &["stash", "store", "-m", "mygitclient 误删后放回", &other],
-                );
+    let seen = stash_oids(repo)?;
+    drop_wip_seen(repo, opid, oid, &seen)
+}
+
+/// [`drop_wip`] 的本体：按 `seen`（定位时读到的栈）里的位置 drop。
+///
+/// 单独暴露是为了让测试能造出「定位之后、drop 之前外部又压了一条」的现场：传一份过时的 `seen`
+/// 进来，与真实竞态里 drop 时看到的位置错开是同一个形状。
+///
+/// # 丢错了怎么认（第 75 号 issue，M1）
+///
+/// 按 git 报出的那个 OID 认：不是我们的就是丢错了。`Dropped stash@{n} (<oid>)` 这句会随 git 的
+/// 界面语言翻译（`builtin/stash.c` 里包在 `_()` 中），括号与前缀都不可靠，只取里面那个完整的
+/// 十六进制 OID（[`dropped_oid`]）。只看「drop 之后我们那条还在不在」不够：我们那条在 drop 之前
+/// 被外部 pop 掉时，删掉的是别人的，而我们那条照样不在了（独立 review 第 1 条）。认不出 OID 时
+/// 才退回看结果。
+///
+/// 放回（`stash store`）失败照实报出来，并给出 OID 与手动放回的命令：原来吞掉这个失败，
+/// 报错却说「已把误删的那条放回」，用户会以为别人的 WIP 还在栈里。
+pub fn drop_wip_seen(repo: &str, opid: &str, oid: &str, seen: &[String]) -> Result<()> {
+    if let Some(n) = seen.iter().position(|o| o == oid) {
+        let out = run_git(repo, &["stash", "drop", &format!("stash@{{{n}}}")])?;
+        match dropped_oid(&out) {
+            // 删掉的正是我们那条。同一个 OID 被 `stash store` 过两次时栈里还剩一条，
+            // 不能据此当成丢错（独立 review 第 1 条）
+            Some(d) if d == oid => {}
+            // 删掉的是别人的：我们那条在 drop 之前被外部 pop 掉、或被新压的一条挤开了
+            Some(other) => return Err(put_back_wrongly_dropped(repo, Some(other))),
+            // 输出里认不出 OID：只能看结果，我们那条还在就是丢错了
+            None => {
+                if stash_oids(repo)?.iter().any(|o| o == oid) {
+                    return Err(put_back_wrongly_dropped(repo, None));
+                }
             }
-            return Err(GitError::new(
-                "sync_stash_drop_raced",
-                "删除 stash 的瞬间栈被外部改动了。已把误删的那条放回，本次同步的 stash \
-                     仍在，请稍后在横幅上点「继续」重试。",
-            ));
         }
     }
     unpin(repo, opid)
+}
+
+/// 丢错了一条之后把它放回去，返回给用户的报错。
+fn put_back_wrongly_dropped(repo: &str, other: Option<String>) -> GitError {
+    let raced = "删除 stash 的瞬间栈被外部改动了，删掉的是别的一条，本次同步的 stash 仍在。";
+    let Some(other) = other else {
+        return GitError::new(
+            "sync_stash_drop_raced",
+            format!(
+                "{raced}git 没有说删掉的是哪一条，没法自动放回。那条提交还在对象库里，可以用 \
+                 `git fsck --unreachable | findstr commit` 找回，再用 `git stash store <OID>` 放回。\
+                 之后在横幅上点「继续」重试。"
+            ),
+        );
+    };
+    match run_git(
+        repo,
+        &["stash", "store", "-m", "mygitclient 误删后放回", &other],
+    ) {
+        Ok(_) => GitError::new(
+            "sync_stash_drop_raced",
+            format!("{raced}已把误删的那条（{other}）放回，请稍后在横幅上点「继续」重试。"),
+        ),
+        Err(e) => GitError::new(
+            "sync_stash_drop_raced",
+            format!(
+                "{raced}把误删的那条放回去也失败了，它现在不在 stash 列表里。请在仓库目录下运行 \
+                 `git stash store {other}` 放回，再在横幅上点「继续」重试。git 原话：{}",
+                e.message.trim()
+            ),
+        ),
+    }
+}
+
+/// `git stash drop` 输出里被删掉的那条的 OID：唯一一个完整长度（40 或 64 位）的十六进制串。
+/// 认不出、或不止一个时返回 `None`，宁可不放回也不放错。
+pub(crate) fn dropped_oid(out: &str) -> Option<String> {
+    let mut hits = out
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter(|t| t.len() == 40 || t.len() == 64);
+    let first = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    Some(first.to_ascii_lowercase())
 }
 
 /// 删掉 `refs/mygitclient/sync/<opid>`；不存在也算成功。
@@ -613,4 +726,35 @@ pub fn unpin(repo: &str, opid: &str) -> Result<()> {
         run_git(repo, &["update-ref", "-d", &r])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dropped_oid;
+
+    const OID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn the_dropped_oid_is_read_whatever_the_language() {
+        assert_eq!(
+            dropped_oid(&format!("Dropped stash@{{1}} ({OID})\n")).as_deref(),
+            Some(OID)
+        );
+        // 译文换掉前缀与括号（这里用全角括号举例），OID 照样认得出
+        assert_eq!(
+            dropped_oid(&format!("丢弃了 stash@{{1}}（{OID}）\n")).as_deref(),
+            Some(OID)
+        );
+    }
+
+    #[test]
+    fn an_output_without_exactly_one_oid_is_not_guessed() {
+        assert_eq!(dropped_oid("Dropped stash@{1}\n"), None);
+        assert_eq!(dropped_oid(&format!("{OID} {OID}")), None, "两个就不猜");
+        assert_eq!(
+            dropped_oid(&format!("x{}y", &OID[..39])),
+            None,
+            "短一位不算"
+        );
+    }
 }

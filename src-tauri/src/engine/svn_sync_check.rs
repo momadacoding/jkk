@@ -74,10 +74,27 @@ pub(crate) fn unfinished_error() -> GitError {
 /// 整个检查在一个扫描缓存范围里（[`with_scan_cache`]）：失同步判定、纳入集合预检的脏清单
 /// 发的是同一条全量 `svn status`（`STATUS_SCAN`），只遍历一遍。范围里不发 SVN 写命令。
 pub(crate) fn check_sync_in(repo_root: &str) -> Result<SyncInPreview> {
-    with_scan_cache(|| check_sync_in_uncached(repo_root))
+    with_scan_cache(|| check_sync_in_uncached(repo_root, None))
 }
 
-fn check_sync_in_uncached(repo_root: &str) -> Result<SyncInPreview> {
+/// 接管（重建基线）之后的复核：本地的几条照常重跑，服务器那一侧（第 4、5 条：会更新到哪个
+/// revision、会碰到哪些 git 不管的本地改动、冲突与撞名）沿用 `asked` 的答案，不再问服务器。
+///
+/// `asked` 必须是同一次持锁里、重建之前刚做的 [`check_sync_in`]。重建基线只移动 `svn/base`，
+/// 不碰工作副本，那次 `svn status -u` 的答案不会因它而变；再问一次只是多一次网络往返
+/// （第 75 号 issue，PR 第 49 条第二轮 review 第 9 条）。
+///
+/// 没再问服务器留下的窗口：重建的这几秒里有人改了一个 git 不管、这次更新又会碰到的文件，
+/// 确认框里不会列出它。复核之后到 S5 之间本来就有同样长短的窗口（见下面撞名那段注释），
+/// 两者都只有几秒。
+pub(crate) fn recheck_sync_in_after_catch_up(
+    repo_root: &str,
+    asked: &SyncInPreview,
+) -> Result<SyncInPreview> {
+    with_scan_cache(|| check_sync_in_uncached(repo_root, Some(asked)))
+}
+
+fn check_sync_in_uncached(repo_root: &str, asked: Option<&SyncInPreview>) -> Result<SyncInPreview> {
     if detect_repo_kind(repo_root) != RepoKind::SvnHybrid {
         return Err(GitError::new(
             "svn_not_hybrid",
@@ -179,6 +196,18 @@ fn check_sync_in_uncached(repo_root: &str) -> Result<SyncInPreview> {
          还没开始更新，什么都没有改动。",
         "本应用在这个仓库上绕不开它们，这次请改用 TortoiseSVN 更新。",
     )?;
+
+    if let Some(asked) = asked {
+        return Ok(SyncInPreview {
+            orig_branch,
+            orig_head,
+            baseline_oid,
+            baseline_rev: status.baseline_rev,
+            target_rev: asked.target_rev,
+            catch_up_rev,
+            outside_changes: asked.outside_changes.clone(),
+        });
+    }
 
     // 第 4、5 条：走网络，放最后
     let xml = run_svn(repo_root, &["status", "-u", "--xml"]).map_err(|e| {
