@@ -136,7 +136,7 @@ fn stage0(dir: &Path, file: &str) -> Vec<u8> {
 fn merge_take_theirs_writes_and_stages_their_version() {
     let dir = repo_dir();
     binary_merge_conflict(dir.path(), "img.bin");
-    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Theirs).unwrap();
+    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Theirs, false).unwrap();
     assert_eq!(unmerged(dir.path()), "");
     assert_eq!(fs::read(dir.path().join("img.bin")).unwrap(), FEAT);
     assert_eq!(stage0(dir.path(), "img.bin"), FEAT);
@@ -146,12 +146,50 @@ fn merge_take_theirs_writes_and_stages_their_version() {
 fn merge_take_ours_writes_and_stages_our_version() {
     let dir = repo_dir();
     binary_merge_conflict(dir.path(), "img.bin");
-    // 工作区先被改过：取一边就是拿那一版覆盖它
+    // 工作区先被手动换过：没确认就拒绝，确认之后拿 ours 覆盖它
     write(dir.path(), "img.bin", b"PNG\0hand edited");
-    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Ours).unwrap();
+    let err =
+        conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Ours, false).unwrap_err();
+    assert_eq!(err.code, "take_side_overwrite");
+    assert_eq!(
+        fs::read(dir.path().join("img.bin")).unwrap(),
+        b"PNG\0hand edited"
+    );
+    assert_ne!(unmerged(dir.path()), "");
+    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Ours, true).unwrap();
     assert_eq!(unmerged(dir.path()), "");
     assert_eq!(fs::read(dir.path().join("img.bin")).unwrap(), MAIN);
     assert_eq!(stage0(dir.path(), "img.bin"), MAIN);
+}
+
+/// 工作区文件被删掉了：没有东西会被覆盖，不用确认。
+#[test]
+fn take_side_with_missing_workdir_file_needs_no_confirm() {
+    let dir = repo_dir();
+    binary_merge_conflict(dir.path(), "img.bin");
+    fs::remove_file(dir.path().join("img.bin")).unwrap();
+    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Theirs, false).unwrap();
+    assert_eq!(fs::read(dir.path().join("img.bin")).unwrap(), FEAT);
+}
+
+/// 工作区里这个路径被换成了目录：`checkout` 会连同里面未跟踪的文件一起删掉，必须拒绝。
+/// 确认过覆盖也一样：确认框说的是「覆盖文件」，不是「删掉一个目录」。
+#[test]
+fn take_side_refuses_directory_in_workdir() {
+    let dir = repo_dir();
+    binary_merge_conflict(dir.path(), "img.bin");
+    fs::remove_file(dir.path().join("img.bin")).unwrap();
+    write(dir.path(), "img.bin/keep.txt", b"untracked\n");
+    for overwrite in [false, true] {
+        let err = conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Theirs, overwrite)
+            .unwrap_err();
+        assert_eq!(err.code, "take_side_not_regular");
+    }
+    assert_eq!(
+        fs::read(dir.path().join("img.bin/keep.txt")).unwrap(),
+        b"untracked\n"
+    );
+    assert_ne!(unmerged(dir.path()), "");
 }
 
 /// rebase 里 stage 2（ours）是上游、也就是 HEAD；stage 3（theirs）是正在重放的提交。
@@ -160,12 +198,12 @@ fn merge_take_ours_writes_and_stages_our_version() {
 fn rebase_ours_is_upstream_theirs_is_replayed_commit() {
     let dir = repo_dir();
     binary_rebase_conflict(dir.path(), "img.bin");
-    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Ours).unwrap();
+    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Ours, false).unwrap();
     assert_eq!(fs::read(dir.path().join("img.bin")).unwrap(), MAIN);
 
     let dir = repo_dir();
     binary_rebase_conflict(dir.path(), "img.bin");
-    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Theirs).unwrap();
+    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Theirs, false).unwrap();
     assert_eq!(fs::read(dir.path().join("img.bin")).unwrap(), FEAT);
     assert_eq!(unmerged(dir.path()), "");
 }
@@ -175,7 +213,7 @@ fn take_side_empty_path_rejected() {
     let dir = repo_dir();
     binary_merge_conflict(dir.path(), "img.bin");
     for side in [Side::Ours, Side::Theirs] {
-        let err = conflicts::resolve_take_side(p(dir.path()), "", side).unwrap_err();
+        let err = conflicts::resolve_take_side(p(dir.path()), "", side, false).unwrap_err();
         assert_eq!(err.code, "empty_path");
     }
     assert_ne!(unmerged(dir.path()), "", "什么都不能动");
@@ -186,7 +224,7 @@ fn take_side_escaping_path_rejected() {
     let dir = repo_dir();
     binary_merge_conflict(dir.path(), "img.bin");
     for bad in ["../img.bin", "C:/img.bin", "/img.bin"] {
-        assert!(conflicts::resolve_take_side(p(dir.path()), bad, Side::Theirs).is_err());
+        assert!(conflicts::resolve_take_side(p(dir.path()), bad, Side::Theirs, false).is_err());
     }
     assert_ne!(unmerged(dir.path()), "");
 }
@@ -198,7 +236,8 @@ fn take_side_on_resolved_file_rejected() {
     binary_merge_conflict(dir.path(), "img.bin");
     write(dir.path(), "img.bin", b"PNG\0mine");
     git(dir.path(), &["add", "img.bin"]);
-    let err = conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Theirs).unwrap_err();
+    let err =
+        conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Theirs, false).unwrap_err();
     assert_eq!(err.code, "conflict_state_changed");
     assert_eq!(fs::read(dir.path().join("img.bin")).unwrap(), b"PNG\0mine");
 }
@@ -217,7 +256,7 @@ fn take_side_on_delete_modify_rejected() {
     commit_all(dir.path(), "mod");
     assert!(!git_out(dir.path(), &["merge", "feat"]).status.success());
     for side in [Side::Ours, Side::Theirs] {
-        let err = conflicts::resolve_take_side(p(dir.path()), "d.bin", side).unwrap_err();
+        let err = conflicts::resolve_take_side(p(dir.path()), "d.bin", side, false).unwrap_err();
         assert_eq!(err.code, "conflict_state_changed");
     }
     assert_ne!(unmerged(dir.path()), "");
@@ -231,7 +270,7 @@ fn take_side_literal_pathspec_spares_lookalike() {
     commit_all(dir.path(), "seed");
     binary_merge_conflict(dir.path(), "f[1].bin");
     write(dir.path(), "f1.bin", b"one modified\n");
-    conflicts::resolve_take_side(p(dir.path()), "f[1].bin", Side::Theirs).unwrap();
+    conflicts::resolve_take_side(p(dir.path()), "f[1].bin", Side::Theirs, false).unwrap();
     assert_eq!(
         fs::read(dir.path().join("f1.bin")).unwrap(),
         b"one modified\n"
@@ -248,7 +287,7 @@ fn take_side_chinese_dash_path() {
     let dir = repo_dir();
     let file = "目录 a/-x [1].bin";
     binary_merge_conflict(dir.path(), file);
-    conflicts::resolve_take_side(p(dir.path()), file, Side::Theirs).unwrap();
+    conflicts::resolve_take_side(p(dir.path()), file, Side::Theirs, false).unwrap();
     assert_eq!(unmerged(dir.path()), "");
     assert_eq!(fs::read(dir.path().join(file)).unwrap(), FEAT);
 }
@@ -258,7 +297,8 @@ fn take_side_refused_while_sync_lock_held() {
     let dir = repo_dir();
     binary_merge_conflict(dir.path(), "img.bin");
     let _lock = app_lib::engine::svn_lock::acquire(p(dir.path()), "test-op").unwrap();
-    let err = conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Theirs).unwrap_err();
+    let err =
+        conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Theirs, false).unwrap_err();
     assert_eq!(err.code, "sync_in_progress");
     assert_ne!(unmerged(dir.path()), "");
 }
@@ -280,7 +320,7 @@ fn take_side_in_linked_worktree() {
     let dir = repo_dir();
     let (_keep, wt) = linked_worktree(dir.path());
     binary_merge_conflict(&wt, "img.bin");
-    conflicts::resolve_take_side(p(&wt), "img.bin", Side::Theirs).unwrap();
+    conflicts::resolve_take_side(p(&wt), "img.bin", Side::Theirs, false).unwrap();
     assert_eq!(unmerged(&wt), "");
     assert_eq!(fs::read(wt.join("img.bin")).unwrap(), FEAT);
 }
@@ -403,12 +443,20 @@ fn cherry_pick_continue_resolved_to_head_is_refused_by_git() {
     git(dir.path(), &["add", "a.txt"]);
     let before = head(dir.path());
     let err = continue_operation(p(dir.path()), "cherry-pick").unwrap_err();
-    eprintln!("git 的原文：{}", err.message);
+    assert!(
+        err.message.starts_with("冲突解成了与 HEAD 相同"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("is now empty"),
+        "git 原文要留着：{}",
+        err.message
+    );
     assert_eq!(state(dir.path()), "cherry-pick");
     assert_eq!(head(dir.path()), before);
 }
 
-/// 一次挑两个，第一个就冲突：Continue 把剩下的也挑完。
 /// rebase 两个提交、各自冲突：解决第一个之后 Continue 停在第二个上，不算失败。
 #[test]
 fn rebase_continue_stops_at_next_conflict() {
@@ -451,6 +499,7 @@ fn cherry_pick_sequence_continue_stops_at_next_conflict() {
     assert_eq!(state(dir.path()), "cherry-pick-sequence");
 }
 
+/// 一次挑两个，第一个就冲突：Continue 把剩下的也挑完。
 #[test]
 fn cherry_pick_sequence_continue_picks_the_rest() {
     let dir = repo_dir();
@@ -546,10 +595,91 @@ fn continue_and_abort_refuse_while_sync_lock_held() {
     let dir = repo_dir();
     text_diverge(dir.path());
     assert!(!git_out(dir.path(), &["merge", "feat"]).status.success());
+    // 冲突先解决掉：否则 Continue 被「还有冲突」挡下，测不到锁
+    write(dir.path(), "a.txt", b"resolved\n");
+    git(dir.path(), &["add", "a.txt"]);
     let _lock = app_lib::engine::svn_lock::acquire(p(dir.path()), "test-op").unwrap();
+    let err = continue_operation(p(dir.path()), "merge").unwrap_err();
+    assert_eq!(err.code, "sync_in_progress");
     let err = abort_operation(p(dir.path()), "merge").unwrap_err();
     assert_eq!(err.code, "sync_in_progress");
     assert_eq!(state(dir.path()), "merge");
+}
+
+/// 交互式 rebase 后面还有 reword：`GIT_EDITOR=true` 会让它悄悄不改说明，拒绝，交给命令行。
+#[test]
+fn continue_refuses_interactive_rebase_with_reword_ahead() {
+    let dir = repo_dir();
+    text_diverge(dir.path());
+    git(dir.path(), &["checkout", "-q", "feat"]);
+    write(dir.path(), "b.txt", b"later\n");
+    commit_all(dir.path(), "later");
+    // 第二行（later）改成 reword；第一行（feat）会冲突停下
+    let out = Command::new("git")
+        .current_dir(dir.path())
+        .env("GIT_SEQUENCE_EDITOR", "sed -i -e '2s/^pick/reword/'")
+        .args(["rebase", "-i", "main"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(state(dir.path()), "rebase");
+    write(dir.path(), "a.txt", b"resolved\n");
+    git(dir.path(), &["add", "a.txt"]);
+    let before = head(dir.path());
+    let err = continue_operation(p(dir.path()), "rebase").unwrap_err();
+    assert_eq!(err.code, "rebase_needs_editor");
+    assert_eq!(state(dir.path()), "rebase");
+    assert_eq!(head(dir.path()), before);
+}
+
+/// rebase 停下时工作区还有没暂存的改动：git 拒绝，报错前面要有中文说明。
+#[test]
+fn continue_with_unstaged_changes_explains_in_chinese() {
+    let dir = repo_dir();
+    write(dir.path(), "other.txt", b"x\n");
+    commit_all(dir.path(), "other");
+    text_diverge(dir.path());
+    git(dir.path(), &["checkout", "-q", "feat"]);
+    assert!(!git_out(dir.path(), &["rebase", "main"]).status.success());
+    write(dir.path(), "a.txt", b"resolved\n");
+    git(dir.path(), &["add", "a.txt"]);
+    write(dir.path(), "other.txt", b"changed\n");
+    let err = continue_operation(p(dir.path()), "rebase").unwrap_err();
+    eprintln!("{}", err.message);
+    assert!(
+        err.message.starts_with("工作区还有没暂存的改动"),
+        "{}",
+        err.message
+    );
+    assert_eq!(state(dir.path()), "rebase");
+}
+
+/// `git am` 停下时 `repo_state` 报 `am`，收尾跑的是 `am --abort`。
+#[test]
+fn am_is_reported_separately_and_aborts() {
+    let dir = repo_dir();
+    text_diverge(dir.path());
+    let before = head(dir.path());
+    let patch = git(dir.path(), &["format-patch", "-1", "feat", "--stdout"]);
+    let mut child = Command::new("git")
+        .current_dir(dir.path())
+        .args(["am"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{patch}\n").as_bytes())
+        .unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(state(dir.path()), "am");
+    abort_operation(p(dir.path()), "am").unwrap();
+    assert_restored(dir.path(), "main", &before, &[("a.txt", b"main\n")]);
 }
 
 #[test]
@@ -601,7 +731,7 @@ fn merge_abort_restores_pre_merge_state() {
 fn rebase_abort_restores_branch() {
     let dir = repo_dir();
     let before = binary_rebase_conflict(dir.path(), "img.bin");
-    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Ours).unwrap();
+    conflicts::resolve_take_side(p(dir.path()), "img.bin", Side::Ours, false).unwrap();
     abort_operation(p(dir.path()), "rebase").unwrap();
     assert_restored(dir.path(), "feat", &before, &[("img.bin", FEAT)]);
 }

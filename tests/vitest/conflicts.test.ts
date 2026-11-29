@@ -241,6 +241,15 @@ describe('operationControls（第 51 条）', () => {
     expect(operationControls('rebase', 0, null)!.abortConfirm.message).toContain('已经重放的提交')
   })
 
+  it('git am 停下：按钮与确认框说 am，不说 rebase（review 第 5 条）', () => {
+    const c = operationControls('am', 0, null)!
+    expect(c.continueLabel).toBe('继续 am')
+    expect(c.continueTitle).toContain('git am --continue')
+    expect(c.abortConfirm.message).toContain('git am --abort')
+    expect(c.abortConfirm.message).not.toContain('rebase')
+    expect(c.replaysMore).toBe(false)
+  })
+
   it('merge 开始前就有未提交改动时 git 不保证还原，确认框里说清楚', () => {
     expect(operationControls('merge', 0, null)!.abortConfirm.message).toContain('不保证')
   })

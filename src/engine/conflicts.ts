@@ -44,9 +44,10 @@ const OPERATION_NAMES: Record<string, string> = {
   revert: 'revert',
   'cherry-pick-sequence': 'cherry-pick',
   'revert-sequence': 'revert',
+  am: 'am',
 }
 
-/** git 的子命令名。`repo_state` 的 `rebase` 也包括 `git am`，那时后端实际跑的是 `am --abort`。 */
+/** git 的子命令名，与后端 `engine::operation::subcommand` 一致。 */
 const OPERATION_COMMANDS: Record<string, string> = {
   merge: 'merge',
   rebase: 'rebase',
@@ -54,6 +55,7 @@ const OPERATION_COMMANDS: Record<string, string> = {
   revert: 'revert',
   'cherry-pick-sequence': 'cherry-pick',
   'revert-sequence': 'revert',
+  am: 'am',
 }
 
 /** Continue 之后还会合并别的提交：要过 merge driver 检查（`guardMerge`）。 */
@@ -64,6 +66,7 @@ const ABORT_ALSO_DROPS: Record<string, string> = {
   rebase: '已经重放的提交不会留在分支上，',
   'cherry-pick-sequence': '这一批里已经挑过来的提交也会撤掉，',
   'revert-sequence': '这一批里已经撤销的提交也会撤掉，',
+  am: '已经应用的补丁不会留在分支上，',
 }
 
 /** 确认框文案，形状同 `ConfirmDialog` 的参数。 */
@@ -129,14 +132,15 @@ function continueTitle(state: string, cmd: string): string {
   const run = `git ${cmd} --continue`
   if (state === 'merge') return `用 git 生成的说明提交合并（${run}）。要自己写说明，用下方的「提交合并」`
   if (state === 'rebase') return `提交当前这一个，接着重放剩下的提交（${run}）`
+  if (state === 'am') return `提交当前这个补丁，接着应用剩下的（${run}）`
   if (REPLAYS_MORE.has(state)) return `提交当前这一个，接着处理剩下的提交（${run}）`
   return `用原提交的说明提交（${run}）`
 }
 
 function abortMessage(state: string, name: string, cmd: string): string {
   // 英文名两边都空一格：「回到 cherry-pick 开始之前」
-  const where = state === 'rebase'
-    ? '分支回到 rebase 开始之前的提交'
+  const where = state === 'rebase' || state === 'am'
+    ? `分支回到 ${name} 开始之前的提交`
     : `HEAD、暂存区和工作区回到${spaced(name)}${/^[a-z]/i.test(name) ? ' ' : ''}开始之前`
   const drops = ABORT_ALSO_DROPS[state] ?? ''
   const lines = [`${where}（git ${cmd} --abort）。${drops}解决过的冲突都会丢掉。`]

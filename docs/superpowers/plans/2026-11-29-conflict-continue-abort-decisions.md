@@ -12,7 +12,7 @@
 | T3 前端纯逻辑 + vitest | 完成 | `engine/conflicts.ts` 的 `operationControls`、`engine/conflictView.ts` 的 `sideLabels` / `describeTakeSide` | 先红后绿：新增 22 条先失败，实现后 69 条全过 |
 | T4 UI 接线 | 完成 | `RepoStateBanner`、`ConflictNotice`、`LocalChangesView`（按钮 + 右键菜单）、`RepoTab`、`styles.css` | `pnpm build`、`pnpm test`（2151 条）全过 |
 | T5 tauri dev 实测 | 完成 | 见 T5 节 | 两个 fixture 仓库走完 merge 与 rebase 全流程 |
-| T6 独立 review 与修复 | 进行中 | | |
+| T6 独立 review 与修复 | 完成 | 见 T6 节：4 条重要、5 条小问题全部修掉 | `conflict_finish` 37 条、lib 220 条、vitest 2153 条全过；tauri dev 第二轮实测 |
 
 ## T2
 
@@ -88,3 +88,25 @@
   后端在 `.git/mygitclient-sync.json` 存在时拒绝，前端用 `svnSyncBlockedReason` 把两个按钮置灰并说明原因。
 - `repo_state` 把 libgit2 的 `ApplyMailbox`（`git am` 停下）也报成 `rebase`。收尾命令必须按 libgit2 的原始
   状态选：`am --continue / --abort`，不能一律 `rebase --continue`。
+
+## T6
+
+`/code-review high`（独立 agent，只读 diff）给出 9 条，全部处理：
+
+| 条目 | 问题 | 处理 |
+|---|---|---|
+| 重要 1 | 双击「继续」：`finishingRef` 在 `guardMerge` 的 IPC 之后才占，第二下钻过去跑两次 `--continue` | 占位挪到所有 await 之前，`finally` 里释放。实测双击只出一个合并提交 |
+| 重要 2 | ④c 的路径在工作区里被换成目录时，`checkout --ours/--theirs` 会连同里面未跟踪的文件一起删掉 | 后端先用 `workdir_file` 核对：只接受普通文件或不存在，否则 `take_side_not_regular`。确认过覆盖也拒绝（确认框说的是覆盖文件，不是删目录） |
+| 重要 3 | 是否确认只看前端缓存的 `sameAsHead`，用户刚换完文件、监听还没刷新就点下去会静默覆盖 | 后端自己比工作区与 HEAD，不同且没带 `overwrite` 时报 `take_side_overwrite`；前端收到后补问同一个确认框，确认后带 `overwrite: true` 重来。实测：写文件后立刻点，弹出确认，取消后文件未动 |
+| 重要 4 | 交互式 rebase 后面有 `reword` / `squash` 时，`GIT_EDITOR=true` 让它们悄悄不编辑 | Continue 前读 `rebase-merge/done` 最后一步与 `git-rebase-todo`，有会起编辑器的步骤（reword、squash、`fixup -c`、`merge -c`）就拒绝（`rebase_needs_editor`），交给命令行 |
+| 小 5 | `git am` 停下被报成 `rebase`，按钮与确认框说错命令 | `repo_state` 对 `ApplyMailbox` 单独报 `am`，前端给 am 自己的文案。`ApplyMailboxOrRebase` 仍报 `rebase` |
+| 小 6 | rebase 时工作区有没暂存的改动、单个 cherry-pick 解成空，git 只给英文 | 后端在原文前补中文说明，原文保留。**实测**：没暂存改动时 git（2.51，merge 后端）报的是「You must edit all merge conflicts…」，而且写在 **stdout** 上、stderr 为空——原来只收 stderr，界面上会是一条空白错误。Continue 改成两路都收 |
+| 小 7 | 取一边 `checkout` 成功、`add` 失败时列表不刷新 | 前端不再走 `runAndRefresh`，成败都刷新 |
+| 小 8 | `continue_and_abort_refuse_while_sync_lock_held` 只测了 Abort | 补上 Continue（先解决冲突，免得被「还有冲突」挡在锁前面） |
+| 小 9 | 测试的 doc comment 挪错位置 | 放回 `cherry_pick_sequence_continue_picks_the_rest` |
+
+### 计划没写的坑
+
+- `repo_state` 新增取值 `am`。前端只有 `operationControls` / `repoStateBanner` 读它的具体值，`am` 不在 `FINISHED_BY_COMMIT` 里，
+  提交框照旧叫 Commit。
+- 取一边时工作区文件不存在（被删了）不需要确认：没有东西会被覆盖。

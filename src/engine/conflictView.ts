@@ -45,17 +45,27 @@ export function sideLabels(state: string): SideLabels {
 }
 
 /**
+ * 取一边的结果。`needsConfirm`：后端发现工作区那一份和 HEAD 不同（`take_side_overwrite`），
+ * 前端缓存的 `sameAsHead` 已经过期，要先确认再带 `overwrite` 重来。
+ */
+export type TakeSideResult = 'done' | 'needsConfirm'
+
+/**
  * 取一边之前要不要确认；不用时返回 null。
  *
  * 取一边会覆盖工作区里的那一份。工作区与 HEAD 相同时，被覆盖的内容就在 HEAD 里，丢不了；
  * 不同的话（多半是手动换过文件），那一份只在工作区里，覆盖了就找不回来。
  */
 export function describeTakeSide(info: ConflictInfo, side: ConflictSide, state: string): DangerConfirmModel | null {
-  if (info.sameAsHead) return null
+  return info.sameAsHead ? null : takeSideOverwriteConfirm(info.path, side, state)
+}
+
+/** 覆盖与 HEAD 不同的工作区文件之前的确认框；后端报 `take_side_overwrite` 之后也用它。 */
+export function takeSideOverwriteConfirm(path: string, side: ConflictSide, state: string): DangerConfirmModel {
   const label = sideLabels(state)[side]
   return {
-    title: `覆盖工作区里的 ${info.path}？`,
-    message: `工作区里的 ${info.path} 和 HEAD 那一版不同（可能是手动换过的文件）。`
+    title: `覆盖工作区里的 ${path}？`,
+    message: `工作区里的 ${path} 和 HEAD 那一版不同（可能是手动换过的文件）。`
       + `${label.replace(/^用/, '换成')}会覆盖它，并立即暂存。工作区里这一份不会保留。`,
     confirmLabel: label,
     danger: true,

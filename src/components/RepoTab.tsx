@@ -43,7 +43,8 @@ import {
 import { useSvnConflictsDialog } from './SvnConflictsDialog'
 import type { SvnConflict } from '../engine/svnConflicts'
 import TsvnHooksDialog from './TsvnHooksDialog'
-import { toErrorMessage } from '../engine/errors'
+import { toErrorCode, toErrorMessage } from '../engine/errors'
+import type { ConflictSide, TakeSideResult } from '../engine/conflictView'
 import type { HookHealth, TsvnHooksStatus } from '../engine/tsvnHooks'
 import { createSvnSyncFlow } from './svnSyncFlow'
 import { reportAutoFollowBlocked } from '@/store/attentionStore'
@@ -593,6 +594,25 @@ export function RepoTab({
     }
   }, [state.path, state.headHash, refreshHead, refreshGraph, refreshStatus, refreshUpstream, refreshStashes, refreshPullRequests, reportError, guardMerge])
 
+  /**
+   * 二进制冲突整个取一边（第 51 条）。不走 `runAndRefresh`：失败也要刷新——`checkout` 成功、紧接着的
+   * `add` 撞上 index.lock 时，工作区已经换了内容、路径还是冲突，列表不刷就停在旧样子（review 第 7 条）。
+   * 后端说工作区和 HEAD 不同（`take_side_overwrite`）时不报错，交回去让界面先确认。
+   */
+  const handleTakeSide = useCallback(async (file: string, side: ConflictSide, overwrite: boolean): Promise<TakeSideResult> => {
+    const path = state.path
+    if (!path) return 'done'
+    let result: TakeSideResult = 'done'
+    try {
+      await invoke('resolve_take_side', { path, file, side, overwrite })
+    } catch (err) {
+      if (toErrorCode(err) === 'take_side_overwrite') result = 'needsConfirm'
+      else reportError(err)
+    }
+    await refreshChanges(path).catch(reportError)
+    return result
+  }, [state.path, reportError, refreshChanges])
+
   /** 横幅上的 Continue / Abort 在途（第 51 条）。state 管按钮置灰，ref 挡同一帧里的第二次点击 */
   const [finishing, setFinishing] = useState(false)
   const finishingRef = useRef(false)
@@ -606,13 +626,15 @@ export function RepoTab({
   const finishOperation = useCallback(async (kind: 'continue' | 'abort', controls: OperationControls) => {
     const path = state.path
     if (!path || finishingRef.current) return
-    if (kind === 'abort' && !(await confirm(controls.abortConfirm))) return
-    // 接着重放后面的提交时，那些提交也会经过 merge driver（第 51 条）
-    if (kind === 'continue' && controls.replaysMore && !(await guardMerge())) return
+    // 在任何 await 之前占住：`guardMerge` 要走一趟 IPC，晚占的话双击的第二下会钻过去，
+    // 对同一个操作跑两次 `--continue`（review 第 1 条）
     finishingRef.current = true
     setFinishing(true)
     const before = state.headHash
     try {
+      if (kind === 'abort' && !(await confirm(controls.abortConfirm))) return
+      // 接着重放后面的提交时，那些提交也会经过 merge driver（第 51 条）
+      if (kind === 'continue' && controls.replaysMore && !(await guardMerge())) return
       try {
         await invoke(kind === 'continue' ? 'continue_operation' : 'abort_operation', { path, expected: repoState })
       } catch (err) {
@@ -1669,7 +1691,7 @@ export function RepoTab({
                 externalTools={externalToolsMenu}
                 conflicts={state.conflicts}
                 onResolveDeleteModify={(file, keep) => runAndRefresh('resolve_delete_modify', { file, keep }, () => refreshChanges(state.path!))}
-                onResolveTakeSide={(file, side) => runAndRefresh('resolve_take_side', { file, side }, () => refreshChanges(state.path!))}
+                onResolveTakeSide={handleTakeSide}
                 onOpenFileHistory={openFileHistory}
                 repoState={repoState}
               />

@@ -14,9 +14,15 @@ pub fn resolve_delete_modify(path: String, file: String, keep: bool) -> Result<(
 }
 
 /// 整个文件取冲突的某一边（`ours` = stage 2 / HEAD，`theirs` = stage 3），立即暂存（第 51 条）。
+/// `overwrite`：用户已确认可以覆盖与 HEAD 不同的工作区文件。
 #[tauri::command(async)]
-pub fn resolve_take_side(path: String, file: String, side: conflicts::Side) -> Result<()> {
-    conflicts::resolve_take_side(&path, &file, side)
+pub fn resolve_take_side(
+    path: String,
+    file: String,
+    side: conflicts::Side,
+    overwrite: bool,
+) -> Result<()> {
+    conflicts::resolve_take_side(&path, &file, side, overwrite)
 }
 
 /// merge / rebase / cherry-pick / revert 的 `--continue`。`expected` 是界面上看到的 `repo_state`，

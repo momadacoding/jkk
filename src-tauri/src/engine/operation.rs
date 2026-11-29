@@ -1,11 +1,11 @@
 //! merge / rebase / cherry-pick / revert 停下之后的整体收尾：Continue 与 Abort（第 51 条）。
 //!
-//! 走哪条子命令按 libgit2 读到的**原始**状态选，不按前端传来的字符串：`repo_state` 把
-//! `git am` 停下（`ApplyMailbox`）也报成 `rebase`，它的收尾是 `am --continue`。
-//! 前端传来的 `expected` 只用来核对「用户点按钮时看到的还是不是现在这个操作」。
+//! 走哪条子命令按 libgit2 读到的**原始**状态选，不按前端传来的字符串：`repo_state` 的 `rebase`
+//! 也包括 libgit2 分不清的 `ApplyMailboxOrRebase`。前端传来的 `expected` 只用来核对「用户点按钮时
+//! 看到的还是不是现在这个操作」。
 
-use crate::engine::git_cli::run_git_env;
-use crate::engine::{repo, svn_journal, svn_lock};
+use crate::engine::git_cli::{git_command, run_git_env};
+use crate::engine::{proc, repo, svn_journal, svn_lock};
 use crate::error::{GitError, Result};
 use git2::{Repository, RepositoryState as S};
 use serde::Serialize;
@@ -91,7 +91,10 @@ pub fn continue_operation(path: &str, expected: &str) -> Result<ContinueOutcome>
             format!("还有 {n} 个冲突文件未解决，解决并暂存之后才能继续"),
         ));
     }
-    match run_git_env(path, &[op, "--continue"], &[("GIT_EDITOR", "true")]) {
+    if op == "rebase" {
+        refuse_if_rebase_needs_editor(path)?;
+    }
+    match run_continue(path, op) {
         Ok(_) => Ok(ContinueOutcome::Done),
         Err(e) => {
             let still = repo::state(path).map(|s| s != "normal").unwrap_or(false);
@@ -99,9 +102,93 @@ pub fn continue_operation(path: &str, expected: &str) -> Result<ContinueOutcome>
                 Ok(conflicts) if still && conflicts > 0 => {
                     Ok(ContinueOutcome::Stopped { conflicts })
                 }
-                _ => Err(e),
+                _ => Err(explain_refusal(e)),
             }
         }
+    }
+}
+
+/// `git <op> --continue`，失败时的说明 stderr 与 stdout 都收。
+///
+/// `run_git_env` 只收 stderr，而 rebase 的 `--continue` 有些拒绝写在 stdout 上（实测：工作区有没暂存的
+/// 改动时 stderr 是空的），报到界面上就成了一条空白的错误。
+fn run_continue(path: &str, op: &str) -> Result<()> {
+    let mut cmd = git_command(path)?;
+    cmd.args([op, "--continue"]).env("GIT_EDITOR", "true");
+    let out = proc::output(&mut cmd)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = [&out.stderr, &out.stdout]
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(GitError::new("git_cli", text))
+}
+
+/// git 拒绝 `--continue` 的常见原因只给英文原文，前面补一句中文，原文保留在后面便于排查。
+fn explain_refusal(e: GitError) -> GitError {
+    // 实测（git 2.51，rebase 的 merge 后端）：冲突都暂存了、别的已跟踪文件有没暂存的改动时，
+    // 报的是「You must edit all merge conflicts」，写在 stdout 上。走到这里之前已经确认 index 里
+    // 没有冲突，所以它说的其实是没暂存的改动
+    let hint = if e.message.contains("unstaged changes")
+        || e.message.contains("You must edit all merge conflicts")
+    {
+        "工作区还有没暂存的改动。暂存或撤销之后再继续。"
+    } else if e.message.contains("is now empty") {
+        "冲突解成了与 HEAD 相同，git 不会自动提交一个空的提交。要记下这个空提交，用下方提交框提交；\
+         不要它的话，在命令行里用 --skip 跳过。"
+    } else {
+        return e;
+    };
+    GitError::new(&e.code, format!("{hint}\n\n{}", e.message))
+}
+
+/// 交互式 rebase 接下来还有要编辑提交说明的步骤时拒绝（review 第 4 条）。
+///
+/// `GIT_EDITOR=true` 对整个 `rebase --continue` 生效，后面所有步骤都会照单全收：`reword` 的说明不改、
+/// `squash` 的说明直接拼起来，用户计划好的编辑悄悄没了。当前这一步（`done` 的最后一行）是 squash
+/// 时同理。这时只能交给命令行。
+fn refuse_if_rebase_needs_editor(path: &str) -> Result<()> {
+    let dir = Repository::open(path)?.path().join("rebase-merge");
+    let current = std::fs::read_to_string(dir.join("done"))
+        .ok()
+        .and_then(|s| s.lines().rev().find(|l| is_step(l)).map(str::to_string));
+    let todo = std::fs::read_to_string(dir.join("git-rebase-todo")).unwrap_or_default();
+    let needs = current
+        .iter()
+        .map(String::as_str)
+        .chain(todo.lines())
+        .any(step_needs_editor);
+    if needs {
+        return Err(GitError::new(
+            "rebase_needs_editor",
+            "这次交互式 rebase 后面还有要编辑提交说明的步骤（reword / squash 等），\
+             应用里没有编辑器。请在命令行里运行 git rebase --continue",
+        ));
+    }
+    Ok(())
+}
+
+fn is_step(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && !t.starts_with('#')
+}
+
+/// todo 里这一步会不会起编辑器：`reword` / `squash`，带 `-c` 的 `fixup` 与 `merge`（git-rebase 文档）。
+fn step_needs_editor(line: &str) -> bool {
+    if !is_step(line) {
+        return false;
+    }
+    let mut words = line.split_whitespace();
+    let cmd = words.next().unwrap_or("");
+    let flag = words.next().unwrap_or("");
+    match cmd {
+        "r" | "reword" | "s" | "squash" => true,
+        "f" | "fixup" | "m" | "merge" => flag == "-c",
+        _ => false,
     }
 }
 
@@ -111,4 +198,36 @@ pub fn abort_operation(path: &str, expected: &str) -> Result<()> {
     let op = precheck(path, expected)?;
     run_git_env(path, &[op, "--abort"], &[("GIT_EDITOR", "true")])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_needs_editor;
+
+    #[test]
+    fn todo_steps_that_open_the_editor() {
+        for l in [
+            "reword abc msg",
+            "r abc msg",
+            "squash abc",
+            "s abc",
+            "fixup -c abc",
+            "merge -c abc topic",
+        ] {
+            assert!(step_needs_editor(l), "{l}");
+        }
+        for l in [
+            "pick abc msg",
+            "fixup abc",
+            "fixup -C abc",
+            "merge -C abc topic",
+            "edit abc",
+            "exec make",
+            "# reword abc",
+            "",
+            "break",
+        ] {
+            assert!(!step_needs_editor(l), "{l}");
+        }
+    }
 }

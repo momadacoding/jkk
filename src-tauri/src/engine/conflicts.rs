@@ -514,8 +514,12 @@ pub enum Side {
 /// - 路径为空、越界的拒绝，`--literal-pathspecs` 的理由同 [`resolve_delete_modify`]。
 /// - 执行前重新读 index：必须仍是两边都在的冲突（UU / AA），且三个 stage 都是普通文件。
 ///   DU / UD 缺一边，`checkout --ours` 会失败，走 `resolve_delete_modify`；结构冲突应用内不处理。
-/// - 工作区那一份会被覆盖。要不要先确认由前端决定（它知道工作区是不是和 HEAD 一样）。
-pub fn resolve_take_side(repo: &str, file: &str, side: Side) -> Result<()> {
+/// - 工作区那一份会被覆盖。和 HEAD 相同时被覆盖的内容就在 HEAD 里；不同时（多半是手动换过的文件）
+///   覆盖了就找不回来，`overwrite` 为假时拒绝（`take_side_overwrite`），前端确认之后带 `true` 重来。
+///   不信任前端缓存的 `sameAsHead`：用户换完文件、监听还没刷新时点下去，缓存仍说「相同」（review 第 3 条）。
+/// - 工作区里这个路径必须是普通文件或不存在。是目录时 `checkout` 会连同里面未跟踪的文件一起删掉
+///   （review 第 2 条），是链接时会被换掉；都拒绝，让用户自己处理。
+pub fn resolve_take_side(repo: &str, file: &str, side: Side, overwrite: bool) -> Result<()> {
     if file.is_empty() {
         return Err(GitError::new("empty_path", "路径为空，不执行"));
     }
@@ -538,6 +542,21 @@ pub fn resolve_take_side(repo: &str, file: &str, side: Side) -> Result<()> {
         )
     {
         return Err(changed());
+    }
+    let repo_g = Repository::open(repo)?;
+    let on_disk = workdir_file(&repo_g, file).map_err(|_| {
+        GitError::new(
+            "take_side_not_regular",
+            format!(
+                "工作区里的 {file} 不是普通文件（可能是目录或链接），取一边会把它删掉。请先手动处理这个路径"
+            ),
+        )
+    })?;
+    if on_disk.is_some() && !overwrite && !same_as_head_paths(&repo_g, &[file])?.contains(file) {
+        return Err(GitError::new(
+            "take_side_overwrite",
+            format!("工作区里的 {file} 和 HEAD 那一版不同，取一边会覆盖它"),
+        ));
     }
     let flag = match side {
         Side::Ours => "--ours",

@@ -5,6 +5,7 @@ import {
   describeTakeSide,
   PENDING_CONFLICT_VIEW,
   sideLabels,
+  takeSideOverwriteConfirm,
 } from '@/engine/conflictView'
 import type { ExternalTool } from '@/engine/externalTools'
 import type { ConflictInfo } from '@/engine/types'
@@ -198,6 +199,11 @@ describe('describeTakeSide（第 51 条）', () => {
   it('工作区与 HEAD 相同：两边的内容都还在提交里，不用确认', () => {
     expect(describeTakeSide(bin({ sameAsHead: true }), 'ours', 'merge')).toBeNull()
     expect(describeTakeSide(bin({ sameAsHead: true }), 'theirs', 'merge')).toBeNull()
+  })
+
+  it('后端发现缓存过期（take_side_overwrite）时补问的确认框与事先问的那个一样', () => {
+    expect(takeSideOverwriteConfirm('img.png', 'ours', 'rebase'))
+      .toEqual(describeTakeSide(bin({ sameAsHead: false }), 'ours', 'rebase'))
   })
 
   it('工作区被换过：会被覆盖，先确认，默认按钮是取消', () => {

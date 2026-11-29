@@ -42,7 +42,9 @@ import {
   describeTakeSide,
   PENDING_CONFLICT_VIEW,
   sideLabels,
+  takeSideOverwriteConfirm,
   type ConflictSide,
+  type TakeSideResult,
 } from '@/engine/conflictView'
 import { toolFor } from '@/engine/externalTools'
 import { ConflictNotice } from './ConflictNotice'
@@ -289,8 +291,11 @@ interface LocalChangesViewProps {
   conflicts?: ConflictInfo[] | null
   /** ③ 一边删一边改的二选一，立即暂存；不传时不显示这两个按钮。 */
   onResolveDeleteModify?: (file: string, keep: boolean) => void
-  /** ④c 二进制冲突整个取一边，立即暂存（第 51 条）；不传时没有这两个按钮和菜单项。 */
-  onResolveTakeSide?: (file: string, side: ConflictSide) => void
+  /**
+   * ④c 二进制冲突整个取一边，立即暂存（第 51 条）；不传时没有这两个按钮和菜单项。
+   * `overwrite`：用户已确认可以覆盖与 HEAD 不同的工作区文件。
+   */
+  onResolveTakeSide?: (file: string, side: ConflictSide, overwrite: boolean) => Promise<TakeSideResult>
   /**
    * 受控的选中（第 65 条）。右侧 diff 按选中文件所在的区读——Unstaged 是暂存区对比工作区，
    * Staged 是 HEAD 对比暂存区——读哪个 scope 由父组件在渲染时从这份选中算出来，
@@ -396,6 +401,8 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
 
   /**
    * 整个取一边（第 51 条）。工作区那一份和 HEAD 不同时会被覆盖、找不回来，先确认（`describeTakeSide`）。
+   * 缓存的 `sameAsHead` 可能过期（刚换完文件、监听还没刷新），后端会自己再比一次，不同就回
+   * `needsConfirm`，这时补问一次再带 `overwrite` 重来。
    * 冲突信息没读到时什么都不做：入口本来就只在读到 ④c 之后才出现。
    */
   const takeSide = async (file: string, side: ConflictSide) => {
@@ -403,7 +410,11 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
     if (!onResolveTakeSide || !info) return
     const request = describeTakeSide(info, side, repoState)
     if (request && !(await confirm(request))) return
-    onResolveTakeSide(file, side)
+    const result = await onResolveTakeSide(file, side, request !== null)
+    if (result !== 'needsConfirm') return
+    if (await confirm(takeSideOverwriteConfirm(file, side, repoState))) {
+      await onResolveTakeSide(file, side, true)
+    }
   }
   /** 这个冲突文件能整个取一边时返回它的两个名字（只有 ④c），否则 null。 */
   const takeSideLabels = (path: string) => {
