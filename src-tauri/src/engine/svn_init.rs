@@ -2192,12 +2192,11 @@ pub fn check_current_baseline(repo_root: &str) -> Result<Health> {
     // 基线树与磁盘树的差异里，**解释不了**的那些是独立的一份证据：它直接说明
     // 基线树本身就不对（老版本录错了、有人手工在 svn/base 上提交过），而拿磁盘
     // 去比服务器的那条路径看不见这种错误。
-    let idx = TempIndex::empty(repo_root)?;
-    idx.add_all(repo_root, &cfg.whitelist)?;
-    // 与录制同一口径：已在基线里、被后来的 .gitignore 挡住的文件补回来，
-    // 否则它们会被当成「基线树 ≠ 磁盘树」报成撒谎（设计 §4）
-    idx.add_paths(repo_root, &scope.hidden_tracked_on_disk()?)?;
-    let disk_tree = idx.write_tree(repo_root)?;
+    //
+    // 磁盘树沿用上一次体检自己录出的索引，不再每次全量哈希（第 103 号 issue）。它不借基线树
+    // 也不借真实索引起步，录出的树与从空索引录的相同，理由见 `svn_check_index`。已在基线里、
+    // 被后来的 .gitignore 挡住的文件照样补回来，否则它们会被当成「基线树 ≠ 磁盘树」报成撒谎（设计 §4）
+    let disk_tree = crate::engine::svn_check_index::record_disk_tree(repo_root, &scope)?.tree;
     let tree_evidence: Vec<String> = run_git(
         repo_root,
         &[

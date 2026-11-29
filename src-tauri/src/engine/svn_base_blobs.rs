@@ -290,7 +290,7 @@ fn read_keys(repo_root: &str, paths: &[&str]) -> Result<BTreeMap<String, BaseKey
 /// `git check-attr -z --stdin` 一次取全部路径的 [`FILTER_ATTRS`]。
 ///
 /// 输出是 `路径\0属性\0值\0` 的三元组，同一路径的属性按命令行上的顺序给出。
-fn read_attrs(repo_root: &str, paths: &[&str]) -> Result<BTreeMap<String, String>> {
+pub(crate) fn read_attrs(repo_root: &str, paths: &[&str]) -> Result<BTreeMap<String, String>> {
     let mut stdin = Vec::new();
     for p in paths {
         stdin.extend_from_slice(p.as_bytes());
@@ -308,8 +308,9 @@ fn read_attrs(repo_root: &str, paths: &[&str]) -> Result<BTreeMap<String, String
     Ok(attrs)
 }
 
-/// 影响 `hash-object --path` 的配置的原文。读不出的项当成空。
-fn config_stamp(repo: &git2::Repository) -> String {
+/// 影响 `hash-object --path` 的配置的原文。读不出的项当成空。体检的缓存索引也用它
+/// （`svn_check_index`）。
+pub(crate) fn config_stamp(repo: &git2::Repository) -> String {
     let Ok(cfg) = repo.config() else {
         return String::new();
     };

@@ -222,6 +222,31 @@ fn respect_manual_health_check_is_not_lying_when_a_later_gitignore_hides_baselin
 }
 
 #[test]
+fn respect_repeated_health_checks_reuse_the_cache_and_keep_the_hidden_baseline_files() {
+    // 被挡住的基线文件靠 `update-index --add` 补回，它们在缓存里是已跟踪条目、又被忽略。
+    // 缓存路径的期望集合必须把它们算进去，否则要么每次都对不上、退回全量，要么漏掉它们报撒谎
+    let fx = respect_with_hidden_baseline_file();
+    let wc = fx.wc_str();
+    for round in 0..2 {
+        let h = check_current_baseline(&wc).unwrap();
+        assert!(matches!(h, Health::Verified { .. }), "第 {round} 次：{h:?}");
+    }
+    let cfg = read_config(&wc).unwrap();
+    let scope = app_lib::engine::svn_scope::WScope::for_repo(&wc, &cfg).unwrap();
+    assert!(
+        scope
+            .hidden_tracked_on_disk()
+            .unwrap()
+            .contains(&"Code/A.cs".to_string()),
+        "前提：Code/A.cs 是被挡住的基线文件"
+    );
+    let d = app_lib::engine::svn_check_index::record_disk_tree(&wc, &scope).unwrap();
+    assert!(d.reused, "尊重 .gitignore 的仓库也要用得上缓存");
+    let listed = run_git(&wc, &["ls-tree", "-r", "--name-only", &d.tree]).unwrap();
+    assert!(listed.lines().any(|l| l == "Code/A.cs"), "{listed}");
+}
+
+#[test]
 fn respect_update_precheck_keeps_baseline_files_a_later_gitignore_hides() {
     let fx = respect_with_hidden_baseline_file();
     preview_sync_in(&fx.wc_str()).unwrap();
