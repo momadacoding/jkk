@@ -999,6 +999,19 @@ pub fn parse_externals_props(xml: &str) -> Result<Vec<ExternalsProp>> {
     Ok(out)
 }
 
+/// 解析 `svn proplist --xml`（不带 `-v`）：所有 target 上出现过的属性名。
+///
+/// 一次只问一个路径的调用方用它，不需要把 target 对回路径。没有属性时 svn 回一个空的
+/// `<properties>` 或不带 property 的 `<target>`，返回空列表。
+pub fn parse_prop_names(xml: &str) -> Result<Vec<String>> {
+    let doc = parse_doc(xml)?;
+    Ok(doc
+        .descendants()
+        .filter(|n| n.has_tag_name("property"))
+        .filter_map(|n| n.attribute("name").map(str::to_string))
+        .collect())
+}
+
 /// `svn diff --summarize --xml` 的一条。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffEntry {

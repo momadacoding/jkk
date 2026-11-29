@@ -408,6 +408,15 @@ pub enum IndexEdit {
 ///
 /// 可以多线程同时调：对象写入是「临时文件 + 改名」，并发写同一个对象也安全。
 pub fn hash_blob(repo_root: &str, path: &str, bytes: &[u8]) -> Result<String> {
+    hash_blob_inner(repo_root, path, bytes, true)
+}
+
+/// 同 [`hash_blob`]，只算 OID、不写对象库。只读的核对（手动体检）用它。
+pub fn hash_blob_dry(repo_root: &str, path: &str, bytes: &[u8]) -> Result<String> {
+    hash_blob_inner(repo_root, path, bytes, false)
+}
+
+fn hash_blob_inner(repo_root: &str, path: &str, bytes: &[u8], write: bool) -> Result<String> {
     let p = normalize_entry_path(path)?;
     // ⚠️ **`--path` 不能省。**
     //
@@ -429,13 +438,12 @@ pub fn hash_blob(repo_root: &str, path: &str, bytes: &[u8]) -> Result<String> {
     // 对齐的基准必须是 `git add`——树里绝大部分内容是它录进去的。
     //
     // 也因此不能为了批量改用 `--stdin-paths`：那条读的是磁盘文件，按的是磁盘路径的属性。
-    let oid = run_git_stdin(
-        repo_root,
-        &["hash-object", "-w", "--path", &p, "--stdin"],
-        bytes,
-    )?
-    .trim()
-    .to_string();
+    let args: &[&str] = if write {
+        &["hash-object", "-w", "--path", &p, "--stdin"]
+    } else {
+        &["hash-object", "--path", &p, "--stdin"]
+    };
+    let oid = run_git_stdin(repo_root, args, bytes)?.trim().to_string();
     if oid.is_empty() {
         return Err(GitError::new(
             "svn_baseline_hash_object",

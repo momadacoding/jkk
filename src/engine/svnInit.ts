@@ -284,6 +284,11 @@ export function describeHealth(h: Health): Notice {
       // 路径被判据整批豁免了，这条检查对它们一无所知，而那正是用户此刻正在改的
       // 那些文件。原来的文案把「部分覆盖」说成了「全覆盖」——用户看到绿色的
       // 「已通过体检」，以为验的是全部。
+      //
+      // 说的是「基线内容」而不是「磁盘内容」：手动体检会拿 pristine 逐个核对本地改过的文件
+      // （第 78 号 issue 第 3 条），核对过的不进 `unverified`，可它们的磁盘内容是用户改的，
+      // 并不等于服务器。剩在清单里的原因不止一种（新文件、单独更新过、关键字展开、复制来的……），
+      // 文案只举例、不穷举；也不能说它们「不影响结论」——没核对到的仍然可能是错的（独立 review M2）
       return {
         tone: 'ok',
         title:
@@ -293,14 +298,13 @@ export function describeHealth(h: Health): Notice {
         detail:
           h.unverified.length > 0
             ? [
-                `磁盘内容与服务器上该 revision 一致——**你本地改过的这 ${h.unverified.length} 个文件除外**，`,
-                '这次检查对它们什么也证明不了（它比的是磁盘与服务器，而这些路径上的磁盘内容正是你改的）。',
+                `基线内容与服务器上该 revision 一致——**这 ${h.unverified.length} 个文件除外**，`,
+                '这次没法核对它们，基线在这些文件上对不对仍然未知。',
+                '比如服务器上还没有的新文件，或者单独更新过、版本已经比基线新的文件。',
                 '',
                 ...capPaths(h.unverified),
-                '',
-                '把这些改动提交或还原之后再体检一次，覆盖面才是完整的。',
               ].join('\n')
-            : '磁盘内容与服务器上该 revision 一致。',
+            : '基线内容与服务器上该 revision 一致。',
         blocking: false,
       }
     case 'lying':

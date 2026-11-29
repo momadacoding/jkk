@@ -1000,7 +1000,7 @@ fn replaced_at_or_above<'a>(path: &str, replaced: &'a BTreeSet<String>) -> Optio
 /// 代码类文件，单个通常很小。
 const BASE_FETCH_WORKERS: usize = 6;
 
-fn fetch_workers() -> usize {
+pub(crate) fn fetch_workers() -> usize {
     std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(BASE_FETCH_WORKERS)
@@ -1085,7 +1085,7 @@ fn rewrite_to_server(
 /// 任务按下标从小到大领取，一项失败之后各线程不再领新任务，但已领的照常跑完。于是下标最小的那个
 /// 失败项一定已被领走、跑完：它要么就是第一个报错的，要么下标比第一个报错的还小——而下标更小的
 /// 在第一个报错的被领走之前就都已领完。返回的就是它的错误，即串行执行时会停下的那一项。
-fn run_parallel<I: Sync, T: Send>(
+pub(crate) fn run_parallel<I: Sync, T: Send>(
     items: &[I],
     workers: usize,
     f: impl Fn(&I) -> Result<T> + Sync,
@@ -2186,7 +2186,8 @@ pub fn check_current_baseline(repo_root: &str) -> Result<Health> {
     let scope = WScope::for_repo(repo_root, &cfg)?;
     let wcs = crate::engine::svn_wc::enumerate_wcs(repo_root, &cfg.whitelist)?;
     let targets = check_targets(scope.roots(), &wcs);
-    let fixes = classify(&read_dirty(repo_root, &targets)?)?;
+    let dirty = read_dirty(repo_root, &targets)?;
+    let fixes = classify(&dirty)?;
     let explained = explained_paths(&fixes, &scope)?;
 
     // 基线树与磁盘树的差异里，**解释不了**的那些是独立的一份证据：它直接说明
@@ -2235,12 +2236,31 @@ pub fn check_current_baseline(repo_root: &str) -> Result<Health> {
     // 合并两份证据。`NotChecked` 原样透传——那是「没能验证」，不是「验证不通过」，
     // 把它降级成 Lying 会让离线场景寸步难行（spec §6.8.6）。
     //
-    // ⚠️ `unverified` 要原样带过去。第二份证据（基线树 vs 磁盘树）**同样**把
-    // `explained` 滤掉了，所以两份证据合起来仍然对那批路径一无所知。
+    // 两份证据都把 `explained` 滤掉了，对那批路径一无所知。第三份证据补的就是它们：
+    // 能核对的逐个拿 pristine 比基线树，对不上即撒谎，其余照旧报未覆盖（第 78 号 issue 第 3 条，
+    // 见 `svn_dirty_verify`）。只在前两份都通过时做：已经判了撒谎，再多列几个文件不改变结论
     Ok(match health {
         Health::NotChecked { reason } => Health::NotChecked { reason },
         Health::Verified { rev, unverified } if tree_evidence.is_empty() => {
-            Health::Verified { rev, unverified }
+            let checked = crate::engine::svn_dirty_verify::verify_explained(
+                repo_root,
+                &baseline_tree,
+                &map,
+                &dirty,
+                &fixes,
+                &unverified,
+                || read_dirty(repo_root, &targets),
+            )?;
+            if checked.lying.is_empty() {
+                Health::Verified {
+                    rev,
+                    unverified: checked.unverified,
+                }
+            } else {
+                Health::Lying {
+                    files: checked.lying,
+                }
+            }
         }
         Health::Verified { .. } => Health::Lying {
             files: tree_evidence,
