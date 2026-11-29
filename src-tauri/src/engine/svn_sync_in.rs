@@ -43,6 +43,7 @@ use crate::engine::svn_sync_check::{
     unmerged_paths, SyncInPreview,
 };
 use crate::engine::svn_sync_stash::{self as wip, RestoreOutcome};
+use crate::engine::svn_update_failure::UpdateFailure;
 use crate::engine::svn_util::{now_secs, pinned_rebase};
 use crate::engine::svn_wc::{enumerate_wcs, peg_safe};
 use crate::engine::svn_xml::{parse_status_entries, StatusEntry};
@@ -348,24 +349,37 @@ fn on_update_failed(
     j: &mut Journal,
     stderr: &str,
 ) -> Result<SyncInOutcome> {
+    let kind = UpdateFailure::classify(stderr);
     let cause = update_failed_error(stderr);
     let updated = updated_or_keep(repo, cfg, j, &cause)?;
     if !updated.is_empty() {
         return Err(GitError::new(
             "sync_in_update_incomplete",
             format!(
-                "svn update 没跑完就失败了。svn 原话：{}\n\n{}",
+                "{}。svn 原话：{}\n\n{}",
+                kind.headline("svn update 没跑完就失败了"),
                 stderr.trim(),
                 kept_for_continue(
                     &updated,
                     j,
-                    "请先在 TortoiseSVN 里对工作副本根目录跑一次 Clean up（清掉中断留下的锁），\
-                     等网络、VPN 正常后，点顶部横幅上的「继续」把这次更新跑完。\
-                     先用 TortoiseSVN 的 Update 补齐、再点「继续」也可以。",
+                    &format!(
+                        "{}，然后点顶部横幅上的「继续」把这次更新跑完。\
+                         先用 TortoiseSVN 的 Update 补齐、再点「继续」也可以。",
+                        kind.steps(true)
+                    ),
                 )
             ),
         ));
     }
+    // 下一步只在回退时给：记录保留的两条路（上面、`updated_or_keep`）要用户点「继续」，不是「更新」
+    let cause = GitError::new(
+        &cause.code,
+        format!(
+            "{}\n{}，然后再点「更新」。",
+            cause.message,
+            kind.steps(false)
+        ),
+    );
     rolled_back(repo, cfg, j, Disk::MaybeUpdated, cause)
 }
 
@@ -462,11 +476,13 @@ fn stale_error(dirty: &[String]) -> GitError {
     )
 }
 
+/// S5 失败的原因：按错误码说是什么问题（事故报告第 ⑥ 条），不含下一步——下一步看记录留没留。
 fn update_failed_error(stderr: &str) -> GitError {
     GitError::new(
         "sync_in_update_failed",
         format!(
-            "svn update 失败了（常见原因：VPN 没连、凭据过期）。svn 原话：{}",
+            "{}。svn 原话：{}",
+            UpdateFailure::classify(stderr).headline("svn update 失败了"),
             stderr.trim()
         ),
     )

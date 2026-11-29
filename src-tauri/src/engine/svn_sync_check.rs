@@ -256,6 +256,11 @@ fn check_sync_in_uncached(repo_root: &str) -> Result<SyncInPreview> {
         let path = e.path.as_str();
         let removed_dir =
             e.is_only_missing() && parents.contains(path) && !lost_non_w.contains(path);
+        // 两边都删了：update 只是把删除落到 SVN 里（事故报告第 ⑧ 条，Unity 删掉的孤儿 .meta）。
+        // 目录也一样，底下丢掉的非 W-file 服务器跟着一起删了，没有会被拉回来的东西
+        if e.is_deleted_on_both_sides() {
+            continue;
+        }
         if e.is_local_change() && !removed_dir && e.is_incoming() {
             outside.push(e.path.clone());
         }

@@ -878,6 +878,14 @@ impl UpdateStatusEntry {
     pub fn is_only_missing(&self) -> bool {
         self.item == "missing" && self.props != "modified"
     }
+
+    /// 本地不见了、服务器这次也删了它。只对带 `-u` 的结果有意义。
+    ///
+    /// update 先把它 Restored 再删掉，不冲突、什么都不丢（2026-11-28 fixture 实测，文件与目录
+    /// 都是）。本地改过内容（`modified`）再被服务器删掉是树冲突，不在此列。
+    pub fn is_deleted_on_both_sides(&self) -> bool {
+        self.item == "missing" && self.repos_item.as_deref() == Some("deleted")
+    }
 }
 
 /// `path`（正斜杠）的各级祖先目录，由近到远：`a/b/c` → `a/b`、`a`。
