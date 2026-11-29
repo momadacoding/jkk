@@ -406,6 +406,8 @@ fn sync_commands_suspend_the_watcher_and_their_engine_entries_take_the_lock() {
     assert!(fn_body(&eng, "continue_sync").contains("take_over("));
     assert!(fn_body(&eng, "abort_sync").contains("take_over("));
     assert!(fn_body(&eng, "take_over").contains("svn_lock::acquire"));
+    // 锁内重读之后核对是不是同一条记录（第 75 号 issue）；判定本身的单测在 `svn_sync_in` 里
+    assert!(fn_body(&eng, "take_over").contains("same_record("));
 }
 
 /// 三个会写的交付命令都挂起 watcher 并在结束后补发 repo-changed（spec §5.2），

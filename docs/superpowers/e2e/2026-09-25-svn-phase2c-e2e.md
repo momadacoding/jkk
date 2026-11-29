@@ -505,7 +505,7 @@ Remove-Item -Recurse -Force $fix.FullName
 | rebase / stash 冲突是正常出口，锁放开 | `a_rebase_conflict_stops_with_the_lock_released`、`a_stash_conflict_keeps_the_stash_and_marks_it_applied` |
 | 每个 phase 崩溃后继续 / 放弃 | `svn_sync_in.rs` 的「造现场」一组（`start` 到 `applying-stash`） |
 | 冲突期间分支被外面动过 / 外面 abort 了 rebase | `continue_refuses_when_the_branch_moved_during_a_conflict`、`continue_refuses_when_the_rebase_was_aborted_outside` |
-| S3 被 Unity 式占用、S4 基线说谎、S5 断网、S5 文本 / 树冲突 | `a_file_held_open_during_checkout_is_named_and_rolled_back`、`a_lying_baseline_is_caught_at_s4_and_rolled_back`、`update_failure_returns_to_the_original_branch`、`an_update_conflict_outside_git_rolls_back_and_points_to_tortoisesvn`、`a_tree_conflict_rolls_back` |
+| S3 被 Unity 式占用、S4 基线说谎、S5 一开始就断网（途中失败见 `a_half_done_update_that_fails_keeps_the_record_instead_of_writing_old_content_back`）、S5 文本 / 树冲突 | `a_file_held_open_during_checkout_is_named_and_rolled_back`、`a_lying_baseline_is_caught_at_s4_and_rolled_back`、`a_server_unreachable_when_s5_starts_returns_to_the_original_branch`、`an_update_conflict_outside_git_rolls_back_and_points_to_tortoisesvn`、`a_tree_conflict_rolls_back` |
 | 外部整体 update 的接管、新增文件、相邻行冲突、继续到更新的 revision | `svn_sync_in.rs` 的 7A 一组 |
 | stash 按 opid 找、按 OID drop、撞名预检与 A17 放宽 | `src-tauri/tests/svn_sync_stash.rs` |
 | 前置检查（merge、detached、pinned、svn 冲突、断网、`.gitignore`） | `src-tauri/tests/svn_sync_check.rs` |

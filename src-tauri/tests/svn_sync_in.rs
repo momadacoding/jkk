@@ -887,6 +887,64 @@ fn abort_a_rebase_conflict_goes_back_to_before() {
 }
 
 #[test]
+fn abort_after_the_rebase_was_finished_outside_points_to_continue() {
+    // 第 75 号 issue（PR 第 49 条第二轮 review 第 5 条）：用户在外面自己解决冲突、走完了 rebase。
+    // 这时要回到更新前只能 `reset --hard`，拒绝是对的；但报错要告诉用户点「继续」收尾
+    let fx = hybrid_with_colleague();
+    rebase_conflict(&fx);
+    write(&fx, "Code/A.cs", "a-resolved\n");
+    git(&fx, &["add", "Code/A.cs"]);
+    run_git_env_editor_true(&fx, &["rebase", "--continue"]);
+    let replayed = git(&fx, &["rev-parse", "HEAD"]);
+
+    let err = abort_sync(&fx.wc_str()).unwrap_err();
+    assert_eq!(err.code, "sync_in_rebase_done_outside", "{}", err.message);
+    assert_eq!(
+        err.message,
+        "这次更新的 rebase 已经在外面走完了：分支 `work` 已经重放到新基线上，回不到更新前。\
+         记录已保留，请点顶部横幅上的「继续」收尾，它会把未提交的改动放回来。"
+    );
+    assert_eq!(git(&fx, &["rev-parse", "HEAD"]), replayed, "分支没被动");
+    assert_eq!(phase(&fx), Some(Phase::Rebase));
+    assert_eq!(our_stashes(&fx), 1, "WIP 还在");
+
+    // 照着做
+    assert_eq!(
+        continue_sync(&fx.wc_str()).unwrap(),
+        SyncInOutcome::Done { new_rev: 2 }
+    );
+    assert_eq!(read(&fx, "Code/A.cs"), "a-resolved\n");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
+}
+
+#[test]
+fn abort_after_an_outside_rebase_onto_a_moved_baseline_does_not_point_to_continue() {
+    // 独立 review 第 2 条：外面走完 rebase 之后基线又被挪走，「继续」也走不通
+    // （`published_baseline` 拒绝），不能让「放弃」把用户支到「继续」那里去
+    let fx = hybrid_with_colleague();
+    rebase_conflict(&fx);
+    write(&fx, "Code/A.cs", "a-resolved\n");
+    git(&fx, &["add", "Code/A.cs"]);
+    run_git_env_editor_true(&fx, &["rebase", "--continue"]);
+    move_baseline_outside(&fx);
+
+    let err = abort_sync(&fx.wc_str()).unwrap_err();
+    assert_eq!(err.code, "sync_in_state_changed", "{}", err.message);
+    assert_eq!(
+        continue_sync(&fx.wc_str()).unwrap_err().code,
+        "sync_in_state_changed",
+        "前提：「继续」此时也走不通"
+    );
+    assert_eq!(phase(&fx), Some(Phase::Rebase));
+    assert_eq!(our_stashes(&fx), 1, "WIP 还在");
+}
+
+/// 在外面跑一条会打开编辑器的 git 命令（`rebase --continue`），接受 git 给的提交信息。
+fn run_git_env_editor_true(fx: &SvnFixture, args: &[&str]) {
+    app_lib::engine::git_cli::run_git_env(&fx.wc_str(), args, &[("GIT_EDITOR", "true")]).unwrap();
+}
+
+#[test]
 fn continue_refuses_when_the_branch_moved_during_a_conflict() {
     // Review Focus 4 / A14：冲突期间锁是放开的
     let fx = hybrid_with_colleague();
@@ -1449,8 +1507,14 @@ fn a_lying_baseline_is_caught_at_s4_and_rolled_back() {
 }
 
 #[test]
-fn update_failure_returns_to_the_original_branch() {
-    // Review Focus 3：从「S3 之后崩溃」继续，此时服务器不可达
+fn a_server_unreachable_when_s5_starts_returns_to_the_original_branch() {
+    // Review Focus 3 的回退出口：从「S3 之后崩溃」继续，S5 一开始就连不上服务器（fixture 仓库被
+    // 改名），一个文件都没换。WIP 回来、HEAD 回原分支、基线不动、锁释放。
+    //
+    // 原名 `update_failure_returns_to_the_original_branch`，说的是「S5 途中断网」，测的却不是
+    // （第 75 号 issue，M6）。update 换掉了一部分文件之后才失败的现场见
+    // `a_half_done_update_that_fails_keeps_the_record_instead_of_writing_old_content_back`：
+    // 按 2026-11-28 的 A5 修订那种现场**不回退**，与这里的结局不同
     let fx = hybrid_with_colleague();
     with_wip(&fx);
     let j = s1(&fx, "op-net");
@@ -2342,6 +2406,58 @@ fn s8_left_baseline_bytes(fx: &SvnFixture, opid: &str, residue: &str) -> Journal
     j.new_baseline_oid = Some(c);
     svn_journal::write(&fx.wc_str(), &j).unwrap();
     j
+}
+
+/// 第 75 号 issue M5：S8 切回原分支没切干净时，报错要说下一步。此时基线已经发布、记录保留，
+/// 用户能做的是关掉占着文件的程序再点「继续」，或者「放弃」。
+#[cfg(windows)]
+#[test]
+fn a_failed_s8_says_what_to_do_next() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fx = hybrid_with_colleague();
+    fx.colleague_commits("Code/A.cs", "a2\n");
+    write(&fx, "Code/B.cs", "b-local\n");
+    commit(&fx, "local B"); // 切回 work 必须改写 B.cs
+    write(&fx, "Code/New.cs", "wip-new\n");
+    let mut j = s5(&fx, "op-s8held");
+    let (tree, c) = built_commit(&fx, &j, None);
+    let old = j.baseline_oid_before.clone().unwrap();
+    git(&fx, &["update-ref", "refs/heads/svn/base", &c, &old]); // S7 发布
+    git(&fx, &["read-tree", "svn/base"]); // S7 索引对齐
+    j.phase = Phase::BaselineReady;
+    j.capture_tree = Some(tree);
+    j.new_baseline_oid = Some(c);
+    svn_journal::write(&fx.wc_str(), &j).unwrap();
+
+    const FILE_SHARE_READ: u32 = 0x1;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(fx.wc().join("Code/B.cs"))
+        .unwrap();
+    let r = continue_sync(&fx.wc_str());
+    drop(held);
+
+    let err = r.unwrap_err();
+    assert_eq!(err.code, "sync_in_checkout_failed", "{}", err.message);
+    assert!(err.message.contains("Code/B.cs"), "{}", err.message);
+    assert!(
+        err.message.ends_with(
+            "基线已经更新到 r2，记录已保留。关掉占着文件的程序之后，点顶部横幅上的「继续」\
+             接着把分支重放上去；不想更新了就点「放弃」回到更新前。"
+        ),
+        "{}",
+        err.message
+    );
+    assert_eq!(phase(&fx), Some(Phase::BaselineReady));
+
+    // 照着做：程序关掉之后「继续」能走完
+    assert_eq!(
+        continue_sync(&fx.wc_str()).unwrap(),
+        SyncInOutcome::Done { new_rev: 2 }
+    );
+    assert_eq!(read(&fx, "Code/B.cs"), "b-local\n");
+    assert_eq!(read(&fx, "Code/New.cs"), "wip-new\n");
 }
 
 #[test]

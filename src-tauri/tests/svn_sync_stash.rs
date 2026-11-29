@@ -8,8 +8,8 @@ mod svn_fixtures;
 use app_lib::engine::git_cli::run_git;
 use app_lib::engine::svn_journal::{read, Flow, Journal, Phase};
 use app_lib::engine::svn_sync_stash::{
-    drop_wip, find_by_opid, pin_ref, read_stash_ref, restore_wip, restore_wip_keeping_index,
-    settle_stashing, stash_wip, RestoreOutcome,
+    drop_wip, drop_wip_seen, find_by_opid, pin_ref, read_stash_ref, restore_wip,
+    restore_wip_keeping_index, settle_stashing, stash_oids, stash_wip, RestoreOutcome,
 };
 use svn_fixtures::hybrid_with_colleague;
 
@@ -206,6 +206,120 @@ fn restore_applies_and_drop_removes_only_ours() {
         run_git(&root, &["rev-parse", "-q", "--verify", &pin_ref("op-r")]).ok(),
         None,
         "钉住的 ref 已删"
+    );
+}
+
+#[test]
+fn a_drop_that_hit_someone_elses_stash_puts_it_back_and_keeps_ours() {
+    // 第 75 号 issue M1：定位之后、drop 之前外部又压了一条，位置错开，删掉的是那一条。
+    // 用过时的 `seen` 造同一个形状：我们那条在快照里是 stash@{0}，真正的栈里已经是 stash@{1}
+    let fx = hybrid_with_colleague();
+    let root = fx.wc_str();
+    std::fs::write(fx.wc().join("Code/A.cs"), "a-wip\n").unwrap();
+    let mut j = journal("op-race");
+    stash_wip(&root, &mut j, &wl()).unwrap();
+    let ours = j.stash_oid.clone().unwrap();
+    let seen = stash_oids(&root).unwrap();
+    std::fs::write(fx.wc().join("Code/B.cs"), "someone\n").unwrap();
+    git(&root, &["stash", "push", "-m", "pushed in between"]);
+    let theirs = git(&root, &["rev-parse", "refs/stash"]);
+
+    let err = drop_wip_seen(&root, "op-race", &ours, &seen).unwrap_err();
+
+    assert_eq!(err.code, "sync_stash_drop_raced");
+    assert!(
+        err.message.contains(&theirs),
+        "报错指名放回的那条：{}",
+        err.message
+    );
+    let now = stash_oids(&root).unwrap();
+    assert!(now.contains(&ours), "我们那条还在：{now:?}");
+    assert!(now.contains(&theirs), "误删的那条放回去了：{now:?}");
+    assert_eq!(
+        git(&root, &["rev-parse", &pin_ref("op-race")]),
+        ours,
+        "没删成就不能解钉"
+    );
+}
+
+#[test]
+fn a_drop_after_ours_was_popped_outside_puts_the_other_back() {
+    // 独立 review 第 1 条：快照里我们那条是 stash@{0}，drop 之前它被外部 pop 掉了，stash@{0}
+    // 成了别人的。只看「我们那条还在不在」会把这次当成功、解钉、吞掉别人的 WIP
+    let fx = hybrid_with_colleague();
+    let root = fx.wc_str();
+    std::fs::write(fx.wc().join("Code/B.cs"), "someone\n").unwrap();
+    git(&root, &["stash", "push", "-m", "someone else WIP"]);
+    let theirs = git(&root, &["rev-parse", "refs/stash"]);
+    std::fs::write(fx.wc().join("Code/A.cs"), "a-wip\n").unwrap();
+    let mut j = journal("op-popped");
+    stash_wip(&root, &mut j, &wl()).unwrap();
+    let ours = j.stash_oid.clone().unwrap();
+    let seen = stash_oids(&root).unwrap();
+    git(&root, &["stash", "drop", "stash@{0}"]); // 外部把我们那条拿走了
+
+    let err = drop_wip_seen(&root, "op-popped", &ours, &seen).unwrap_err();
+
+    assert_eq!(err.code, "sync_stash_drop_raced");
+    let now = stash_oids(&root).unwrap();
+    assert!(now.contains(&theirs), "误删的那条放回去了：{now:?}");
+    assert_eq!(
+        git(&root, &["rev-parse", &pin_ref("op-popped")]),
+        ours,
+        "没删成我们那条就不能解钉"
+    );
+}
+
+/// 第 75 号 issue M2：A17 要先从磁盘拿掉几个「三处同一个 blob」的文件。拿到一半删不掉（被程序以
+/// share=Read 占着，Unity 的方式）时，已经拿掉的那几个要放回来，不能留着一个缺文件的磁盘报错返回。
+#[cfg(windows)]
+#[test]
+fn a_lift_that_fails_halfway_puts_back_what_it_already_removed() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fx = hybrid_with_colleague();
+    let root = fx.wc_str();
+    std::fs::write(fx.wc().join("Code/X.cs"), "x\n").unwrap();
+    std::fs::write(fx.wc().join("Code/Y.cs"), "y\n").unwrap();
+    let mut j = journal("op-lift");
+    stash_wip(&root, &mut j, &wl()).unwrap();
+    let oid = j.stash_oid.clone().unwrap();
+    // 同样的字节又作为已跟踪文件回到磁盘（外部 update 之后基线跟上的形状）
+    std::fs::write(fx.wc().join("Code/X.cs"), "x\n").unwrap();
+    std::fs::write(fx.wc().join("Code/Y.cs"), "y\n").unwrap();
+    git(&root, &["add", "Code/X.cs", "Code/Y.cs"]);
+    git(&root, &["commit", "-qm", "server added X and Y"]);
+
+    let r = {
+        // ls-tree 按路径排序：先拿掉 X，再在 Y 上失败
+        let _hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ：可读，不可删
+            .open(fx.wc().join("Code/Y.cs"))
+            .unwrap();
+        restore_wip(&root, &oid)
+    };
+
+    // 真的走到了「拿到一半」：在 Y 上失败，而不是更早因为别的原因报错（独立 review 第 6 条）
+    let err = r.unwrap_err();
+    assert_eq!(err.code, "stash_lift_failed", "{}", err.message);
+    assert!(err.message.contains("Code/Y.cs"), "{}", err.message);
+    assert_eq!(
+        std::fs::read_to_string(fx.wc().join("Code/X.cs"))
+            .ok()
+            .as_deref(),
+        Some("x\n"),
+        "已经拿掉的 X 放回来了"
+    );
+    assert_eq!(
+        git(&root, &["status", "--porcelain", "--", "Code"]),
+        "",
+        "磁盘回到调用之前"
+    );
+    assert_eq!(
+        find_by_opid(&root, "op-lift").unwrap(),
+        Some(oid),
+        "stash 原样"
     );
 }
 
