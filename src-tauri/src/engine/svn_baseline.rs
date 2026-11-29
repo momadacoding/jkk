@@ -476,7 +476,7 @@ fn unique_index_path(repo_root: &str) -> Result<PathBuf> {
 }
 
 /// `.git/` 下一个本进程独占的文件名（pid + 纳秒 + 序号）。
-fn unique_git_dir_path(repo_root: &str, ext: &str) -> Result<PathBuf> {
+pub(crate) fn unique_git_dir_path(repo_root: &str, ext: &str) -> Result<PathBuf> {
     Ok(git_dir(repo_root)?.join(unique_file_name(ext)))
 }
 
