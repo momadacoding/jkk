@@ -47,7 +47,36 @@ fn a_held_file_is_reported_as_in_use_not_as_an_unfinished_work_queue() {
     // E155009 在前、真正的原因 E720005 在后：不能按第一个码归成「上次操作没跑完」
     let k = UpdateFailure::classify(FILE_IN_USE);
     assert_eq!(k, UpdateFailure::FileInUse);
-    assert!(k.steps(false).starts_with("请先关掉占着文件的程序，再"));
+    // 原因在前、Clean up 在后：文件还被占着时 Clean up 跑工作队列会撞上同一个文件
+    let steps = k.steps(false);
+    assert!(steps.starts_with("请先关掉占着文件的程序"), "{steps}");
+    assert!(steps.ends_with(CLEANUP), "{steps}");
+    // E720005 也是只读、权限不够的码（review 第 6 条）
+    assert!(k.cause().unwrap().contains("只读"));
+}
+
+#[test]
+fn an_unfinished_work_queue_on_its_own_asks_for_cleanup() {
+    // review 第 4 条：E155009 底下不是拒绝访问时，同样要 Clean up 才能接着用
+    let s = "svn: E155009: Failed to run the WC DB work queue associated with 'C:\\fx\\wc', \
+             work item 2 (file-install A.cs 1 0 1 1)\n\
+             svn: E200002: Something else went wrong\n";
+    let k = UpdateFailure::classify(s);
+    assert_eq!(k, UpdateFailure::WcLocked);
+    assert!(k.steps(false).contains(CLEANUP));
+}
+
+#[test]
+fn auth_advice_never_tells_the_user_to_run_svn_update() {
+    // review 第 2 条：回退之后分支在旧基线上，叫人去 TortoiseSVN Update 会让基线失同步
+    let k = UpdateFailure::Auth;
+    for interrupted in [false, true] {
+        let steps = k.steps(interrupted);
+        assert!(!steps.contains("Update"), "{steps}");
+        assert!(steps.contains("Repo-browser"), "{steps}");
+    }
+    // review 第 3 条：跑了一半时锁先清掉，否则重新登录用的那次 svn 操作会报「工作副本被锁」
+    assert!(k.steps(true).starts_with(&format!("请先{CLEANUP}，再")));
 }
 
 #[test]

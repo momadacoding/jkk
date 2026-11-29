@@ -14,11 +14,11 @@ pub const CLEANUP: &str = "在 TortoiseSVN 里对工作副本根目录跑一次 
 pub enum UpdateFailure {
     /// 服务器拒绝了凭据。
     Auth,
-    /// 有文件被别的程序占着（Unity、IDE、杀毒软件），svn 换不掉它。
+    /// svn 写不进某个文件：被别的程序占着（Unity、IDE、杀毒软件），或没有写权限。
     FileInUse,
     /// 工作副本数据库（`.svn/wc.db`）被别的进程锁着，svn 等锁超时（E200033）。
     DbBusy,
-    /// 上一次 svn 操作没跑完，留下了写锁（E155004 / E155037）。
+    /// 上一次 svn 操作没跑完：留下了写锁或没做完的工作队列（E155004 / E155037 / E155009）。
     WcLocked,
     /// 连不上服务器。
     Unreachable,
@@ -37,14 +37,16 @@ impl UpdateFailure {
         if has(&["E170001", "E215004"]) {
             return Self::Auth;
         }
-        // E720005 拒绝访问（实测）；E720032 / E720033 共享、锁冲突（Windows 错误 32 / 33 + 720000）
+        // E720005 拒绝访问（实测；只读属性、权限不够也是它，文案两种都说）；
+        // E720032 / E720033 共享、锁冲突（Windows 错误 32 / 33 + 720000）
         if has(&["E720005", "E720032", "E720033"]) {
             return Self::FileInUse;
         }
         if has(&["E200033"]) {
             return Self::DbBusy;
         }
-        if has(&["E155004", "E155037"]) {
+        // E155009 单独出现（工作队列没做完、底下不是拒绝访问）同样要 Clean up 才能接着用（review 第 4 条）
+        if has(&["E155004", "E155037", "E155009"]) {
             return Self::WcLocked;
         }
         if crate::engine::svn_health::server_unreachable(stderr) {
@@ -58,7 +60,8 @@ impl UpdateFailure {
         Some(match self {
             Self::Auth => "SVN 服务器不接受你的账号（凭据过期或没保存）",
             Self::FileInUse => {
-                "有文件被别的程序占着、svn 换不掉它（多半是 Unity，也可能是 IDE 或杀毒软件）"
+                "svn 写不进某个文件：被别的程序占着（多半是 Unity，也可能是 IDE 或杀毒软件），\
+                 或者文件是只读的、没有写权限"
             }
             Self::DbBusy => {
                 "工作副本数据库（.svn/wc.db）被别的程序锁着，svn 等锁超时了\
@@ -71,10 +74,18 @@ impl UpdateFailure {
     }
 
     /// 让失败的原因消失的那一步，不含 Clean up。
+    ///
+    /// 不能叫人在工作副本上跑 TortoiseSVN Update：回退之后分支停在旧基线上，直接 update 会把
+    /// 同事的改动变成「你的本地修改」，基线随之失同步（review 第 2 条）。认证只用不改树的操作刷新。
     fn remedy(self) -> &'static str {
         match self {
-            Self::Auth => "在 TortoiseSVN 里对工作副本做一次 Update，按提示重新输入账号密码并保存",
-            Self::FileInUse => "关掉占着文件的程序",
+            Self::Auth => {
+                "在 TortoiseSVN 里对工作副本打开 Repo-browser（只看、不改文件），\
+                 按提示重新输入账号密码并勾选保存"
+            }
+            Self::FileInUse => {
+                "关掉占着文件的程序（多半是 Unity）；没开别的程序时，看看文件是不是只读"
+            }
             Self::DbBusy => "等别的 SVN 操作结束",
             Self::WcLocked => "确认没有别的 SVN 操作还在跑",
             Self::Unreachable => "连上 VPN、确认网络正常",
@@ -83,18 +94,24 @@ impl UpdateFailure {
     }
 
     /// 失败本身就会在工作副本上留下写锁：本地的这几类都是 svn 写到一半停下的。
+    ///
+    /// 也决定先后：这几类的原因不先解除，Clean up 会撞上同一个问题（文件还被占着、wc.db 还被锁着），
+    /// 所以原因在前、Clean up 在后；其余几类反过来，锁不先清掉，重新登录、处理 svn 原话里的问题时
+    /// 跑的 svn 操作会报「工作副本被锁」（review 第 3 条）。
     fn leaves_locks(self) -> bool {
         matches!(self, Self::FileInUse | Self::DbBusy | Self::WcLocked)
     }
 
     /// 「请先……，再……」，不带句号，调用方接上最后一步。
     ///
-    /// `interrupted`：调用方已知 update 跑到了一半（换掉了文件），这时无论哪一类都要 Clean up；
+    /// `interrupted`：调用方已知或不能排除 update 跑到了一半，这时无论哪一类都要 Clean up；
     /// 否则只有本身会留下写锁的几类才要。没跑到一半却留了锁的，下次预览会拦下并提示 Clean up
     /// （`svn_sync_check::preview_sync_in` 查写锁）。
     pub fn steps(self, interrupted: bool) -> String {
-        if interrupted || self.leaves_locks() {
+        if self.leaves_locks() {
             format!("请先{}，再{CLEANUP}", self.remedy())
+        } else if interrupted {
+            format!("请先{CLEANUP}，再{}", self.remedy())
         } else {
             format!("请先{}", self.remedy())
         }

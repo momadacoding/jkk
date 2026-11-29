@@ -351,7 +351,12 @@ fn on_update_failed(
 ) -> Result<SyncInOutcome> {
     let kind = UpdateFailure::classify(stderr);
     let cause = update_failed_error(stderr);
-    let updated = updated_or_keep(repo, cfg, j, &cause)?;
+    // 核对失败时记录也留着，update 是否跑了一半不知道：按跑了一半给下一步（review 第 5 条）
+    let kept = format!(
+        "{}，然后在顶部横幅上点「继续」或「放弃」。",
+        kind.steps(true)
+    );
+    let updated = updated_or_keep(repo, cfg, j, &cause, &kept)?;
     if !updated.is_empty() {
         return Err(GitError::new(
             "sync_in_update_incomplete",
@@ -371,25 +376,19 @@ fn on_update_failed(
             ),
         ));
     }
-    // 下一步只在回退时给：记录保留的两条路（上面、`updated_or_keep`）要用户点「继续」，不是「更新」
-    let cause = GitError::new(
-        &cause.code,
-        format!(
-            "{}\n{}，然后再点「更新」。",
-            cause.message,
-            kind.steps(false)
-        ),
-    );
-    rolled_back(repo, cfg, j, Disk::MaybeUpdated, cause)
+    // 「再点更新」只在真的回退完、记录已删时才对，交给 `rolled_back` 按结果决定接不接
+    let retry = format!("{}，然后再点「更新」。", kind.steps(false));
+    rolled_back_then(repo, cfg, j, Disk::MaybeUpdated, cause, Some(&retry))
 }
 
 /// [`updated_by_svn`]，失败时**原因在前**（与 [`rolled_back`] 同一条规矩）：核对不成就不回退，
-/// 记录留着，用户先要知道 update 为什么没成。
+/// 记录留着，用户先要知道 update 为什么没成。`next` 是记录保留时的下一步（含点哪个按钮）。
 fn updated_or_keep(
     repo: &str,
     cfg: &SvnConfig,
     j: &Journal,
     cause: &GitError,
+    next: &str,
 ) -> Result<Vec<String>> {
     updated_by_svn(repo, cfg, j).map_err(|e| {
         // 不用原因自己的错误码：`sync_in_update_failed` 约定的是「已回退」，这里记录是留着的
@@ -397,7 +396,7 @@ fn updated_or_keep(
             "sync_in_update_incomplete",
             format!(
                 "{}\n\n另外：没能核对 svn update 换掉了哪些 git 管的文件（{}），所以没有回退，\
-                 记录已保留。处理好之后在顶部横幅上点「继续」或「放弃」。",
+                 记录已保留。{next}",
                 cause.message, e.message
             ),
         )
@@ -412,7 +411,13 @@ fn on_update_conflict(
 ) -> Result<SyncInOutcome> {
     // update 跑完了才会走到这里，git 管的文件多半已经换成新版：回退同样会把它们写回旧内容
     let cause = update_conflict_error(conflicts);
-    let updated = updated_or_keep(repo, cfg, j, &cause)?;
+    let updated = updated_or_keep(
+        repo,
+        cfg,
+        j,
+        &cause,
+        "处理好之后在顶部横幅上点「继续」或「放弃」。",
+    )?;
     if !updated.is_empty() {
         return Err(GitError::new(
             "sync_in_update_conflict",
@@ -437,15 +442,29 @@ fn rolled_back(
     disk: Disk,
     cause: GitError,
 ) -> Result<SyncInOutcome> {
+    rolled_back_then(repo, cfg, j, disk, cause, None)
+}
+
+/// [`rolled_back`]，回退完（记录已删）时再接上 `retry`。没回退完时记录还在、要看横幅，
+/// 「再点更新」就是错的下一步（review 第 1 条），所以只在那两种结果后面接。
+fn rolled_back_then(
+    repo: &str,
+    cfg: &SvnConfig,
+    j: &mut Journal,
+    disk: Disk,
+    cause: GitError,
+    retry: Option<&str>,
+) -> Result<SyncInOutcome> {
     let orig = j.orig_branch.clone().unwrap_or_default();
+    let retry = retry.map(|r| format!("\n{r}")).unwrap_or_default();
     let tail = match back_to_orig(repo, cfg, j, disk) {
         Ok(RestoreStep::Finished) => {
-            format!("已回到分支 `{orig}`，未提交的改动已放回；基线没有变。")
+            format!("已回到分支 `{orig}`，未提交的改动已放回；基线没有变。{retry}")
         }
         // 没有横幅可看（记录已删）：暂存的那份在哪要在这里说清楚
         Ok(RestoreStep::StageKept { oid, files }) => format!(
             "已回到分支 `{orig}`，未提交的改动已放回；基线没有变。但「已暂存」的状态没保住{}\
-             原始备份留在 stash 列表里（{oid}），需要时用 `git show {oid}^2:<文件>` 查看暂存的版本。",
+             原始备份留在 stash 列表里（{oid}），需要时用 `git show {oid}^2:<文件>` 查看暂存的版本。{retry}",
             if files.is_empty() {
                 "。".to_string()
             } else {
