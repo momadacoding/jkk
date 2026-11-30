@@ -7,7 +7,7 @@ import { ALL_CAPABILITIES, type Capabilities } from '../engine/capabilities'
 import type { WorktreeHolder } from '../engine/worktreeHolders'
 import {
   auditIsDue,
-  canApplyFollowedSync,
+  followedSyncRefusal,
   idleAuditIsDue,
   type AuditMark,
   isPlainCommitOn,
@@ -1198,14 +1198,20 @@ export function useRepoStore() {
    * - 记带回的 HEAD，否则补发的 `repo-changed` 读到新 HEAD 会再强制跑一轮。
    */
   const applyFollowedSync = (path: string, sync: SyncAfterFollow, since: number): boolean => {
-    if (!samePath(openedPath.current ?? '', path)) return false
+    if (!samePath(openedPath.current ?? '', path)) {
+      perfMark('applyFollowedSync', { applied: false, reason: 'otherRepo' })
+      return false
+    }
     const head = observedHead(sync.head)
     const scene = {
       writtenSinceFollow: svnSyncWrites.current !== since,
       stampsKnown: lastWcDbStamps.current.value !== null,
       pending: headRequested.current,
     }
-    if (!canApplyFollowedSync(scene, head)) return false
+    // 拒了就要多跑一遍全量 `svn status`，记下是哪一条（决策日志 2026-11-30 T4）
+    const refusal = followedSyncRefusal(scene, head)
+    perfMark('applyFollowedSync', refusal ? { applied: false, reason: refusal } : { applied: true })
+    if (refusal) return false
     refreshGate.begin('svnSync')
     latestVerdict.current = sync.status.verdict.kind
     latestSync.current = sync.status
