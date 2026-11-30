@@ -11,7 +11,7 @@
 | T2 `replay_onto` 接会话 | 完成 | `engine/svn_replay.rs` 的 `MergeSession`、`conflict_from`、`fault` | `svn_replay` 19、`replay_inproc_identity` 1、`git_read_replay` 8 与 20 个跟进/交付二进制全过 |
 | T3 对照测试 | 完成 | `tests/replay_merge_session.rs` | 13 条全过；对调 cur/theirs 的变异 3 条变红 |
 | T4 进程预算测试 | 完成 | `tests/svn_follow_replay_budget.rs` | 1 条通过，进程表见 T4 节 |
-| T5 全量验证、review、Draft PR | 进行中 | review 修复见 T5 节 | 见 T5 节 |
+| T5 全量验证、review、Draft PR | 完成 | review 修复见 T5 节；Draft PR | `cargo fmt --check`、`cargo clippy --all-targets` 零告警；全量 101 个测试二进制逐个跑：2107 条过、1 条失败（`no_console_window`，已修）；修复后 lib 231 条与重放/交付/跟进相关二进制复跑全过 |
 | T6 装机实测 | 待发版 | | |
 
 ## T0
