@@ -11,7 +11,19 @@
 | T2 `.git/mygitclient-svnlog*` 不叫醒刷新 | 完成 | `watch.rs` `is_relevant`；单测 1（先红后绿） | 同上 |
 | T3 打点：仓库的 `core.fsmonitor`、挂起期间攒下的批次 | 完成 | `watch start` 记录（`meta.fsmonitor`: unset/off/daemon/hook/unknown）；`repo-changed cause` 加 `meta.duringSuspend` | 同上；fmt / clippy 干净 |
 | T4 打点：跟进带回判定被拒的原因 | 完成 | `svnSync.ts` `followedSyncRefusal`；`applyFollowedSync` mark（`applied`、`reason`: writtenSinceFollow/stampsUnknown/pendingOtherHead/otherRepo/notCarried） | `pnpm build`；`pnpm test` 2161/2161 |
-| 收尾 | 未做 | `cargo test --test svn_follow`、独立 review、push / Draft PR | 用量上限中断 |
+| 收尾 | 完成 | 独立 review（`/code-review high`）修复；Draft PR | `cargo test --test svn_follow` 144/144；review 修复后 `cargo test --lib` 232/232、fmt / clippy 干净 |
+
+## 独立 review（`/code-review high`）
+
+| 条目 | 级别 | 处理 |
+|---|---|---|
+| `repo_fsmonitor` 测试断言 `unset`，开发机全局开了 `core.fsmonitor` 就红 | important | **修**：只断言仓库本地层设的值（本地盖过全局），不再断言 `unset` |
+| Windows daemon 实测在不支持 daemon 的环境报红 | nit | **修**：先轮询 `git fsmonitor--daemon status` 最多 10 秒，起不来就打印原因跳过；本机实测走的是正常路径 |
+| `/fsmonitor--daemon` 子串会误伤名字里带它的 ref、reflog | nit | **修**：`is_fsmonitor_daemon_path` 只认 `.git/` 或 `.git/worktrees/<名字>/` 那一层；单测补 ref、reflog、worktree HEAD |
+| 自己解析布尔与 git 不一致（只写键名、整数） | nit | **修**：改用 libgit2 的 `get_bool`，解析不成布尔才算 hook；单测覆盖 `2`、`-1`、只写键名 |
+| `duringSuspend` 按收到时刻判，会漏记 | nit | 注释与本日志写明它是**下限**；不改，够判断「有没有、多不多」 |
+| bare 仓库的 worktree、`--separate-git-dir` 下 gitdir 不叫 `.git`，过滤全不生效 | pre_existing | 不在本 PR：`is_relevant` 整体按字面 `/.git/` 判断，是已有的布局缺口。跟进项 |
+| `svn_log_cache::cache_path` 在 linked worktree 里 `.git` 是文件，写缓存失败 | pre_existing | 不在本 PR，跟进项 |
 
 ## 报告核对（动手前）
 
