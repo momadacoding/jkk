@@ -6,7 +6,7 @@
 
 **Architecture:** `git_cli.rs` 新增一个逐行交互的 git 进程封装 `GitLineSession`（经 `git_command` 起进程）。`svn_replay.rs` 在 `replay_onto` 里按需建一个 `MergeSession`，`merge()` 先走会话，会话出任何问题就退回现在的单次调用。两个调用方（交付、跟进）不改。
 
-**Tech Stack:** Rust（`std::process`）、git CLI ≥ 2.40 的 `merge-tree --stdin`、cargo test + fixture 仓库。
+**Tech Stack:** Rust（`std::process`）、git CLI ≥ 2.49 的 `merge-tree --stdin`（更老的 git 走单次调用）、cargo test + fixture 仓库。
 
 **Spec:** 本计划自带设计（第 1 节）。来源是 2026-11-30 的方案报告（在对话里，没有入库），以及同日对照代码与实测的核实结论。报告里要改的 3 处已经改进本文：git 版本的理由、`require_oid`、perf 记录的含义。
 
@@ -28,7 +28,7 @@
 坏的一行：前面的记录照常输出，进程退出 128，stderr 写原因
 ```
 
-- 每写一行就能读到这一行的结果，不用等 stdin 关闭。
+- 每写一行就能读到这一行的结果，不用等 stdin 关闭。**只对 git ≥ 2.49.0 成立**：更早的版本不 flush，见 Global Constraints。
 - 会话能读到别的进程刚建的提交：每行之后另起 commit-tree，下一行引用它，结果正常。
 - merge / diff3 / zdiff3 三种 `merge.conflictStyle` 下，单次调用与 `--stdin` 的输出逐字节相同。覆盖了内容冲突、改/删冲突、中文路径和干净合并。
 
@@ -59,7 +59,7 @@ force_single 注入 / 已标记 broken / 三个 OID 任一不过 require_oid  �
 ## Global Constraints
 
 - 不新增依赖（npm、crate 都不加）。
-- git 下限不变：全局 2.36（`git_cli.rs:39`），交付慢路径 2.40（`git_cli.rs:26`），跟进 2.43（`svn_follow.rs:131`）。`--stdin` 和 `[<base> -- ]` 行格式从 git 2.40.0 的文档起就有（git-scm.com/docs/git-merge-tree/2.40.0，2026-11-30 查）。比这更老的 git 只可能走到交付：会话第一行就失败，退回单次调用，退出 129，报 `too_old`。
+- git 下限不变：全局 2.36（`git_cli.rs:39`），交付慢路径 2.40（`git_cli.rs:26`），跟进 2.43（`svn_follow.rs:131`）。`--stdin` 和 `[<base> -- ]` 行格式从 git 2.40.0 的文档起就有（git-scm.com/docs/git-merge-tree/2.40.0，2026-11-30 查），**但 2.49.0 之前每条记录不 flush，管道上会死锁**（2026-12-01 独立 review 发现并核实，见 decisions 的 T5 节）。所以会话只在 git ≥ 2.49.0 时启用（`git_cli::MERGE_TREE_STDIN_FLUSHES`）；更老的 git 根本不起会话，直接走单次调用，行为与改动前完全相同。
 - 子进程一律经 `git_command` 起（`GIT_TERMINAL_PROMPT=0`、`hidden_command`、直接起 git.exe）。不在调用点自己 `Command::new`。
 - 错误一律映射为 `GitError`，码沿用调用方的 `ReplayCodes`。
 - 注释用中文，写「为什么」。`cargo clippy --all-targets` 零告警，不加 `#[allow]`。

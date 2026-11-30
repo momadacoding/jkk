@@ -20,7 +20,8 @@
 //! 代价：`--merge-base` 要 git ≥ 2.40，旧 git 报调用方给的 `too_old` 码。
 
 use crate::engine::git_cli::{
-    run_git, run_git_code, run_git_env, run_git_stdin_env, GitLineSession,
+    merge_tree_stdin_usable, run_git, run_git_code, run_git_env, run_git_stdin_env,
+    supported_git_version, GitLineSession,
 };
 use crate::engine::graph::parse_local_only;
 use crate::engine::perf;
@@ -663,7 +664,8 @@ fn conflict_from(out: &str) -> Merged {
     }
 }
 
-/// merge-tree 的 `--stdin` 模式（git ≥ 2.40）：每行 `<C^> -- <cur> <theirs>`，每条记录是
+/// merge-tree 的 `--stdin` 模式（2.40 就有，但 2.49 起才每条记录 flush，见
+/// [`crate::engine::git_cli::MERGE_TREE_STDIN_FLUSHES`]）：每行 `<C^> -- <cur> <theirs>`，每条记录是
 /// `<status>\0` 加上单次调用的完整输出再加一个 `\0`。status 1 是干净、0 是冲突，**与退出码相反**；
 /// 有冲突时进程照样退出 0（计划 2026-11-30 §1.2，git 2.51 / 2.55 实测与单次调用逐字节相同）。
 const MERGE_STDIN: &[&str] = &["merge-tree", "--write-tree", "-z", "--stdin"];
@@ -703,7 +705,11 @@ impl MergeSession {
             let oids_ok = [cur, parent, theirs]
                 .iter()
                 .all(|o| require_oid(o, codes.failed).is_ok());
-            if self.broken || !oids_ok || fault::single_forced() {
+            // 低于 MERGE_TREE_STDIN_FLUSHES 的 git 不 flush，起了会话就会在第一次读上永远等下去：
+            // 根本不起。这是预期内的老 git，不是会话出错，不打 warn
+            let version = fault::pretended_git_version().or_else(supported_git_version);
+            let flushes = merge_tree_stdin_usable(version);
+            if self.broken || !oids_ok || !flushes || fault::single_forced() {
                 return merge(repo, cur, parent, theirs, c, codes);
             }
             match self.via_session(repo, cur, parent, theirs) {
@@ -760,6 +766,7 @@ impl MergeSession {
                     ));
                 }
                 self.lines += 1;
+                fault::count_session_line();
                 if fault::breaks_after(self.lines) {
                     s.kill_for_test();
                 }
@@ -782,6 +789,7 @@ impl MergeSession {
                 if body.pop() != Some(0) {
                     return Err("冲突记录没有以 NUL 结尾".to_string());
                 }
+                fault::count_session_line();
                 Ok(conflict_from(&String::from_utf8_lossy(&body)))
             }
             other => Err(format!(
@@ -806,11 +814,33 @@ fn next_field(s: &mut GitLineSession) -> std::result::Result<Vec<u8>, String> {
 /// 只给集成测试用，`#[doc(hidden)]`。
 #[doc(hidden)]
 pub mod fault {
+    use crate::engine::git_cli::GitVersion;
     use std::cell::Cell;
 
     thread_local! {
         static SINGLE: Cell<bool> = const { Cell::new(false) };
         static BREAK_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+        static GIT_VERSION: Cell<Option<GitVersion>> = const { Cell::new(None) };
+        static SESSION_LINES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// 本线程上合并会话判断版本时看到的 git 换成 `v`：开发机的 git 够新，走不到「不起会话」那一支。
+    pub fn pretend_git_version(v: GitVersion) -> Armed {
+        GIT_VERSION.with(|c| c.set(Some(v)));
+        Armed(())
+    }
+
+    /// 本线程上会话至今答过的行数（只增不减）。对照测试拿它确认真的走了会话，而不是一直静默退回。
+    pub fn session_lines() -> usize {
+        SESSION_LINES.with(Cell::get)
+    }
+
+    pub(super) fn pretended_git_version() -> Option<GitVersion> {
+        GIT_VERSION.with(Cell::get)
+    }
+
+    pub(super) fn count_session_line() {
+        SESSION_LINES.with(|c| c.set(c.get() + 1));
     }
 
     /// 守卫一 drop，本线程上全部注入都撤销。
@@ -833,6 +863,7 @@ pub mod fault {
         fn drop(&mut self) {
             SINGLE.with(|c| c.set(false));
             BREAK_AFTER.with(|c| c.set(None));
+            GIT_VERSION.with(|c| c.set(None));
         }
     }
 

@@ -7,11 +7,11 @@
 | Task | 状态 | 产出 | 验证 |
 |---|---|---|---|
 | T0 worktree、计划与本文件 | 完成 | 本文件、计划 | `git log --oneline -3` 基点 3446ac0 |
-| T1 `GitLineSession` | 未开始 | | |
-| T2 `replay_onto` 接会话 | 未开始 | | |
-| T3 对照测试 | 未开始 | | |
-| T4 进程预算测试 | 未开始 | | |
-| T5 全量验证、review、Draft PR | 未开始 | | |
+| T1 `GitLineSession` | 完成 | `engine/git_cli.rs` 的 `GitLineSession` / `SessionEnd` | 先红后绿：4 条单元测试；`cargo test --lib git_cli` 17 条全过 |
+| T2 `replay_onto` 接会话 | 完成 | `engine/svn_replay.rs` 的 `MergeSession`、`conflict_from`、`fault` | `svn_replay` 19、`replay_inproc_identity` 1、`git_read_replay` 8 与 20 个跟进/交付二进制全过 |
+| T3 对照测试 | 完成 | `tests/replay_merge_session.rs` | 13 条全过；对调 cur/theirs 的变异 3 条变红 |
+| T4 进程预算测试 | 完成 | `tests/svn_follow_replay_budget.rs` | 1 条通过，进程表见 T4 节 |
+| T5 全量验证、review、Draft PR | 进行中 | review 修复见 T5 节 | 见 T5 节 |
 | T6 装机实测 | 待发版 | | |
 
 ## T0
@@ -58,7 +58,9 @@ T0 只有文档。
 
 ### 偏离计划
 
-- 无。`merge()` 里退出码 1 那一支抽成 `conflict_from`，会话的冲突分支共用，计划里就是这样写的。
+- `merge()` 里退出码 1 那一支抽成 `conflict_from`，会话的冲突分支共用，计划里就是这样写的。
+- `MergeSession` 比计划的 `{ inner, broken }` 多一个 `lines` 字段：当前会话答完的行数，只给
+  `fault::break_session_after` 判断什么时候断掉用。
 
 ### 计划没写的坑
 
@@ -73,6 +75,14 @@ T0 只有文档。
 - 跟进、交付相关的 20 个测试二进制（`svn_deliver`、`svn_follow*`、`svn_local_only_edit`、`svn_sync_out*`）在改动后全过。
 
 ## T3
+
+### 偏离计划
+
+- `became_empty_dropped` 与 `originally_empty_kept` 合成一条 `became_empty_dropped_and_originally_empty_kept`：
+  同一条链上一个变空、一个原本就空，一次重放同时断言 `dropped` 只有前者。
+- `break_session_after` 用 12 个提交的链（不冲突，或在第 10 个冲突），不是计划写的 `clean_chain_25` 与
+  `content_conflict_midway`：3 个 n × 2 种链要建 6 个 fixture，25 个提交太慢；n 取 0、1、5 都落在 12 之内，
+  冲突在断掉之后，覆盖的路径相同。
 
 ### 计划的错误
 
@@ -109,3 +119,42 @@ T0 只有文档。
 
 - proc 记录要等 wait 之后才写，所以 `follow` 返回时 merge-tree 的记录数对得上，就说明会话（含第 3 行后断掉的那个）
   都已收掉，没有遗留进程。
+
+## T5
+
+### 计划的错误
+
+- **计划 §1.2 和 Global Constraints 写「`--stdin` 从 2.40 起就有，所以版本下限不变」，这个结论是错的**（独立 review
+  高危 1，已核实）。2.40 就认识 `--stdin`，但 2.49.0 之前每条记录写进 stdio 缓冲后不 flush：stdout 是管道时整块
+  缓冲，一条约 45 字节的干净记录出不来，git 等下一行、我们等这一行，谁也不动，也没有超时，跟进会永远卡住。核实方法：
+  `gh api repos/git/git/contents/builtin/merge-tree.c?ref=<tag>` 取源码，v2.48.1 里没有任何 `flush` / `setvbuf`，
+  v2.49.0 有 `maybe_flush_or_die(stdout, "stdout")`（2026-12-01）。计划和原报告的协议实测都用的是 2.51 / 2.55，
+  比这个修复新，所以没测出来。跟进的下限是 2.43，装 2.43–2.48 的用户正好落在这个区间。
+  修法：`git_cli::MERGE_TREE_STDIN_FLUSHES = 2.49.0`，版本低于它（或不知道版本）时 `MergeSession` 根本不起会话，
+  直接走单次调用，不打 warn（这是预期内的老 git，不是会话出错）。计划 §1.2 与 Global Constraints 已同步改正。
+  是否有 2.48.x 的补丁版回移植了这个修复没有查，按 2.49.0 卡，宁严勿宽。
+
+### 计划没写的坑
+
+- `tests/no_console_window.rs` 的守卫按文件限定自己 `spawn()` 的次数，`git_cli.rs` 原来是 1。`GitLineSession` 是
+  第 2 处，同样用 `ProcTimer` 从 spawn 计到 wait，额度改成 2 并在注释里写明。这条失败是全量测试才暴露的：计划只列了
+  重放相关的测试二进制。
+- 独立 review 第 2 条：对照测试只靠一次手工变异证明「真的走了会话」，而这个变异只让 3 条变红，另外 3 条冲突场景
+  （改/删、二进制、300 个文件）是否走了会话没有证据。改成在 `fault` 里加只增不减的 `session_lines()` 计数，`both()`
+  断言走会话那一遍至少有一行是会话答的。14 条全过，所以那 3 条也确实走了会话；当初只红 3 条，是因为变异那次只跑了
+  按名字筛出的 3 条（`-- content_conflict_midway conflict_style_zdiff3 chinese_paths`），不是另外几条漏了。
+
+### 为什么这么改是安全的
+
+- 版本门槛有两道测试：`merge_tree_stdin_needs_the_flush_fix_of_2_49`（纯函数：2.48.9 不用、2.49.0 用、版本未知不用）；
+  `old_git_never_starts_a_session`（`fault::pretend_git_version` 装成 2.43.0 / 2.48.1，会话行数不增，结果与单次调用
+  相同）。把门槛条件变异成恒真之后，后者在 2.43.0 上变红，改回后全绿。
+- 开发机是 git 2.51.2，门槛放行，所有已跑过的测试行为不变。
+
+### review 第 5–7 条（Minor，未修）
+
+- 第 5 条：注入的「中途断掉」只走「stdin 已关闭」这条路，外部真实 kill 的「写入断管 / 读到 EOF」没有专门的测试
+  （两条路都已读代码确认会退回）。
+- 第 6 条：`reap` 里 stdout 读出非 EOF 的错误时直接 wait，理论上 git 还在写会卡住；Windows 上断管映射成 EOF，几乎不会发生。
+- 第 7 条：预算测试里的 `rev` 辅助函数没检查 git 的退出码，失败时报错不直观。
+

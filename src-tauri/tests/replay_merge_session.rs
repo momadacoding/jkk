@@ -8,7 +8,7 @@
 //!
 //! 提交者用进程的环境变量钉住，值固定，只设一次（`Once`）。
 
-use app_lib::engine::git_cli::{run_git, run_git_env, run_git_stdin};
+use app_lib::engine::git_cli::{run_git, run_git_env, run_git_stdin, GitVersion};
 use app_lib::engine::svn_replay::{
     commits_between, fault, no_resolved, no_superseded, replay_onto, ReplayCodes, ReplayCommit,
     ReplayOpts, ReplayOutcome, Resolution,
@@ -152,7 +152,10 @@ fn opts<'a>(
 
 /// 走会话与走单次调用各重放一遍，断言结果相同，返回结果。
 fn both(fx: &Fx, onto: &str, commits: &[ReplayCommit], o: &ReplayOpts) -> ReplayOutcome {
+    let before = fault::session_lines();
     let via_session = run(fx, onto, commits, o);
+    // 会话若一直静默退回单次调用，下面的比较永远相等、什么也没证明（独立 review 第 2 条）
+    assert!(fault::session_lines() > before, "这一遍没有一行是会话答的");
     let single = {
         let _g = fault::force_single();
         run(fx, onto, commits, o)
@@ -412,6 +415,25 @@ fn many_conflicts_large_record() {
     let head = fx.chain(&base, &[vec![("x.txt", Some(b"x\n"))], edits(&vm)]);
     let out = both(&fx, &onto, &fx.commits(&base, &head), &plain());
     assert_eq!(conflict_at(&out).1.len(), 300);
+}
+
+#[test]
+fn old_git_never_starts_a_session() {
+    // 2.49 之前 --stdin 不 flush：起了会话就会在第一次读上永远卡住（独立 review 高危 1）
+    let (fx, onto, commits) = chain_fixture(6, Some(4));
+    let single = {
+        let _g = fault::force_single();
+        run(&fx, &onto, &commits, &plain())
+    };
+    for v in [GitVersion(2, 43, 0), GitVersion(2, 48, 1)] {
+        let before = fault::session_lines();
+        let out = {
+            let _g = fault::pretend_git_version(v);
+            run(&fx, &onto, &commits, &plain())
+        };
+        assert_eq!(fault::session_lines(), before, "{v} 上不该起会话");
+        assert_eq!(out, single, "{v}");
+    }
 }
 
 #[test]

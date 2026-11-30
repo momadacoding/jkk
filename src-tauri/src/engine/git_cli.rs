@@ -482,6 +482,25 @@ fn pipe_through(
     Ok((output?, written))
 }
 
+/// `merge-tree --stdin` 每条记录之后 flush stdout 的最低 git。
+///
+/// 2.40 就有 `--stdin`，但 2.49.0 之前每条记录写进 stdio 缓冲就不管了：stdout 是管道时整块缓冲，
+/// 一条约 45 字节的干净记录不会出来，git 等下一行、我们等这一行，谁也不动（`builtin/merge-tree.c`
+/// 在 v2.48.1 没有任何 flush，v2.49.0 加了 `maybe_flush_or_die(stdout, "stdout")`；2.49.0 RelNotes
+/// 「including a workaround for a deadlock」，2026-12-01 查）。跟进的下限是 2.43，不能只看「认不认识」。
+pub const MERGE_TREE_STDIN_FLUSHES: GitVersion = GitVersion(2, 49, 0);
+
+/// 能不能走 `merge-tree --stdin` 逐行交互：版本不知道时也不走。
+pub fn merge_tree_stdin_usable(v: Option<GitVersion>) -> bool {
+    v.is_some_and(|v| v >= MERGE_TREE_STDIN_FLUSHES)
+}
+
+/// 本进程确认过的 git 版本；还没确认过时先确认一次（同 [`git_command`]），不满足下限给 `None`。
+pub fn supported_git_version() -> Option<GitVersion> {
+    ensure_supported_git().ok()?;
+    SUPPORTED_GIT.get().copied()
+}
+
 /// 一个逐行交互的 git 进程：写一行、按 NUL 读回结果、再写下一行（`merge-tree --stdin`）。
 ///
 /// # 为什么不走 `run_git*`
@@ -921,6 +940,21 @@ mod line_session_tests {
     }
 
     const ARGS: &[&str] = &["merge-tree", "--write-tree", "-z", "--stdin"];
+
+    #[test]
+    fn merge_tree_stdin_needs_the_flush_fix_of_2_49() {
+        // 2.49.0 之前每条记录之后不 flush：管道上第一次读就会永远等下去
+        for (v, want) in [
+            (None, false),
+            (Some(GitVersion(2, 43, 0)), false),
+            (Some(GitVersion(2, 48, 9)), false),
+            (Some(GitVersion(2, 49, 0)), true),
+            (Some(GitVersion(2, 51, 2)), true),
+            (Some(GitVersion(3, 0, 0)), true),
+        ] {
+            assert_eq!(merge_tree_stdin_usable(v), want, "{v:?}");
+        }
+    }
 
     fn field(s: &mut GitLineSession) -> Vec<u8> {
         s.read_field().unwrap().expect("还应有字段")
