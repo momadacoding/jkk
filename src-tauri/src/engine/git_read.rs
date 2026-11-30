@@ -401,6 +401,36 @@ pub fn tree_changes(repo: &str, a: &str, b: &str) -> Result<Vec<RawChange>> {
     Ok(out)
 }
 
+/// 一批提交各自对**第一个父提交**改了哪些路径（根提交对空树），顺序同 `oids`，每条的路径按字节排序。
+///
+/// 提交图按路径搜索用（设计 `2026-11-30-graph-search-by-path-design.md` §4.2）。与详情面板的
+/// `diff::scope_trees` 同一个口径；不做重命名检测。
+///
+/// 不循环调 [`tree_changes`]：它每次都重新打开仓库、重查替换对象，一批 200 个提交就是 200 遍。
+/// 这里整批只开一次。报错的形态与它相同（非 UTF-8 路径、子模块指针、替换对象……），调用方经
+/// [`or_cli`] 整批退回 git 命令。
+pub fn commits_changed_paths(repo: &str, oids: &[String]) -> Result<Vec<(String, Vec<String>)>> {
+    let r = open(repo)?;
+    sha1_repo(&r)?;
+    no_replace(&r)?;
+    let mut out = Vec::with_capacity(oids.len());
+    for oid in oids {
+        let commit = r.find_commit(git2::Oid::from_str(oid)?)?;
+        let parent = if commit.parent_count() > 0 {
+            Some(commit.parent(0)?.tree()?)
+        } else {
+            None
+        };
+        let tree = commit.tree()?;
+        let mut changes = Vec::new();
+        diff_trees(&r, parent.as_ref(), Some(&tree), "", &mut changes)?;
+        let mut paths: Vec<String> = changes.into_iter().map(|c| c.path).collect();
+        paths.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        out.push((oid.clone(), paths));
+    }
+    Ok(out)
+}
+
 /// gitlink（子模块指针）的 mode。子模块的 `ignore` 设置会影响 git 的 diff，两边不一定一致，
 /// 碰到就交回 git。
 const GITLINK: u32 = 0o160000;

@@ -23,6 +23,20 @@ export interface SearchEntry {
   hashes: string[]
   /** SVN 节点的 revision；git 提交为 null。 */
   svnRev: number | null
+  /**
+   * 这一行的改动路径（仓库根相对、`/` 分隔），小写、换行隔开。SVN 节点还并进收着的已交付提交的路径。
+   * 路径数据还没到时为空串，这一行只按文本匹配。
+   */
+  paths: string
+}
+
+/**
+ * 已经读到的改动路径：git 提交按 oid，SVN 节点按 revision。没有的就是还没读到，不是「没改文件」。
+ * 设计 `docs/superpowers/specs/2026-11-30-graph-search-by-path-design.md` §4.1。
+ */
+export interface PathLookup {
+  git: ReadonlyMap<string, readonly string[]>
+  svn: ReadonlyMap<number, readonly string[]>
 }
 
 /** 按空白拆词并转小写。空输入得到空数组，表示「没在搜」，不是「全部命中」。 */
@@ -31,7 +45,11 @@ export function parseSearch(raw: string): string[] {
 }
 
 /** 给图上每一行建一次搜索内容；提交和 refs 不变时复用，按键时只做匹配。 */
-export function buildSearchIndex(commits: CommitNode[], refs: RefPointer[]): SearchEntry[] {
+export function buildSearchIndex(
+  commits: CommitNode[],
+  refs: RefPointer[],
+  paths?: PathLookup,
+): SearchEntry[] {
   const refNames = new Map<string, string[]>()
   for (const r of refs) {
     const list = refNames.get(r.hash)
@@ -44,7 +62,17 @@ export function buildSearchIndex(commits: CommitNode[], refs: RefPointer[]): Sea
     const folded = c.deliveredFrom ?? []
     const parts = [c.message, c.author, ...(refNames.get(c.id) ?? [])]
     for (const f of folded) parts.push(f.message, f.author)
+    const changed: (readonly string[] | undefined)[] = []
+    if (paths) {
+      if (isSvn) {
+        if (c.svnRev !== undefined) changed.push(paths.svn.get(c.svnRev))
+      } else {
+        changed.push(paths.git.get(c.id))
+      }
+      for (const f of folded) changed.push(paths.git.get(f.id))
+    }
     return {
+      paths: changed.flatMap((p) => p ?? []).join('\n').toLowerCase(),
       text: parts.join('\n').toLowerCase(),
       // svn 节点的 id 是 `svn:1234`，不是 hash
       hashes: [...(isSvn ? [] : [c.id]), ...folded.map((f) => f.id)].map((h) => h.toLowerCase()),
@@ -55,6 +83,8 @@ export function buildSearchIndex(commits: CommitNode[], refs: RefPointer[]): Sea
 
 function termMatches(entry: SearchEntry, term: string): boolean {
   if (entry.text.includes(term)) return true
+  // 从资源管理器复制来的路径是反斜杠
+  if (entry.paths && entry.paths.includes(term.replace(/\\/g, '/'))) return true
   if (term.length >= MIN_HASH_PREFIX && entry.hashes.some((h) => h.startsWith(term))) return true
   if (entry.svnRev !== null) {
     const rev = String(entry.svnRev)

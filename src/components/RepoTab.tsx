@@ -6,6 +6,9 @@ import { Panel, Group, Separator } from 'react-resizable-panels'
 import { PANEL_GROUP_IDS } from '@/engine/layoutMemory'
 import { usePanelLayout } from '@/store/layoutStore'
 import { GraphView } from './GraphView'
+import { parseSearch } from '../engine/commitSearch'
+import { searchPathNote } from '../engine/searchPaths'
+import { useSearchPaths } from '../store/searchPathsStore'
 import { BranchView } from './BranchView'
 import { TagView } from './TagView'
 import { WorktreeView } from './WorktreeView'
@@ -262,6 +265,10 @@ export function RepoTab({
   // 提交图搜索框里的原文。放在这里而不是 GraphView 里：切到 Local Changes / 文件历史时
   // GraphView 会被卸载，回来时搜索词还得在
   const [graphSearch, setGraphSearch] = useState('')
+  // 搜索时按需读每一行的改动路径。结果跟着仓库走，同样放在这里：GraphView 卸载再回来不用重读
+  const graphSearching = parseSearch(graphSearch).length > 0
+  const searchPaths = useSearchPaths(repoPath, state.commits, graphSearching, state.capabilities.vcs === 'svn')
+  const searchPathNoteText = searchPathNote(searchPaths.status)
 
   /** 选中并把 graph 滚到这个提交；选中没变（再点同一个分支）时也要重新滚。 */
   const revealCommit = useCallback((hash: string) => {
@@ -1658,6 +1665,8 @@ export function RepoTab({
                     svnLogComplete={state.svnLogComplete}
                     searchQuery={graphSearch}
                     onSearchQueryChange={setGraphSearch}
+                    searchPaths={searchPaths.lookup}
+                    searchPathNote={searchPathNoteText}
                   />
                 </Panel>
                 <Separator style={{ height: 4, background: '#333' }} />

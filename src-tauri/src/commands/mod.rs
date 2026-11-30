@@ -11,6 +11,7 @@ pub mod perf;
 pub mod pr;
 pub mod remote;
 pub mod repo;
+pub mod search;
 pub mod session;
 pub mod stash;
 pub mod svn;

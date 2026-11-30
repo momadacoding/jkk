@@ -638,6 +638,33 @@ export function svnFetchLog(path: string, older: boolean, limit: number): Promis
   return invoke<SvnLogPage>('svn_fetch_log', { path, older, limit })
 }
 
+/** 一个提交 / SVN revision 改了哪些文件，对应后端 `CommitPaths` / `RevPaths`。 */
+export interface CommitPaths {
+  oid: string
+  paths: string[]
+  truncated: boolean
+}
+export interface RevPaths {
+  rev: number
+  paths: string[]
+  truncated: boolean
+}
+
+/** 一批 git 提交各自改了哪些文件（对第一个父提交比）。只读本地。 */
+export function readCommitPaths(path: string, oids: string[]): Promise<CommitPaths[]> {
+  return invoke<CommitPaths[]>('read_commit_paths', { path, oids })
+}
+
+/** 路径文件里已有的 SVN revision 的改动文件，**不走网络**。没有的不在结果里。 */
+export function svnReadLogPaths(path: string, revs: number[]): Promise<RevPaths[]> {
+  return invoke<RevPaths[]>('svn_read_log_paths', { path, revs })
+}
+
+/** 从服务器补拉 SVN revision 的改动文件，**走网络**。 */
+export function svnFetchLogPaths(path: string, revs: number[]): Promise<RevPaths[]> {
+  return invoke<RevPaths[]>('svn_fetch_log_paths', { path, revs })
+}
+
 /** 服务器侧清单核对（§6.3.1 / NB-2）。**走网络**，可能不便宜。 */
 export function svnServerAudit(path: string): Promise<ServerAudit> {
   return invoke<ServerAudit>('svn_server_audit', { path })
