@@ -17,7 +17,7 @@
 
 use crate::engine::perf;
 use crate::engine::svn_cli::{
-    chunk_targets, cmdline_estimate, in_scan_cache, prefetch_scan, run_ahead, run_svn,
+    chunk_targets, cmdline_estimate, in_scan_cache, prefetch_scan, run_ahead_lanes, run_svn,
     run_svn_code, run_svn_fresh, run_svn_targets, RunAhead, ScanAhead, MAX_TARGETS_CMDLINE,
 };
 // W-file 判据原本是本模块的私有函数，Phase 1c 提到 `svn_include_check` 共用，
@@ -701,7 +701,7 @@ impl ExcludedAhead {
     }
 }
 
-/// 跟进录制里，磁盘一录完就把体检的 floor `svn diff` 放到后台跑（`svn_cli::run_ahead`），让它与
+/// 跟进录制里，磁盘一录完就把体检的 floor `svn diff` 放到后台跑（`svn_cli::run_ahead_lanes`），让它与
 /// blob 缓存、改写、纳入集合核对、写树并行（日志 `2026-11-14-follow-overlap-decisions.md` T1）。
 /// 体检开始前调用方 `adopt` 一下，[`check_grouped`] 发**参数逐字相同**的命令时直接拿到结果。
 ///
@@ -728,7 +728,7 @@ impl ExcludedAhead {
 ///
 /// # 已知代价
 ///
-/// 预跑起在改写之前。之后任何一步本地出错，返回前要等这条 diff 跑完（`RunAhead` 的 drop），
+/// 预跑起在改写之前。之后任何一步本地出错，返回前要等预跑的几道都跑完（`RunAhead` 的 drop），
 /// 改动前那些路径根本不发 diff：在线时多等约一秒，离线时多等一轮网络超时。
 pub(crate) fn prefetch_floor_diffs(
     repo_root: &str,
@@ -758,20 +758,23 @@ pub(crate) fn prefetch_floor_diffs(
     // 本地 floor 的单元（[`LocalFloor`]）预跑探测与 status，其余照旧预跑 floor diff。与体检用同一个
     // 判法，判得不一样（映射预测错了、期间有人动了工作副本）只是参数对不上，体检自己再跑
     let local = local_floor(repo_root, &units, &map, scope);
-    let mut commands: Vec<Vec<String>> = Vec::new();
-    if !local.units.is_empty() {
-        let (probes, statuses) = local_floor_commands(&units, &local.units, map.floor);
-        commands.extend(probes);
-        commands.extend(statuses);
-    }
+    let (probes, statuses) = if local.units.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        local_floor_commands(&units, &local.units, map.floor)
+    };
     let plan = plan_diffs_for_except(&units, &map, &none, &none, base, &local.units).ok()?;
-    commands.extend(
-        plan.commands
-            .into_iter()
-            .filter(|c| c.scope == DiffScope::Floor)
-            .map(|c| c.args),
-    );
-    run_ahead(repo_root, commands)
+    let diffs: Vec<Vec<String>> = plan
+        .commands
+        .into_iter()
+        .filter(|c| c.scope == DiffScope::Floor)
+        .map(|c| c.args)
+        .collect();
+    // 三道同时跑（计划 2026-11-30-follow-record-speedup.md §4.2）：探测与 floor diff 问服务器，本地
+    // status 读本地 floor 的那些单元（diff 只发给其余单元），三者都只读、互不依赖。体检按参数取用
+    // 结果，取用的先后不变，所以「第一次连服务器失败 = NotChecked」的判定不受影响；断网时等的是
+    // 几道超时里最长的一道
+    run_ahead_lanes(repo_root, vec![probes, statuses, diffs])
 }
 
 /// 点不了名的被排除节点 `p` 在 floor 上有哪些文件（仓库相对路径），D8。

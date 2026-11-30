@@ -159,7 +159,29 @@ fn detection_and_auto_follow_stay_within_their_scan_budget() {
         "本地 floor 的 status 应当在写树之前就起跑（并行），实际排在了后面：{st:?} / {write_tree:?}"
     );
     // 仍连一次服务器：每个单元 `<url>@F` 的探测，断网时结论与原来相同，也核对 F 上挂的是同一条历史
-    one("svn info", "--depth");
+    let probe = one("svn info", "--depth");
+    // 探测与本地 status 分在两道、同时起跑（计划 2026-11-30-follow-record-speedup.md §4.2）
+    assert!(
+        st.ts < probe.ts + probe.dur && probe.ts < st.ts + st.dur,
+        "探测与本地 floor 的 status 应当时间上重叠（并行），实际是一条接一条：{probe:?} / {st:?}"
+    );
+
+    // 打点（同一计划 Task 1.1）：纳入集合核对的磁盘遍历、前置校验里的清点脏条目，各一条，带规模
+    let walks = inprocs(&log, "纳入集合核对：遍历磁盘", follow_started);
+    assert_eq!(walks.len(), 1, "一次跟进只该遍历一遍磁盘：{walks:?}");
+    assert!(
+        walks[0]["meta"]["dirs"].as_u64().unwrap() >= 1
+            && walks[0]["meta"]["files"].as_u64().unwrap() >= 1,
+        "遍历的记录要带目录数与文件数：{:?}",
+        walks[0]
+    );
+    let dirty = inprocs(&log, "preflight collect dirty", follow_started);
+    assert_eq!(dirty.len(), 1, "清点脏条目应当恰好一条：{dirty:?}");
+    assert!(
+        dirty[0]["meta"]["entries"].is_u64(),
+        "清点脏条目的记录要带条目数：{:?}",
+        dirty[0]
+    );
 
     // 跟进完再检测：已经一致，仍然只扫一遍
     let before = scans(&log);
@@ -183,6 +205,17 @@ fn wcdb_queries(log: &std::path::Path, since: f64) -> Vec<f64> {
         .filter(|v| v["kind"] == "query" && v["name"] == "wc.db excluded nodes")
         .map(|v| v["ts"].as_f64().unwrap())
         .filter(|ts| *ts >= since)
+        .collect()
+}
+
+/// `since` 之后名为 `name` 的进程内阶段记录（`kind: "inproc"`），整条 JSON。
+fn inprocs(log: &std::path::Path, name: &str, since: f64) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["kind"] == "inproc" && v["name"] == name)
+        .filter(|v| v["ts"].as_f64().unwrap() >= since)
         .collect()
 }
 

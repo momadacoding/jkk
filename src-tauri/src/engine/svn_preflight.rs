@@ -465,7 +465,23 @@ fn collect_dirty(repo_root: &str, targets: &[String]) -> Result<Vec<StatusEntry>
     // 读取本身下沉到了 `svn_dirty::read_dirty`——服务器侧核对要用同一份清单，
     // 而它**不能**因为一处 obstructed 就让仓库打不开。所以「读」和「判」分开，
     // 阻断判定留在这里。
-    let dirty = read_dirty(repo_root, targets)?;
+    //
+    // 单独记一条：跟进里的扫描已在准备阶段做过（缓存命中），这里剩下的是解析那份大输出。2026-11-30
+    // 现场前置校验里有约 1 秒没有打点（计划 2026-11-30-follow-record-speedup.md Task 1.1）
+    let started = crate::engine::perf::enabled().then(crate::engine::perf::now_ms);
+    let read = read_dirty(repo_root, targets);
+    if let Some(ts) = started {
+        let mut rec = crate::engine::perf::Record::rust("inproc", "preflight collect dirty");
+        rec.ts = ts;
+        rec.dur = crate::engine::perf::now_ms() - ts;
+        rec.ok = read.is_ok();
+        rec.meta.insert("targets".into(), targets.len().into());
+        if let Ok(d) = &read {
+            rec.meta.insert("entries".into(), d.len().into());
+        }
+        crate::engine::perf::record(&rec);
+    }
+    let dirty = read?;
     let mut obstructed: Vec<String> = dirty
         .iter()
         .filter(|e| e.item == "obstructed")

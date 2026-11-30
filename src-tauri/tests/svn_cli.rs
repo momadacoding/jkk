@@ -10,8 +10,8 @@ mod svn_fixtures;
 
 use app_lib::engine::svn_cli::{
     bypass_scan_cache, chunk_targets, cmdline_estimate, forget_node_scans,
-    path_dirs_from_reg_output, prefetch_scan, probe_svn, run_ahead, run_svn, run_svn_code,
-    run_svn_targets, with_global, with_scan_cache, SvnAvailability,
+    path_dirs_from_reg_output, prefetch_scan, probe_svn, run_ahead, run_ahead_lanes, run_svn,
+    run_svn_code, run_svn_targets, with_global, with_scan_cache, SvnAvailability,
 };
 use svn_fixtures::{svn_cmd, svn_repo};
 
@@ -452,6 +452,50 @@ fn a_failed_run_ahead_hands_its_error_to_the_call() {
     run_svn(&wc, &["info", "--xml", "--", "Code/New.cs@"])
         .expect("对照：结果只给一次，第二次真的重跑，add 之后成功");
     assert!(run_ahead(&wc, Vec::new()).is_none(), "没有命令不该起线程");
+}
+
+#[test]
+fn every_lane_of_a_run_ahead_serves_its_own_calls_including_failures() {
+    // 三道（计划 2026-11-30-follow-record-speedup.md §4.2）：每条命令的结果都交给参数相同的那次调用，
+    // 与它在哪一道、哪一道先跑完无关；失败的那道照样把失败交出去
+    let fx = svn_repo();
+    let wc = fx.wc_str();
+    std::fs::write(fx.wc().join("Code/New.cs"), "new\n").unwrap();
+    let to_args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    let status_a = to_args(&["status", "-v", "--xml", "--", "Code/A.cs@"]);
+    let status_b = to_args(&["status", "-v", "--xml", "--", "Code/B.cs@"]);
+    let info_new = to_args(&["info", "--xml", "--", "Code/New.cs@"]);
+    let ahead = run_ahead_lanes(
+        &wc,
+        vec![vec![status_a], Vec::new(), vec![info_new, status_b]],
+    )
+    .expect("有命令就该起预跑");
+    let _guard = ahead.adopt();
+    // 预跑已经结束：之后的改动，拿预跑结果的那一次看不见；New.cs add 之后真的重跑会成功
+    std::fs::write(fx.wc().join("Code/A.cs"), "edited\n").unwrap();
+    std::fs::write(fx.wc().join("Code/B.cs"), "edited\n").unwrap();
+    svn_cmd(&fx.wc(), &["add", "Code/New.cs"]);
+
+    let a = run_svn(&wc, &["status", "-v", "--xml", "--", "Code/A.cs@"]).unwrap();
+    assert!(
+        !entry_is_modified(&a, "A.cs"),
+        "第一道的结果应当交给它：{a}"
+    );
+    let b = run_svn(&wc, &["status", "-v", "--xml", "--", "Code/B.cs@"]).unwrap();
+    assert!(
+        !entry_is_modified(&b, "B.cs"),
+        "第三道里排在失败之后的那条也要交出去：{b}"
+    );
+    run_svn(&wc, &["info", "--xml", "--", "Code/New.cs@"]).expect_err("第三道的失败应当原样交出去");
+    // 只给一次
+    assert!(entry_is_modified(
+        &run_svn(&wc, &["status", "-v", "--xml", "--", "Code/A.cs@"]).unwrap(),
+        "A.cs"
+    ));
+    assert!(
+        run_ahead_lanes(&wc, vec![Vec::new(), Vec::new()]).is_none(),
+        "全是空的道不该起线程"
+    );
 }
 
 #[test]

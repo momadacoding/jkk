@@ -498,57 +498,61 @@ thread_local! {
     static AHEAD: RefCell<HashMap<String, Result<String>>> = RefCell::new(HashMap::new());
 }
 
-/// 在后台线程里提前跑的几条 svn 命令，见 [`run_ahead`]。
+/// 在后台线程里提前跑的几条 svn 命令，见 [`run_ahead_lanes`]。
 pub struct RunAhead {
+    /// 按传进来的顺序，只含起了线程的道。
+    lanes: Vec<Lane>,
+}
+
+/// 一道：这几条命令的键，与按顺序跑它们的那个线程。
+struct Lane {
     keys: Vec<String>,
     handle: Option<std::thread::JoinHandle<Vec<Result<String>>>>,
 }
 
 impl RunAhead {
-    /// 等后台跑完，把每条命令的结果（成功或失败）交给**当前线程**接下来的 [`run_svn`]：同一工作
+    /// 等后台全部跑完，把每条命令的结果（成功或失败）交给**当前线程**接下来的 [`run_svn`]：同一工作
     /// 目录、参数逐字相同的那一次调用直接拿到它，**只拿一次**。返回的守卫 drop 时，没被取走的
     /// 一并作废，不会留给范围之外的调用。
     ///
-    /// 后台线程 panic 时什么都不放：调用方随后照常自己跑。
+    /// 某一道的线程 panic 时那一道什么都不放：调用方随后照常自己跑那几条，别的道不受影响。
     pub fn adopt(mut self) -> AdoptedAhead {
-        let keys = std::mem::take(&mut self.keys);
-        let Some(handle) = self.handle.take() else {
-            return AdoptedAhead { keys: Vec::new() };
-        };
-        match handle.join() {
-            Ok(outputs) if outputs.len() == keys.len() => {
-                // 只放进、也只在 drop 时删掉自己的：同一条命令已有别的守卫放着结果时（嵌套）不动它
-                // （独立 review 第 5 条）。让掉的这条，调用方照常自己跑
-                let mine = AHEAD.with(|a| {
-                    let mut a = a.borrow_mut();
-                    let mut mine = Vec::new();
-                    for (k, out) in keys.into_iter().zip(outputs) {
-                        if let std::collections::hash_map::Entry::Vacant(e) = a.entry(k.clone()) {
-                            e.insert(out);
-                            mine.push(k);
+        let mut mine = Vec::new();
+        for lane in &mut self.lanes {
+            let keys = std::mem::take(&mut lane.keys);
+            let Some(handle) = lane.handle.take() else {
+                continue;
+            };
+            match handle.join() {
+                Ok(outputs) if outputs.len() == keys.len() => {
+                    // 只放进、也只在 drop 时删掉自己的：同一条命令已有别的守卫放着结果时（嵌套）不动
+                    // 它（独立 review 第 5 条）。让掉的这条，调用方照常自己跑
+                    AHEAD.with(|a| {
+                        let mut a = a.borrow_mut();
+                        for (k, out) in keys.into_iter().zip(outputs) {
+                            if let std::collections::hash_map::Entry::Vacant(e) = a.entry(k.clone())
+                            {
+                                e.insert(out);
+                                mine.push(k);
+                            }
                         }
-                    }
-                    mine
-                });
-                AdoptedAhead { keys: mine }
-            }
-            Ok(_) => {
-                log::warn!("预跑的 svn 命令条数对不上，不用它的结果");
-                AdoptedAhead { keys: Vec::new() }
-            }
-            Err(_) => {
-                log::warn!("预跑 svn 命令的线程 panic 了，稍后照常重跑");
-                AdoptedAhead { keys: Vec::new() }
+                    });
+                }
+                Ok(_) => log::warn!("预跑的 svn 命令条数对不上，不用这一道的结果"),
+                Err(_) => log::warn!("预跑 svn 命令的线程 panic 了，这一道稍后照常重跑"),
             }
         }
+        AdoptedAhead { keys: mine }
     }
 }
 
 impl Drop for RunAhead {
-    /// 没被 adopt 的（调用方中途报错返回）也等它跑完，理由同 [`ScanAhead`] 的 drop。
+    /// 没被 adopt 的（调用方中途报错返回）也等每一道都跑完，理由同 [`ScanAhead`] 的 drop。
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        for lane in &mut self.lanes {
+            if let Some(handle) = lane.handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -582,36 +586,71 @@ impl Drop for AdoptedAhead {
 /// 这条命令结果的事（不写工作副本、不发 SVN 写命令），而且挪到的那个时刻仍满足这条命令自己对
 /// 先后的要求（体检的 `svn diff` 必须在 `git add` 之后，见 `svn_health::prefetch_floor_diffs`）。
 ///
-/// `commands` 为空时返回 `None`、不起线程。
+/// `commands` 为空时返回 `None`、不起线程。只有一道的 [`run_ahead_lanes`]。
 pub fn run_ahead(path: &str, commands: Vec<Vec<String>>) -> Option<RunAhead> {
-    if commands.is_empty() {
-        return None;
-    }
-    let keys: Vec<String> = commands
+    run_ahead_lanes(path, vec![commands])
+}
+
+/// 同 [`run_ahead`]，但命令分成几「道」：每道一个后台线程、道内按顺序跑，道与道之间同时跑
+/// （计划 2026-11-30-follow-record-speedup.md §4.2）。
+///
+/// 结果按参数逐字匹配取用（[`RunAhead::adopt`]），与跑完的先后无关，所以调用方取用的顺序、拿到的
+/// 结论都与只有一道时相同；不同的只是墙钟时间：几道里最长的一道，而不是相加。调用方除了
+/// [`run_ahead`] 那几条义务，还要论证分到不同道的命令**彼此**不依赖先后（都是只读命令时成立）。
+///
+/// 空的道不起线程；全部为空时返回 `None`。某一道的线程起不来时，那一道的命令不预跑（调用方照常
+/// 自己跑），其余照常。
+pub fn run_ahead_lanes(path: &str, lanes: Vec<Vec<Vec<String>>>) -> Option<RunAhead> {
+    let keys: Vec<Vec<String>> = lanes
         .iter()
-        .map(|args| {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            command_key(path, &args)
-        })
-        .collect();
-    let path = path.to_string();
-    let handle = std::thread::Builder::new()
-        .name("svn-run-ahead".to_string())
-        .spawn(move || {
+        .map(|commands| {
             commands
                 .iter()
                 .map(|args| {
                     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                    // 新线程的 AHEAD 是空的、也不在扫描缓存范围里，这里一定真的起进程
-                    run_svn(&path, &args)
+                    command_key(path, &args)
                 })
                 .collect()
         })
-        .ok()?;
-    Some(RunAhead {
-        keys,
+        .collect();
+    let path = path.to_string();
+    let mut keys: Vec<Option<Vec<String>>> = keys.into_iter().map(Some).collect();
+    let lanes: Vec<Lane> = spawn_lanes(lanes, move |args: &Vec<String>| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        // 新线程的 AHEAD 是空的、也不在扫描缓存范围里，这里一定真的起进程
+        run_svn(&path, &args)
+    })
+    .into_iter()
+    .map(|(i, handle)| Lane {
+        keys: keys[i].take().unwrap_or_default(),
         handle: Some(handle),
     })
+    .collect();
+    (!lanes.is_empty()).then_some(RunAhead { lanes })
+}
+
+/// 每个非空的道起一个线程，道内按顺序对每一项调 `run`。返回 (道的下标, 线程)，按下标升序；线程
+/// 起不来的道不在里面。
+fn spawn_lanes<T, R, F>(lanes: Vec<Vec<T>>, run: F) -> Vec<(usize, std::thread::JoinHandle<Vec<R>>)>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(&T) -> R + Clone + Send + 'static,
+{
+    lanes
+        .into_iter()
+        .enumerate()
+        .filter(|(_, items)| !items.is_empty())
+        .filter_map(|(i, items)| {
+            let run = run.clone();
+            std::thread::Builder::new()
+                .name(format!("svn-run-ahead-{i}"))
+                .spawn(move || items.iter().map(&run).collect())
+                .map_err(|e| log::warn!("预跑 svn 命令的线程起不来，这一道不预跑：{e}"))
+                .ok()
+                .map(|h| (i, h))
+        })
+        .collect()
 }
 
 /// 有预跑结果就取走（只此一次）。没有任何预跑结果时不拼键。
@@ -923,5 +962,83 @@ mod deadline_tests {
         )
         .unwrap();
         assert!(out.trim().starts_with('1'), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod lanes_tests {
+    //! 按道并行的预跑（计划 2026-11-30-follow-record-speedup.md §4.2）。起真 svn 的部分在
+    //! `tests/svn_cli.rs`；这里用假的「命令」钉住并行、顺序与 drop 等线程。
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[test]
+    fn lanes_really_run_at_the_same_time_and_keep_their_order() {
+        // 每条「命令」进来先把在跑的计数加一，等到三道都进来（或超时）才走。串行的话永远只有
+        // 一条在跑，每条都等到超时，`max` 停在 1
+        let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let max = Arc::new(AtomicUsize::new(0));
+        let (g, m) = (gate.clone(), max.clone());
+        let handles = spawn_lanes(vec![vec![1, 2], vec![3], vec![5, 6]], move |n: &i32| {
+            let (lock, cv) = &*g;
+            let mut running = lock.lock().unwrap();
+            *running += 1;
+            m.fetch_max(*running, Ordering::SeqCst);
+            cv.notify_all();
+            // 等的是「曾经三道同时在跑」，不是此刻：各道的第二条不必再等一轮超时
+            let (mut running, _) = cv
+                .wait_timeout_while(running, Duration::from_secs(2), |_| {
+                    m.load(Ordering::SeqCst) < 3
+                })
+                .unwrap();
+            *running -= 1;
+            n * 10
+        });
+        let got: Vec<(usize, Vec<i32>)> = handles
+            .into_iter()
+            .map(|(i, h)| (i, h.join().unwrap()))
+            .collect();
+        assert_eq!(max.load(Ordering::SeqCst), 3, "三道应当同时在跑");
+        assert_eq!(
+            got,
+            vec![(0, vec![10, 20]), (1, vec![30]), (2, vec![50, 60])],
+            "道的顺序、道内的顺序都要保持"
+        );
+    }
+
+    #[test]
+    fn an_empty_lane_starts_no_thread() {
+        let handles = spawn_lanes(vec![vec![], vec![7], vec![]], |n: &i32| *n);
+        let idx: Vec<usize> = handles.iter().map(|(i, _)| *i).collect();
+        assert_eq!(idx, vec![1], "空的道不起线程");
+        for (_, h) in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn dropping_an_unadopted_run_ahead_waits_for_every_lane() {
+        let done: Arc<Vec<AtomicBool>> = Arc::new((0..3).map(|_| AtomicBool::new(false)).collect());
+        let d = done.clone();
+        let handles = spawn_lanes(vec![vec![0usize], vec![1], vec![2]], move |i: &usize| {
+            std::thread::sleep(Duration::from_millis(150));
+            d[*i].store(true, Ordering::SeqCst);
+            Ok(String::new())
+        });
+        let ahead = RunAhead {
+            lanes: handles
+                .into_iter()
+                .map(|(i, handle)| Lane {
+                    keys: vec![format!("k{i}")],
+                    handle: Some(handle),
+                })
+                .collect(),
+        };
+        drop(ahead);
+        assert!(
+            done.iter().all(|f| f.load(Ordering::SeqCst)),
+            "drop 返回时每一道都必须跑完，不留进程"
+        );
     }
 }
