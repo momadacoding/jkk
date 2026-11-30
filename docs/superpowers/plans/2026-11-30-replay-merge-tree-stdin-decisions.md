@@ -70,3 +70,42 @@ T0 只有文档。
 - 会话路径之外的行为一字未改：`broken`、OID 不完整、`force_single` 三种情况都直接调原来的 `merge()`。
 - 会话出任何问题都在 `via_session` 里变成 `Err(String)`，不会变成调用方看到的 `GitError`；调用方看到的错误只可能来自
   退回后的单次调用，与改动前相同。
+- 跟进、交付相关的 20 个测试二进制（`svn_deliver`、`svn_follow*`、`svn_local_only_edit`、`svn_sync_out*`）在改动后全过。
+
+## T3
+
+### 计划的错误
+
+- 计划 Step 3 的变异「不去掉记录结尾那个 `\0`」测不出来：多出的 NUL 落在说明文字之后，`conflict_files` /
+  `conflict_stages` 读到第一个空字段就停，树取第一个字段，`ReplayOutcome` 里不含说明文字。改用「会话行里对调
+  `cur` 与 `theirs`」：stage 2/3 与冲突标记都换边，`content_conflict_midway`、`conflict_style_zdiff3`、`chinese_paths`
+  3 条变红，改回后全绿。这同时证明对照测试真的走了会话（会话若一直静默退回单次调用，变异不会有任何效果）。
+
+### 计划没写的坑
+
+- 对照测试的 fixture 第一版每个文件起 2 个进程，300 个文件的场景单测就要 2 分钟以上、整个二进制 357 s。改成同样的
+  内容只 hash 一次、索引一次 `--index-info` 写完，降到 183 s。
+- 闭包的返回类型里带引用时生命周期不能省略（`Vec<Edit>` 编不过），`edits` 改成内部函数。
+
+### 为什么这么改是安全的
+
+- 13 个场景都比较整个 `ReplayOutcome`，覆盖 map、dropped、rewritten、resolved 和冲突时的 at、files、tree、stages。
+- 不涉及任何真实仓库：每个场景一个 `tempfile` 临时仓库。
+
+## T4
+
+### 偏离计划
+
+- 「全部命中 memo」这一段直接调两次 `replay_onto`（同一份 memo），onto 取 `HEAD~11`、提交取 `HEAD~10..HEAD`，
+  不经过 `follow`：`follow` 不把 memo 交出来。
+
+### 计划没写的坑
+
+- 10 个提交跟进一次的进程表（2026-12-01 实测）：`merge-tree` 1、`commit-tree` 12、`update-ref` 3、`read-tree` 2、
+  `rev-list` 2、`update-index` 2，其余各 1（`add`、`diff-index`、`diff-tree`、`hash-object`、`log`、`ls-files`、
+  `mktree`、`write-tree`）。改动前 `merge-tree` 是 10。
+
+### 为什么这么改是安全的
+
+- proc 记录要等 wait 之后才写，所以 `follow` 返回时 merge-tree 的记录数对得上，就说明会话（含第 3 行后断掉的那个）
+  都已收掉，没有遗留进程。
