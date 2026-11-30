@@ -23,7 +23,7 @@ use crate::engine::svn_scope::WScope;
 use crate::engine::svn_sync::{check_sync_with_nodes, SyncVerdict};
 use crate::engine::svn_util::short;
 use crate::engine::svn_wc::enumerate_wcs;
-use crate::engine::svn_xml::{ancestor_dirs, parse_update_status};
+use crate::engine::svn_xml::{ancestor_dirs, parse_update_status, UpdateStatusEntry};
 use crate::engine::{svn_journal, svn_lock};
 use crate::error::{GitError, Result};
 use crate::vcs::{detect_repo_kind, RepoKind};
@@ -321,6 +321,7 @@ fn check_sync_in_uncached(repo_root: &str, asked: Option<&SyncInPreview>) -> Res
             ),
         ));
     }
+    refuse_files_in_use(repo_root, &st.entries)?;
     let target_rev = st
         .against
         .ok_or_else(|| GitError::new("svn_xml", "svn status -u 没有给出 <against revision>"))?;
@@ -626,6 +627,68 @@ fn wc_incomplete(dir: &str) -> GitError {
              上一次被打断的 update 可能把它们留成了旧内容。"
         ),
     )
+}
+
+/// 这次 update 要换掉的本地文件有没有被别的程序开着（2026-11-30 事故）。
+///
+/// svn 用 rename 覆盖替换文件，目标有句柄开着就拒绝（E720005），重试约 26 秒后停在半路，工作区停在
+/// 服务器原版上。预览和锁内复核都走这里，所以动手前会再查一遍；查完之后才打开的文件拦不住，由
+/// `svn_sync_in` 的失败路径兜底。
+///
+/// 只查服务器会改内容（`modified` / `replaced`）或改属性的：服务器删除一个以「读写删」共享开着的
+/// 文件时 update 立即成功（2026-11-30 实测）。
+fn refuse_files_in_use(repo_root: &str, entries: &[UpdateStatusEntry]) -> Result<()> {
+    if in_use_probe_skipped() {
+        return Ok(());
+    }
+    let incoming: Vec<&str> = entries
+        .iter()
+        .filter(|e| {
+            matches!(e.repos_item.as_deref(), Some("modified" | "replaced"))
+                || e.repos_props.as_deref() == Some("modified")
+        })
+        .map(|e| e.path.as_str())
+        .collect();
+    let root = std::path::Path::new(repo_root);
+    let held = crate::engine::file_lock::held_files(root, &incoming);
+    if held.is_empty() {
+        return Ok(());
+    }
+    let list = crate::engine::file_lock::list_held(root, &held);
+    log::warn!(target: "sync_in", "{repo_root}：这次要换的文件被占着：\n{list}");
+    Err(files_in_use(&format!(
+        "{NOT_STARTED}下面这些文件这次要换成服务器上的新版本，但正被别的程序开着，svn update 换不掉它们，\
+         会卡在半路。关掉它们（或关掉打开它们的程序），再点「更新」：\n{list}"
+    )))
+}
+
+/// 「文件被占着」的错误，事前拦截与失败后的 Clean up 共用一个错误码，前端据此给同一种下一步。
+pub(crate) fn files_in_use(message: &str) -> GitError {
+    GitError::new("sync_in_files_in_use", message)
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static SKIP_IN_USE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 测试接缝：让本线程跳过 [`refuse_files_in_use`]，才造得出「update 进行中文件被占」的现场
+/// （事前拦截会在动手前就拦下）。只在 debug 构建里有；线程级，并行的其它测试不受影响。
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn skip_in_use_probe_on_this_thread(skip: bool) {
+    SKIP_IN_USE_PROBE.with(|c| c.set(skip));
+}
+
+fn in_use_probe_skipped() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        SKIP_IN_USE_PROBE.with(std::cell::Cell::get)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 /// 路径清单给人看：最多 20 条，多了说还有几条。`svn_sync_in` 也用它。

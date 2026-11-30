@@ -266,6 +266,33 @@ fn a_journal_without_follow_steps_still_reads_and_stays_clean() {
 }
 
 #[test]
+fn a_journal_without_last_error_still_reads_and_the_field_round_trips() {
+    // 旧版本写的记录没有 `lastError`（2026-11-30 加）：读进来是 None，空值不落盘；有值时读得回来
+    let fx = git_dir_fixture();
+    let root = fx.path().to_string_lossy().to_string();
+    std::fs::write(
+        journal_path(&root),
+        r#"{"opid":"x","flow":"sync_in","phase":"stashed","startedAt":7}"#,
+    )
+    .unwrap();
+    let mut j = read(&root).unwrap().unwrap();
+    assert_eq!(j.last_error, None);
+    write(&root, &j).unwrap();
+    let raw = std::fs::read_to_string(journal_path(&root)).unwrap();
+    assert!(!raw.contains("lastError"), "空值不落盘：{raw}");
+
+    j.last_error = Some(app_lib::engine::svn_journal::LastError {
+        code: "sync_in_files_in_use".into(),
+        message: "关掉 Audio/a.txt".into(),
+        at: 9,
+    });
+    write(&root, &j).unwrap();
+    let raw = std::fs::read_to_string(journal_path(&root)).unwrap();
+    assert!(raw.contains(r#""lastError""#), "{raw}");
+    assert_eq!(read(&root).unwrap().unwrap(), j);
+}
+
+#[test]
 fn removing_a_missing_journal_is_not_an_error() {
     // S11 / D10 收尾会无条件调它；失败路径上可能已经删过一次。
     let fx = git_dir_fixture();

@@ -16,6 +16,7 @@ import { useSvnConflictsDialog } from '@/components/SvnConflictsDialog'
 import type { SvnConflict } from '@/engine/svnConflicts'
 import { usePrompt } from '@/components/PromptDialog'
 import { SettingsDialog } from '@/components/SettingsDialog'
+import SyncRecoveryDialog from '@/components/SyncRecoveryDialog'
 import SvnInitWizard from '@/components/SvnInitWizard'
 import { TabBar } from '@/components/TabBar'
 import { TsvnHooksDialog } from '@/components/TsvnHooksDialog'
@@ -469,6 +470,27 @@ const SCENES: Record<string, () => ReactNode> = {
         throw new Error(LONG_ERROR)
       }}
       onClose={noop}
+    />
+  ),
+  // 上次失败的原话列着几百个被占的文件，点「继续」又失败、长错误挂在按钮条上方：两颗按钮仍要够得着
+  'sync-recovery-long': () => (
+    <SyncRecoveryDialog
+      unfinished={{
+        flow: 'sync_in',
+        phase: 'stashed',
+        opid: 'op',
+        startedAt: 1,
+        origBranch: LONG_NAME,
+        lastError: {
+          code: 'sync_in_files_in_use',
+          message: `svn update 没跑完：下面这些文件正被别的程序开着。\n${LONG_ERROR}`,
+          at: 1_764_000_000,
+        },
+        wip: { onBaseline: true, commits: 25, stashFiles: 8 },
+      }}
+      onChoose={async () => {
+        throw new Error(LONG_ERROR)
+      }}
     />
   ),
   'settings-load-failed': () => (

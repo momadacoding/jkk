@@ -16,7 +16,7 @@
 //! 本模块不碰。挂起与恢复要跨过整次调用，由命令层用 `WatchSuspension` 包住，
 //! 结束后再补发一次 `repo-changed`（`commands/svn_sync.rs`）。
 
-use crate::engine::file_lock::{describe, find_blockers};
+use crate::engine::file_lock::{blocking_processes, describe, find_blockers, list_held, Blocker};
 use crate::engine::git_cli::{
     run_git, run_git_bytes, run_git_code, run_git_env, run_git_paths, run_git_stdin,
 };
@@ -34,13 +34,13 @@ use crate::engine::svn_follow_audit;
 use crate::engine::svn_follow_mark::renew_mark_after_follow;
 use crate::engine::svn_include_check::normalize_roots;
 use crate::engine::svn_init::{rebuild_baseline, record_mixed, record_server_tree_into};
-use crate::engine::svn_journal::{self, Flow, Journal, KeptFile, Phase};
+use crate::engine::svn_journal::{self, Flow, Journal, KeptFile, LastError, Phase};
 use crate::engine::svn_lock;
 use crate::engine::svn_preflight::{check_targets, read_node_rev, run_preflight, Preflight};
 use crate::engine::svn_scope::WScope;
 use crate::engine::svn_sync_check::{
-    assert_linear, check_sync_in, current_branch, list_paths, recheck_sync_in_after_catch_up,
-    rev_parse, unfinished_error, unmerged_paths, SyncInPreview,
+    assert_linear, check_sync_in, current_branch, files_in_use, list_paths,
+    recheck_sync_in_after_catch_up, rev_parse, unfinished_error, unmerged_paths, SyncInPreview,
 };
 use crate::engine::svn_sync_stash::{self as wip, RestoreOutcome};
 use crate::engine::svn_update_failure::UpdateFailure;
@@ -167,6 +167,18 @@ pub fn run_sync_in(repo: &str, expect: &SyncInExpect) -> Result<SyncInOutcome> {
         p = catch_up(repo, &p, expect)?;
     }
     let cfg = read_config(repo)?;
+    // 判定（S4 / 回退）按白名单与扩展名取舍条目，事后要知道当时的口径才能解释它为什么拦下谁
+    log::info!(
+        target: "sync_in",
+        "{repo}：{} 从 r{} 更新到 r{:?}（接管 {:?}）；白名单 {:?}，扩展名 {:?}，尊重 .gitignore {}",
+        p.orig_branch,
+        p.baseline_rev,
+        p.target_rev,
+        p.catch_up_rev,
+        cfg.whitelist,
+        cfg.extensions,
+        cfg.respect_gitignore
+    );
 
     // S0：任何修改之前落盘；origBranch / origHead 此刻就写（§7.3.1）
     let mut j = Journal {
@@ -311,13 +323,10 @@ pub(crate) fn from_stashed(
     }
     // 从中断处接着走（「继续」）时，上次 update 可能被打断、留下写锁：没换成功的文件 wc.db 里已经
     // 记成新版，磁盘上还是旧内容，要 Clean up 跑完工作队列才写进去。不先拦下，S4 会把它们当成
-    // 「基线记的内容不对」去回退（第三轮 review 第 5 条实测）
-    if !fresh && wc_root_locked(repo)? {
-        return Err(GitError::new(
-            "sync_in_update_incomplete",
-            "工作副本上还有上一次 svn update 中断留下的写锁，这次什么都没动，记录已保留。\
-             请先在 TortoiseSVN 里对工作副本根目录跑一次 Clean up，再点顶部横幅上的「继续」。",
-        ));
+    // 「基线记的内容不对」去回退（第三轮 review 第 5 条实测）。原来让用户自己去 TortoiseSVN 里 Clean up，
+    // 现在自己跑（2026-11-30 事故）；Clean up 不成（文件仍被占着）时什么都不动，记录原样留着
+    if !fresh {
+        settle_interrupted_update(repo, cfg, "继续")?;
     }
     // S4：直接问 SVN——revision 比对抓不住「外部手工改了 base 文件」（§7.4）
     let dirty = dirty_w_files(repo, cfg)?;
@@ -325,7 +334,19 @@ pub(crate) fn from_stashed(
         return on_stale_baseline(repo, cfg, j, fresh, &dirty);
     }
     // S5：`--accept postpone` 是硬要求（§7.4）。成败**不看退出码**（计划 A4）
+    let started = std::time::Instant::now();
     let up = run_svn_code(repo, &["update", "--accept", "postpone"])?;
+    log::info!(
+        target: "sync_in",
+        "{repo}：svn update 退出码 {}（{:.1} s）{}",
+        up.code,
+        started.elapsed().as_secs_f64(),
+        if up.code == 0 {
+            String::new()
+        } else {
+            format!("，原话：{}", up.stderr.trim())
+        }
+    );
     if up.code != 0 {
         return on_update_failed(repo, cfg, j, &up.stderr);
     }
@@ -378,12 +399,30 @@ fn on_update_failed(
 ) -> Result<SyncInOutcome> {
     let kind = UpdateFailure::classify(stderr);
     let cause = update_failed_error(stderr);
-    // 核对失败时记录也留着，update 是否跑了一半不知道：按跑了一半给下一步（review 第 5 条）
-    let kept = format!(
-        "{}，然后在顶部横幅上点「继续」或「放弃」。",
-        kind.steps(true)
+    // 先清掉 svn 自己的残留再判断（2026-11-30 事故）：写锁没清掉时，被占目录里所有被换的文件都显示 `M`，
+    // 下面的判定会把它们当成「不知道是谁改的」，既回不去也继续不了。Clean up 不成就停在这里：
+    // 记录留着，原因在前、下一步（关掉哪个文件）在后
+    if let Err(e) = settle_interrupted_update(repo, cfg, "继续") {
+        return Err(GitError::new(
+            &e.code,
+            format!(
+                "{}\n\n{}\n\n你的改动没丢：分支没动，{}记录已保留。",
+                e.message,
+                cause.message,
+                if j.stash_oid.is_some() {
+                    "未提交的改动在 stash 里，"
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
+    // 写锁已经清掉，剩下的是「让失败原因消失」那一步，不用再叫人 Clean up
+    let next = format!(
+        "{}，然后点「继续」把这次更新跑完。",
+        kind.steps_after_cleanup()
     );
-    let updated = updated_or_keep(repo, cfg, j, &cause, &kept)?;
+    let updated = updated_or_keep(repo, cfg, j, &cause, &next)?;
     if !updated.is_empty() {
         return Err(GitError::new(
             "sync_in_update_incomplete",
@@ -391,20 +430,12 @@ fn on_update_failed(
                 "{}。svn 原话：{}\n\n{}",
                 kind.headline("svn update 没跑完就失败了"),
                 stderr.trim(),
-                kept_for_continue(
-                    &updated,
-                    j,
-                    &format!(
-                        "{}，然后点顶部横幅上的「继续」把这次更新跑完。\
-                         先用 TortoiseSVN 的 Update 补齐、再点「继续」也可以。",
-                        kind.steps(true)
-                    ),
-                )
+                kept_for_continue(&updated, j, &next)
             ),
         ));
     }
     // 「再点更新」只在真的回退完、记录已删时才对，交给 `rolled_back` 按结果决定接不接
-    let retry = format!("{}，然后再点「更新」。", kind.steps(false));
+    let retry = format!("{}，然后再点「更新」。", kind.steps_after_cleanup());
     rolled_back_then(repo, cfg, j, Disk::MaybeUpdated, cause, Some(&retry))
 }
 
@@ -438,13 +469,7 @@ fn on_update_conflict(
 ) -> Result<SyncInOutcome> {
     // update 跑完了才会走到这里，git 管的文件多半已经换成新版：回退同样会把它们写回旧内容
     let cause = update_conflict_error(conflicts);
-    let updated = updated_or_keep(
-        repo,
-        cfg,
-        j,
-        &cause,
-        "处理好之后在顶部横幅上点「继续」或「放弃」。",
-    )?;
+    let updated = updated_or_keep(repo, cfg, j, &cause, "处理好之后点「继续」或「放弃」。")?;
     if !updated.is_empty() {
         return Err(GitError::new(
             "sync_in_update_conflict",
@@ -452,7 +477,7 @@ fn on_update_conflict(
                 "svn update 产生了本应用不能放行的冲突，这次没有更新完。\n\n{}\n\n{}",
                 describe_groups(
                     conflicts,
-                    "请先用 TortoiseSVN 解决（Resolve）这些冲突，再点顶部横幅上的「继续」。",
+                    "请先用 TortoiseSVN 解决（Resolve）这些冲突，再点「继续」。",
                 ),
                 kept_for_continue(&updated, j, "")
             ),
@@ -500,7 +525,7 @@ fn rolled_back_then(
         ),
         Ok(_) => "已回到原分支，但放回未提交的改动时遇到问题——详见顶部横幅。".to_string(),
         Err(re) => format!(
-            "另外：回到原分支也没成功（{}）。记录已保留，处理好之后在顶部横幅上点「放弃」。",
+            "另外：回到原分支也没成功（{}）。记录已保留，处理好之后点「放弃」。",
             re.message
         ),
     };
@@ -788,7 +813,7 @@ fn put_back_server_content(repo: &str, kept: &[KeptFile]) -> Result<()> {
         "sync_in_unsafe_to_return",
         format!(
             "下面这些文件没能换回服务器上的版本（多半有程序占着它们）：\n{}\n\
-             记录已保留。关掉占用的程序之后，再在顶部横幅上点一次「放弃」，会接着写回。",
+             记录已保留。关掉占用的程序之后，再点一次「放弃」，会接着写回。",
             list_paths(&failed)
         ),
     ))
@@ -1518,12 +1543,20 @@ pub(crate) fn dirty_w_files(repo: &str, cfg: &SvnConfig) -> Result<Vec<String>> 
     let targets = check_targets(scope.roots(), &wcs);
     let entries = read_dirty(repo, &targets)?;
     let w_files = scope.filter(entries.iter().map(|e| e.path.as_str()))?;
-    Ok(entries
+    let dirty: Vec<StatusEntry> = entries
         .into_iter()
         .filter(|e| w_files.contains(&e.path))
         .filter(s4_counts_as_modified)
-        .map(|e| e.path)
-        .collect())
+        .collect();
+    if !dirty.is_empty() {
+        // 原样记下每一条的全部字段：2026-11-30 拦下用户的是什么状态，当时只能看截图猜
+        log::warn!(
+            target: "sync_in",
+            "{repo}：{} 个 W-file 在 SVN 看来不干净（targets {targets:?}）：{dirty:?}",
+            dirty.len()
+        );
+    }
+    Ok(dirty.into_iter().map(|e| e.path).collect())
 }
 
 /// S4 时（已切到基线）这一条在 SVN 看来算不算「基线记的内容与工作副本对不上」。
@@ -1543,6 +1576,12 @@ pub(crate) fn dirty_w_files(repo: &str, cfg: &SvnConfig) -> Result<Vec<String>> 
 /// 磁盘上还在的 `added` 照旧拦：切到基线之后 git 管的新文件只可能不在磁盘上，
 /// 还在说明它不是分支带来的，来源不明。
 fn s4_counts_as_modified(e: &StatusEntry) -> bool {
+    // `incomplete` 是 svn update 没跑完留下的**目录**标记，目录条目本身没有内容；目录里的每个文件
+    // 都有自己的状态行，照常判断（2026-11-30 事故）。写锁还在时不放过：被占期间没换成的文件会显示
+    // `M`，必须先 Clean up 才判断得了，见 [`settle_interrupted_update`]
+    if e.item == "incomplete" && !e.wc_locked && e.props != "modified" {
+        return false;
+    }
     let added_and_away =
         e.item == "missing" && e.revision == Some(-1) && e.schedule.as_deref() == Some("add");
     if added_and_away {
@@ -1554,22 +1593,276 @@ fn s4_counts_as_modified(e: &StatusEntry) -> bool {
     ) || e.props == "modified"
 }
 
-/// 工作副本根目录上有没有没释放的写锁（svn status 的 `L`）。`svn update` 从根目录起整棵树加锁，
-/// 被打断后根目录一定还锁着，只看根目录（`--depth=empty`）就够，不用遍历整个工作副本。
-fn wc_root_locked(repo: &str) -> Result<bool> {
-    let arg = peg_safe(&repo.replace('\\', "/"));
-    let xml = run_svn(
-        repo,
-        &[
-            "status",
-            "--depth=empty",
-            "--ignore-externals",
-            "--xml",
-            "--",
-            &arg,
-        ],
-    )?;
-    Ok(parse_status_entries(&xml)?.iter().any(|e| e.wc_locked))
+/// 恢复框第二句「你的改动没丢」要的数字（2026-11-30 事故：用户看到服务器原版，以为改动全没了）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WipWhere {
+    /// HEAD 此刻在 `svn/base` 上：工作区是服务器原版，不是用户的分支。
+    pub on_baseline: bool,
+    /// 原分支上、旧基线之后的提交数。读不出来时为 `None`（只是少一句话，不影响状态读取）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commits: Option<u32>,
+    /// stash 里的文件数（含未跟踪的）。没有 stash 时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stash_files: Option<u32>,
+}
+
+/// 只读：分支、提交、stash 各在哪。给 `svn_sync_state` 用，不拿锁，每一项读不出来都退回 `None`。
+pub fn wip_where(repo: &str, j: &Journal) -> WipWhere {
+    let on_baseline = current_branch(repo).ok().flatten().as_deref() == Some(BASELINE_BRANCH);
+    let commits = match (&j.baseline_oid_before, &j.orig_head) {
+        (Some(base), Some(head)) => {
+            run_git(repo, &["rev-list", "--count", &format!("{base}..{head}")])
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        }
+        _ => None,
+    };
+    let stash_files = j.stash_oid.as_deref().and_then(|oid| {
+        let tracked = run_git(
+            repo,
+            &["diff", "--name-only", "-z", &format!("{oid}^1"), oid],
+        )
+        .ok()?;
+        // `stash -u` 的未跟踪文件在第三个父提交里；没有它（没有未跟踪文件）时这条读失败，算 0
+        let untracked = run_git(
+            repo,
+            &["ls-tree", "-r", "-z", "--name-only", &format!("{oid}^3")],
+        )
+        .unwrap_or_default();
+        let count = |s: &str| s.split('\0').filter(|p| !p.is_empty()).count();
+        u32::try_from(count(&tracked) + count(&untracked)).ok()
+    });
+    WipWhere {
+        on_baseline,
+        commits,
+        stash_files,
+    }
+}
+
+/// 「更新 / 继续 / 放弃」失败、记录还留着时，把原因写进记录（[`Journal::last_error`]）：重开 jkk 时
+/// 恢复框据此说上次卡在哪（2026-11-30 事故）。
+///
+/// 入口返回之后锁已经放掉，这里重新拿锁再写（只有持锁者写 journal）。拿不到锁、没有记录、或者错误本身
+/// 就是「记录 / 锁已经在了」，什么都不写：那不是这条记录的失败原因。只是附带的信息，写不成只记日志。
+///
+/// `opid_before` 是入口开始之前记录的 opid（「更新」开始前没有记录，为 `None`）。记录在这之间被换成了
+/// 另一次操作的（独立 review 低 1：`take_over` 报「记录被换掉了」时），这次的错误不属于它，不写。
+pub fn remember_failure(repo: &str, e: &GitError, opid_before: Option<&str>) {
+    if matches!(
+        e.code.as_str(),
+        "sync_in_unfinished" | "sync_in_progress" | "sync_lock_unreadable" | "svn_lock"
+    ) {
+        return;
+    }
+    let Ok(_lock) = svn_lock::acquire(repo, &new_opid()) else {
+        return;
+    };
+    let Ok(Some(mut j)) = svn_journal::read(repo) else {
+        return;
+    };
+    if !matches!(j.flow, Flow::SyncIn | Flow::FollowManual) {
+        return;
+    }
+    if opid_before.is_some_and(|b| b != j.opid) {
+        return;
+    }
+    j.last_error = Some(LastError {
+        code: e.code.clone(),
+        message: e.message.clone(),
+        at: now_secs(),
+    });
+    if let Err(w) = svn_journal::write(repo, &j) {
+        log::warn!(target: "sync_in", "{repo}：失败原因没写进记录：{}", w.message);
+    }
+}
+
+/// svn update 被打断后留下的写锁与没跑完的工作队列：jkk 自己跑一次 Clean up（2026-11-30 事故）。
+///
+/// 原来让用户去 TortoiseSVN 里 Clean up，而 Clean up 之前 S4 / 回退的判定会把被占目录里**所有**
+/// 被换的文件看成本地修改（wc.db 已记新版、磁盘还是旧内容，显示 `M`），于是既回不去也继续不了。
+///
+/// 只对还锁着的工作副本根跑，只用默认选项：不 revert、不删未版本控制或被忽略的文件。调用方都持有同步锁、
+/// 本次更新刚失败（或从失败处接着走），失败了不重试、原样报出。`next` 是失败时让用户点的按钮。
+///
+/// # 每个工作副本根分别查、分别清（独立 review H1）
+///
+/// 白名单在 external 里时（公司项目的形态），external 有自己的 wc.db 和工作队列：被占的文件在 external
+/// 里，锁就留在 external 根上，主工作副本根可能是干净的；而 `svn cleanup` 不带 `--include-externals`
+/// 时不进 external。所以按 [`enumerate_wcs`] 列出的每个根都查一遍，只清锁着的那几个，不顺手清别的 external。
+///
+/// # 别的 svn 进程正在用时不动它（独立 review M1）
+///
+/// svn 的 Clean up 会打破工作副本锁。用户在 TortoiseSVN 里的 Update 还没跑完时点「继续」，那把锁是活的，
+/// 打破它等于半路截断别人的操作。所以先用 Restart Manager 看 `.svn/wc.db` 正被谁开着：有 `svn.exe` /
+/// `TortoiseProc.exe` 就停下，让用户等它结束。`TSVNCache.exe` 不算：它常驻、一直开着 wc.db，只读状态。
+///
+/// Clean up 失败多半是文件仍被占着（实测约 13 s 后 E155009 + E720005）：报 `sync_in_files_in_use`，
+/// 点名文件和进程。
+fn settle_interrupted_update(repo: &str, cfg: &SvnConfig, next: &str) -> Result<()> {
+    for root in locked_wc_roots(repo, cfg)? {
+        refuse_live_svn(repo, &root, next)?;
+        cleanup_one(repo, &root, next)?;
+    }
+    Ok(())
+}
+
+/// 仓库根加上白名单涉及的各个工作副本根里，还带着写锁的那些（正斜杠绝对路径，仓库根在前）。
+/// `svn update` 从每个工作副本根起整棵树加锁，被打断后根一定还锁着，只看根（`--depth=empty`）就够。
+fn locked_wc_roots(repo: &str, cfg: &SvnConfig) -> Result<Vec<String>> {
+    let mut roots: Vec<String> = vec![repo.replace('\\', "/")];
+    for w in enumerate_wcs(repo, &cfg.whitelist)? {
+        if let Some(abs) = w.wc_root_abspath {
+            let abs = abs.replace('\\', "/");
+            if !roots.iter().any(|r| r.eq_ignore_ascii_case(&abs)) {
+                roots.push(abs);
+            }
+        }
+    }
+    let mut locked = Vec::new();
+    for root in roots {
+        let arg = peg_safe(&root);
+        let xml = run_svn(
+            repo,
+            &[
+                "status",
+                "--depth=empty",
+                "--ignore-externals",
+                "--xml",
+                "--",
+                &arg,
+            ],
+        )?;
+        if parse_status_entries(&xml)?.iter().any(|e| e.wc_locked) {
+            locked.push(root);
+        }
+    }
+    Ok(locked)
+}
+
+/// 别的 svn 进程（命令行 svn、TortoiseSVN 的操作窗口）正开着这个工作副本的 wc.db 时停下。
+fn refuse_live_svn(repo: &str, root: &str, next: &str) -> Result<()> {
+    let me = std::process::id();
+    let busy: Vec<String> = blocking_processes(&Path::new(root).join(".svn").join("wc.db"))
+        .into_iter()
+        .filter(|p| p.pid != me)
+        .filter(|p| {
+            let n = p.name.to_ascii_lowercase();
+            n.starts_with("svn") || n.starts_with("tortoiseproc")
+        })
+        .map(|p| format!("{} (PID {})", p.name, p.pid))
+        .collect();
+    if busy.is_empty() {
+        return Ok(());
+    }
+    log::warn!(target: "sync_in", "{repo}：{root} 上有别的 svn 进程，不自动 Clean up：{busy:?}");
+    Err(GitError::new(
+        "sync_in_svn_busy",
+        format!(
+            "别的 SVN 操作正在这个工作副本上跑（{}，工作副本 `{root}`），jkk 不去动它的锁，这次什么都没再动，\
+             记录已保留。等它结束（TortoiseSVN 的进度窗口关掉），再点「{next}」。",
+            busy.join("、")
+        ),
+    ))
+}
+
+fn cleanup_one(repo: &str, root: &str, next: &str) -> Result<()> {
+    let started = std::time::Instant::now();
+    let arg = peg_safe(root);
+    let r = run_svn_code(repo, &["cleanup", "--", &arg])?;
+    log::info!(
+        target: "sync_in",
+        "{root}：自动 Clean up 退出码 {}（{:.1} s）{}",
+        r.code,
+        started.elapsed().as_secs_f64(),
+        if r.code == 0 {
+            String::new()
+        } else {
+            format!("，原话：{}", r.stderr.trim())
+        }
+    );
+    if r.code == 0 {
+        return Ok(());
+    }
+    let said = r.stderr.trim();
+    if UpdateFailure::classify(said) != UpdateFailure::FileInUse {
+        return Err(GitError::new(
+            "sync_in_cleanup_failed",
+            format!(
+                "svn update 被打断，自动 Clean up 也没成功，这次什么都没再动，记录已保留。\
+                 请按 svn 的原话处理好，再点「{next}」。svn 原话：{said}"
+            ),
+        ));
+    }
+    // 拼不出存在的路径（路径里有空格时工作队列的写法不同、external 的相对基准不同）就不列：
+    // 列一个假路径、再说「查不出是哪个程序」，比不列更误导（独立 review 低 2）
+    let held: Vec<Blocker> = held_paths_in_svn_error(root, said)
+        .into_iter()
+        .filter(|p| p.is_file())
+        .map(|path| Blocker {
+            processes: blocking_processes(&path),
+            path,
+        })
+        .collect();
+    let list = if held.is_empty() {
+        format!("（svn 没说清是哪个文件，原话：{said}）")
+    } else {
+        list_held(Path::new(repo), &held)
+    };
+    log::warn!(target: "sync_in", "{repo}：Clean up 时文件仍被占着：\n{list}");
+    Err(files_in_use(&format!(
+        "svn update 没跑完：下面这些文件正被别的程序开着，svn 换不掉它们，自动 Clean up 也被挡住了。\
+         关掉它们（或关掉打开它们的程序），再点「{next}」：\n{list}"
+    )))
+}
+
+/// svn 报错里被挡住的那个文件（绝对路径）。认两种写法：
+///
+/// - `E720005: Can't move '<tmp>' to '<目标>': Access is denied.`：目标是绝对路径；
+/// - `E155009: … work item 9 (file-install Audio/a.txt 1 0 1 1)`：相对 `associated with '<wcroot>'`
+///   那个工作副本根。前一种是英文原话，装了语言包会变；后一种是工作队列的内部格式，不随语言变。
+///
+/// 两种都认出来同一个文件时只留一个。
+pub(crate) fn held_paths_in_svn_error(repo: &str, stderr: &str) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    let mut push = |p: std::path::PathBuf| {
+        let key = p.to_string_lossy().replace('\\', "/").to_lowercase();
+        if !out
+            .iter()
+            .any(|q| q.to_string_lossy().replace('\\', "/").to_lowercase() == key)
+        {
+            out.push(p);
+        }
+    };
+    for line in stderr.lines() {
+        if let Some(rest) = line.split("Can't move '").nth(1) {
+            if let Some(to) = rest.split("' to '").nth(1) {
+                if let Some(target) = to.split('\'').next() {
+                    push(std::path::PathBuf::from(target));
+                }
+            }
+        }
+        if let Some(rest) = line.split("(file-install ").nth(1) {
+            let rel = rest.split(' ').next().unwrap_or("");
+            let wcroot = line
+                .split("associated with '")
+                .nth(1)
+                .and_then(|s| s.split('\'').next())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| Path::new(repo).to_path_buf());
+            if !rel.is_empty() {
+                // 工作队列的路径相对 wcroot 记录；`associated with` 给的可能是子目录（实测是被占文件
+                // 所在目录），那时拼出来不存在，退回仓库根再拼一次
+                let a = wcroot.join(rel);
+                push(if a.exists() {
+                    a
+                } else {
+                    Path::new(repo).join(rel)
+                });
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn rebase_in_progress(repo: &str) -> Result<bool> {
@@ -1703,10 +1996,17 @@ pub fn abort_sync(repo: &str) -> Result<SyncInOutcome> {
             wip::settle_stashing(repo, j)?;
             back_to_orig(repo, &cfg, j, Disk::MaybeUpdated)?
         }
-        Phase::Stashed
-        | Phase::CapturingBaseline
-        | Phase::PublishingBaseline
-        | Phase::BaselineReady => back_to_orig(repo, &cfg, j, Disk::MaybeUpdated)?,
+        Phase::Stashed => {
+            // S5 失败后停在这里：先清掉 svn update 的残留再判断（2026-11-30 事故，见
+            // `settle_interrupted_update`）。手动跟进不跑 svn update，没有它的残留可清
+            if j.flow == Flow::SyncIn {
+                settle_interrupted_update(repo, &cfg, "放弃")?;
+            }
+            back_to_orig(repo, &cfg, j, Disk::MaybeUpdated)?
+        }
+        Phase::CapturingBaseline | Phase::PublishingBaseline | Phase::BaselineReady => {
+            back_to_orig(repo, &cfg, j, Disk::MaybeUpdated)?
+        }
         Phase::Rebase => {
             if rebase_in_progress(repo)? {
                 // A14 同样适用于放弃（PR #49 review #4）：`--abort` 会丢掉那次 rebase
@@ -1823,7 +2123,9 @@ pub(crate) fn back_to_orig(
                     format!(
                         "要回到分支 `{orig}` 就得覆盖工作区里的文件，而下面这些文件的内容\
                          既不是 git 写的、也不是服务器上的——不知道是谁改的，不能覆盖：\n{}\n\
-                         记录已保留。请先确认这些改动（需要的话自己备份），再点「放弃」。",
+                         记录已保留。它们只能是更新中断期间有人改的：要留的话先复制到别处备份，\
+                         再在 TortoiseSVN 里对这些文件 Revert（还原成服务器版本），然后再点「放弃」。\
+                         只备份不还原的话，再点「放弃」还会被同样拦下。",
                         list_paths(&dirty)
                     ),
                 ));
@@ -1845,10 +2147,9 @@ pub(crate) fn back_to_orig(
                             &touched,
                             j,
                             "你的提交或未提交的改动也改过这些文件，回原分支要把两边合起来，\
-                             这次没法放弃。请点「继续」把更新跑完；「继续」时 svn update 报错的话，\
-                             先在 TortoiseSVN 里对工作副本根目录跑一次 Clean up。一直报同一个错\
-                             （比如 external 失效、没有写权限），就先在 TortoiseSVN 里把它解决到 \
-                             Update 能跑通，再点「继续」。",
+                             这次没法放弃。请点「继续」把更新跑完（中断留下的锁「继续」会自己 Clean up）。\
+                             一直报同一个错（比如 external 失效、没有写权限），就先在 TortoiseSVN 里\
+                             把它解决到 Update 能跑通，再点「继续」。",
                         ),
                     ));
                 }
@@ -2277,6 +2578,67 @@ fn sync_out_unsupported() -> GitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn locked_dir(item: &str, wc_locked: bool) -> StatusEntry {
+        StatusEntry {
+            path: "Audio".into(),
+            item: item.into(),
+            props: "none".into(),
+            wc_locked,
+            revision: Some(2),
+            copied: false,
+            schedule: None,
+        }
+    }
+
+    #[test]
+    fn an_incomplete_directory_is_not_a_change_once_its_lock_is_gone() {
+        // 2026-11-30 事故：svn update 没跑完留下的 incomplete 目录被当成「不知道是谁改的」
+        assert!(!s4_counts_as_modified(&locked_dir("incomplete", false)));
+    }
+
+    #[test]
+    fn an_incomplete_directory_still_counts_while_locked_or_with_property_changes() {
+        // 写锁在时没换成的文件显示 M，要先 Clean up 才判断得了；目录属性改动照旧算
+        assert!(s4_counts_as_modified(&locked_dir("incomplete", true)));
+        let mut e = locked_dir("incomplete", false);
+        e.props = "modified".into();
+        assert!(s4_counts_as_modified(&e));
+    }
+
+    #[test]
+    fn missing_and_modified_still_count() {
+        assert!(s4_counts_as_modified(&locked_dir("missing", false)));
+        assert!(s4_counts_as_modified(&locked_dir("modified", false)));
+    }
+
+    #[test]
+    fn the_held_file_is_read_from_both_svn_error_shapes() {
+        // 2026-11-30 实测的原话（被占的是 Audio/a.txt，`associated with` 给的是它所在的目录）
+        let repo = "C:/w/wc1";
+        let stderr = "svn: E155009: Failed to run the WC DB work queue associated with \
+                      'C:\\w\\wc1\\Audio', work item 9 (file-install Audio/a.txt 1 0 1 1)\n\
+                      svn: E720005: Can't move 'C:\\w\\wc1\\.svn\\tmp\\svn-F6B858CA' to \
+                      'C:\\w\\wc1\\Audio\\a.txt': Access is denied.  ";
+        let got = held_paths_in_svn_error(repo, stderr);
+        assert_eq!(got.len(), 1, "两种写法指的是同一个文件：{got:?}");
+        assert_eq!(
+            got[0].to_string_lossy().replace('\\', "/"),
+            "C:/w/wc1/Audio/a.txt"
+        );
+    }
+
+    #[test]
+    fn the_work_queue_shape_alone_is_enough() {
+        // 装了语言包时 `Can't move` 那句会被翻译，工作队列的内部格式不会
+        let got = held_paths_in_svn_error(
+            "C:/w/wc1",
+            "svn: E155009: 无法运行工作队列 'C:\\w\\wc1'，work item 14 (file-install Code/a.txt 1 0 1 1)",
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].ends_with("Code/a.txt"), "{got:?}");
+        assert!(held_paths_in_svn_error("C:/w", "svn: E170013: Unable to connect").is_empty());
+    }
 
     fn preview() -> SyncInPreview {
         SyncInPreview {

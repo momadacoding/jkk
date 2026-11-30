@@ -60,6 +60,53 @@ pub fn find_blockers_with(root: &Path, limit: usize, cwd_fallback: bool) -> Vec<
     found
 }
 
+/// `root` 下这些相对路径里，哪些**文件**正被别的程序开着（`svn update` 换不掉它们）。
+///
+/// 与 [`find_blockers`] 同一套判定：独占打开拿不到、30 ms 后复检仍拿不到才算，再问 Restart
+/// Manager 是谁。只看磁盘上存在的普通文件：目录、不存在的路径不报。
+///
+/// 为什么必须独占打开（2026-11-30 实测）：Zed 以「读写删」共享开着文件，带 DELETE 权限打开它
+/// 都能成功，`MoveFileEx` 覆盖它却拒绝访问。只有「谁都不让共享」的打开能把这类句柄测出来。
+pub fn held_files<S: AsRef<str>>(root: &Path, rels: &[S]) -> Vec<Blocker> {
+    let mut found = Vec::new();
+    for rel in rels {
+        let path = root.join(rel.as_ref());
+        if !path.is_file() || !is_occupied(&path) {
+            continue;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        if is_occupied(&path) {
+            found.push(Blocker {
+                processes: blocking_processes(&path),
+                path,
+            });
+        }
+    }
+    found
+}
+
+/// 每个被占的文件一行：「  相对路径 —— 进程名 (PID 1234)」。给 [`held_files`] 的结果用，
+/// 与 worktree 那套 [`describe`] 不同，这里只会是文件句柄，不说「工作目录停在里面」。
+pub fn list_held(root: &Path, held: &[Blocker]) -> String {
+    held.iter()
+        .map(|b| {
+            let shown = b.path.strip_prefix(root).unwrap_or(&b.path);
+            let shown = shown.to_string_lossy().replace('\\', "/");
+            let who = if b.processes.is_empty() {
+                "查不出是哪个程序".to_string()
+            } else {
+                b.processes
+                    .iter()
+                    .map(|p| format!("{} (PID {})", p.name, p.pid))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            };
+            format!("  {shown} —— {who}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn probe_into(
     path: &Path,
     limit: usize,
@@ -278,6 +325,41 @@ mod tests {
         std::fs::write(dir.path().join("sub").join("f.txt"), "1").unwrap();
 
         assert!(find_blockers(dir.path(), 5).is_empty());
+    }
+
+    #[test]
+    fn held_files_skips_free_missing_and_directory_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("free.txt"), "1").unwrap();
+        assert!(held_files(dir.path(), &["free.txt", "gone.txt", "d"]).is_empty());
+    }
+
+    /// 按 Zed 的方式（读写删都共享）开着：带 DELETE 权限的打开能成功，`MoveFileEx` 覆盖却失败
+    /// （2026-11-30 实测），所以必须报出来。
+    #[cfg(windows)]
+    #[test]
+    fn held_files_reports_a_file_shared_for_read_write_and_delete() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("Audio")).unwrap();
+        std::fs::write(dir.path().join("Audio/held.txt"), "1").unwrap();
+        std::fs::write(dir.path().join("Audio/free.txt"), "1").unwrap();
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .open(dir.path().join("Audio/held.txt"))
+            .unwrap();
+
+        let found = held_files(dir.path(), &["Audio/held.txt", "Audio/free.txt"]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].path, dir.path().join("Audio/held.txt"));
+        let me = std::process::id();
+        assert!(
+            found[0].processes.iter().any(|p| p.pid == me),
+            "Restart Manager 应当报出测试进程自己：{:?}",
+            found[0].processes
+        );
     }
 
     /// 探测**不能跟进链接**，否则会走到仓库外面去。

@@ -117,6 +117,12 @@ impl UpdateFailure {
         }
     }
 
+    /// 「请先……」，不带句号。调用方已经替用户跑过 Clean up（`svn_sync_in` 的自动 Clean up，
+    /// 2026-11-30 事故）时用它：只剩让失败原因消失的那一步。
+    pub fn steps_after_cleanup(self) -> String {
+        format!("请先{}", self.remedy())
+    }
+
     /// 「svn update 失败了：原因」；认不出原因时只有「svn update 失败了」。
     pub fn headline(self, what: &str) -> String {
         match self.cause() {

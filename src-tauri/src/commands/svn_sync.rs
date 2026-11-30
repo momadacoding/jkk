@@ -25,7 +25,7 @@ use crate::engine::svn_restore_local_only::{
 };
 use crate::engine::svn_sync_check::{preview_sync_in, SyncInPreview};
 use crate::engine::svn_sync_in::{
-    abort_sync, continue_sync, new_opid, run_sync_in, SyncInExpect, SyncInOutcome,
+    abort_sync, continue_sync, new_opid, remember_failure, run_sync_in, SyncInExpect, SyncInOutcome,
 };
 use crate::engine::svn_sync_out::{
     abort_sync_out, continue_sync_out, run_sync_out, SyncOutExpect, SyncOutOutcome,
@@ -47,19 +47,56 @@ pub fn svn_sync_in(
     path: String,
     expect: SyncInExpect,
 ) -> Result<SyncInOutcome, GitError> {
-    with_watch_suspended(&handle, &path, || run_sync_in(&path, &expect))
+    with_watch_suspended(&handle, &path, || {
+        logged("更新", &path, || run_sync_in(&path, &expect))
+    })
 }
 
 /// 从中断处接着走（冲突解决之后，或崩溃重开之后）。
 #[tauri::command(async)]
 pub fn svn_sync_continue(handle: AppHandle, path: String) -> Result<SyncInOutcome, GitError> {
-    with_watch_suspended(&handle, &path, || continue_sync(&path))
+    with_watch_suspended(&handle, &path, || {
+        logged("继续", &path, || continue_sync(&path))
+    })
 }
 
 /// 放弃这次更新，回到更新前的分支并放回未提交的改动。
 #[tauri::command(async)]
 pub fn svn_sync_abort(handle: AppHandle, path: String) -> Result<SyncInOutcome, GitError> {
-    with_watch_suspended(&handle, &path, || abort_sync(&path))
+    with_watch_suspended(&handle, &path, || {
+        logged("放弃", &path, || abort_sync(&path))
+    })
+}
+
+/// 更新的三个入口各记一条开始、一条结局：结局是用户在界面上看到的原话（2026-11-30 事故，
+/// 当时只能从截图里抄回提示）。中间的阶段与判定由 `svn_journal::write`、`svn_sync_in` 自己记。
+fn logged(
+    what: &str,
+    path: &str,
+    f: impl FnOnce() -> Result<SyncInOutcome, GitError>,
+) -> Result<SyncInOutcome, GitError> {
+    log::info!(target: "sync_in", "{what} 开始：{path}");
+    // 失败原因只记到这次操作的记录上（`remember_failure` 的说明）。读不出来按「没有」算
+    let opid_before = crate::engine::svn_journal::read(path)
+        .ok()
+        .flatten()
+        .map(|j| j.opid);
+    let started = std::time::Instant::now();
+    let r = f();
+    let secs = started.elapsed().as_secs_f64();
+    match &r {
+        Ok(o) => log::info!(target: "sync_in", "{what} 结束（{secs:.1} s）：{o:?}"),
+        Err(e) => {
+            log::warn!(
+                target: "sync_in",
+                "{what} 失败（{secs:.1} s）：[{}] {}",
+                e.code,
+                e.message
+            );
+            remember_failure(path, e, opid_before.as_deref());
+        }
+    }
+    r
 }
 
 /// 工作副本里的 SVN 冲突（设计 2026-11-28-update-conflict-resolve-in-jkk §3.1）。只读。

@@ -14,7 +14,9 @@ import {
   svnSyncContinue,
   svnSyncIn,
   svnSyncInPreview,
+  svnSyncState,
 } from '../store/repoStore'
+import { needsRecovery } from '../engine/syncRecovery'
 import {
   AUTO_FOLLOW_OFF,
   RECHECK_SKIPS,
@@ -278,10 +280,16 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
       }
       // 用盒子而不是 `let outcome`：闭包里的赋值 TS 的控制流分析看不见，
       // `if (outcome)` 会被收窄成 never
-      const box: { outcome: SyncInOutcome | null; conflicted: boolean; stale: boolean } = {
+      const box: {
+        outcome: SyncInOutcome | null
+        conflicted: boolean
+        stale: boolean
+        stranded: boolean
+      } = {
         outcome: null,
         conflicted: false,
         stale: false,
+        stranded: false,
       }
       const model = describeSyncInPreview(preview)
       await d.confirm({
@@ -297,6 +305,21 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
               if (!needsFreshPreview(toErrorCode(err))) {
                 // 失败也可能动过东西（接管之后才失败），理由同 `runThenRefresh`
                 await afterSync()
+                // 停在服务器原版上、记录留着（2026-11-30 事故）：这个框不能留在原地——再点「更新」
+                // 只会带着旧预览被「上次同步还没有收尾」拒掉。收起它，交给恢复框（`needsRecovery`）。
+                // `d.syncState()` 读的是本次渲染的快照，刷新之后的状态要重新问后端
+                let now: SyncState | null = null
+                try {
+                  now = await svnSyncState(d.repoPath)
+                } catch {
+                  // 读不到就当没停住：照旧把原错误留在这个框里，不会更糟
+                }
+                if (needsRecovery(now)) {
+                  box.stranded = true
+                  // 不抛出去，`watchConflicts` 就看不到它：有冲突要解决时自己记下（独立 review M2）
+                  if (opensConflictList(err)) box.conflicted = true
+                  return
+                }
                 throw err
               }
               // 锁内复核没过：正常收起这个框，下一轮重新预览。这个错误只出在接管（重建基线）之前的
@@ -309,6 +332,12 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
           }),
       })
       if (box.stale) continue
+      // 恢复框接手，原因与下一步都在那里。冲突列表照样弹，它排在恢复框之上（RepoTab），
+      // 用户在 jkk 里解决完冲突再点恢复框的「继续」
+      if (box.stranded) {
+        if (box.conflicted) d.offerSvnConflicts()
+        return
+      }
       await showOutcome(box.outcome)
       if (offerAfterOutcome(box.outcome?.kind ?? null) || box.conflicted) d.offerSvnConflicts()
       return
@@ -666,5 +695,42 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
     handleCheckoutBehind: (branch: string) => exclusive(() => checkoutBehind(branch)),
     handleSyncAction: (id: SyncActionId | FollowActionId) =>
       exclusive(() => (id === 'followContinue' ? followContinue() : syncAction(id))),
+    /**
+     * 恢复框的两颗按钮（2026-11-30 事故）。框本身就是确认，不再叠一个确认框；失败把错误抛回给框，
+     * 框不关、显示新原因（后端同时把它写进记录的 `lastError`）。跑完总是刷新：框靠刷新后的状态撤掉。
+     */
+    handleRecovery: (id: SyncActionId) =>
+      exclusive(async () => {
+        d.clearError()
+        // 「继续」会接着跑 rebase、放回 stash，与横幅上的「继续」一样先过 merge driver
+        if (id === 'syncContinue' && !(await d.guardMerge())) return
+        const box: { outcome: SyncInOutcome | null } = { outcome: null }
+        try {
+          await runThenRefresh(async () => {
+            box.outcome =
+              id === 'syncContinue'
+                ? await svnSyncContinue(d.repoPath)
+                : await svnSyncAbort(d.repoPath)
+          })
+        } catch (err) {
+          if (opensConflictList(err)) d.offerSvnConflicts()
+          // 失败之前可能已经回到了分支上（之后的 rebase、残留核对才出错）：刷新后恢复框会撤掉，
+          // 抛回给它的错误就没人看得见了，改走顶部错误条（独立 review M3）
+          let now: SyncState | null = null
+          try {
+            now = await svnSyncState(d.repoPath)
+          } catch {
+            // 读不到就按「还停着」处理：错误留在框里
+            throw err
+          }
+          if (!needsRecovery(now)) {
+            d.reportError(err)
+            return
+          }
+          throw err
+        }
+        await showOutcome(box.outcome)
+        if (offerAfterOutcome(box.outcome?.kind ?? null)) d.offerSvnConflicts()
+      }),
   }
 }

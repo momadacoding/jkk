@@ -6,6 +6,7 @@ vi.mock('@/store/repoStore', () => ({
   svnSyncIn: vi.fn(),
   svnSyncContinue: vi.fn(),
   svnSyncAbort: vi.fn(),
+  svnSyncState: vi.fn(),
   svnFollow: vi.fn(),
   svnFollowAuto: vi.fn(),
   svnFollowContinue: vi.fn(),
@@ -158,6 +159,7 @@ beforeEach(() => {
   vi.mocked(store.svnSyncIn).mockReset()
   vi.mocked(store.svnSyncContinue).mockReset()
   vi.mocked(store.svnSyncAbort).mockReset()
+  vi.mocked(store.svnSyncState).mockReset()
   vi.mocked(store.svnFollow).mockReset()
   vi.mocked(store.svnFollowAuto).mockReset()
   vi.mocked(store.svnFollowContinue).mockReset()
@@ -1733,10 +1735,141 @@ describe('收尾之后的刷新失败（3a 最终 review 第 3 条在「更新�
     const log: string[] = []
     vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
     vi.mocked(store.svnSyncIn).mockRejectedValue({ code: 'sync_in_update_failed' })
+    vi.mocked(store.svnSyncState).mockResolvedValue({ locked: false, holder: null, unfinished: null })
 
     await createSvnSyncFlow(deps(log, dialog(log))).handleSvnUpdate()
 
     expect(log).toContain('dialogError:sync_in_update_failed')
+  })
+
+  it('失败后停在服务器原版上：收起确认框交给恢复框，不再留着能带旧预览重发的框（2026-11-30 事故）', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
+    vi.mocked(store.svnSyncIn).mockRejectedValue({ code: 'sync_in_files_in_use' })
+    vi.mocked(store.svnSyncState).mockResolvedValue({
+      locked: false,
+      holder: null,
+      unfinished: {
+        flow: 'sync_in',
+        phase: 'stashed',
+        opid: 'op',
+        startedAt: 1,
+        wip: { onBaseline: true },
+      },
+    })
+
+    await createSvnSyncFlow(deps(log, dialog(log))).handleSvnUpdate()
+
+    expect(log.some((l) => l.startsWith('dialogError'))).toBe(false)
+    expect(log).toContain('refreshSvnSyncState')
+    expect(log.filter((l) => l.startsWith('confirm:'))).toHaveLength(1)
+  })
+
+  it('停在服务器原版上、原因是冲突：收起确认框，照样弹冲突列表（独立 review M2）', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
+    vi.mocked(store.svnSyncIn).mockRejectedValue({ code: 'sync_in_update_conflict' })
+    vi.mocked(store.svnSyncState).mockResolvedValue(stranded)
+
+    await createSvnSyncFlow({
+      ...deps(log, dialog(log)),
+      offerSvnConflicts: () => log.push('offerSvnConflicts'),
+    }).handleSvnUpdate()
+
+    expect(log.some((l) => l.startsWith('dialogError'))).toBe(false)
+    expect(log.at(-1)).toBe('offerSvnConflicts')
+  })
+
+  it('读不到最新状态时照旧把错误留在框里', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
+    vi.mocked(store.svnSyncIn).mockRejectedValue({ code: 'sync_in_files_in_use' })
+    vi.mocked(store.svnSyncState).mockRejectedValue({ code: 'svn_journal_corrupt' })
+
+    await createSvnSyncFlow(deps(log, dialog(log))).handleSvnUpdate()
+
+    expect(log).toContain('dialogError:sync_in_files_in_use')
+  })
+})
+
+const stranded = {
+  locked: false,
+  holder: null,
+  unfinished: {
+    flow: 'sync_in' as const,
+    phase: 'stashed' as const,
+    opid: 'op',
+    startedAt: 1,
+    wip: { onBaseline: true },
+  },
+}
+
+describe('恢复框的两颗按钮', () => {
+  it('「继续」：先过 merge driver，不弹确认框，跑完刷新', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncContinue).mockResolvedValue({ kind: 'done', newRev: 2 })
+
+    await createSvnSyncFlow(deps(log)).handleRecovery('syncContinue')
+
+    expect(log[0]).toBe('clearError')
+    expect(log).toContain('guardMerge')
+    expect(store.svnSyncContinue).toHaveBeenCalledWith('C:/wc1')
+    expect(log.some((l) => l.startsWith('confirm:'))).toBe(false)
+    expect(log).toContain('refreshSvnSyncState')
+  })
+
+  it('「放弃」：调放弃命令', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncAbort).mockResolvedValue({ kind: 'aborted' })
+
+    await createSvnSyncFlow(deps(log)).handleRecovery('syncAbort')
+
+    expect(store.svnSyncAbort).toHaveBeenCalledWith('C:/wc1')
+    expect(log).not.toContain('guardMerge')
+  })
+
+  it('失败之前已经回到了分支上：框会撤掉，错误改走顶部错误条（独立 review M3）', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncContinue).mockRejectedValue({ code: 'sync_in_state_changed' })
+    vi.mocked(store.svnSyncState).mockResolvedValue({
+      locked: false,
+      holder: null,
+      unfinished: {
+        flow: 'sync_in',
+        phase: 'rebase',
+        opid: 'op',
+        startedAt: 1,
+        wip: { onBaseline: false },
+      },
+    })
+
+    await createSvnSyncFlow(deps(log)).handleRecovery('syncContinue')
+
+    expect(log).toContain('reportError:sync_in_state_changed')
+  })
+
+  it('停在基线上又撞上冲突：照样弹冲突列表（独立 review M2）', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncContinue).mockRejectedValue({ code: 'sync_in_update_conflict' })
+    vi.mocked(store.svnSyncState).mockResolvedValue(stranded)
+
+    await expect(
+      createSvnSyncFlow({ ...deps(log), offerSvnConflicts: () => log.push('offerSvnConflicts') }).handleRecovery(
+        'syncContinue',
+      ),
+    ).rejects.toEqual({ code: 'sync_in_update_conflict' })
+    expect(log).toContain('offerSvnConflicts')
+  })
+
+  it('失败：错误抛回给框（框不关），状态照样刷新', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncContinue).mockRejectedValue({ code: 'sync_in_files_in_use' })
+    vi.mocked(store.svnSyncState).mockResolvedValue(stranded)
+
+    await expect(createSvnSyncFlow(deps(log)).handleRecovery('syncContinue')).rejects.toEqual({
+      code: 'sync_in_files_in_use',
+    })
+    expect(log).toContain('refreshSvnSyncState')
   })
 })
 

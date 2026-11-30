@@ -36,6 +36,7 @@ import {
   type BaselineMismatch,
 } from '../engine/svnMismatch'
 import type { SyncActionBusy } from './svnFlowShared'
+import { needsRecovery } from '../engine/syncRecovery'
 
 /** 交付那一组按钮的 id。`BannerAction.id` 是所有横幅共用的联合类型，在这里收窄。 */
 function isSyncOutAction(id: BannerAction['id']): id is SyncOutActionId {
@@ -199,7 +200,8 @@ export function BaselineBanner({
   // 未收尾 / 同步进行中排在最前，其余一律让位：那两种状态下仓库停在中间态，
   // 别的横幅拿半推进的基线算出来的结论可能是错的，而它们的出口（重建基线）
   // 此刻是危险的——会移动正被依赖的基线指针。
-  const unfinished = describeUnfinishedSync(syncState)
+  // 停在服务器原版上时由阻塞式恢复框接手（2026-11-30 事故），横幅不再重复说一遍；其余横幅照旧让位
+  const unfinished = needsRecovery(syncState) ? null : describeUnfinishedSync(syncState)
   const hushed = otherBannersAreSuppressed(syncState)
   // 基线丢了（第 70 条）排在行尾迁移前面：迁移同样要读基线，留着那颗按钮点了只会报错
   // （PR 115 review）。恢复横幅占失同步横幅的位置，按钮走同一套分发
