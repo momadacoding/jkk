@@ -1,6 +1,7 @@
 pub mod app_settings;
 pub mod blob_export;
 pub mod branch;
+pub mod commit_paths;
 pub mod conflicts;
 pub mod custom_config;
 pub mod diff;
@@ -58,6 +59,7 @@ pub mod svn_local_only_edit;
 pub mod svn_lock;
 pub mod svn_log;
 pub mod svn_log_cache;
+pub mod svn_log_paths;
 pub mod svn_mismatch;
 pub mod svn_nodes;
 pub mod svn_preflight;

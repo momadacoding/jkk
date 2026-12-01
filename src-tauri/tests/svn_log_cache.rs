@@ -14,6 +14,7 @@ fn entry(rev: u64) -> SvnLogEntry {
         author: "a".into(),
         date: "2026-09-15T00:00:00.000000Z".into(),
         message: format!("r{rev}"),
+        paths: Vec::new(),
     }
 }
 

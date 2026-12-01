@@ -8,6 +8,7 @@ import { WORKDIR_ID, withWorkdirRow } from '../engine/workdir'
 import { findDelivered } from '../engine/svnGraph'
 import {
   buildSearchIndex, findMatches, inputSearchKey, matchPosition, parseSearch, stepMatch, windowSearchKey,
+  type PathLookup,
 } from '../engine/commitSearch'
 import { CommitRow } from './CommitRow'
 import { ContextMenu, useContextMenu } from './ContextMenu'
@@ -66,13 +67,17 @@ interface GraphViewProps {
    */
   searchQuery: string
   onSearchQueryChange: (query: string) => void
+  /** 已读到的改动路径（`useSearchPaths`），搜索时按路径命中。还没读到的行只按文本匹配。 */
+  searchPaths?: PathLookup
+  /** 路径读取的状态，一行字，放在计数旁边；没什么要说时为 null。 */
+  searchPathNote?: string | null
 }
 
 const renderer = createSvgRenderer()
 
 export function GraphView({
   commits, refs, pullRequests, selectedId, revealSeq, onSelect, headHash, changeCount, onOpenChanges, onCommitAction,
-  capabilities, onLoadMoreSvn, svnLogComplete, searchQuery, onSearchQueryChange,
+  capabilities, onLoadMoreSvn, svnLogComplete, searchQuery, onSearchQueryChange, searchPaths, searchPathNote,
 }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const { menu, open, close } = useContextMenu()
@@ -90,8 +95,8 @@ export function GraphView({
   const searching = terms.length > 0
   // 索引只在搜着的时候建：没人搜的话每次刷新图都白建一遍 5000 条
   const searchIndex = useMemo(
-    () => (searching ? buildSearchIndex(commits, refs) : []),
-    [searching, commits, refs],
+    () => (searching ? buildSearchIndex(commits, refs, searchPaths) : []),
+    [searching, commits, refs, searchPaths],
   )
   const matches = useMemo(() => findMatches(searchIndex, terms), [searchIndex, terms])
   const matchIds = useMemo(() => new Set(matches.map((i) => commits[i].id)), [matches, commits])
@@ -393,9 +398,10 @@ export function GraphView({
           value={searchQuery}
           onChange={(e) => onSearchQueryChange(e.target.value)}
           onKeyDown={onSearchKeyDown}
-          placeholder="搜索提交：标题、作者、hash、分支名（Ctrl+F）"
+          placeholder="搜索提交：标题、作者、hash、分支名、改动的文件（Ctrl+F）"
           title={
-            `只搜图上已加载的 ${commits.length} 条提交，且只看标题，正文搜不到。\n`
+            `只搜图上已加载的 ${commits.length} 条提交，只看标题，正文搜不到。\n`
+            + '也搜改动的文件路径：本地提交读本地仓库；SVN 提交先读本地缓存，没有的从服务器补，补到之前只按文本搜。\n'
             + '多个词用空格隔开，要全部命中同一条。hash 至少输 4 位。\n'
             + 'Enter / F3 下一个，Shift+Enter / Shift+F3 上一个，Esc 清空。'
           }
@@ -436,6 +442,11 @@ export function GraphView({
             >
               ✕
             </button>
+            {searchPathNote && (
+              <span className="graph-search-note" title={searchPathNote} aria-live="polite">
+                {searchPathNote}
+              </span>
+            )}
           </>
         )}
       </div>

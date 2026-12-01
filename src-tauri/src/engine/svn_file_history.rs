@@ -790,6 +790,7 @@ mod tests {
                 author: format!("u{r}"),
                 date: "2026-11-20T00:00:00.000000Z".to_string(),
                 message: format!("m{r}"),
+                paths: Vec::new(),
             })
             .collect()
     }

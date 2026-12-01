@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { GraphView } from '@/components/GraphView'
 import { useFocusTrap } from '@/components/useFocusTrap'
 import { ALL_CAPABILITIES } from '@/engine/capabilities'
+import type { PathLookup } from '@/engine/commitSearch'
 import type { CommitNode } from '@/engine/types'
 
 // jsdom 没有 ResizeObserver。记下回调，测试里手动触发，模拟标签从隐藏变为可见。
@@ -595,5 +596,72 @@ describe('GraphView 搜索', () => {
     expect(input.value).toBe('fix')
     expect(document.querySelector('.graph-search-count')?.textContent).toBe('2 / 3')
     expect(picked).toEqual(['c10'])
+  })
+})
+
+describe('GraphView 按改动路径搜索', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  function renderPaths() {
+    function Harness({ paths, note }: { paths?: PathLookup; note?: string | null }) {
+      const [query, setQuery] = useState('')
+      const [selected, setSelected] = useState('c0')
+      return (
+        <GraphView
+          commits={commits}
+          refs={[]}
+          pullRequests={[]}
+          selectedId={selected}
+          revealSeq={0}
+          onSelect={setSelected}
+          headHash=""
+          changeCount={0}
+          onOpenChanges={() => {}}
+          onCommitAction={() => {}}
+          capabilities={ALL_CAPABILITIES}
+          searchQuery={query}
+          onSearchQueryChange={setQuery}
+          searchPaths={paths}
+          searchPathNote={note}
+        />
+      )
+    }
+    const view = render(<Harness />)
+    const input = view.container.querySelector('.graph-search-input') as HTMLInputElement
+    const count = () => view.container.querySelector('.graph-search-count')?.textContent
+    const note = () => view.container.querySelector('.graph-search-note')?.textContent ?? null
+    return { view, input, count, note, Harness }
+  }
+
+  it('路径到达之前只按文本、显示加载状态；到达之后计数更新', () => {
+    const { view, input, count, note, Harness } = renderPaths()
+    view.rerender(<Harness note="正在读取改动文件…" />)
+    fireEvent.change(input, { target: { value: 'MapMarchMgr' } })
+    act(() => { vi.advanceTimersByTime(200) })
+    expect(count()).toBe('无匹配')
+    expect(note()).toBe('正在读取改动文件…')
+
+    const paths: PathLookup = {
+      git: new Map([
+        ['c7', ['LuaScripts/Map/MapMarchMgr.lua']],
+        ['c40', ['LuaScripts/Map/MapMarchMgr.lua', 'x.txt']],
+      ]),
+      svn: new Map(),
+    }
+    view.rerender(<Harness paths={paths} note={null} />)
+    expect(count()).toBe('- / 2')
+    expect(note()).toBeNull()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(count()).toBe('1 / 2')
+  })
+
+  it('补拉失败：只在计数旁写一行，文本照样能搜', () => {
+    const { view, input, count, note, Harness } = renderPaths()
+    view.rerender(<Harness note="SVN 提交的改动文件没补到（连不上服务器）" />)
+    fireEvent.change(input, { target: { value: 'commit 42' } })
+    act(() => { vi.advanceTimersByTime(200) })
+    expect(count()).toBe('1 / 1')
+    expect(note()).toBe('SVN 提交的改动文件没补到（连不上服务器）')
   })
 })

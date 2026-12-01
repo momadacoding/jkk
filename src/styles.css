@@ -477,6 +477,17 @@ body {
   opacity: 1;
 }
 
+/* 改动路径的读取状态：窄窗口里省略，完整内容在 title */
+.graph-search-note {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  opacity: 0.7;
+}
+
 .graph-search-btn {
   flex: none;
   padding: 0 6px;

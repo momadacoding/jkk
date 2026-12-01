@@ -1076,6 +1076,9 @@ pub struct SvnLogEntry {
     /// 时区处理，而图上显示的时间只由前端那套决定。
     pub date: String,
     pub message: String,
+    /// `svn log -v` 的 `<paths><path>`：**仓库根相对、已解码**的路径（`/trunk/Code/A.cs`），
+    /// 原样保留顺序。不带 `-v` 时整个 `<paths>` 不出现，这里为空。
+    pub paths: Vec<String>,
 }
 
 /// 解析 `svn log --xml`。
@@ -1104,6 +1107,13 @@ pub fn parse_log(xml: &str) -> Result<Vec<SvnLogEntry>> {
             author: joined_child_text(&node, "author"),
             date: joined_child_text(&node, "date"),
             message: joined_child_text(&node, "msg"),
+            paths: node
+                .children()
+                .filter(|n| n.has_tag_name("paths"))
+                .flat_map(|ps| ps.children().filter(|n| n.has_tag_name("path")))
+                .map(|p| p.children().filter_map(|t| t.text()).collect::<String>())
+                .filter(|p| !p.is_empty())
+                .collect(),
         });
     }
     Ok(out)
