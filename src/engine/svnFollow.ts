@@ -269,7 +269,17 @@ export type Followed<T> = T & { sync?: SyncAfterFollow }
  * 把冲突文件单独列成一组（2026-11-19 使用报告问题 1）。旧后端没有。
  */
 export interface AutoFollowConflict {
-  files: { path: string; rev: number | null; author: string | null; svnRemoved: boolean }[]
+  files: {
+    path: string
+    rev: number | null
+    author: string | null
+    svnRemoved: boolean
+    /**
+     * 本机钩子记下的、我用 TortoiseSVN 提交过这个文件的最新 revision。旧后端没有、钩子没装、没有这样的
+     * 提交时为空。最后改它的是同事时，冲突也可能来自这次提交（2026-11-30 使用报告）。
+     */
+    mineRev?: number | null
+  }[]
   /** 当前分支停在更早的基线上：冲突的文件可能不在这次的新内容里。 */
   lagging: boolean
 }
@@ -299,8 +309,12 @@ export interface AutoFollowConflictModel {
 export function describeAutoFollowConflict(c: AutoFollowConflict): AutoFollowConflictModel {
   const files = c.files.map((f) => {
     if (f.svnRemoved) return `${f.path}  SVN 上已删除`
-    if (f.rev == null) return f.path
-    return `${f.path}  r${f.rev}${f.author ? `  ${f.author}` : ''}`
+    // 横幅只写最后改它的人时，冲突来自自己那次提交也会被看成同事的（2026-11-30 使用报告）
+    const mine = f.mineRev ?? null
+    if (f.rev == null) return mine == null ? f.path : `${f.path}（你自己在 r${mine} 提交过它）`
+    const last = `${f.path}  r${f.rev}${f.author ? `  ${f.author}` : ''}`
+    if (mine == null) return last
+    return mine === f.rev ? `${last}（你自己的提交）` : `${last}（你自己在 r${mine} 也提交过它）`
   })
   // 同一个意思后端也写了一份（`svn_follow::auto_blocker` 条件 7 的 `lag`），那句只给托盘；改一边记得改另一边
   const lag = c.lagging

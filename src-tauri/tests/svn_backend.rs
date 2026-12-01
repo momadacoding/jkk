@@ -1098,6 +1098,7 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
                 rev: Some(7),
                 author: None,
                 svn_removed: false,
+                mine_rev: Some(6),
             }],
             lagging: true,
         }),
@@ -1106,7 +1107,7 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
     assert_eq!(
         v["conflict"],
         serde_json::json!({
-            "files": [{ "path": "Code/A.cs", "rev": 7, "author": null, "svnRemoved": false }],
+            "files": [{ "path": "Code/A.cs", "rev": 7, "author": null, "svnRemoved": false, "mineRev": 6 }],
             "lagging": true,
         })
     );

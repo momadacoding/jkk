@@ -712,8 +712,9 @@ export function shouldMarkOnBlur(
  * 没有戳可比（打开仓库之后焦点检测、文件变动检测都还没有记下过戳）时按判定写，
  * 这是唯一会放过这种情形的窗口。
  *
- * @returns 是否请求了写。更新、交付进行中后端什么都不写也返回成功（`svn_follow_mark`），
- *   所以 `true` 不保证磁盘上有了快照
+ * @returns 请求了写，或者没写的原因（写进性能记录，2026-11-30 使用报告：一整天没写成快照，日志里
+ *   分不出是哪条挡住的）。更新、交付进行中后端什么都不写也返回成功（`svn_follow_mark`），所以
+ *   `requested` 不保证磁盘上有了快照，后端自己另记一条
  */
 export async function markOnBlur(
   verdict: SyncVerdict['kind'] | null,
@@ -721,9 +722,28 @@ export async function markOnBlur(
   memo: WcDbStampMemo,
   readStamps: () => Promise<WcDbStamp[]>,
   mark: () => Promise<void>,
-): Promise<boolean> {
-  if (!shouldMarkOnBlur(verdict, checksRunning)) return false
-  if (memo.value && wcDbStampsChanged(memo.value, await readStamps())) return false
+): Promise<MarkOnBlurOutcome> {
+  if (verdict !== 'inSync') return 'notInSync'
+  if (!shouldMarkOnBlur(verdict, checksRunning)) return 'checksRunning'
+  // 在比之前取：`mark()` 等待期间焦点检测可能把戳填上，事后再看会把「没比戳就写了」记成比过
+  const hadStamps = memo.value != null
+  if (memo.value && wcDbStampsChanged(memo.value, await readStamps())) return 'wcDbChanged'
   await mark()
-  return true
+  return hadStamps ? 'requested' : 'requestedWithoutStamps'
 }
+
+/**
+ * [`markOnBlur`] 的结果。
+ *
+ * - `requested`：请求了写
+ * - `requestedWithoutStamps`：请求了写，但还没有戳可比（打开仓库之后第一次失焦）
+ * - `notInSync`：最近一次判定不是一致（或还没判定过）
+ * - `checksRunning`：校验正在跑
+ * - `wcDbChanged`：wc.db 与上次记的不一样，判定可能已经过时
+ */
+export type MarkOnBlurOutcome =
+  | 'requested'
+  | 'requestedWithoutStamps'
+  | 'notInSync'
+  | 'checksRunning'
+  | 'wcDbChanged'

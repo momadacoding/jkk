@@ -246,10 +246,19 @@ pub fn svn_follow_mark(path: String) -> Result<(), GitError> {
     // 判不出锁的状态时也不写（第二轮独立 review 第 1 条）：`background_read` 只在确认有人持锁时拒绝，
     // 那是给只读检测的；这里**写**的快照会被跟进当成用户的现场，同步途中写下就可能盖掉更新的工作。
     // 所以登记之后再用保守的 `is_held` 看一次
+    // 跳过时前端照样收到成功：记一条，日志里分得出「请求了」和「写了」（2026-11-30 使用报告方案 D）
+    let skipped = |reason: &str| {
+        crate::engine::perf::mark(
+            "followMark.skipped",
+            || serde_json::json!({ "reason": reason }),
+        );
+    };
     let Ok(_read) = svn_lock::background_read(&path) else {
+        skipped("syncBusy");
         return Ok(());
     };
     if svn_lock::is_held(&path) {
+        skipped("lockHeld");
         return Ok(());
     }
     write_mark(&path)

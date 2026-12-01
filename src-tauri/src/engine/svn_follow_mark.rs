@@ -145,6 +145,19 @@ fn write_mark_with(repo: &str, with_staged: bool) -> Result<bool> {
         after_follow: !with_staged,
     };
     store(&mark_path(repo), &mark)?;
+    // 跟进收尾写的快照不经过前端的 `svn_follow_mark`，invoke 记录里看不到；这里两种都记。
+    // 不记分支名（性能记录设计 §4.5），只记是否游离；oid 截 10 位，够对 reflog
+    let short = |s: &str| s.chars().take(10).collect::<String>();
+    crate::engine::perf::mark("followMark.written", || {
+        serde_json::json!({
+            "afterFollow": mark.after_follow,
+            "atMs": mark.at_ms,
+            "head": short(&mark.head_oid),
+            "base": mark.base_oid.as_deref().map(short),
+            "detached": mark.branch.is_none(),
+            "staged": mark.staged.len(),
+        })
+    });
     Ok(true)
 }
 
@@ -226,9 +239,21 @@ pub fn read_mark(repo: &str) -> Result<Option<FollowMark>> {
 pub fn renew_mark_after_follow(repo: &str) {
     match write_commit_mark(repo) {
         Ok(true) => {}
-        Ok(false) => clear_mark(repo),
+        Ok(false) => {
+            crate::engine::perf::mark(
+                "followMark.cleared",
+                || serde_json::json!({ "reason": "noHead" }),
+            );
+            clear_mark(repo);
+        }
         Err(e) => {
             log::warn!("跟进收尾时记快照失败，按没有快照处理：{}", e.message);
+            // 错误原文常带绝对路径，只记错误码（性能记录设计 §4.5）
+            let code = e.code.clone();
+            crate::engine::perf::mark(
+                "followMark.cleared",
+                || serde_json::json!({ "reason": "error", "code": code }),
+            );
             clear_mark(repo);
         }
     }

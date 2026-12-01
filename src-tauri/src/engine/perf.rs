@@ -177,6 +177,19 @@ pub fn inproc<T: InprocOk>(name: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Rust 侧的瞬时事件（`kind = "mark"`），给事后排查留线索：判定用了哪些输入、为什么没做某件事
+/// （2026-11-30 使用报告方案 D）。关闭时只多一次 [`enabled`]，`meta` 不构造。`meta` 不是对象时只记名字。
+pub fn mark(name: &str, meta: impl FnOnce() -> Value) {
+    if !enabled() {
+        return;
+    }
+    let mut rec = Record::rust("mark", name);
+    if let Value::Object(m) = meta() {
+        rec.meta = m;
+    }
+    record(&rec);
+}
+
 /// [`inproc`] 的结果算不算成功。
 pub trait InprocOk {
     fn inproc_ok(&self) -> bool;

@@ -1433,16 +1433,23 @@ export function useRepoStore() {
    *
    * 写不成不打扰用户：快照只是判定线索，没有它时跟进走「拿不准」的保守分支。
    */
-  const markSvnFollowOnBlur = async (path: string) => {
+  const markSvnFollowOnBlur = async (path: string, trigger: 'blur' | 'tab' = 'blur') => {
+    // 每次都留一条：快照写没写、为什么没写（2026-11-30 使用报告：11-28 一整天没写成快照，
+    // 日志里只有成功的那几次 invoke，分不出是哪条条件挡住的）
+    const verdict = latestVerdict.current ?? 'none'
+    const checks = svnChecksRunning.current
     try {
-      await markOnBlur(
+      const outcome = await markOnBlur(
         latestVerdict.current,
-        svnChecksRunning.current,
+        checks,
         lastWcDbStamps.current,
         () => svnWcDbStamps(path),
         () => svnFollowMark(path),
       )
+      perfMark('svnFollowMark.blur', { trigger, outcome, verdict, checks })
     } catch (err) {
+      // 错误原文常带仓库的绝对路径，性能记录里不放（设计 2026-11-12-performance-monitor-design §4.5）
+      perfMark('svnFollowMark.blur', { trigger, outcome: 'error', verdict, checks })
       console.warn('失焦快照没写成：', err)
     }
   }
@@ -1799,7 +1806,7 @@ export interface RepoRefreshers {
   /** §6.6 的焦点检测：wc.db 变了才跑第二档。挂窗口焦点与切标签。 */
   checkSvnSyncOnFocus: (path: string) => Promise<boolean>
   /** 失焦快照，自带是否该写的判断，不抛。挂窗口失焦与切标签。 */
-  markSvnFollowOnBlur: (path: string) => Promise<void>
+  markSvnFollowOnBlur: (path: string, trigger?: 'blur' | 'tab') => Promise<void>
   refreshSvnSyncState: (path: string) => Promise<void>
   refreshSvnBranchesBehind: (path: string) => Promise<void>
   /** 服务器侧核对的**后台**入口，自带频率闸。挂定时器与窗口焦点。 */
@@ -2036,7 +2043,7 @@ export function useRepoEffects(
     if (active) {
       void checkSvnSyncOnFocus(state.path).catch((err) => console.warn('焦点检测失败：', err))
     } else {
-      void markSvnFollowOnBlur(state.path)
+      void markSvnFollowOnBlur(state.path, 'tab')
     }
   }, [active])
 }
