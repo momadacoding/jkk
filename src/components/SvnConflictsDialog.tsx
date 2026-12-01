@@ -290,7 +290,7 @@ export function useSvnConflictsDialog() {
 
   const dialog = pending ? (
     <Dialog
-      key={pending.id}
+      key={`svn-conflicts-${pending.id}`}
       request={pending}
       onDone={() => {
         if (current.current?.id === pending.id) current.current = null

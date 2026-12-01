@@ -206,11 +206,15 @@ export function useConfirm() {
   // 按钮禁用、Esc 与点遮罩也关不掉（2026-09-28 Phase 2c E2E 场景 2 实测）。
   // 每个请求一个 key，新框就是全新的组件，busy / error / 初始焦点都从头来。
   //
+  // key 带 hook 自己的前缀：RepoTab 把几个弹框 hook 的 dialog 并排放在同一层，各自的编号都从 1 数，
+  // 只写编号时两个框会撞 key，React 每渲染一次就多留一层旧框、关不掉（2026-12-01 jkk 0.10.6 现场）。
+  // 新加弹框 hook 也要带前缀，tests/vitest/dialogKeys.test.tsx 盯着这一条。
+  //
   // 关框只关自己：旧框执行中被新请求顶替时，它的 action 跑完仍会调 onDone，
   // 无条件清空会把新框一起关掉、新框的 Promise 永远不结束（PR #49 Codex review #5）
   const dialog = pending ? (
     <Dialog
-      key={pending.id}
+      key={`confirm-${pending.id}`}
       request={pending}
       onDone={() => setPending((p) => (p?.id === pending.id ? null : p))}
     />
