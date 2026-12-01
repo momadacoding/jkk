@@ -482,6 +482,191 @@ fn pipe_through(
     Ok((output?, written))
 }
 
+/// `merge-tree --stdin` 每条记录之后 flush stdout 的最低 git。
+///
+/// 2.40 就有 `--stdin`，但 2.49.0 之前每条记录写进 stdio 缓冲就不管了：stdout 是管道时整块缓冲，
+/// 一条约 45 字节的干净记录不会出来，git 等下一行、我们等这一行，谁也不动（`builtin/merge-tree.c`
+/// 在 v2.48.1 没有任何 flush，v2.49.0 加了 `maybe_flush_or_die(stdout, "stdout")`；2.49.0 RelNotes
+/// 「including a workaround for a deadlock」，2026-12-01 查）。跟进的下限是 2.43，不能只看「认不认识」。
+pub const MERGE_TREE_STDIN_FLUSHES: GitVersion = GitVersion(2, 49, 0);
+
+/// 能不能走 `merge-tree --stdin` 逐行交互：版本不知道时也不走。
+pub fn merge_tree_stdin_usable(v: Option<GitVersion>) -> bool {
+    v.is_some_and(|v| v >= MERGE_TREE_STDIN_FLUSHES)
+}
+
+/// 本进程确认过的 git 版本；还没确认过时先确认一次（同 [`git_command`]），不满足下限给 `None`。
+pub fn supported_git_version() -> Option<GitVersion> {
+    ensure_supported_git().ok()?;
+    SUPPORTED_GIT.get().copied()
+}
+
+/// 一个逐行交互的 git 进程：写一行、按 NUL 读回结果、再写下一行（`merge-tree --stdin`）。
+///
+/// # 为什么不走 `run_git*`
+///
+/// 一次性的封装要先把 stdin 全部备好，而重放的下一行要引用上一行合并后另起 commit-tree 建出的提交，
+/// 写之前不知道内容（计划 2026-11-30 §1.2、AGENTS.md §7.3 的偏离记在 decisions）。进程仍经
+/// [`git_command`] 起，环境与其他 git 子进程相同。
+///
+/// # 收尾
+///
+/// [`finish`](Self::finish) 或 drop 都是：关 stdin → stdout 读到 EOF → wait。**不 kill**：经
+/// `cmd\git.exe` 启动器起的 git，kill 只杀得掉启动器，真正的 git.exe 会留成孤儿；关掉 stdin
+/// 之后 `--stdin` 模式自己就会退出。卡住时没有超时，与一次性的 `run_git*` 一样。
+///
+/// stderr 在单独的线程里读空：git 往 stderr 写满管道缓冲区时不会卡住 stdout。
+pub struct GitLineSession {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+    timer: Option<perf::ProcTimer>,
+    /// 已经 wait 过（finish 走完，或 kill_for_test 之后），drop 时不再收尾
+    reaped: bool,
+}
+
+/// [`GitLineSession::finish`] 的结果。
+pub struct SessionEnd {
+    /// 退出码；被信号杀掉（Windows 上不存在）给 -1。
+    pub code: i32,
+    /// 最后一次 [`GitLineSession::read_field`] 之后 stdout 里剩下的全部字节。
+    pub rest: Vec<u8>,
+    pub stderr: String,
+}
+
+impl GitLineSession {
+    pub fn spawn(path: &str, args: &[&str]) -> Result<Self> {
+        use std::process::Stdio;
+        let mut cmd = git_command(path)?;
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // 从 spawn 计到 wait 结束，与 pipe_through 相同：一个会话在 perf 日志里只有一条 proc 记录
+        let timer = perf::ProcTimer::start(&cmd);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(timer) = timer {
+                    timer.finish(Err(&e));
+                }
+                return Err(e.into());
+            }
+        };
+        let (Some(stdin), Some(stdout), Some(mut err)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            // 设了 piped 就不该走到这里；万一走到，照 pipe_through 收掉子进程、结账
+            let _ = child.kill();
+            let waited = child.wait();
+            if let Some(timer) = timer {
+                timer.finish(waited.as_ref());
+            }
+            return Err(GitError::new(
+                "git_cli",
+                "拿不到子进程的管道，无法逐行交互".to_string(),
+            ));
+        };
+        let stderr = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+            buf
+        });
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: std::io::BufReader::new(stdout),
+            stderr: Some(stderr),
+            timer,
+            reaped: false,
+        })
+    }
+
+    /// 写 `line` 加一个换行。`ChildStdin` 不带缓冲，写完 git 就能读到。
+    pub fn write_line(&mut self, line: &str) -> Result<()> {
+        use std::io::Write;
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(GitError::new(
+                "git_cli",
+                "会话的 stdin 已经关闭".to_string(),
+            ));
+        };
+        stdin.write_all(line.as_bytes())?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    /// 读到下一个 NUL 为止，不含 NUL。EOF 且一个字节都没读到给 `Ok(None)`；读了一半遇到 EOF
+    /// 是错误（记录被截断）。
+    pub fn read_field(&mut self) -> Result<Option<Vec<u8>>> {
+        use std::io::BufRead;
+        let mut buf = Vec::new();
+        let n = self.stdout.read_until(b'\0', &mut buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if buf.pop() != Some(b'\0') {
+            return Err(GitError::new(
+                "git_cli",
+                "git 的输出在一个字段中间结束".to_string(),
+            ));
+        }
+        Ok(Some(buf))
+    }
+
+    /// 关 stdin，把 stdout 剩下的读到 EOF，wait，收 stderr 线程，结账计时。
+    pub fn finish(mut self) -> Result<SessionEnd> {
+        let (status, rest) = self.reap();
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let status = status?;
+        Ok(SessionEnd {
+            code: status.code().unwrap_or(-1),
+            rest,
+            stderr: String::from_utf8_lossy(&stderr).to_string(),
+        })
+    }
+
+    /// 杀掉子进程并收掉它：只给注入「会话中途断掉」的测试用（`svn_replay::fault`）。
+    #[doc(hidden)]
+    pub fn kill_for_test(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.reap();
+    }
+
+    /// 收尾的共同部分。只走一次：之后再调给出 wait 过的状态、空的剩余输出。
+    fn reap(&mut self) -> (std::io::Result<std::process::ExitStatus>, Vec<u8>) {
+        if self.reaped {
+            return (self.child.wait(), Vec::new());
+        }
+        self.reaped = true;
+        // 先关 stdin，git 才知道没有下一行；再读空 stdout，免得 git 卡在写一条大记录上等我们读
+        drop(self.stdin.take());
+        let mut rest = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut self.stdout, &mut rest);
+        let status = self.child.wait();
+        if let Some(timer) = self.timer.take() {
+            timer.finish(status.as_ref());
+        }
+        (status, rest)
+    }
+}
+
+impl Drop for GitLineSession {
+    fn drop(&mut self) {
+        // 任何 `?` 早退都走到这里：不留子进程（计划 §1.3 不变量 2）
+        let _ = self.reap();
+        if let Some(h) = self.stderr.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// 同 [`run_git`]，但额外注入一组环境变量。
 ///
 /// # 为什么需要它
@@ -683,5 +868,179 @@ mod tests {
             batches,
             vec![vec!["a.txt"], vec![long.as_str()], vec!["b.txt"]]
         );
+    }
+}
+
+#[cfg(test)]
+mod line_session_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const ID: [(&str, &str); 4] = [
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@t"),
+    ];
+
+    /// base 上分出几边：`ours` 改 a.txt，`theirs_clean` 新增 n.txt，`theirs_conflict` 也改 a.txt。
+    struct Fx {
+        _dir: tempfile::TempDir,
+        repo: String,
+        base: String,
+        ours: String,
+        theirs_clean: String,
+        theirs_conflict: String,
+    }
+
+    fn git(repo: &str, args: &[&str]) -> String {
+        run_git(repo, args)
+            .unwrap_or_else(|e| panic!("git {args:?}: {}", e.message))
+            .trim()
+            .to_string()
+    }
+
+    /// 在 `parent`（None 为根提交）的树上写一个文件建提交。只动对象和 fixture 自己的索引。
+    fn commit_on(repo: &str, parent: Option<&str>, file: &str, body: &str) -> String {
+        match parent {
+            Some(p) => git(repo, &["read-tree", p]),
+            None => git(repo, &["read-tree", "--empty"]),
+        };
+        let blob = run_git_stdin(repo, &["hash-object", "-w", "--stdin"], body.as_bytes())
+            .unwrap()
+            .trim()
+            .to_string();
+        let info = format!("100644,{blob},{file}");
+        git(repo, &["update-index", "--add", "--cacheinfo", &info]);
+        let tree = git(repo, &["write-tree"]);
+        let mut args = vec!["commit-tree", tree.as_str(), "-m", file];
+        if let Some(p) = parent {
+            args.extend(["-p", p]);
+        }
+        run_git_env(repo, &args, &ID).unwrap().trim().to_string()
+    }
+
+    fn fx() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap().to_string();
+        git(&repo, &["init", "-q"]);
+        let base = commit_on(&repo, None, "a.txt", "1\n2\n3\n");
+        let ours = commit_on(&repo, Some(&base), "a.txt", "1\nOURS\n3\n");
+        let theirs_clean = commit_on(&repo, Some(&base), "n.txt", "new\n");
+        let theirs_conflict = commit_on(&repo, Some(&base), "a.txt", "1\nTHEIRS\n3\n");
+        Fx {
+            _dir: dir,
+            repo,
+            base,
+            ours,
+            theirs_clean,
+            theirs_conflict,
+        }
+    }
+
+    const ARGS: &[&str] = &["merge-tree", "--write-tree", "-z", "--stdin"];
+
+    #[test]
+    fn merge_tree_stdin_needs_the_flush_fix_of_2_49() {
+        // 2.49.0 之前每条记录之后不 flush：管道上第一次读就会永远等下去
+        for (v, want) in [
+            (None, false),
+            (Some(GitVersion(2, 43, 0)), false),
+            (Some(GitVersion(2, 48, 9)), false),
+            (Some(GitVersion(2, 49, 0)), true),
+            (Some(GitVersion(2, 51, 2)), true),
+            (Some(GitVersion(3, 0, 0)), true),
+        ] {
+            assert_eq!(merge_tree_stdin_usable(v), want, "{v:?}");
+        }
+    }
+
+    fn field(s: &mut GitLineSession) -> Vec<u8> {
+        s.read_field().unwrap().expect("还应有字段")
+    }
+
+    #[test]
+    fn line_session_clean_merge_record() {
+        let f = fx();
+        let mut s = GitLineSession::spawn(&f.repo, ARGS).unwrap();
+        s.write_line(&format!("{} -- {} {}", f.base, f.ours, f.theirs_clean))
+            .unwrap();
+        assert_eq!(field(&mut s), b"1");
+        let tree = field(&mut s);
+        assert_eq!(tree.len(), 40, "{:?}", String::from_utf8_lossy(&tree));
+        assert!(tree.iter().all(u8::is_ascii_hexdigit));
+        assert_eq!(field(&mut s), b"", "干净合并的树之后是一个空字段");
+        let end = s.finish().unwrap();
+        assert_eq!(end.code, 0, "{}", end.stderr);
+        assert!(end.rest.is_empty(), "{:?}", end.rest);
+    }
+
+    #[test]
+    fn line_session_conflict_then_finish() {
+        let f = fx();
+        let mb = format!("--merge-base={}", f.base);
+        let (code, single) = run_git_code_bytes(
+            &f.repo,
+            &[
+                "merge-tree",
+                "--write-tree",
+                "-z",
+                &mb,
+                &f.ours,
+                &f.theirs_conflict,
+            ],
+        )
+        .unwrap();
+        assert_eq!(code, 1, "前提：单次调用报冲突");
+
+        let mut s = GitLineSession::spawn(&f.repo, ARGS).unwrap();
+        s.write_line(&format!("{} -- {} {}", f.base, f.ours, f.theirs_conflict))
+            .unwrap();
+        assert_eq!(field(&mut s), b"0");
+        let mut body = field(&mut s);
+        let end = s.finish().unwrap();
+        assert_eq!(end.code, 0, "{}", end.stderr);
+        body.push(0);
+        body.extend_from_slice(&end.rest);
+        assert_eq!(body.pop(), Some(0), "记录以多出来的一个 NUL 结尾");
+        assert_eq!(body, single);
+    }
+
+    #[test]
+    fn line_session_bad_line_then_eof() {
+        let f = fx();
+        let mut s = GitLineSession::spawn(&f.repo, ARGS).unwrap();
+        s.write_line(&format!("{} -- {} {}", f.base, f.ours, f.theirs_clean))
+            .unwrap();
+        assert_eq!(field(&mut s), b"1");
+        let _tree = field(&mut s);
+        assert_eq!(field(&mut s), b"");
+        // 坏的一行之后 git 退出：写可能成功也可能撞上断开的管道，读必须很快结束
+        let _ = s.write_line(&format!("deadbeef -- {} {}", f.base, f.ours));
+        assert!(!matches!(s.read_field(), Ok(Some(_))), "坏行不该有记录");
+        let end = s.finish().unwrap();
+        assert_eq!(end.code, 128);
+        assert!(end.stderr.contains("could not parse"), "{}", end.stderr);
+    }
+
+    #[test]
+    fn drop_closes_stdin_and_reaps_without_kill() {
+        let f = fx();
+        let (tx, rx) = mpsc::channel();
+        let repo = f.repo.clone();
+        let line = format!("{} -- {} {}", f.base, f.ours, f.theirs_clean);
+        std::thread::spawn(move || {
+            let mut s = GitLineSession::spawn(&repo, ARGS).unwrap();
+            s.write_line(&line).unwrap();
+            for _ in 0..3 {
+                s.read_field().unwrap();
+            }
+            // git 此刻在等下一行：drop 必须关 stdin 让它退出，而不是一直等
+            drop(s);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("drop 没有在 5 s 内收掉会话");
     }
 }

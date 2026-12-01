@@ -19,8 +19,12 @@
 //!
 //! 代价：`--merge-base` 要 git ≥ 2.40，旧 git 报调用方给的 `too_old` 码。
 
-use crate::engine::git_cli::{run_git, run_git_code, run_git_env, run_git_stdin_env};
+use crate::engine::git_cli::{
+    merge_tree_stdin_usable, run_git, run_git_code, run_git_env, run_git_stdin_env,
+    supported_git_version, GitLineSession,
+};
 use crate::engine::graph::parse_local_only;
+use crate::engine::perf;
 use crate::engine::svn_baseline::{TempFile, TempIndex};
 use crate::engine::svn_util::short;
 use crate::error::{GitError, Result};
@@ -210,6 +214,8 @@ pub fn replay_onto(
     let mut resolved_paths = Vec::new();
     // 用过指定结果之后，这条链上的重放结果只属于这一次调用：不查也不写 memo（[`ReplayOpts::resolved`]）
     let mut private = false;
+    // 整次重放共用一个 merge-tree 进程，按需才起；离开本函数（含 `?` 早退）时随 drop 收掉
+    let mut ms = MergeSession::new();
 
     for c in commits {
         let parent = single_parent(c, codes)?;
@@ -255,7 +261,7 @@ pub fn replay_onto(
         } else {
             c_prime(repo, c, parent, &swaps, codes)?
         };
-        let tree = match merge(repo, &cur, parent, &theirs, c, codes)? {
+        let tree = match ms.merge(repo, &cur, parent, &theirs, c, codes)? {
             Merged::Clean(t) => t,
             Merged::Conflict {
                 files,
@@ -634,12 +640,7 @@ fn merge(
         0 => Ok(Merged::Clean(
             out.split('\0').next().unwrap_or("").trim().to_string(),
         )),
-        // 冲突时第一个字段同样是树：冲突文件以带冲突标记的内容写在里面
-        1 => Ok(Merged::Conflict {
-            files: conflict_files(&out),
-            tree: out.split('\0').next().unwrap_or("").trim().to_string(),
-            stages: conflict_stages(&out),
-        }),
+        1 => Ok(conflict_from(&out)),
         // 129 = 用法错误：多半是 git 太旧，不认识 --merge-base
         129 => Err(GitError::new(codes.too_old, codes.too_old_message)),
         _ => Err(GitError::new(
@@ -650,6 +651,228 @@ fn merge(
                 out.trim()
             ),
         )),
+    }
+}
+
+/// 冲突时 merge-tree 的完整输出（从树开始）。第一个字段同样是树：冲突文件以带冲突标记的内容写在里面。
+/// 单次调用与会话共用，两边交给下游的东西因此出自同一段解析。
+fn conflict_from(out: &str) -> Merged {
+    Merged::Conflict {
+        files: conflict_files(out),
+        tree: out.split('\0').next().unwrap_or("").trim().to_string(),
+        stages: conflict_stages(out),
+    }
+}
+
+/// merge-tree 的 `--stdin` 模式（2.40 就有，但 2.49 起才每条记录 flush，见
+/// [`crate::engine::git_cli::MERGE_TREE_STDIN_FLUSHES`]）：每行 `<C^> -- <cur> <theirs>`，每条记录是
+/// `<status>\0` 加上单次调用的完整输出再加一个 `\0`。status 1 是干净、0 是冲突，**与退出码相反**；
+/// 有冲突时进程照样退出 0（计划 2026-11-30 §1.2，git 2.51 / 2.55 实测与单次调用逐字节相同）。
+const MERGE_STDIN: &[&str] = &["merge-tree", "--write-tree", "-z", "--stdin"];
+
+/// 一次 [`replay_onto`] 的合并：先走一个共用的 `merge-tree --stdin` 进程，省掉每个提交起一个进程的
+/// 开销；会话出任何问题（起不来、读写出错、读不懂记录、git 太旧不认识 `--stdin`），这个提交就改走
+/// 单次调用 [`merge`]，本次重放余下的提交也一样——报错、错误码都与改动前相同（计划 §1.3）。
+struct MergeSession {
+    inner: Option<GitLineSession>,
+    /// 出过一次问题：余下的提交都走单次调用，不再起会话
+    broken: bool,
+    /// 当前会话答完的行数，只给 [`fault::break_session_after`] 用
+    lines: usize,
+}
+
+impl MergeSession {
+    fn new() -> Self {
+        Self {
+            inner: None,
+            broken: false,
+            lines: 0,
+        }
+    }
+
+    fn merge(
+        &mut self,
+        repo: &str,
+        cur: &str,
+        parent: &str,
+        theirs: &str,
+        c: &ReplayCommit,
+        codes: &ReplayCodes,
+    ) -> Result<Merged> {
+        // 会话那条 proc 记录跨整段重放、包住其间的 commit-tree；每个提交的合并耗时看这一条
+        perf::inproc("replay merge", || {
+            // 一行里只能有完整的 OID：不是的话（理论上不会）宁可走单次调用，也不把别的东西喂进会话
+            let oids_ok = [cur, parent, theirs]
+                .iter()
+                .all(|o| require_oid(o, codes.failed).is_ok());
+            // 低于 MERGE_TREE_STDIN_FLUSHES 的 git 不 flush，起了会话就会在第一次读上永远等下去：
+            // 根本不起。这是预期内的老 git，不是会话出错，不打 warn
+            let version = fault::pretended_git_version().or_else(supported_git_version);
+            let flushes = merge_tree_stdin_usable(version);
+            if self.broken || !oids_ok || !flushes || fault::single_forced() {
+                return merge(repo, cur, parent, theirs, c, codes);
+            }
+            match self.via_session(repo, cur, parent, theirs) {
+                Ok(m) => Ok(m),
+                Err(why) => {
+                    // drop 收掉会话：关 stdin、读空、wait
+                    self.inner = None;
+                    self.broken = true;
+                    log::warn!(
+                        "重放 {} 时合并会话出错：{why}；本次重放余下的提交改走单次 merge-tree",
+                        short(&c.oid)
+                    );
+                    merge(repo, cur, parent, theirs, c, codes)
+                }
+            }
+        })
+    }
+
+    /// `Err` 是会话本身出了问题（说明原因），由调用方退回单次调用。
+    fn via_session(
+        &mut self,
+        repo: &str,
+        cur: &str,
+        parent: &str,
+        theirs: &str,
+    ) -> std::result::Result<Merged, String> {
+        if self.inner.is_none() {
+            let mut s = GitLineSession::spawn(repo, MERGE_STDIN)
+                .map_err(|e| format!("起不来：{}", e.message))?;
+            self.lines = 0;
+            if fault::breaks_after(0) {
+                s.kill_for_test();
+            }
+            self.inner = Some(s);
+        }
+        let Some(s) = self.inner.as_mut() else {
+            return Err("会话不在".to_string());
+        };
+        s.write_line(&format!("{parent} -- {cur} {theirs}"))
+            .map_err(|e| format!("写不进去：{}", e.message))?;
+        let status = next_field(s)?;
+        let tree = next_field(s)?;
+        let tree = String::from_utf8_lossy(&tree).to_string();
+        if require_oid(&tree, "").is_err() {
+            return Err(format!("树字段不是完整 OID：{tree:?}"));
+        }
+        match status.as_slice() {
+            b"1" => {
+                let rest = next_field(s)?;
+                if !rest.is_empty() {
+                    return Err(format!(
+                        "干净合并的树之后应是空字段：{:?}",
+                        String::from_utf8_lossy(&rest)
+                    ));
+                }
+                self.lines += 1;
+                fault::count_session_line();
+                if fault::breaks_after(self.lines) {
+                    s.kill_for_test();
+                }
+                Ok(Merged::Clean(tree))
+            }
+            b"0" => {
+                // 冲突通常就结束重放，说明文字不逐段解析：关 stdin 读到 EOF，剩下的就是这条记录。
+                // 「用磁盘内容继续」时下一个提交按需再起一个会话
+                let Some(s) = self.inner.take() else {
+                    return Err("会话不在".to_string());
+                };
+                let end = s.finish().map_err(|e| format!("收尾出错：{}", e.message))?;
+                if end.code != 0 {
+                    return Err(format!("冲突后退出 {}：{}", end.code, end.stderr.trim()));
+                }
+                let mut body = tree.into_bytes();
+                body.push(0);
+                body.extend_from_slice(&end.rest);
+                // 记录比单次调用的输出多一个结尾 NUL
+                if body.pop() != Some(0) {
+                    return Err("冲突记录没有以 NUL 结尾".to_string());
+                }
+                fault::count_session_line();
+                Ok(conflict_from(&String::from_utf8_lossy(&body)))
+            }
+            other => Err(format!(
+                "读不懂 status：{:?}",
+                String::from_utf8_lossy(other)
+            )),
+        }
+    }
+}
+
+/// 会话里的下一个字段；EOF（git 已经退出）也算会话出错。
+fn next_field(s: &mut GitLineSession) -> std::result::Result<Vec<u8>, String> {
+    match s.read_field() {
+        Ok(Some(f)) => Ok(f),
+        Ok(None) => Err("git 提前结束了输出".to_string()),
+        Err(e) => Err(format!("读不出来：{}", e.message)),
+    }
+}
+
+/// 测试注入：本线程上让合并全走单次调用，或让会话中途断掉（计划 Task 2）。仿 `svn_follow::fault`。
+///
+/// 只给集成测试用，`#[doc(hidden)]`。
+#[doc(hidden)]
+pub mod fault {
+    use crate::engine::git_cli::GitVersion;
+    use std::cell::Cell;
+
+    thread_local! {
+        static SINGLE: Cell<bool> = const { Cell::new(false) };
+        static BREAK_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+        static GIT_VERSION: Cell<Option<GitVersion>> = const { Cell::new(None) };
+        static SESSION_LINES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// 本线程上合并会话判断版本时看到的 git 换成 `v`：开发机的 git 够新，走不到「不起会话」那一支。
+    pub fn pretend_git_version(v: GitVersion) -> Armed {
+        GIT_VERSION.with(|c| c.set(Some(v)));
+        Armed(())
+    }
+
+    /// 本线程上会话至今答过的行数（只增不减）。对照测试拿它确认真的走了会话，而不是一直静默退回。
+    pub fn session_lines() -> usize {
+        SESSION_LINES.with(Cell::get)
+    }
+
+    pub(super) fn pretended_git_version() -> Option<GitVersion> {
+        GIT_VERSION.with(Cell::get)
+    }
+
+    pub(super) fn count_session_line() {
+        SESSION_LINES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// 守卫一 drop，本线程上全部注入都撤销。
+    #[must_use = "守卫一 drop，注入就撤销"]
+    pub struct Armed(());
+
+    /// 本线程上全部合并走单次调用：对照测试拿它当「改动前」的行为。
+    pub fn force_single() -> Armed {
+        SINGLE.with(|c| c.set(true));
+        Armed(())
+    }
+
+    /// 本线程上每个会话答完第 `n` 行之后被杀掉；`n == 0` 是进程一起来就杀掉（等同 git 不认识 `--stdin`）。
+    pub fn break_session_after(n: usize) -> Armed {
+        BREAK_AFTER.with(|c| c.set(Some(n)));
+        Armed(())
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            SINGLE.with(|c| c.set(false));
+            BREAK_AFTER.with(|c| c.set(None));
+            GIT_VERSION.with(|c| c.set(None));
+        }
+    }
+
+    pub(super) fn single_forced() -> bool {
+        SINGLE.with(Cell::get)
+    }
+
+    pub(super) fn breaks_after(lines: usize) -> bool {
+        BREAK_AFTER.with(|c| c.get() == Some(lines))
     }
 }
 
