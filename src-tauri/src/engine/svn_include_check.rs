@@ -46,6 +46,44 @@ pub(crate) fn expected_set_folded(
     extensions: &[String],
     fold: bool,
 ) -> Result<BTreeSet<String>> {
+    let started = crate::engine::perf::enabled().then(crate::engine::perf::now_ms);
+    let mut stats = WalkStats::default();
+    let out = expected_set_walk(repo_root, whitelist, extensions, fold, &mut stats);
+    // 失败也记一条（`ok = false`）再往上抛，记录里才看得出是哪一步出的错
+    if let Some(ts) = started {
+        let mut rec = crate::engine::perf::Record::rust("inproc", "纳入集合核对：遍历磁盘");
+        rec.ts = ts;
+        rec.dur = crate::engine::perf::now_ms() - ts;
+        rec.ok = out.is_ok();
+        rec.meta.insert("dirs".into(), stats.dirs.into());
+        rec.meta.insert("files".into(), stats.files.into());
+        rec.meta.insert("reparse".into(), stats.reparse.into());
+        if let Ok(set) = &out {
+            rec.meta.insert("matched".into(), set.len().into());
+        }
+        crate::engine::perf::record(&rec);
+    }
+    out
+}
+
+/// 一次遍历的规模，只给性能记录用。
+#[derive(Default)]
+struct WalkStats {
+    /// 走进去的目录（含白名单根）。
+    dirs: usize,
+    /// 按文件处理的条目（含扩展名不匹配的）。
+    files: usize,
+    /// 遇到的 name-surrogate reparse point（junction、符号链接），它们走慢路径。
+    reparse: usize,
+}
+
+fn expected_set_walk(
+    repo_root: &str,
+    whitelist: &[String],
+    extensions: &[String],
+    fold: bool,
+    stats: &mut WalkStats,
+) -> Result<BTreeSet<String>> {
     let root = Path::new(repo_root);
     let mut out = BTreeSet::new();
     for raw in whitelist {
@@ -64,7 +102,8 @@ pub(crate) fn expected_set_folded(
         }
         if abs.is_dir() {
             let mut chain = vec![std::fs::canonicalize(&abs)?];
-            walk(&abs, root, extensions, fold, &mut chain, &mut out)?;
+            stats.dirs += 1;
+            walk(&abs, root, extensions, fold, &mut chain, &mut out, stats)?;
         }
     }
     Ok(out)
@@ -199,6 +238,28 @@ fn matches_ext(path: &str, extensions: &[String], fold: bool) -> bool {
 /// 吐出一堆 `Code/Loop/Loop/…/Top.cs` 并打印 `could not open directory` 警告）。
 /// 那种工作树本来就是坏的，**报一次集合不一致是正确行为**；这里要保证的只是
 /// 「不崩」，不是「与一个自己都放弃了的遍历逐条对齐」。
+///
+/// # 快路径：普通目录不再额外查属性、不再 `canonicalize`
+///
+/// 2026-11-30 现场（Client 工作副本，4.7 万个文件、3900 个目录）这一遍要 4–9 秒，是录基线的关键
+/// 路径：原来对每个条目调 `p.is_dir()`（再打开一次文件），对每个目录调 `canonicalize`（再打开一次、
+/// 解析真实路径）。现在只用目录项自带的类型（`DirEntry::file_type`，Windows 上来自
+/// `FindFirstFile` 的数据，含 reparse tag），分三种：
+///
+/// | 目录项类型 | 怎么走 |
+/// |---|---|
+/// | `is_dir()`：普通目录 | 规范路径 = 父目录的规范路径 + 目录项名字；查祖先链后递归 |
+/// | `is_symlink()`：name-surrogate reparse point（junction、符号链接、卷挂载点） | 与原来相同：`is_dir()` 跟随、`canonicalize`、查祖先链 |
+/// | 名字以 `.` 或空格结尾的目录（[`win32_strips`]） | 同上一行：短路径进不去它，原来靠 `is_dir()` 失败当文件 |
+/// | 其余 | 按文件处理 |
+///
+/// 结果与原来逐条相同（`tests` 里留着原实现做对照）：
+///
+/// - 普通子目录的规范路径就是父目录的规范路径接上目录项里的真实名字。根是 `canonicalize` 出来的
+///   （`\\?\` 起头），往下拼出来的与 `canonicalize` 逐字相同，所以两条路径比的是同一批路径。
+/// - 两条路径都查祖先链：经过 junction 之后链不按深度单调，普通子目录也可能撞上链里已有的路径。
+/// - 不带 name-surrogate 位的 reparse point（OneDrive 占位目录、重删）`file_type()` 报 `is_dir()`，
+///   走快路径：它们不改变路径解析，规范路径就是自身（按标准库与 Windows 文档推断，没有 fixture 实测）。
 fn walk(
     dir: &Path,
     root: &Path,
@@ -206,41 +267,77 @@ fn walk(
     fold: bool,
     chain: &mut Vec<std::path::PathBuf>,
     out: &mut BTreeSet<String>,
+    stats: &mut WalkStats,
 ) -> Result<()> {
     for ent in std::fs::read_dir(dir)? {
         let ent = ent?;
-        let p = ent.path();
-        let name = ent.file_name().to_string_lossy().to_string();
+        let name = ent.file_name();
         // `.svn` 与 `.git` 在任何深度都不参与——前者是 SVN 的工作副本数据库，
         // 被 git 跟踪之后一次 checkout 就能损坏一个正在使用的工作副本（spec §6.3）。
         if name.eq_ignore_ascii_case(".svn") || name.eq_ignore_ascii_case(".git") {
             continue;
         }
-        // `is_dir()` 会**跟随** junction，这是对的——见下方 `walk` 的 reparse 说明。
-        if p.is_dir() {
+        let p = ent.path();
+        let ft = ent.file_type()?;
+        let canon = if ft.is_dir() && !win32_strips(&name) {
+            let parent = chain
+                .last()
+                .ok_or_else(|| GitError::new("include_set", "遍历的祖先链是空的，这不该发生"))?;
+            let canon = parent.join(&name);
+            // 普通目录也要查环：经过 junction 之后祖先链不再按深度单调，`J` → `a/b`、其下 `K` → `a`
+            // 时，`J/K/b` 拼出来正是链里已有的 `a/b`（独立 review 第 1 条）。只在内存里比，省下的系统
+            // 调用才是大头
+            if chain.contains(&canon) {
+                continue;
+            }
+            Some(canon)
+        } else if ft.is_symlink() || ft.is_dir() {
+            stats.reparse += usize::from(ft.is_symlink());
+            // `is_dir()` 会**跟随** junction，这是对的——见上方 reparse point 的说明。
             // 环保护：`canonicalize` 在 Windows 上会解开 reparse point，于是
             // `Code/Loop`（指回 `Code` 的 junction）与 `Code` 得到同一个规范路径。
             // 只查**祖先链**而不是全局已访问集合：两条 junction 指向同一个目标是
             // 合法的，git 会把两边的内容都列出来，全局去重会与它分叉。
-            let canon = std::fs::canonicalize(&p)?;
-            if chain.contains(&canon) {
-                continue;
+            if p.is_dir() {
+                let canon = std::fs::canonicalize(&p)?;
+                if chain.contains(&canon) {
+                    continue;
+                }
+                Some(canon)
+            } else {
+                None
             }
-            chain.push(canon);
-            walk(&p, root, extensions, fold, chain, out)?;
-            chain.pop();
         } else {
-            let rel = p
-                .strip_prefix(root)
-                .map_err(|_| GitError::new("include_set", "路径不在仓库内"))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if matches_ext(&rel, extensions, fold) {
-                out.insert(rel);
+            None
+        };
+        match canon {
+            Some(canon) => {
+                stats.dirs += 1;
+                chain.push(canon);
+                walk(&p, root, extensions, fold, chain, out, stats)?;
+                chain.pop();
+            }
+            None => {
+                stats.files += 1;
+                let rel = p
+                    .strip_prefix(root)
+                    .map_err(|_| GitError::new("include_set", "路径不在仓库内"))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if matches_ext(&rel, extensions, fold) {
+                    out.insert(rel);
+                }
             }
         }
     }
     Ok(())
+}
+
+/// 名字以 `.` 或空格结尾：Win32 处理不带 `\\?\` 的路径时会去掉它们，`read_dir` / `is_dir()` 访问到的是
+/// 另一个名字（不存在或是同名兄弟）。这种目录只有 `\\?\` 路径或 WSL 建得出来，交给原来的慢路径，
+/// 结果才与原实现相同（`is_dir()` 失败时当文件）。
+fn win32_strips(name: &std::ffi::OsStr) -> bool {
+    cfg!(windows) && name.to_string_lossy().ends_with(['.', ' '])
 }
 
 /// 核对两个集合，不一致则阻断并指认裁决者。
@@ -587,9 +684,12 @@ fn nested_repo(repo_root: &str, rel: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::mismatch_report;
+    use super::{expected_set_folded, matches_ext, mismatch_report};
     use crate::engine::git_cli::run_git;
     use crate::engine::svn_gitignore::display_path;
+    use crate::error::{GitError, Result};
+    use std::collections::BTreeSet;
+    use std::path::Path;
 
     /// 第二轮 review（2026-10-28）：裁决规则一次批量查，只要有一个路径让
     /// `check-ignore` fatal，原实现整批落进「查不到裁决规则」。
@@ -625,5 +725,281 @@ mod tests {
             m.contains("1 个没有匹配任何规则"),
             "另一侧的裁决也不能被连累，实际：{m}"
         );
+    }
+
+    // —— 遍历提速的对照（计划 2026-11-30-follow-record-speedup.md §4.1）——
+
+    /// 改造前的遍历，原样留作基准：每个条目 `is_dir()`（跟随 reparse point），每个目录 `canonicalize`。
+    fn walk_reference(
+        dir: &Path,
+        root: &Path,
+        extensions: &[String],
+        fold: bool,
+        chain: &mut Vec<std::path::PathBuf>,
+        out: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        for ent in std::fs::read_dir(dir)? {
+            let ent = ent?;
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case(".svn") || name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            if p.is_dir() {
+                let canon = std::fs::canonicalize(&p)?;
+                if chain.contains(&canon) {
+                    continue;
+                }
+                chain.push(canon);
+                walk_reference(&p, root, extensions, fold, chain, out)?;
+                chain.pop();
+            } else {
+                let rel = p
+                    .strip_prefix(root)
+                    .map_err(|_| GitError::new("include_set", "路径不在仓库内"))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if matches_ext(&rel, extensions, fold) {
+                    out.insert(rel);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 改造前的 [`expected_set_folded`]。
+    fn expected_reference(
+        repo_root: &Path,
+        whitelist: &[&str],
+        extensions: &[&str],
+        fold: bool,
+    ) -> BTreeSet<String> {
+        let extensions: Vec<String> = extensions.iter().map(|e| e.to_string()).collect();
+        let mut out = BTreeSet::new();
+        for w in whitelist {
+            let clean = w.trim_end_matches('/');
+            let abs = repo_root.join(clean);
+            if abs.is_file() {
+                out.insert(clean.to_string());
+                continue;
+            }
+            if abs.is_dir() {
+                let mut chain = vec![std::fs::canonicalize(&abs).unwrap()];
+                walk_reference(&abs, repo_root, &extensions, fold, &mut chain, &mut out).unwrap();
+            }
+        }
+        out
+    }
+
+    /// 新旧两种遍历在同一棵树上逐条相同，大小写敏感与不敏感各比一次。
+    fn assert_same_as_reference(root: &Path, whitelist: &[&str], extensions: &[&str]) {
+        let wl: Vec<String> = whitelist.iter().map(|w| w.to_string()).collect();
+        let ex: Vec<String> = extensions.iter().map(|e| e.to_string()).collect();
+        for fold in [false, true] {
+            let new = expected_set_folded(root.to_str().unwrap(), &wl, &ex, fold).unwrap();
+            let old = expected_reference(root, whitelist, extensions, fold);
+            assert_eq!(new, old, "fold = {fold}：新遍历与改造前的结果不同");
+        }
+    }
+
+    fn touch(root: &Path, rel: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+
+    /// 普通目录树：深层、中文名、大小写混排、`.svn` / `.git`、扩展名不匹配的文件、单文件白名单条目。
+    #[test]
+    fn the_fast_walk_matches_the_reference_on_a_plain_tree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        for rel in [
+            "Code/Top.cs",
+            "Code/a/b/c/d/e/f/Deep.cs",
+            "Code/a/b/c/d/e/f/Deep.txt",
+            "Code/角色/技能.cs",
+            "Code/Mixed/Loud.CS",
+            "Code/Mixed/quiet.cs",
+            "Code/.svn/wc.db",
+            "Code/sub/.git/HEAD",
+            "Code/sub/.SVN/x.cs",
+            "Code/empty-sibling/readme.md",
+            "Assets/Level.unity",
+            "Assets/Level.unity.meta",
+            "Single.cs",
+        ] {
+            touch(root, rel);
+        }
+        std::fs::create_dir_all(root.join("Code/empty")).unwrap();
+        assert_same_as_reference(
+            root,
+            &["Code/", "Assets", "Single.cs", "Missing/"],
+            &[".cs", ".unity"],
+        );
+        assert_same_as_reference(root, &["Code/"], &["*"]);
+        // 前提：真的收到了深层、中文与大小写不同的文件，比对不是两边都空
+        let set = expected_set_folded(
+            root.to_str().unwrap(),
+            &["Code/".to_string()],
+            &[".cs".to_string()],
+            true,
+        )
+        .unwrap();
+        for want in [
+            "Code/a/b/c/d/e/f/Deep.cs",
+            "Code/角色/技能.cs",
+            "Code/Mixed/Loud.CS",
+        ] {
+            assert!(set.contains(want), "{want} 应在期望集合里：{set:?}");
+        }
+    }
+
+    /// 建 Windows 目录 junction（不要管理员权限）。路径里的正斜杠必须换成反斜杠，理由见
+    /// `tests/svn_exclude.rs` 的 `make_junction`。
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &win(link), &win(target)])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(ok, "建 junction 失败：本条测试的前提没成立，不能当成通过");
+    }
+
+    /// 名字以 `.` 或空格结尾的目录（只有 `\\?\` 路径或 WSL 建得出来，独立 review 第 2 条）：Win32 会把
+    /// 短路径末尾的点和空格去掉，`read_dir` 进不去它。原实现靠 `is_dir()` 失败把它当文件，新实现必须同样处理，
+    /// 而不是整次报错。
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_whose_name_ends_in_a_dot_is_treated_as_before() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        touch(root, "Code/Top.cs");
+        let verbatim =
+            |rel: &str| std::path::PathBuf::from(format!(r"\\?\{}\{rel}", root.display()));
+        std::fs::create_dir(verbatim(r"Code\dot.")).unwrap();
+        std::fs::write(verbatim(r"Code\dot.\In.cs"), "x").unwrap();
+        std::fs::create_dir(verbatim(r"Code\sp ")).unwrap();
+        assert_same_as_reference(root, &["Code/"], &[".cs"]);
+        assert_same_as_reference(root, &["Code/"], &["*"]);
+        // TempDir 走短路径删不掉它们，先用 `\\?\` 路径拆掉
+        std::fs::remove_file(verbatim(r"Code\dot.\In.cs")).unwrap();
+        std::fs::remove_dir(verbatim(r"Code\dot.")).unwrap();
+        std::fs::remove_dir(verbatim(r"Code\sp ")).unwrap();
+    }
+
+    /// 标准库对 junction 的判定（计划 §7 原来的未决问题）：目录项类型是 symlink、不是 dir。
+    /// 快路径只认 `is_dir()`，junction 一定落到原来的慢路径上。
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_entry_reports_symlink_and_not_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = dir.path().join("link");
+        junction(&link, &target);
+        let ent = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| e.file_name() == "link")
+            .unwrap();
+        let ft = ent.file_type().unwrap();
+        assert!(ft.is_symlink(), "junction 的目录项类型应当是 symlink");
+        assert!(!ft.is_dir(), "junction 的目录项类型不应当是 dir");
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    /// junction 的几种形态：指向仓库外、成环（指回白名单根、指回快路径走进来的深层目录）、
+    /// 嵌套（仓库外的目录里又有 junction）、坏掉的（目标已删）。能建目录符号链接时一并比。
+    #[cfg(windows)]
+    #[test]
+    fn the_fast_walk_matches_the_reference_across_junctions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        let outside2 = dir.path().join("outside2");
+        let gone = dir.path().join("gone");
+        for rel in ["Code/Top.cs", "Code/a/b/Mid.cs", "Code/a/b/c/Low.cs"] {
+            touch(&root, rel);
+        }
+        touch(&outside, "Linked.cs");
+        touch(&outside, "deeper/Linked2.cs");
+        touch(&outside2, "Nested.cs");
+        std::fs::create_dir_all(&gone).unwrap();
+
+        let mut links = Vec::new();
+        let mut link = |l: std::path::PathBuf, t: &Path| {
+            junction(&l, t);
+            links.push(l);
+        };
+        link(root.join("Code/Mirror"), &outside);
+        link(outside.join("deeper/ToOther"), &outside2);
+        link(root.join("Code/Loop"), &root.join("Code"));
+        link(root.join("Code/a/b/c/Up"), &root.join("Code/a"));
+        link(root.join("Code/Twice"), &outside);
+        // 先经 junction 跳到深处、再经 junction 回到它的上层（独立 review 第 1 条）：`J` → `Code/a/b`，
+        // 其中 `K` → `Code/a`。从 `J/K` 往下走到普通子目录 `b` 时，拼出来的 `Code\a\b` 已经在祖先链里
+        // （`J` 压进去的），祖先链此时不按深度单调，快路径也必须查环
+        touch(&root, "Deep/a/b/Leaf.cs");
+        link(root.join("Deep/a/b/K"), &root.join("Deep/a"));
+        link(root.join("Deep/J"), &root.join("Deep/a/b"));
+        link(root.join("Code/Broken"), &gone);
+        std::fs::remove_dir(&gone).unwrap();
+
+        let mut symlinked = None;
+        let sym = root.join("Code/Sym");
+        if std::os::windows::fs::symlink_dir(&outside2, &sym).is_ok() {
+            symlinked = Some(sym);
+        }
+
+        assert_same_as_reference(&root, &["Code/"], &[".cs"]);
+        assert_same_as_reference(&root, &["Code/"], &["*"]);
+        assert_same_as_reference(&root, &["Deep/"], &[".cs"]);
+        let deep = expected_set_folded(
+            root.to_str().unwrap(),
+            &["Deep/".to_string()],
+            &[".cs".to_string()],
+            false,
+        )
+        .unwrap();
+        assert!(
+            !deep.iter().any(|f| f.starts_with("Deep/J/K/b/")),
+            "经两条 junction 回到祖先链里已有的目录时必须截断：{deep:?}"
+        );
+        assert!(
+            deep.contains("Deep/J/Leaf.cs"),
+            "前提：junction 本身要走进去：{deep:?}"
+        );
+        // 前提：junction 两边都走进去了，环被截断
+        let set = expected_set_folded(
+            root.to_str().unwrap(),
+            &["Code/".to_string()],
+            &[".cs".to_string()],
+            false,
+        )
+        .unwrap();
+        for want in [
+            "Code/Mirror/Linked.cs",
+            "Code/Twice/Linked.cs",
+            "Code/Mirror/deeper/ToOther/Nested.cs",
+        ] {
+            assert!(set.contains(want), "{want} 应在期望集合里：{set:?}");
+        }
+        // `Up` 指回的 `Code/a` 是快路径拼出来的规范路径：它与 `canonicalize(Up)` 逐字相同，环在第一次
+        // 就截住，一个文件都不进；两者形式不同的话会多下探一层
+        assert!(
+            !set.iter()
+                .any(|f| f.contains("Code/Loop/") || f.contains("Code/a/b/c/Up/")),
+            "环必须在第一次遇到时截断：{set:?}"
+        );
+
+        // junction 要先拆掉，否则 TempDir 的 remove_dir_all 会顺着它删掉目标里的内容
+        if let Some(s) = symlinked {
+            std::fs::remove_dir(s).unwrap();
+        }
+        for l in links.iter().rev() {
+            std::fs::remove_dir(l).unwrap();
+        }
     }
 }
