@@ -52,6 +52,41 @@ pub fn resolve(repo: &str, spec: &str) -> Result<Option<String>> {
     }
 }
 
+/// HEAD 的 reflog 里**确定早于** `t_ms`（unix 毫秒）的最新一条记录的新值；没有这样的记录（没开
+/// reflog、记录过期、仓库比这一刻新）时 `None`。
+///
+/// reflog 只记到秒：记在第 S 秒的移动发生在 `[S, S+1)` 里，只有 `(S+1) * 1000 <= t_ms` 才确定早于这一刻，
+/// 同一秒的不算。往旧了取只会少认几个提交，方向是保守的。
+///
+/// 用途见 `svn_follow::reflog_sources`：返回的 commit 在这一刻之前就存在，它的祖先也都是。
+///
+/// reflog 记的是提交者时间，`GIT_COMMITTER_DATE`、`rebase --committer-date-is-author-date` 能把它改成
+/// 过去的时刻：这一刻之后的移动可能带着更早的时刻，按时刻取就把它当成了「之前」（独立 review）。所以选中的
+/// 那条记录之前（更旧）的记录里只要有比它晚的时刻，就说明时刻不可信，返回 `None`。比它新的那些都没通过
+/// 「早于」的判断，时刻一定不比它早，不用再看。
+///
+/// 钟被往回拨过、之后的记录时刻都早于拨钟前的：同样判成不可信。没有防护的只剩「往回拨之后、在这一刻
+/// 之前没有任何移动」的情形，与失焦快照（`FollowMark::at_ms` 与钩子事件比先后）是同一个前提。
+pub fn head_before(repo: &str, t_ms: i64) -> Result<Option<String>> {
+    let r = open(repo)?;
+    let log = r.reflog("HEAD")?;
+    let entries: Vec<(i64, git2::Oid)> = log
+        .iter()
+        .map(|e| (e.committer().when().seconds(), e.id_new()))
+        .collect();
+    let Some(k) = entries
+        .iter()
+        .position(|(secs, _)| secs.saturating_add(1).saturating_mul(1000) <= t_ms)
+    else {
+        return Ok(None);
+    };
+    let (secs, id) = entries[k];
+    if entries[k + 1..].iter().any(|(older, _)| *older > secs) {
+        return Ok(None);
+    }
+    Ok((!id.is_zero()).then(|| id.to_string()))
+}
+
 /// `git symbolic-ref -q HEAD`：HEAD 指向的 ref 全名；游离 HEAD 时 `None`。
 pub fn symbolic_head(repo: &str) -> Result<Option<String>> {
     let r = open(repo)?;

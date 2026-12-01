@@ -497,6 +497,8 @@ fn condition_7_on_a_lagging_branch_names_the_revision_and_says_the_file_is_not_n
             rev: Some(rev_a),
             author: c.files[0].author.clone(),
             svn_removed: false,
+            // 没装钩子：认不出哪次是自己的提交
+            mine_rev: None,
         }]
     );
     assert!(c.files[0].author.is_some(), "file:// 下作者是系统用户");

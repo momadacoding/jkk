@@ -668,26 +668,43 @@ describe('markOnBlur', () => {
         marks += 1
       },
     )
-    return result.then((wrote) => ({ wrote, marks, reads }))
+    return result.then((outcome) => ({ outcome, marks, reads }))
   }
 
   it('InSync、wc.db 没变：写', async () => {
-    expect(await run({})).toEqual({ wrote: true, marks: 1, reads: 1 })
+    expect(await run({})).toEqual({ outcome: 'requested', marks: 1, reads: 1 })
   })
 
-  it('不该写的时候连 stat 都不发', async () => {
-    expect(await run({ verdict: 'externallyAdvanced' })).toEqual({ wrote: false, marks: 0, reads: 0 })
-    expect(await run({ checks: 1 })).toEqual({ wrote: false, marks: 0, reads: 0 })
+  it('不该写的时候连 stat 都不发，并说出是哪条没满足', async () => {
+    // 2026-11-30 使用报告：一整天没写成快照，日志里分不出是哪条条件挡住的
+    expect(await run({ verdict: 'externallyAdvanced' })).toEqual({ outcome: 'notInSync', marks: 0, reads: 0 })
+    expect(await run({ verdict: null })).toEqual({ outcome: 'notInSync', marks: 0, reads: 0 })
+    expect(await run({ checks: 1 })).toEqual({ outcome: 'checksRunning', marks: 0, reads: 0 })
   })
 
   it('jkk 在前台时 TortoiseSVN 提交完了：wc.db 已变，判定还是旧的，不写', async () => {
     // 点了提交就切回 jkk，进度框在后台走完。这时写下的快照晚于这次提交，却会被当成早于它，
     // 比这次提交新的暂存就会被当成中间版本丢掉
-    expect(await run({ disk: [a2] })).toEqual({ wrote: false, marks: 0, reads: 1 })
+    expect(await run({ disk: [a2] })).toEqual({ outcome: 'wcDbChanged', marks: 0, reads: 1 })
   })
 
   it('还没有过焦点检测（打开仓库之后第一次失焦）：没有戳可比，按判定写', async () => {
-    expect(await run({ memo: null, disk: [a2] })).toEqual({ wrote: true, marks: 1, reads: 0 })
+    expect(await run({ memo: null, disk: [a2] })).toEqual({ outcome: 'requestedWithoutStamps', marks: 1, reads: 0 })
+  })
+
+  it('写的途中焦点检测填上了戳：仍记成没比过戳', async () => {
+    // 独立 review：结果按写完之后的 memo 判，会把「没比戳就写了」记成比过，正好藏掉要查的那种情形
+    const memo: { value: WcDbStamp[] | null } = { value: null }
+    const outcome = await markOnBlur(
+      'inSync',
+      0,
+      memo,
+      async () => [a],
+      async () => {
+        memo.value = [a]
+      },
+    )
+    expect(outcome).toBe('requestedWithoutStamps')
   })
 
   it('读戳失败或写失败时抛给调用方', async () => {

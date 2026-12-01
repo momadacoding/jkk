@@ -107,6 +107,25 @@ describe('自动跟进（事故分析 6.12）', () => {
     expect(fresh.note).not.toContain('新内容')
   })
 
+  it('冲突文件你自己也用 TortoiseSVN 提交过：点出那次提交，不只写最后改它的同事', () => {
+    // 2026-11-30 使用报告：横幅写「r72020 wengtaiyao」，冲突其实来自自己的 r71997
+    const m = describeAutoFollowConflict({
+      files: [
+        { path: 'Code/A.cs', rev: 72020, author: 'wengtaiyao', svnRemoved: false, mineRev: 71997 },
+        { path: 'Code/B.cs', rev: 8, author: 'me', svnRemoved: false, mineRev: 8 },
+        { path: 'Code/C.cs', rev: null, author: null, svnRemoved: false, mineRev: 5 },
+        { path: 'Code/D.cs', rev: 9, author: 'li', svnRemoved: false, mineRev: null },
+      ],
+      lagging: false,
+    })
+    expect(m.files).toEqual([
+      'Code/A.cs  r72020  wengtaiyao（你自己在 r71997 也提交过它）',
+      'Code/B.cs  r8  me（你自己的提交）',
+      'Code/C.cs（你自己在 r5 提交过它）',
+      'Code/D.cs  r9  li',
+    ])
+  })
+
   describe('部分跟进之后只剩留下的文件：这个现场不必再自动试一次', () => {
     const held = [{ path: 'Code/A.cs', reason: '重放有冲突，要你来判断。' }]
 

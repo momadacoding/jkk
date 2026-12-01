@@ -240,3 +240,78 @@ fn git_dir_matches_rev_parse_absolute_git_dir() {
         fs::canonicalize(&cli).unwrap()
     );
 }
+
+fn empty_repo() -> TempDir {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    ok(p, &["init", "-q", "-b", "work"]);
+    ok(p, &["config", "user.email", "t@t"]);
+    ok(p, &["config", "user.name", "T"]);
+    d
+}
+
+/// 在固定时刻（unix 秒）跑一条 git 命令。reflog 记的是提交者时间，所以也是这个时刻。
+fn git_at(dir: &Path, secs: i64, args: &[&str]) {
+    let date = format!("@{secs} +0000");
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_COMMITTER_DATE", &date)
+        .env("GIT_AUTHOR_DATE", &date)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn head_before_takes_the_newest_reflog_entry_surely_before_the_moment() {
+    // 2026-11-30 使用报告方案 A：SVN 提交开始那一刻的 HEAD。reflog 只记到秒，同一秒里分不出先后，
+    // 那一秒的记录不算「早于」
+    let d = empty_repo();
+    let p = d.path();
+    git_at(p, 1_000, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let c1 = ok(p, &["rev-parse", "HEAD"]);
+    git_at(p, 2_000, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let c2 = ok(p, &["rev-parse", "HEAD"]);
+    // 检出别的提交也是 HEAD 的移动：之后的 HEAD 是 c1
+    git_at(p, 3_000, &["checkout", "-q", &c1]);
+
+    let at = |ms: i64| git_read::head_before(s(p), ms).unwrap();
+    assert_eq!(at(1_000_999), None, "第一条记录与这一刻同一秒");
+    assert_eq!(at(1_001_000), Some(c1.clone()));
+    assert_eq!(at(2_000_500), Some(c1.clone()), "c2 那一秒分不出先后");
+    assert_eq!(at(2_001_000), Some(c2));
+    assert_eq!(at(9_999_000), Some(c1));
+}
+
+#[test]
+fn head_before_does_not_trust_a_reflog_whose_times_go_backwards() {
+    // 独立 review：SVN 提交（第 2000 秒）之后又提交了 c2（第 3000 秒），再做了一次把时刻往回改的操作
+    // （GIT_COMMITTER_DATE、rebase --committer-date-is-author-date），最新一条记在第 1500 秒。按时刻取会
+    // 把这条「之后」的记录当成「之前」，它的祖先 c2 就被当成早于 SVN 提交
+    let d = empty_repo();
+    let p = d.path();
+    git_at(p, 1_000, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    git_at(p, 3_000, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    git_at(
+        p,
+        1_500,
+        &["commit", "-q", "--allow-empty", "-m", "backdated"],
+    );
+
+    assert_eq!(git_read::head_before(s(p), 2_000_000).unwrap(), None);
+}
+
+#[test]
+fn head_before_is_none_without_a_reflog() {
+    let d = empty_repo();
+    let p = d.path();
+    ok(p, &["config", "core.logAllRefUpdates", "false"]);
+    git_at(p, 1_000, &["commit", "-q", "--allow-empty", "-m", "one"]);
+
+    assert_eq!(git_read::head_before(s(p), 9_999_000).unwrap(), None);
+}

@@ -622,6 +622,210 @@ fn a_line_moved_before_the_tortoise_commit_is_no_longer_superseded() {
     );
 }
 
+// ---- F2 ① 按 reflog 认「早于这次 SVN 提交」（2026-11-30 使用报告方案 A） ----
+//
+// 现场：两个本地提交（中间版、最终版）只改了一个文件，TortoiseSVN 把最终版一次提交上去。当天一直
+// 没写失焦快照，F2 ① 认不出这两个提交早于那次提交，中间版重放时与 SVN 的最终版冲突，自动跟进整次
+// 放弃；之后的快照都晚于那次提交，以后每次都卡在同一处。
+//
+// reflog 的时刻只到秒：提交框点确定的时刻取「现在 + 1 秒」，前面的提交就确定早于它。
+
+/// 两个本地提交：第 8 行先改成中间版 mid，再改成最终版（第 1、8 行 final）。
+fn intermediate_then_final(fx: &SvnFixture) -> (String, String) {
+    seed_lines(fx, A);
+    write(fx, A, "1\n2\n3\n4\n5\n6\n7\nmid\n");
+    let c1 = commit_all(fx, "中间版本");
+    write(fx, A, "final\n2\n3\n4\n5\n6\n7\nfinal\n");
+    let c2 = commit_all(fx, "最终版");
+    (c1, c2)
+}
+
+/// 在固定时刻（unix 秒）提交：reflog 记的是提交者时间。
+fn commit_all_at(fx: &SvnFixture, msg: &str, secs: i64) -> String {
+    git(fx, &["add", "-A"]);
+    let date = format!("@{secs} +0000");
+    let out = Command::new("git")
+        .current_dir(fx.wc())
+        .env("GIT_COMMITTER_DATE", &date)
+        .env("GIT_AUTHOR_DATE", &date)
+        .args(["commit", "-qm", msg])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    oid(fx, "HEAD")
+}
+
+#[test]
+fn two_commits_squashed_into_one_tortoise_commit_are_superseded_without_a_usable_mark() {
+    // 现场 11-28 / 11-30：唯一的快照是上一次跟进收尾写的，早于两个提交；同事随后在同一文件别处
+    // 改了一行（r72020）。两个提交都在 SVN 提交开始那一刻的 HEAD 里，都换成 SVN 版本，变空丢掉
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "somebody-else");
+    intermediate_then_final(&fx);
+    let t = now_ms() + 1_000;
+    hook_commit(&fx, A, t, t + 100);
+    fx.colleague_commits(A, "final\n2\n3\nsvn\n5\n6\n7\nfinal\n");
+    svn_update(&fx, A);
+    let _h = healthy();
+
+    match follow_auto(&fx.wc_str(), "auto1").unwrap() {
+        AutoFollowOutcome::Done { report } => {
+            assert_eq!(report.dropped.len(), 2, "{:?}", report.dropped);
+        }
+        other => panic!("应当自动跟进完成：{other:?}"),
+    }
+    assert_eq!(oid(&fx, "HEAD"), oid(&fx, "svn/base"));
+    assert_eq!(
+        show(&fx, "HEAD:Code/A.cs"),
+        "final\n2\n3\nsvn\n5\n6\n7\nfinal"
+    );
+}
+
+#[test]
+fn a_mark_written_after_the_tortoise_commit_does_not_hide_the_earlier_commits() {
+    // 「错过一次就一直卡住」：11-28 15:21 之后的快照都晚于 r71997，按快照判那次提交不算「快照之后」。
+    // reflog 不看快照，照样认得出
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "somebody-else");
+    intermediate_then_final(&fx);
+    let t = now_ms() + 1_000;
+    hook_commit(&fx, A, t, t + 100);
+    mark_at(&fx, t + 5_000);
+    fx.colleague_commits(A, "final\n2\n3\nsvn\n5\n6\n7\nfinal\n");
+    svn_update(&fx, A);
+    let _h = healthy();
+
+    let rep = done(&fx);
+
+    assert_eq!(rep.dropped.len(), 2, "{:?}", rep.dropped);
+    assert_eq!(oid(&fx, "HEAD"), oid(&fx, "svn/base"));
+}
+
+#[test]
+fn a_branch_left_behind_by_the_earlier_conflict_is_followed_once_the_commits_are_recognised() {
+    // 现场 11-30：11-28 15:20 那次跟进冲突、只发布了基线（基线已含 r71997），work 从此落后；
+    // 之后同事又改了同一文件。分支落后时 F2 ① 按分支自己的基线算，两个提交照样认得出
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "somebody-else");
+    intermediate_then_final(&fx);
+    // 分支上还有别的本地工作（现场还有 25 个）：分支顶端与 SVN 不一样，不会整条直接落到基线上
+    write(&fx, B, "b-local\n");
+    commit_all(&fx, "别的本地工作");
+    let t = now_ms() + 1_000;
+    hook_commit(&fx, A, t, t + 100);
+    {
+        // 钩子没注册时认不出，冲突，只发布基线；事件留在收件箱里
+        let _h = fault::pretend_hook_health(HookHealth::NotRegistered);
+        match follow(&fx.wc_str(), "op1").unwrap() {
+            FollowOutcome::NeedsManual {
+                baseline_published, ..
+            } => assert!(baseline_published),
+            other => panic!("应当冲突：{other:?}"),
+        }
+    }
+    assert_ne!(
+        git(&fx, &["merge-base", "HEAD", "svn/base"]),
+        oid(&fx, "svn/base"),
+        "work 应当落后基线"
+    );
+    fx.colleague_commits(A, "final\n2\n3\nsvn\n5\n6\n7\nfinal\n");
+    svn_update(&fx, A);
+    let _h = healthy();
+
+    let rep = done(&fx);
+
+    assert_eq!(rep.dropped.len(), 2, "{:?}", rep.dropped);
+    assert_eq!(
+        git(&fx, &["merge-base", "HEAD", "svn/base"]),
+        oid(&fx, "svn/base")
+    );
+    assert_eq!(
+        show(&fx, "HEAD:Code/A.cs"),
+        "final\n2\n3\nsvn\n5\n6\n7\nfinal"
+    );
+    assert_eq!(show(&fx, "HEAD:Code/B.cs"), "b-local");
+}
+
+#[test]
+fn a_tortoise_commit_not_yet_in_the_new_baseline_is_not_used_by_reflog() {
+    // 独立 review：路径因为别的改动进了这次跟进，我的提交却不在新基线里（工作副本里这个文件还停在
+    // 更早的 revision）。换成新基线的版本会丢掉提交之前的改动，不认。事件的 revision 比工作副本里
+    // 这个文件的最后修改 revision 新，就是这个形状
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "somebody-else");
+    intermediate_then_final(&fx);
+    let committed = tortoise_commit(&fx, A);
+    let t = now_ms() + 1_000;
+    event(&fx, "pre_commit", t, &[A], None);
+    event(&fx, "post_commit", t + 100, &[A], Some(committed + 50));
+    fx.colleague_commits(A, "final\n2\n3\nsvn\n5\n6\n7\nfinal\n");
+    svn_update(&fx, A);
+    let _h = healthy();
+
+    match follow(&fx.wc_str(), "op1").unwrap() {
+        FollowOutcome::NeedsManual { files, .. } => assert_eq!(files, vec![A.to_string()]),
+        other => panic!("应当照常重放、冲突：{other:?}"),
+    }
+}
+
+#[test]
+fn the_auto_conflict_names_my_own_tortoise_commit_on_the_file() {
+    // 现场横幅只写了「r72020 wengtaiyao」，冲突来自自己的 r71997。Post 没配上 Pre（提交开始时刻不知道）
+    // 时 reflog 帮不上，照样冲突，但横幅要点出自己的那次提交
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "somebody-else");
+    intermediate_then_final(&fx);
+    let mine = tortoise_commit(&fx, A);
+    event(&fx, "post_commit", now_ms(), &[A], Some(mine));
+    fx.colleague_commits(A, "final\n2\n3\nsvn\n5\n6\n7\nfinal\n");
+    svn_update(&fx, A);
+    let _h = healthy();
+
+    match follow_auto(&fx.wc_str(), "auto1").unwrap() {
+        AutoFollowOutcome::Skipped {
+            conflict: Some(c),
+            message,
+            ..
+        } => {
+            // 托盘那句也要点出来（独立 review）
+            assert!(
+                message.contains(&format!("你自己在 r{mine} 也提交过它")),
+                "{message}"
+            );
+            assert_eq!(c.files.len(), 1);
+            assert_eq!(c.files[0].mine_rev, Some(mine));
+            assert_ne!(c.files[0].rev, Some(mine), "最后改它的是同事");
+        }
+        other => panic!("应当被冲突拦下：{other:?}"),
+    }
+}
+
+#[test]
+fn work_committed_after_the_tortoise_commit_is_not_superseded_by_reflog() {
+    // SVN 提交之后才有的提交不在那一刻的 HEAD 里：它的改动（第 1 行 mine）不在 SVN 上，照常重放
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "somebody-else");
+    seed_lines(&fx, A);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nmid\n");
+    write(&fx, B, "b2\n");
+    let c1 = commit_all(&fx, "中间版本，顺带改了 B");
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nfinal\n");
+    let t = now_ms() + 1_000;
+    hook_commit(&fx, A, t, t + 100);
+    write(&fx, A, "mine\n2\n3\n4\n5\n6\n7\nfinal\n");
+    commit_all_at(&fx, "提交之后的新工作", t / 1_000 + 2);
+    let _h = healthy();
+
+    let rep = done(&fx);
+
+    assert_eq!(rep.rewritten, vec![(c1, vec![A.to_string()])]);
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), "mine\n2\n3\n4\n5\n6\n7\nfinal");
+}
+
 #[test]
 fn stale_hooks_fall_back_to_heuristic() {
     let fx = hybrid_with_colleague();
