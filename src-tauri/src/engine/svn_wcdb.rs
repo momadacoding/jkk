@@ -31,6 +31,7 @@
 use crate::engine::perf;
 use crate::engine::svn_tombstone::fault::{self, Point};
 use crate::engine::svn_wc::WcIdentity;
+use crate::engine::svn_xml::NodeStatus;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -745,6 +746,536 @@ fn query_changelists(db: &Connection, sub: &str) -> rusqlite::Result<ChangelistR
         .query_map(rusqlite::params![wc_id, sub], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Ok((rows, externals)))
+}
+
+/// 跟进发布前锁内复核（`svn_follow::still_valid`）要的节点表，直接从 wc.db 推出，不起 `svn status`
+/// （计划 2026-11-30-follow-record-speedup.md §4.3，实测见 `2026-11-30-follow-record-speedup-pr2-decisions.md`）。
+///
+/// # 为什么能不看磁盘
+///
+/// 这份节点表只给两处用：`svn_nodes::compute_map`（路径、`node_rev`、`commit_rev`，`dir_revs` 按「是别的
+/// 节点的祖先」认目录）与 `svn_sync::judge_nodes`（另看 item 是不是 unversioned / ignored / external /
+/// added / replaced，以及 `copied`、`author`、`wc_locked`）。两处都不区分 normal / modified / missing，
+/// 所以这里一律记 normal，不判断「文件改没改」（2026-11-14 决策日志否决的正是那件事）。
+///
+/// # 与 `svn status` 的差别，以及为什么调用方看不出来
+///
+/// - 不列未版本控制、被忽略的条目。两个调用方本来就跳过它们，唯一的影响是 `dir_revs`：一个只剩
+///   未版本控制文件的受控目录，在 svn 那条路上因为有子项而算目录。所以推出来的节点里没有子孙的受控
+///   目录要读一次磁盘，除 `.svn` 外有任何条目就整次退回。
+/// - 结果与 [`crate::engine::svn_nodes::read_node_status`] 同样按路径升序、同样去重（external 根留带
+///   revision 的那条）。
+///
+/// # 认不出就退回
+///
+/// 返回 `Err`（原因写进性能记录与日志）时调用方照旧跑 `svn status`。除了模块头那几条（格式、
+/// WORK_QUEUE、WCROOT），以下也一律退回：写锁（`WC_LOCK` 非空，判定要准确的锁位置）；冲突；
+/// move；替换或几层叠在一起的本地改动；file external；switch；稀疏目录；没检出的目录 external；
+/// 任何认不出的 presence 或 kind；某条白名单不在任何工作副本里；一个带 revision 的节点都没有
+/// （`parse_node_status` 在这种情况下报错，必须走 svn 才能得到同一个结局）。
+pub fn node_statuses(
+    repo_root: &str,
+    whitelist: &[String],
+) -> std::result::Result<Vec<NodeStatus>, String> {
+    let started = perf::enabled().then(perf::now_ms);
+    let out = if fault::hit(Point::NodeStatusRefused).is_err() {
+        Err(Refusal::new("测试注入", "认不出这个工作副本".to_string()))
+    } else {
+        collect_node_statuses(repo_root, whitelist)
+    };
+    if let Some(ts) = started {
+        let mut rec = perf::Record::rust("query", "wc.db node status");
+        rec.ts = ts;
+        rec.dur = perf::now_ms() - ts;
+        rec.ok = out.is_ok();
+        match &out {
+            Ok(nodes) => {
+                rec.meta.insert("nodes".into(), nodes.len().into());
+            }
+            // 只记类别，不带路径：性能记录要能按类计数
+            Err(r) => {
+                rec.meta.insert("fallback".into(), r.kind.into());
+            }
+        }
+        perf::record(&rec);
+    }
+    out.map_err(|r| format!("{}：{}", r.kind, r.detail))
+}
+
+/// [`node_statuses`] 认不出的原因：`kind` 是固定的类别（进性能记录），`detail` 带路径（进日志）。
+struct Refusal {
+    kind: &'static str,
+    detail: String,
+}
+
+impl Refusal {
+    fn new(kind: &'static str, detail: String) -> Self {
+        Self { kind, detail }
+    }
+}
+
+/// 推出来的一个节点，外加它是不是目录（`svn status` 不给 kind，[`dirs_hiding_unversioned`] 要）。
+struct Derived {
+    node: NodeStatus,
+    dir: bool,
+}
+
+fn collect_node_statuses(
+    repo_root: &str,
+    whitelist: &[String],
+) -> std::result::Result<Vec<NodeStatus>, Refusal> {
+    let mut merged: BTreeMap<String, Derived> = BTreeMap::new();
+    for w in whitelist {
+        let unit = norm(w);
+        if unit.is_empty() {
+            continue;
+        }
+        let unit_abs = format!("{}/{unit}", norm(repo_root));
+        let wc_root = find_wc_root(&unit_abs).ok_or_else(|| {
+            Refusal::new(
+                "白名单不在工作副本里",
+                format!("`{unit}` 不在任何 svn 工作副本里"),
+            )
+        })?;
+        let sub = within(&unit_abs, &wc_root).unwrap_or_default();
+        nodes_in(&wc_root, &unit, &sub, 0, &mut merged)?;
+    }
+    if !merged.values().any(|d| d.node.node_rev.is_some()) {
+        return Err(Refusal::new(
+            "没有带 revision 的节点",
+            "推出来的节点里一个带服务器 revision 的都没有".to_string(),
+        ));
+    }
+    dirs_hiding_unversioned(repo_root, &merged)?;
+    Ok(merged.into_values().map(|d| d.node).collect())
+}
+
+/// 去重规则与 `read_node_status` 相同：已有带 revision 的、或新来的没有 revision，就留旧的。
+fn merge(merged: &mut BTreeMap<String, Derived>, d: Derived) {
+    match merged.get(&d.node.path) {
+        Some(old) if old.node.node_rev.is_some() || d.node.node_rev.is_none() => {}
+        _ => {
+            merged.insert(d.node.path.clone(), d);
+        }
+    }
+}
+
+/// 推出来的节点里没有子孙的受控目录，磁盘上除 `.svn` 外还有东西时退回（[`node_statuses`] 的第一条差别）。
+/// 目录在磁盘上不存在时没有东西可藏：svn 把它列成 missing，同样没有子项。
+fn dirs_hiding_unversioned(
+    repo_root: &str,
+    merged: &BTreeMap<String, Derived>,
+) -> std::result::Result<(), Refusal> {
+    for (path, d) in merged {
+        if !d.dir || d.node.item == "external" {
+            continue;
+        }
+        let prefix = format!("{path}/");
+        let has_child = merged
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix));
+        if has_child {
+            continue;
+        }
+        let entries = match std::fs::read_dir(Path::new(repo_root).join(path)) {
+            Ok(it) => it,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(Refusal::new(
+                    "读不了目录",
+                    format!("读不了受控目录 `{path}`：{e}"),
+                ))
+            }
+        };
+        for ent in entries {
+            let ent = ent
+                .map_err(|e| Refusal::new("读不了目录", format!("读不了受控目录 `{path}`：{e}")))?;
+            // Windows 上 `.SVN` 就是 `.svn`；别的平台上它是一个普通的未版本控制条目（独立 review 第 6 条）
+            let name = ent.file_name();
+            let is_admin = if cfg!(windows) {
+                name.eq_ignore_ascii_case(".svn")
+            } else {
+                name == ".svn"
+            };
+            if !is_admin {
+                return Err(Refusal::new(
+                    "受控目录里只有 svn 不管的条目",
+                    format!(
+                        "受控目录 `{path}` 里没有受控的子项，却有 `{}`",
+                        ent.file_name().to_string_lossy()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// NODES 的一行（[`nodes_in`]）。
+struct NodeRow {
+    relpath: String,
+    op_depth: i64,
+    presence: String,
+    kind: String,
+    revision: Option<i64>,
+    changed: Option<i64>,
+    author: Option<String>,
+    repos_id: Option<i64>,
+    repos_path: Option<String>,
+    depth: Option<String>,
+    file_external: Option<i64>,
+}
+
+/// 一个 wc.db 的子树快照（同一个读事务里读出）。
+struct WcSnapshot {
+    rows: Vec<NodeRow>,
+    /// (relpath, presence, kind)
+    externals: Vec<(String, String, String)>,
+    changelists: BTreeMap<String, String>,
+}
+
+/// `wc_root` 这个工作副本里 `sub` 子树的节点，路径换成以 `unit` 起头的仓库相对路径，并进 `merged`；
+/// 目录 external 递归进它自己的 wc.db。
+fn nodes_in(
+    wc_root: &str,
+    unit: &str,
+    sub: &str,
+    depth: usize,
+    merged: &mut BTreeMap<String, Derived>,
+) -> std::result::Result<(), Refusal> {
+    if depth > MAX_EXTERNAL_DEPTH {
+        return Err(Refusal::new(
+            "external 嵌套太深",
+            format!("external 嵌套超过 {MAX_EXTERNAL_DEPTH} 层：`{unit}`"),
+        ));
+    }
+    let db = open(&Path::new(wc_root).join(".svn").join("wc.db"))
+        .map_err(|e| Refusal::new("打不开 wc.db", e))?;
+    let snap =
+        query_nodes(&db, sub).map_err(|e| Refusal::new("查询 wc.db 失败", e.to_string()))??;
+    let repo_rel = |relpath: &str| repo_relative(unit, sub, relpath);
+
+    // 按路径分组，组内按 op_depth 升序（查询已排好）
+    let mut groups: Vec<(&str, Vec<&NodeRow>)> = Vec::new();
+    for r in &snap.rows {
+        match groups.last_mut() {
+            Some((p, layers)) if *p == r.relpath => layers.push(r),
+            _ => groups.push((r.relpath.as_str(), vec![r])),
+        }
+    }
+    let root_base = groups
+        .iter()
+        .find(|(p, _)| *p == sub)
+        .and_then(|(_, layers)| layers.iter().find(|l| l.op_depth == 0).copied());
+    let (Some(root_repos), Some(root_path)) = (
+        root_base
+            .filter(|r| r.presence == "normal")
+            .and_then(|r| r.repos_id),
+        root_base.and_then(|r| r.repos_path.clone()),
+    ) else {
+        return Err(Refusal::new(
+            "单元的根认不出",
+            format!("单元的根 `{unit}` 在 wc.db 的 BASE 里不是一个正常的节点"),
+        ));
+    };
+
+    for (relpath, layers) in &groups {
+        let top = layers[layers.len() - 1];
+        if top.kind != "file" && top.kind != "dir" {
+            return Err(Refusal::new(
+                "认不出的 kind",
+                format!("`{relpath}` 的 kind 是 {}", top.kind),
+            ));
+        }
+        let base = layers.iter().find(|l| l.op_depth == 0).copied();
+        let work: Vec<&NodeRow> = layers.iter().filter(|l| l.op_depth > 0).copied().collect();
+        if let Some(b) = base.filter(|b| b.presence == "normal") {
+            check_base_row(b, sub, root_repos, &root_path)?;
+        }
+        let path = repo_rel(relpath);
+        let item_from_base =
+            |item: &str, b: &NodeRow| -> std::result::Result<NodeStatus, Refusal> {
+                let rev = |v: Option<i64>| v.and_then(|r| u64::try_from(r).ok());
+                let (Some(n), Some(c)) = (rev(b.revision), rev(b.changed)) else {
+                    return Err(Refusal::new(
+                        "节点没有 revision",
+                        format!("`{relpath}` 在 BASE 里没有 revision"),
+                    ));
+                };
+                Ok(node(&path, item, Some(n), Some(c), b.author.clone(), false))
+            };
+        let derived = match (base, work.as_slice()) {
+            (Some(b), []) => match b.presence.as_str() {
+                "normal" => Some(item_from_base("normal", b)?),
+                // svn status 不列它们（实测）
+                "excluded" | "not-present" => None,
+                other => {
+                    return Err(Refusal::new(
+                        "认不出的 presence",
+                        format!("`{relpath}` 在 wc.db 里是 {other}"),
+                    ))
+                }
+            },
+            // svn rm：BASE 之上全是 base-deleted（目录删掉时每个子项都有一层）
+            (Some(b), w)
+                if b.presence == "normal" && w.iter().all(|l| l.presence == "base-deleted") =>
+            {
+                Some(item_from_base("deleted", b)?)
+            }
+            // svn add：只有一层本地 normal、没有仓库位置
+            (None, [w]) if w.presence == "normal" && w.repos_path.is_none() => {
+                Some(node(&path, "added", None, None, None, false))
+            }
+            // svn cp：只有一层本地 normal、仓库位置是复制源。复制根报 added，复制进来的子项报 normal
+            // （实测），都 copied、没有 node_rev，commit 是复制源的
+            (None, [w]) if w.presence == "normal" => {
+                let own_depth = i64::try_from(relpath.split('/').count()).unwrap_or(i64::MAX);
+                let item = if w.op_depth == own_depth {
+                    "added"
+                } else {
+                    "normal"
+                };
+                let commit = w.changed.and_then(|c| u64::try_from(c).ok());
+                Some(node(&path, item, None, commit, w.author.clone(), true))
+            }
+            _ => {
+                return Err(Refusal::new(
+                    "替换或叠了几层的本地改动",
+                    format!("`{relpath}` 在 wc.db 里有 {} 层", layers.len()),
+                ))
+            }
+        };
+        if let Some(mut n) = derived {
+            n.changelist = snap.changelists.get(*relpath).cloned();
+            merge(
+                merged,
+                Derived {
+                    node: n,
+                    dir: top.kind == "dir",
+                },
+            );
+        }
+    }
+
+    for (relpath, presence, kind) in &snap.externals {
+        match kind.as_str() {
+            "dir" => {}
+            "file" => {
+                return Err(Refusal::new(
+                    "file external",
+                    format!("`{relpath}` 是 file external"),
+                ))
+            }
+            other => {
+                return Err(Refusal::new(
+                    "认不出的 kind",
+                    format!("external `{relpath}` 的 kind 是 {other}"),
+                ))
+            }
+        }
+        let ext_abs = format!("{wc_root}/{relpath}");
+        if presence != "normal" || !Path::new(&ext_abs).join(".svn").join("wc.db").is_file() {
+            return Err(Refusal::new(
+                "没检出的目录 external",
+                format!("目录 external `{relpath}` 没有检出（presence {presence}）"),
+            ));
+        }
+        let ext_path = repo_rel(relpath);
+        // 外层 status 列的标记：没有 revision，随后被它自己工作副本里的根节点替换
+        merge(
+            merged,
+            Derived {
+                node: node(&ext_path, "external", None, None, None, false),
+                dir: true,
+            },
+        );
+        nodes_in(&ext_abs, &ext_path, "", depth + 1, merged)?;
+    }
+    Ok(())
+}
+
+/// BASE 里正常的一行：不是 file external、没被 switch、目录是全深度。
+fn check_base_row(
+    b: &NodeRow,
+    sub: &str,
+    root_repos: i64,
+    root_path: &str,
+) -> std::result::Result<(), Refusal> {
+    if b.file_external.is_some() {
+        return Err(Refusal::new(
+            "file external",
+            format!("`{}` 是 file external", b.relpath),
+        ));
+    }
+    let rel = if sub.is_empty() {
+        b.relpath.as_str()
+    } else {
+        b.relpath[sub.len()..].trim_start_matches('/')
+    };
+    let expect = match (root_path.is_empty(), rel.is_empty()) {
+        (_, true) => root_path.to_string(),
+        (true, false) => rel.to_string(),
+        (false, false) => format!("{root_path}/{rel}"),
+    };
+    if b.repos_id != Some(root_repos) || b.repos_path.as_deref() != Some(expect.as_str()) {
+        return Err(Refusal::new(
+            "switch",
+            format!("`{}` 被 switch 到了别处", b.relpath),
+        ));
+    }
+    if b.kind == "dir" && b.depth.as_deref() != Some("infinity") {
+        return Err(Refusal::new(
+            "稀疏目录",
+            format!(
+                "`{}` 是稀疏检出（depth={}）",
+                b.relpath,
+                b.depth.as_deref().unwrap_or("?")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn node(
+    path: &str,
+    item: &str,
+    node_rev: Option<u64>,
+    commit_rev: Option<u64>,
+    author: Option<String>,
+    copied: bool,
+) -> NodeStatus {
+    NodeStatus {
+        path: path.to_string(),
+        item: item.to_string(),
+        node_rev,
+        commit_rev,
+        author: author.filter(|a| !a.is_empty()),
+        wc_locked: false,
+        tree_conflicted: false,
+        copied,
+        changelist: None,
+    }
+}
+
+/// [`nodes_in`] 的查询本体。外层 `Err` 是 SQLite 报的错，内层 `Err` 是认不出来。
+fn query_nodes(
+    db: &Connection,
+    sub: &str,
+) -> rusqlite::Result<std::result::Result<WcSnapshot, Refusal>> {
+    let tx = db.unchecked_transaction()?;
+    let format: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if format != FORMAT {
+        return Ok(Err(Refusal::new(
+            "工作副本格式",
+            format!("工作副本格式是 {format}，只认 {FORMAT}"),
+        )));
+    }
+    let pending: Option<i64> = tx
+        .query_row("SELECT 1 FROM work_queue LIMIT 1", [], |r| r.get(0))
+        .optional()?;
+    if pending.is_some() {
+        return Ok(Err(Refusal::new(
+            "WORK_QUEUE 非空",
+            "有没做完的操作（WORK_QUEUE 非空）".to_string(),
+        )));
+    }
+    let ids: Vec<i64> = tx
+        .prepare("SELECT id FROM wcroot WHERE local_abspath IS NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let [wc_id] = ids[..] else {
+        return Ok(Err(Refusal::new(
+            "WCROOT 不止一个",
+            format!("WCROOT 里有 {} 个根", ids.len()),
+        )));
+    };
+    // 写锁：判定要报准确的锁位置（`wc_locked`），交给 svn。不分子树，理由同 [`query_shape`]
+    let locked: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM wc_lock WHERE wc_id = ?1 LIMIT 1",
+            [wc_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if locked.is_some() {
+        return Ok(Err(Refusal::new(
+            "工作副本被锁着",
+            "有 svn 操作正在进行或中途被杀（WC_LOCK 非空）".to_string(),
+        )));
+    }
+    let conflict: Option<String> = tx
+        .query_row(&conflict_sql(sub), rusqlite::params![wc_id, sub], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if let Some(p) = conflict {
+        return Ok(Err(Refusal::new("冲突", format!("`{p}` 有冲突"))));
+    }
+    let moved: Option<String> = tx
+        .query_row(&moved_sql(sub), rusqlite::params![wc_id, sub], |r| r.get(0))
+        .optional()?;
+    if let Some(p) = moved {
+        return Ok(Err(Refusal::new("move", format!("`{p}` 是 svn mv 的一端"))));
+    }
+    let rows: Vec<NodeRow> = tx
+        .prepare(&all_rows_sql(sub))?
+        .query_map(rusqlite::params![wc_id, sub], |r| {
+            Ok(NodeRow {
+                relpath: r.get(0)?,
+                op_depth: r.get(1)?,
+                presence: r.get(2)?,
+                kind: r.get(3)?,
+                revision: r.get(4)?,
+                changed: r.get(5)?,
+                author: r.get(6)?,
+                repos_id: r.get(7)?,
+                repos_path: r.get(8)?,
+                depth: r.get(9)?,
+                file_external: r.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let externals: Vec<(String, String, String)> = tx
+        .prepare(&format!(
+            "SELECT local_relpath, presence, kind FROM externals WHERE wc_id = ?1 AND {} \
+             AND local_relpath <> ?2 ORDER BY local_relpath",
+            in_subtree(sub)
+        ))?
+        .query_map(rusqlite::params![wc_id, sub], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let changelists: BTreeMap<String, String> = tx
+        .prepare(&changelist_sql(sub))?
+        .query_map(rusqlite::params![wc_id, sub], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Ok(WcSnapshot {
+        rows,
+        externals,
+        changelists,
+    }))
+}
+
+/// [`query_nodes`] 的 move（任一端）。
+fn moved_sql(sub: &str) -> String {
+    format!(
+        "SELECT local_relpath FROM nodes WHERE wc_id = ?1 \
+         AND (moved_here IS NOT NULL OR moved_to IS NOT NULL) AND {} LIMIT 1",
+        in_subtree(sub)
+    )
+}
+
+/// [`query_nodes`] 的全部节点行（每层一行）。
+fn all_rows_sql(sub: &str) -> String {
+    format!(
+        "SELECT local_relpath, op_depth, presence, kind, revision, changed_revision, \
+         changed_author, repos_id, repos_path, depth, file_external FROM nodes \
+         WHERE wc_id = ?1 AND {} ORDER BY local_relpath, op_depth",
+        in_subtree(sub)
+    )
 }
 
 /// wc.db 里的 `relpath`（相对工作副本根）换成仓库相对：单元那一段用调用方给的写法（svn info

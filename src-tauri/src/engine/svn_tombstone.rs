@@ -284,6 +284,8 @@ pub mod fault {
         ListAtFloor,
         /// 查 wc.db 判 floor 形状那一步认不出（`svn_wcdb::floor_shapes`）：体检全部照旧跑 diff
         FloorShapeRefused,
+        /// 跟进发布前的锁内复核读 wc.db 那一步认不出（`svn_wcdb::node_statuses`）：退回 `svn status`
+        NodeStatusRefused,
         /// 体检的第一条 `svn diff`；有单元走本地 floor 时，是它之前那次服务器可达性探测
         FirstDiff,
         /// 体检第二条起的 `svn diff`

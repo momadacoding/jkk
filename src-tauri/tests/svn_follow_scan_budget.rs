@@ -76,14 +76,20 @@ fn detection_and_auto_follow_stay_within_their_scan_budget() {
     );
     assert_eq!(scans(&log) - before, 1, "检测只该扫一遍");
 
-    // 自动跟进：准备阶段一遍（找 external、节点 revision、脏文件共用），发布前锁内复核一遍
+    // 自动跟进：准备阶段一遍（找 external、节点 revision、脏文件共用）。发布前的锁内复核改读 wc.db，
+    // 不再扫（计划 2026-11-30-follow-record-speedup.md §4.3）；读不了时才退回第二遍
     let (before, before_info_r) = (scans(&log), procs(&log, "info", ""));
     let lines_before = records(&log).len();
     let follow_started = perf::now_ms();
     let out =
         follow_auto(&fx.wc_str(), "op1").unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
     assert!(matches!(out, AutoFollowOutcome::Done { .. }), "{out:?}");
-    assert_eq!(scans(&log) - before, 2, "自动跟进只该扫两遍");
+    assert_eq!(scans(&log) - before, 1, "自动跟进只该扫一遍");
+    assert_eq!(
+        queries_named(&log, "wc.db node status", follow_started),
+        1,
+        "发布前复核应当读一次 wc.db"
+    );
     // 记下 svn info 的次数只为了在它变多时有人看一眼，不是硬指标
     println!(
         "svn info during auto follow: {}",

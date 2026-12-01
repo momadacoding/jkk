@@ -3734,13 +3734,24 @@ fn still_valid(repo: &str, plan: &Plan) -> Result<Recheck> {
     // 必须读此刻的工作副本：先把外层的扫描缓存拿开（现在的调用方都不在范围里，这是防着以后
     // 有人把整次跟进包进一个范围），再开一个只包住这次重读的范围，让找 external 与读节点
     // revision 共用一遍扫描
+    //
+    // 先直接读 wc.db（计划 2026-11-30-follow-record-speedup.md §4.3）：这份节点只给映射与发布后的判定用，
+    // 两者都不需要「文件改没改」，wc.db 里的节点记录就够，省一遍全量 `svn status`（现场 2.2 s），持锁时间
+    // 同样缩短。认不出的形态（冲突、move、替换、switch、写锁……）整次退回原来的 svn 路径，结论与原来相同
     let cfg = read_config(repo)?;
-    let nodes = bypass_scan_cache(|| {
-        with_scan_cache(|| {
-            let wcs = enumerate_wcs(repo, &cfg.whitelist)?;
-            read_node_status(repo, &cfg.whitelist, &wcs)
-        })
-    })?;
+    let nodes =
+        bypass_scan_cache(
+            || match crate::engine::svn_wcdb::node_statuses(repo, &cfg.whitelist) {
+                Ok(nodes) => Ok(nodes),
+                Err(why) => {
+                    log::info!("发布前复核读不了 wc.db，改用 svn status：{why}");
+                    with_scan_cache(|| {
+                        let wcs = enumerate_wcs(repo, &cfg.whitelist)?;
+                        read_node_status(repo, &cfg.whitelist, &wcs)
+                    })
+                }
+            },
+        )?;
     let files = tree_files(repo, &plan.new_base)?;
     let same = matches!(
         compute_map(&map.repos_root, &map.uuid, &files, &nodes, map.gone.clone()),

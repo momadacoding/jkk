@@ -207,7 +207,10 @@ fn check_sync_uncached(repo_root: &str) -> Result<(SyncStatus, Vec<NodeStatus>)>
 /// 跟进发布之后用（2026-11-24 分析方案 4）：锁内复核（R3c）刚读过节点，跟进又不写 SVN 工作副本，
 /// 再扫一遍 `svn status` 读到的是同一份。与 [`check_sync`] 走同一个判定，结论逐项相同；节点读完之后
 /// 工作副本又变了的，由前端比 wc.db 戳兜住（`svnSync.ts` 的 `runSvnSyncCheck`）。
-pub(crate) fn judge_nodes(repo_root: &str, nodes: &[NodeStatus]) -> Result<SyncStatus> {
+///
+/// `pub` 只为 `tests/svn_recheck_wcdb.rs`：同一工作副本分别用 wc.db 与 `svn status` 读出的节点，
+/// 判定结论必须逐项相同。
+pub fn judge_nodes(repo_root: &str, nodes: &[NodeStatus]) -> Result<SyncStatus> {
     let oid = baseline_oid(repo_root)?;
     let map = perf::inproc("sync read base map", || read_base_map(repo_root, &oid))?;
     let files = perf::inproc("sync baseline tree", || tree_files(repo_root, &oid))?;
