@@ -332,13 +332,60 @@ const INBOX_EVENTS: &str = "/.git/mygitclient/tsvn-inbox/";
 /// 2026-11-21 使用报告 §2.1：停在 rebase 冲突上时一秒一轮全量刷新，日志里只有刷新本身，
 /// 看不出是哪个文件在变；fixture 里又复现不出来。记下这一批里第一条起作用的路径（`Wake::Yes`，
 /// 或核对后不是自己写的 index 一类），下次现场就能直接看到源头。
-fn cause_record(path: &Path) -> crate::engine::perf::Record {
+///
+/// `during_suspend`：这一批里有事件是监听挂起期间收到的（2026-11-30 决策日志 T3）。挂起只挡**发**，
+/// 不挡攒：恢复前 300ms 内的最后一条会让恢复后多发一次，调用方自己那次之外又是一轮全量刷新。
+/// 按**收到**的时刻判，不是按文件改动的时刻：挂起期间改的、恢复后才送到的记成 `false`，所以只是下限
+/// （独立 review nit）。
+fn cause_record(path: &Path, during_suspend: bool) -> crate::engine::perf::Record {
     let mut rec = crate::engine::perf::Record::rust("watch", "repo-changed cause");
     rec.meta.insert(
         "path".to_string(),
         path.to_string_lossy().into_owned().into(),
     );
+    rec.meta
+        .insert("duringSuspend".to_string(), during_suspend.into());
     rec
+}
+
+/// 仓库生效的 `core.fsmonitor`（含全局、系统配置）归成几类（2026-11-30 决策日志 T3）。
+///
+/// 值可能是 hook 的路径，不能原样进日志。布尔交给 libgit2 解析，与 git 的规则一致：整数非 0 算真、
+/// 只写键名不写值算真、空值算假（独立 review nit）。解析不成布尔的就是 hook 路径。
+fn repo_fsmonitor(repo: &git2::Repository) -> &'static str {
+    let Ok(cfg) = repo.config() else {
+        return "unknown";
+    };
+    match cfg.get_bool("core.fsmonitor") {
+        Ok(true) => "daemon",
+        Ok(false) => "off",
+        Err(e) if e.code() == git2::ErrorCode::NotFound => "unset",
+        Err(_) => "hook",
+    }
+}
+
+/// 监听开始时记一条：这个仓库会不会有 fsmonitor 的 cookie 事件（T1 修掉的那类刷新回路的前提）。
+fn watch_start_record(fsmonitor: &'static str) -> crate::engine::perf::Record {
+    let mut rec = crate::engine::perf::Record::rust("watch", "watch start");
+    rec.meta.insert("fsmonitor".to_string(), fsmonitor.into());
+    rec
+}
+
+/// `s`（正斜杠形式）是不是 fsmonitor daemon 自己的文件：`.git/fsmonitor--daemon*`，或 linked worktree 的
+/// `.git/worktrees/<名字>/fsmonitor--daemon*`。只认 gitdir 那一层，`refs/heads/fix/fsmonitor--daemon`
+/// 这样的 ref 不算（2026-11-30 独立 review）。
+fn is_fsmonitor_daemon_path(s: &str) -> bool {
+    const DAEMON: &str = "fsmonitor--daemon";
+    let Some(i) = s.find("/.git/") else {
+        return false;
+    };
+    let rest = &s[i + "/.git/".len()..];
+    if rest.starts_with(DAEMON) {
+        return true;
+    }
+    rest.strip_prefix("worktrees/")
+        .and_then(|r| r.split_once('/'))
+        .is_some_and(|(_, inner)| inner.starts_with(DAEMON))
 }
 
 /// 判断一个文件事件是否值得触发刷新。
@@ -369,6 +416,17 @@ pub fn is_relevant(repo: Option<&git2::Repository>, root: &Path, target: &Path) 
         // 失焦快照（`svn_follow_mark`）是客户端自己写的线索，每次切窗口写一次，放过去
         // 就是每次切窗口多一轮全量刷新。里面的内容不影响任何面板
         if s.contains("/.git/mygitclient/") || s.ends_with("/.git/mygitclient") {
+            return false;
+        }
+        // fsmonitor daemon 的 cookie（决策日志 2026-11-30 T1）：仓库开了 `core.fsmonitor` 时，每条经 daemon 的
+        // git 查询都会建又删一个 cookie，刷新本身就在查（`check_merge_drivers` 的 `ls-files`），放过去就是
+        // 刷新 → cookie → 再刷新的回路。daemon 的状态不影响任何面板；linked worktree 的 gitdir 也在 `.git` 下
+        if is_fsmonitor_daemon_path(&s) {
+            return false;
+        }
+        // SVN 历史缓存和它的临时文件（`svn_log_cache`，2026-11-30 T2）：只给历史面板用，写它的那次调用
+        // 自己会更新面板
+        if s.contains("/.git/mygitclient-svnlog.") {
             return false;
         }
         // git 内部的**目录**本身不带信息（决策日志 2026-11-22 T1）：`.git` 下建了又删一个临时文件
@@ -447,8 +505,14 @@ pub fn watch_repo(handle: AppHandle, path: String) -> Result<()> {
         // 性能记录模式下，这一批里第一条起作用的路径（`cause_record`）：一定要刷新的优先，
         // 没有时取第一条 index 一类的。不开记录时不攒，免得每个事件多一次分配
         let perf_on = crate::engine::perf::enabled();
+        if perf_on {
+            let kind = repo.as_ref().map(repo_fsmonitor).unwrap_or("unknown");
+            crate::engine::perf::record(&watch_start_record(kind));
+        }
         let mut cause: Option<PathBuf> = None;
         let mut own_cause: Option<PathBuf> = None;
+        // 这一批里有没有挂起期间收到的相关事件（`cause_record` 的 `duringSuspend`）。同样只在记录模式下看
+        let mut during_suspend = false;
         loop {
             let still_mine = watchers()
                 .lock()
@@ -460,7 +524,11 @@ pub fn watch_repo(handle: AppHandle, path: String) -> Result<()> {
             match rx.recv_timeout(TICK) {
                 Ok(Ok(event)) => {
                     for p in &event.paths {
-                        match classify(repo.as_ref(), &root, own_paths.as_ref(), p) {
+                        let wake = classify(repo.as_ref(), &root, own_paths.as_ref(), p);
+                        if perf_on && wake != Wake::No && !during_suspend {
+                            during_suspend = is_watch_suspended(&path);
+                        }
+                        match wake {
                             Wake::No => continue,
                             Wake::IfNotOwn => {
                                 own_only_since.get_or_insert_with(Instant::now);
@@ -493,6 +561,7 @@ pub fn watch_repo(handle: AppHandle, path: String) -> Result<()> {
                         OwnVerdict::Own => {
                             own_only_since = None;
                             own_cause = None;
+                            during_suspend = false;
                             continue;
                         }
                         OwnVerdict::NotOwn => {}
@@ -502,13 +571,15 @@ pub fn watch_repo(handle: AppHandle, path: String) -> Result<()> {
                 own_only_since = None;
                 let woke_by = cause.take().or(own_cause.take());
                 own_cause = None;
-                // 挂起期间**丢弃**事件而不是攒着：同步结束时调用方会主动发一次，
-                // 攒着只会在恢复的瞬间连发几百条。
+                let batch_during_suspend = std::mem::take(&mut during_suspend);
+                // 到点时还挂着就**丢弃**这一批，不攒到恢复：同步结束时调用方会主动发一次，
+                // 攒着只会在恢复的瞬间连发几百条。到点时已恢复的照常发，哪怕事件是挂起期间收到的
+                // （`batch_during_suspend`，只记录、不改行为：决策日志 2026-11-30 T3）
                 if !is_watch_suspended(&path) {
                     // 带上路径，前端各标签据此只刷新自己那个仓库
                     let _ = handle.emit("repo-changed", &path);
                     if let Some(p) = woke_by {
-                        crate::engine::perf::record(&cause_record(&p));
+                        crate::engine::perf::record(&cause_record(&p, batch_during_suspend));
                     }
                 }
             }
@@ -669,13 +740,245 @@ mod tests {
     }
 
     #[test]
+    fn fsmonitor_daemon_files_do_not_wake_a_refresh() {
+        // 2026-11-30 性能分析：带 cause 的 repo-changed 里 87%（11-27 那份 98.6%）来自
+        // `.git/fsmonitor--daemon/cookies/*`。cookie 是文件事件，目录过滤（11-22 T1）挡不住
+        let (_d, root, repo) = real_repo();
+        let git = root.join(".git");
+        let daemon = git.join("fsmonitor--daemon");
+        std::fs::create_dir_all(daemon.join("cookies")).unwrap();
+        for p in [
+            daemon.join("cookies").join("12345-0"),
+            daemon.clone(),
+            daemon.join("cookies"),
+            // 非 Windows 上 daemon 的 socket 也在 `.git` 下
+            git.join("fsmonitor--daemon.ipc"),
+            // linked worktree 的 gitdir 在主仓库 `.git/worktrees/<名字>/` 下，cookie 也写在那里
+            git.join("worktrees")
+                .join("wt")
+                .join("fsmonitor--daemon")
+                .join("cookies")
+                .join("1-0"),
+        ] {
+            assert!(!is_relevant(Some(&repo), &root, &p), "{}", p.display());
+        }
+        // 只认 gitdir 那一层的 daemon 目录：分支名里碰巧带这几个字的 ref、reflog 照常刷新（独立 review nit）
+        for file in [
+            "index",
+            "HEAD",
+            "refs/heads/x",
+            "refs/heads/fix/fsmonitor--daemon",
+            "logs/refs/heads/fix/fsmonitor--daemon",
+            "worktrees/wt/HEAD",
+        ] {
+            assert!(is_relevant(Some(&repo), &root, &git.join(file)), "{file}");
+        }
+        // 工作区里同名的东西不受影响
+        let mine = root.join("fsmonitor--daemon").join("cookies").join("a.txt");
+        assert!(is_relevant(None, &root, &mine));
+    }
+
+    /// 实测（2026-11-30）：`core.fsmonitor=true` 时，每次刷新都跑的 `check_merge_drivers`
+    /// （`ls-files -z`、`check-attr --stdin`）会让 daemon 建又删一个 cookie。放它过去就是
+    /// 刷新 → cookie → 300ms 后再刷新，一直转下去。
+    #[cfg(windows)]
+    #[test]
+    fn git_queries_through_fsmonitor_do_not_wake_a_refresh() {
+        use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let (_d, root, _) = real_repo();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}：{out:?}");
+        };
+        std::fs::write(root.join("a.txt"), "1\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=T",
+            "commit",
+            "-qm",
+            "base",
+        ]);
+        git(&["config", "core.fsmonitor", "true"]);
+        // 测试结束（含失败）一定停掉 daemon：它拿着目录句柄，临时目录删不掉
+        struct StopDaemon(PathBuf);
+        impl Drop for StopDaemon {
+            fn drop(&mut self) {
+                let _ = Command::new("git")
+                    .current_dir(&self.0)
+                    .args(["fsmonitor--daemon", "stop"])
+                    .output();
+            }
+        }
+        let _stop = StopDaemon(root.clone());
+        // 起 daemon；racily clean 的道理同 `an_idle_git_status_does_not_wake_a_refresh`
+        git(&["status", "--porcelain"]);
+        // daemon 起得慢、或这台机器的 git / 卷不支持（网络盘、FAT）时不报红：那是环境，不是被测代码
+        // （独立 review nit）。等它起来再测，起不来就跳过并说明
+        let daemon_up = || {
+            Command::new("git")
+                .current_dir(&root)
+                .args(["fsmonitor--daemon", "status"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !daemon_up() {
+            if Instant::now() >= deadline {
+                eprintln!("跳过：fsmonitor daemon 没起来（git 或所在卷不支持），这条测试量不到");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_millis(2100));
+        git(&["status", "--porcelain"]);
+
+        let repo = git2::Repository::open(&root).unwrap();
+        let own = super::OwnWritePaths::of(&repo);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut w = RecommendedWatcher::new(
+            move |res: notify::Result<notify::Event>| {
+                let _ = tx.send(res);
+            },
+            Config::default(),
+        )
+        .unwrap();
+        w.watch(&root, RecursiveMode::Recursive).unwrap();
+        // (所有路径, 起作用的路径)
+        let collect = |d: Duration| {
+            let end = Instant::now() + d;
+            let (mut all, mut woke) = (Vec::new(), Vec::new());
+            while let Some(left) = end.checked_duration_since(Instant::now()) {
+                match rx.recv_timeout(left) {
+                    Ok(Ok(ev)) => {
+                        for p in ev.paths {
+                            let wake = classify(Some(&repo), &root, Some(&own), &p);
+                            if wake != Wake::No {
+                                woke.push((p.clone(), wake));
+                            }
+                            all.push(p);
+                        }
+                    }
+                    Ok(Err(e)) => panic!("watcher 报错：{e}"),
+                    Err(_) => break,
+                }
+            }
+            (all, woke)
+        };
+        let _ = collect(Duration::from_millis(1500));
+        for _ in 0..3 {
+            git(&["ls-files", "-z"]);
+            let mut child = Command::new("git")
+                .current_dir(&root)
+                .args(["check-attr", "--stdin", "-z", "merge"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(b"a.txt\0").unwrap();
+            assert!(child.wait().unwrap().success());
+        }
+        let (all, woke) = collect(Duration::from_millis(1500));
+        // 前提：daemon 真的在写 cookie。没看到的话下面的结论没有意义
+        assert!(
+            all.iter()
+                .any(|p| p.to_string_lossy().contains("fsmonitor--daemon")),
+            "没看到 cookie 事件，fsmonitor daemon 没起来？{all:?}"
+        );
+        assert!(woke.is_empty(), "经 fsmonitor 的查询叫醒了刷新：{woke:?}");
+    }
+
+    #[test]
+    fn the_svn_log_cache_does_not_wake_a_refresh() {
+        // 2026-11-30 性能分析：`svn_fetch_log` 写完缓存后多了一轮约 4 秒的全量刷新。缓存只给历史面板用，
+        // 写它的就是刚拉完历史、自己会更新面板的那次调用
+        let (_d, root) = wc();
+        let repo = root.to_str().unwrap();
+        let cache = crate::engine::svn_log_cache::cache_path(repo);
+        let tmp = cache.with_file_name("mygitclient-svnlog.123.1730000000000000000.tmp");
+        for p in [cache, tmp] {
+            assert!(!is_relevant(None, &root, &p), "{}", p.display());
+        }
+        // 只挡这一族：同步 journal 仍然相关
+        let journal = root.join(".git").join("mygitclient-sync.json");
+        assert!(is_relevant(None, &root, &journal));
+    }
+
+    #[test]
     fn the_perf_record_names_the_path_that_woke_the_refresh() {
         // 2026-11-21 使用报告 §2.1：现场一秒一轮刷新，日志里看不出是哪个文件在变，只能猜。
         // 每次发 `repo-changed` 都记下这一批里第一条起作用的路径
-        let rec = super::cause_record(std::path::Path::new(r"C:\repo\.git\index"));
+        let rec = super::cause_record(std::path::Path::new(r"C:\repo\.git\index"), false);
         assert_eq!(rec.kind, "watch");
         assert_eq!(rec.name, "repo-changed cause");
         assert_eq!(rec.meta["path"], r"C:\repo\.git\index");
+        assert_eq!(rec.meta["duringSuspend"], false);
+    }
+
+    #[test]
+    fn the_cause_record_says_when_the_batch_began_while_suspended() {
+        // 2026-11-30 核对：挂起期间收到的事件照样攒进这一批，恢复前 300ms 内的最后一条会在恢复后
+        // 多发一次 `repo-changed`。现场有没有发生、多不多，靠这个字段数
+        let rec = super::cause_record(std::path::Path::new(r"C:\repo\.git\HEAD"), true);
+        assert_eq!(rec.meta["duringSuspend"], true);
+    }
+
+    #[test]
+    fn the_watch_start_record_says_how_fsmonitor_is_configured() {
+        // 2026-11-30 性能分析的 H1 要现场仓库开了 `core.fsmonitor` 才成立；日志里没有这一条，
+        // 只能事后去现场问。只记种类，不记 hook 的路径
+        let rec = super::watch_start_record("daemon");
+        assert_eq!(rec.kind, "watch");
+        assert_eq!(rec.name, "watch start");
+        assert_eq!(rec.meta["fsmonitor"], "daemon");
+        assert_eq!(rec.meta.len(), 1, "不带路径：{:?}", rec.meta);
+    }
+
+    #[test]
+    fn the_repo_fsmonitor_setting_is_read_like_git_reads_it() {
+        // 按 git 的布尔规则归类（独立 review nit）：整数非 0 算真，只写键名不写值也算真；
+        // 不是布尔的才是 hook 路径。只断言仓库本地设了的值：本地层盖过全局层，
+        // 不受开发机全局 `core.fsmonitor` 影响（独立 review important）。没设时的 "unset" 因此不在这里断言
+        let (_d, root, _) = real_repo();
+        let kind_of = |value: &str| {
+            let repo = git2::Repository::open(&root).unwrap();
+            repo.config()
+                .unwrap()
+                .open_level(git2::ConfigLevel::Local)
+                .unwrap()
+                .set_str("core.fsmonitor", value)
+                .unwrap();
+            super::repo_fsmonitor(&git2::Repository::open(&root).unwrap())
+        };
+        for v in ["true", "TRUE", "yes", "on", "1", "2", "-1"] {
+            assert_eq!(kind_of(v), "daemon", "{v}");
+        }
+        for v in ["false", "no", "Off", "0", ""] {
+            assert_eq!(kind_of(v), "off", "{v:?}");
+        }
+        assert_eq!(kind_of("C:/hooks/query-watchman"), "hook");
+
+        // `[core]` 下只写 `fsmonitor`、没有 `=`：git 当真
+        let config = root.join(".git").join("config");
+        let text = std::fs::read_to_string(&config).unwrap();
+        let without: String = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("fsmonitor"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&config, format!("{without}[core]\n\tfsmonitor\n")).unwrap();
+        let repo = git2::Repository::open(&root).unwrap();
+        assert_eq!(super::repo_fsmonitor(&repo), "daemon");
     }
 
     #[test]

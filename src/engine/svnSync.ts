@@ -543,8 +543,26 @@ export interface FollowedSyncScene {
  * `repo-changed` 读到新 HEAD 会强制再跑一轮，省下的那遍 `svn status` 只是挪到了后台。
  */
 export function canApplyFollowedSync(scene: FollowedSyncScene, carried: HeadObservation): boolean {
-  if (scene.writtenSinceFollow || !scene.stampsKnown) return false
-  return !scene.pending || sameHeadForSync(scene.pending, carried)
+  return followedSyncRefusal(scene, carried) === null
+}
+
+/** {@link canApplyFollowedSync} 不写回的原因，固定字符串，进性能记录用。 */
+export type FollowedSyncRefusal = 'writtenSinceFollow' | 'stampsUnknown' | 'pendingOtherHead'
+
+/**
+ * 带回的判定为什么不能写回，能写回时是 `null`。几条同时成立时报最先判的那条。
+ *
+ * 2026-11-30 性能分析 H3：跟进之后还跑了两遍全量 `svn status`，看起来是这里拒了，但日志看不出是哪一条，
+ * 修法因此定不下来（决策日志 2026-11-30 T4）。
+ */
+export function followedSyncRefusal(
+  scene: FollowedSyncScene,
+  carried: HeadObservation,
+): FollowedSyncRefusal | null {
+  if (scene.writtenSinceFollow) return 'writtenSinceFollow'
+  if (!scene.stampsKnown) return 'stampsUnknown'
+  if (scene.pending && !sameHeadForSync(scene.pending, carried)) return 'pendingOtherHead'
+  return null
 }
 
 /**

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   canApplyFollowedSync,
+  followedSyncRefusal,
   isPlainCommitOn,
   sameHeadForSync,
   type HeadObservation,
@@ -93,5 +94,40 @@ describe('canApplyFollowedSync（跟进带回判定，2026-11-24 分析方案 4�
 
   it('戳还没记过：不写，否则之后没人补记、失焦快照不比戳', () => {
     expect(canApplyFollowedSync({ ...quiet, stampsKnown: false }, atN)).toBe(false)
+  })
+})
+
+// 2026-11-30 性能分析 H3：跟进后还跑了两遍全量 `svn status`，日志看不出是三条里哪一条拒了带回的判定。
+// 原因进 perf 记录（`applyFollowedSync` 的 mark），所以要的是固定字符串，且与 `canApplyFollowedSync` 一致
+describe('followedSyncRefusal（跟进带回判定被拒的原因）', () => {
+  const atN: HeadObservation = { branch: 'work', hash: N, parents: [P] }
+  const quiet = { writtenSinceFollow: false, stampsKnown: true, pending: null }
+
+  it('能写回时没有原因', () => {
+    expect(followedSyncRefusal(quiet, atN)).toBeNull()
+    expect(followedSyncRefusal({ ...quiet, pending: atN }, atN)).toBeNull()
+  })
+
+  it('三种拒绝各有各的原因', () => {
+    expect(followedSyncRefusal({ ...quiet, writtenSinceFollow: true }, atN)).toBe('writtenSinceFollow')
+    expect(followedSyncRefusal({ ...quiet, stampsKnown: false }, atN)).toBe('stampsUnknown')
+    expect(followedSyncRefusal({ ...quiet, pending: atP }, atN)).toBe('pendingOtherHead')
+  })
+
+  it('几条同时成立时按 canApplyFollowedSync 的判断顺序报第一条', () => {
+    const all = { writtenSinceFollow: true, stampsKnown: false, pending: atP }
+    expect(followedSyncRefusal(all, atN)).toBe('writtenSinceFollow')
+    expect(followedSyncRefusal({ ...all, writtenSinceFollow: false }, atN)).toBe('stampsUnknown')
+  })
+
+  it('与 canApplyFollowedSync 逐项一致', () => {
+    for (const writtenSinceFollow of [false, true]) {
+      for (const stampsKnown of [false, true]) {
+        for (const pending of [null, atN, atP]) {
+          const scene = { writtenSinceFollow, stampsKnown, pending }
+          expect(canApplyFollowedSync(scene, atN)).toBe(followedSyncRefusal(scene, atN) === null)
+        }
+      }
+    }
   })
 })

@@ -209,8 +209,11 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
    */
   const afterFollow = (sync?: SyncAfterFollow, since?: number) =>
     perfSpan('follow.refresh', async () => {
-      const checked =
-        sync && since !== undefined ? d.applyFollowedSync(d.repoPath, sync, since) : false
+      const carried = sync && since !== undefined
+      // 写回成没成、为什么没成由 `applyFollowedSync` 自己记；没带回判定时它不会被调，在这里记
+      // （决策日志 2026-11-30 T4）
+      if (!carried) perfMark('applyFollowedSync', { applied: false, reason: 'notCarried' })
+      const checked = carried ? d.applyFollowedSync(d.repoPath, sync, since) : false
       const [git] = await Promise.allSettled([d.refreshAfterFollow(), afterSync(checked)])
       if (git.status === 'rejected') d.reportError(git.reason)
       // 不 await：不拖住「跟进中」和完成提示，只是错开磁盘
