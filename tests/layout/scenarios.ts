@@ -70,4 +70,6 @@ export const SCENARIOS: LayoutScenario[] = [
   // 已保存的快捷键注册失败的说明 + 保存失败的错误同时在框里
   { id: 'settings-long-error', component: 'SettingsDialog', clickPrimary: true },
   { id: 'settings-load-failed', component: 'SettingsDialog' },
+  // 「更新」停在服务器原版上的恢复框：上次失败的原话很长，点「继续」又失败（主按钮是「继续」）
+  { id: 'sync-recovery-long', component: 'SyncRecoveryDialog', clickPrimary: true },
 ]

@@ -469,6 +469,12 @@ pub struct UnfinishedSync {
     /// 横幅要点名「把分支 X 接上去」（2026-10-14 E2E：用户以为工作分支变成了 svn/base）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orig_branch: Option<String>,
+    /// 上次失败的原因（记录留着时才有），恢复框第一句话据此给下一步。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<crate::engine::svn_journal::LastError>,
+    /// 更新 / 手动跟进的记录才有：工作区在不在服务器原版上、改动在哪（恢复框，2026-11-30 事故）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wip: Option<crate::engine::svn_sync_in::WipWhere>,
 }
 
 /// 同步状态。**`locked` 与 `unfinished` 是两件事，不能合并。**
@@ -498,6 +504,9 @@ pub fn svn_sync_state(path: String) -> Result<SyncState, GitError> {
         locked: svn_lock::is_held(&path),
         holder: svn_lock::holder(&path),
         unfinished: svn_journal::read(&path)?.map(|j| UnfinishedSync {
+            wip: matches!(j.flow, Flow::SyncIn | Flow::FollowManual)
+                .then(|| crate::engine::svn_sync_in::wip_where(&path, &j)),
+            last_error: j.last_error.clone(),
             flow: j.flow,
             phase: j.phase,
             opid: j.opid,

@@ -1595,55 +1595,122 @@ fn a_half_done_update_that_fails_keeps_the_record_instead_of_writing_old_content
     assert_eq!(phase(&fx), None);
 }
 
+/// 按 Zed 的方式（读写删都共享）开着一个文件：svn 用 rename 覆盖替换它会被拒绝（2026-11-30 实测）。
+#[cfg(windows)]
+fn hold_like_an_editor(fx: &SvnFixture, rel: &str) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2 | 0x4)
+        .open(fx.wc().join(rel))
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_held_file_the_update_would_replace_is_refused_before_anything_moves() {
+    // 2026-11-30 事故的事前拦截：预览就点名文件和进程，执行时锁内复核同样拦下，什么都不动
+    let fx = hybrid_with_colleague();
+    fx.colleague_commits("Code/B.cs", "b2\n");
+    write(&fx, "Code/A.cs", "a-wip\n");
+    let head = git(&fx, &["rev-parse", "HEAD"]);
+    let held = hold_like_an_editor(&fx, "Code/B.cs");
+
+    let err = preview_sync_in(&fx.wc_str()).unwrap_err();
+    assert_eq!(err.code, "sync_in_files_in_use", "{}", err.message);
+    assert!(err.message.contains("Code/B.cs"), "{}", err.message);
+    assert!(
+        err.message.contains(&format!("PID {}", std::process::id())),
+        "要点名占着它的进程：{}",
+        err.message
+    );
+    let e = SyncInExpect {
+        orig_branch: "work".into(),
+        orig_head: head.clone(),
+        baseline_oid: git(&fx, &["rev-parse", "svn/base"]),
+        confirmed_outside: Vec::new(),
+    };
+    let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
+    drop(held);
+    assert_eq!(err.code, "sync_in_files_in_use", "{}", err.message);
+    assert_eq!(phase(&fx), None, "没有记录");
+    assert_eq!(our_stashes(&fx), 0, "没有 stash");
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(git(&fx, &["rev-parse", "HEAD"]), head);
+    assert_eq!(read(&fx, "Code/A.cs"), "a-wip\n");
+
+    // 关掉之后照常更新
+    assert_eq!(sync(&fx), SyncInOutcome::Done { new_rev: 2 });
+}
+
+/// 预览之后、update 进行中才被打开的文件拦不住，由失败路径兜底：造这个现场要跳过事前拦截。
+#[cfg(windows)]
+fn sync_in_while_held(fx: &SvnFixture, rel: &str) -> app_lib::error::GitError {
+    let e = expect(fx);
+    let held = hold_like_an_editor(fx, rel);
+    app_lib::engine::svn_sync_check::skip_in_use_probe_on_this_thread(true);
+    let r = run_sync_in(&fx.wc_str(), &e);
+    app_lib::engine::svn_sync_check::skip_in_use_probe_on_this_thread(false);
+    drop(held);
+    r.unwrap_err()
+}
+
 #[cfg(windows)]
 #[test]
 fn an_update_cut_off_by_a_held_file_keeps_the_record_and_continues_after_cleanup() {
-    // 真的让 svn update 跑到一半失败：B.cs 被别的程序以 share=Read 占着，svn 换不掉它，
-    // 而 A.cs 已经换成 r2。留下的工作副本带写锁，与现场一样要 Clean up
-    use std::os::windows::fs::OpenOptionsExt;
+    // 2026-11-30 事故的形状：B.cs 被编辑器开着，svn 换不掉它，同目录的 A.cs 也停在旧内容（wc.db 已记新版，
+    // 两个都显示 `M`）。原来这里被当成「不知道是谁改的」拦下，提示叫人点「放弃」，而「放弃」走同一道判定。
+    // 现在：自动 Clean up 也被挡住时点名文件和进程、记录留着；松开之后「继续」自己 Clean up 再跑完
     let fx = hybrid_with_colleague();
     fx.colleague_commits("Code/A.cs", "a2\n");
     fx.colleague_commits("Code/B.cs", "b2\n");
     write(&fx, "Code/New.cs", "wip\n");
-    let e = expect(&fx);
 
-    const FILE_SHARE_READ: u32 = 0x1;
-    let held = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(fx.wc().join("Code/B.cs"))
-        .unwrap();
-    let r = run_sync_in(&fx.wc_str(), &e);
-    drop(held);
-
-    let err = r.unwrap_err();
-    assert_eq!(err.code, "sync_in_update_incomplete", "{}", err.message);
-    assert!(err.message.contains("Code/A.cs"), "{}", err.message);
-    // 事故报告第 ⑥ 条：文件被占跟网络无关，提示要说占用、叫人关程序再 Clean up，不提 VPN
-    assert!(err.message.contains("被别的程序占着"), "{}", err.message);
+    let err = sync_in_while_held(&fx, "Code/B.cs");
+    assert_eq!(err.code, "sync_in_files_in_use", "{}", err.message);
+    assert!(err.message.contains("Code/B.cs"), "{}", err.message);
     assert!(
-        err.message.contains("关掉占着文件的程序"),
+        err.message.contains(&format!("PID {}", std::process::id())),
         "{}",
         err.message
     );
-    assert!(err.message.contains("Clean up"), "{}", err.message);
+    assert!(err.message.contains("你的改动没丢"), "{}", err.message);
+    assert!(err.message.contains("「继续」"), "{}", err.message);
+    // 事故报告第 ⑥ 条：文件被占跟网络无关，不提 VPN；也不再叫人自己去 Clean up
     assert!(!err.message.contains("VPN"), "{}", err.message);
-    assert_eq!(
-        read(&fx, "Code/A.cs"),
-        "a2\n",
-        "已换成服务器内容的不写回旧版"
-    );
+    assert!(!err.message.contains("不知道是谁改的"), "{}", err.message);
     assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "svn/base");
     assert_eq!(phase(&fx), Some(Phase::Stashed));
     assert_eq!(our_stashes(&fx), 1);
 
-    // 没 Clean up 就点「继续」：写锁让 update 立刻失败，记录照样留着、不被当成「基线不对」
-    let err = continue_sync(&fx.wc_str()).unwrap_err();
-    assert_eq!(err.code, "sync_in_update_incomplete", "{}", err.message);
-    assert_eq!(read(&fx, "Code/A.cs"), "a2\n");
-    assert_eq!(phase(&fx), Some(Phase::Stashed));
+    // 恢复框要的东西：失败原因写进记录，「改动在哪」读得出来
+    app_lib::engine::svn_sync_in::remember_failure(&fx.wc_str(), &err, None);
+    let j = svn_journal::read(&fx.wc_str()).unwrap().unwrap();
+    assert_eq!(j.last_error.as_ref().unwrap().code, "sync_in_files_in_use");
+    let w = app_lib::engine::svn_sync_in::wip_where(&fx.wc_str(), &j);
+    assert!(w.on_baseline);
+    let base = j.baseline_oid_before.clone().unwrap();
+    let head = j.orig_head.clone().unwrap();
+    let expected: u32 = git(&fx, &["rev-list", "--count", &format!("{base}..{head}")])
+        .parse()
+        .unwrap();
+    assert_eq!(w.commits, Some(expected));
+    assert_eq!(w.stash_files, Some(1), "未跟踪的 Code/New.cs");
+    // 「记录已经在了」不是这条记录的失败原因，不覆盖；入口开始时是另一条记录的，也不覆盖
+    app_lib::engine::svn_sync_in::remember_failure(
+        &fx.wc_str(),
+        &app_lib::error::GitError::new("sync_in_unfinished", "x"),
+        None,
+    );
+    app_lib::engine::svn_sync_in::remember_failure(
+        &fx.wc_str(),
+        &app_lib::error::GitError::new("sync_in_state_changed", "y"),
+        Some("another-opid"),
+    );
+    let j = svn_journal::read(&fx.wc_str()).unwrap().unwrap();
+    assert_eq!(j.last_error.unwrap().code, "sync_in_files_in_use");
 
-    svn_fixtures::svn_cmd(&fx.wc(), &["cleanup", "--non-interactive"]);
+    // 松开之后直接点「继续」：不用先去 TortoiseSVN 里 Clean up
     assert_eq!(
         continue_sync(&fx.wc_str()).unwrap(),
         SyncInOutcome::Done { new_rev: 3 }
@@ -1654,6 +1721,58 @@ fn an_update_cut_off_by_a_held_file_keeps_the_record_and_continues_after_cleanup
     assert_eq!(read(&fx, "Code/New.cs"), "wip\n");
     assert_svn_clean(&fx, "Code/A.cs");
     assert_svn_clean(&fx, "Code/B.cs");
+}
+
+#[cfg(windows)]
+#[test]
+fn an_update_cut_off_inside_an_external_continues_after_release() {
+    // 独立 review H1：公司项目的白名单在 external 里，external 有自己的 wc.db 和工作队列。被占的文件在
+    // external 里时锁留在 external 根上，只查 / 只清主工作副本根的话「继续」照样被当成「不知道是谁改的」
+    let fx = svn_fixtures::hybrid_whitelist_in_external();
+    fx.colleague_commits("A.cs", "a-server\n");
+    write(&fx, "code/New.cs", "wip\n");
+
+    let err = sync_in_while_held(&fx, "code/A.cs");
+    assert_eq!(err.code, "sync_in_files_in_use", "{}", err.message);
+    assert!(err.message.contains("code/A.cs"), "{}", err.message);
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "svn/base");
+
+    assert_eq!(
+        continue_sync(&fx.wc_str()).unwrap(),
+        SyncInOutcome::Done { new_rev: 3 }
+    );
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(read(&fx, "code/A.cs"), "a-server\n");
+    assert_eq!(read(&fx, "code/New.cs"), "wip\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn abort_after_an_update_cut_off_by_a_held_file_goes_back_once_released() {
+    // 同一现场点「放弃」：2026-11-30 时它被 svn 自己的残留拦下（Clean up 之前 A.cs、B.cs 都显示 `M`）。
+    // 现在先自动 Clean up，A.cs / B.cs 装上服务器内容；你的提交和 WIP 都没碰过它们，回原分支后保留服务器内容
+    let fx = hybrid_with_colleague();
+    fx.colleague_commits("Code/A.cs", "a2\n");
+    fx.colleague_commits("Code/B.cs", "b2\n");
+    write(&fx, "Code/New.cs", "wip\n");
+    let head = git(&fx, &["rev-parse", "HEAD"]);
+    let err = sync_in_while_held(&fx, "Code/B.cs");
+    assert_eq!(err.code, "sync_in_files_in_use", "{}", err.message);
+
+    assert_eq!(abort_sync(&fx.wc_str()).unwrap(), SyncInOutcome::Aborted);
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(git(&fx, &["rev-parse", "HEAD"]), head);
+    assert_eq!(read(&fx, "Code/New.cs"), "wip\n");
+    assert_eq!(read(&fx, "Code/A.cs"), "a2\n");
+    assert_eq!(read(&fx, "Code/B.cs"), "b2\n");
+    assert_svn_clean(&fx, "Code/A.cs");
+    assert_svn_clean(&fx, "Code/B.cs");
+    assert_eq!(phase(&fx), None);
+    assert_eq!(our_stashes(&fx), 0);
+    // 根目录还留着 incomplete（Clean up 不清它），而基线落后：下一次预览按现有规矩拦下，
+    // 并说清对哪个目录做什么（计划未决 2，决策日志）
+    let err = preview_sync_in(&fx.wc_str()).unwrap_err();
+    assert_eq!(err.code, "sync_in_wc_incomplete", "{}", err.message);
 }
 
 #[test]

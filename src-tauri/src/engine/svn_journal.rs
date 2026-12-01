@@ -143,6 +143,15 @@ pub struct SvnNode {
     pub dir: bool,
 }
 
+/// [`Journal::last_error`]：错误码、给用户看的原话、发生时刻（Unix 秒）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastError {
+    pub code: String,
+    pub message: String,
+    pub at: u64,
+}
+
 /// [`Journal::kept_server`] 的一项：路径与服务器内容的 blob，`blob` 为 `None` 表示服务器删掉了它。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -240,6 +249,11 @@ pub struct Journal {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_server: Vec<KeptFile>,
 
+    /// 上一次「更新 / 继续 / 放弃」失败、记录留着时的原因（2026-11-30 事故）。重开 jkk 时恢复框据此说
+    /// 「上次卡在哪、下一步做什么」，不用再让用户回忆。旧版本写的记录没有它，读进来是 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<LastError>,
+
     // —— 以下只有 sync_out 用（§7.6 末尾三段）——
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub svn_added: Vec<String>,
@@ -323,6 +337,17 @@ pub fn write(repo_root: &str, j: &Journal) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         GitError::new("io", format!("替换 journal 失败: {e}"))
     })?;
+    // 每一步都经过这里，记一行就有了整条时间线（2026-11-30 事故只能从 perf 记录里倒推阶段）
+    log::info!(
+        target: "sync_journal",
+        "{repo_root}：{:?} / {:?}（opid {}，leftOrig {}，rollingBack {}，stash {:?}）",
+        j.flow,
+        j.phase,
+        j.opid,
+        j.left_orig,
+        j.rolling_back,
+        j.stash_oid
+    );
     Ok(())
 }
 
@@ -354,7 +379,10 @@ pub fn read(repo_root: &str) -> Result<Option<Journal>> {
 /// 删除 journal。不存在也算成功——收尾路径会无条件调它。
 pub fn remove(repo_root: &str) -> Result<()> {
     match std::fs::remove_file(journal_path(repo_root)) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            log::info!(target: "sync_journal", "{repo_root}：记录已删除");
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }

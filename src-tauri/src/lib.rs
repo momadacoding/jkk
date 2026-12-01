@@ -9,9 +9,14 @@ pub mod vcs;
 
 use tauri::Manager;
 
+/// 常开日志单个文件的上限。一次失败的更新连同 svn 原话、拦下的条目大约几 KB 到几十 KB。
+const LOG_FILE_BYTES: u128 = 2 * 1024 * 1024;
+/// 滚动后保留几份旧文件：按上限算最多占 12 MB。
+const LOG_FILES_KEPT: usize = 5;
+
 /// 在 `app_log_dir()/perf/` 新建这次启动的记录文件，写文件头（设计 §4.1）。
 ///
-/// 建不出来不能让应用起不来，但要让用户知道：这时日志插件还没装（release 根本不装），
+/// 建不出来不能让应用起不来，但要让用户知道：这时日志插件还没装（setup 里它排在这之后），
 /// 光 `log::warn!` 没人看得见（review 第 3 条），所以弹一个不阻塞的提示框。标题不带 `[perf]`，
 /// 前端第一次 `perf_append` 拿到 `false` 后关掉自己。
 fn open_perf_log<R: tauri::Runtime>(app: &tauri::App<R>, extra_args: usize) {
@@ -124,13 +129,17 @@ pub fn run() {
             if perf_on {
                 open_perf_log(app, perf_extra_args);
             }
-            if cfg!(debug_assertions) {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .build(),
-                )?;
-            }
+            // release 版也常开（2026-11-30 事故：只有 `--perf` 的耗时记录，判定拦下了哪些条目、各自
+            // 什么状态，事后都查不到）。默认目标是 stdout + `app_log_dir()/<产品名>.log`；默认 40 KB
+            // 只留一份，一次失败的更新就能把它冲掉，所以放大并多留几份
+            app.handle().plugin(
+                tauri_plugin_log::Builder::default()
+                    .level(log::LevelFilter::Info)
+                    .max_file_size(LOG_FILE_BYTES)
+                    .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(LOG_FILES_KEPT))
+                    .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
+                    .build(),
+            )?;
             dev_profile::log_seed_outcome(app);
             // tauri.conf.json 里的 "jkk" 只是兜底，带版本的标题只能在运行期设。
             // 标题只是外观，设失败不能让应用起不来，所以不用 `?`

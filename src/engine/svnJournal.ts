@@ -58,6 +58,10 @@ export interface UnfinishedSync {
   committedRev?: number
   /** 发起这次同步的分支。中途 HEAD 临时停在别处，横幅要点名它。 */
   origBranch?: string
+  /** 上次失败、记录留着时的原因（`at` 是 Unix 秒）。旧版本留下的记录没有。 */
+  lastError?: { code: string; message: string; at: number }
+  /** 更新 / 手动跟进的记录才有：工作区在不在服务器原版上、改动在哪（恢复框）。 */
+  wip?: { onBaseline: boolean; commits?: number; stashFiles?: number }
 }
 
 export interface SyncState {

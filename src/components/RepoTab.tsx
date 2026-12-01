@@ -100,6 +100,8 @@ import { computeLaneBranches, formatLaneBranch } from '../engine/laneBranch'
 import { describeHealth, describePinned, healthNeedsRebuild } from '../engine/svnInit'
 import { MIGRATE_EOL_WARNING } from '../engine/svnSync'
 import { svnSyncBlockedReason } from '@/engine/svnJournal'
+import { needsRecovery } from '../engine/syncRecovery'
+import SyncRecoveryDialog from './SyncRecoveryDialog'
 import {
   manualCheckBlockedReason,
   mismatchAckAfterCheck,
@@ -1276,6 +1278,7 @@ export function RepoTab({
   const {
     handleSvnUpdate,
     handleSyncAction,
+    handleRecovery,
     handleFollow,
     handleCheckoutBehind,
     handleAutoFollow,
@@ -1440,6 +1443,14 @@ export function RepoTab({
   // 别的工具在项目根跑递归 update 会把这些目录退回被钉住的 revision，
   // 而工作副本看起来是干净的。只在向导里显示一次不算常驻。
   const pinnedNotice = describePinned(state.pinned)
+  // 打开仓库时 `openRepo` 在第一帧之前就读了同步状态，所以重开 jkk 时恢复框直接出现，不先闪横幅
+  const recovering =
+    state.capabilities.vcs === 'svn' &&
+    needsRecovery(state.svnSyncState) &&
+    state.svnSyncState &&
+    !('readError' in state.svnSyncState)
+      ? state.svnSyncState.unfinished
+      : null
   const conflictCount = countConflicts(state.status.unstaged)
   const stateBanner = repoStateBanner(repoState, conflictCount)
   const stateControls = operationControls(
@@ -1699,6 +1710,11 @@ export function RepoTab({
           </Panel>
         </Group>
       </div>
+      {/* 更新停在服务器原版上（2026-11-30 事故）：阻塞式，取代那条横幅。排在其余弹框之前：冲突列表、
+          「继续」「放弃」的结局提示与 merge driver 的确认都要盖在它上面（独立 review M2） */}
+      {recovering && (
+        <SyncRecoveryDialog unfinished={recovering} onChoose={handleRecovery} />
+      )}
       {promptDialog}
       {deliverDialog}
       {followReportDialog}

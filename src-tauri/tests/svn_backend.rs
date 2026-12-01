@@ -490,6 +490,8 @@ fn sync_state_serializes_to_camel_case() {
             commit_message: None,
             committed_rev: None,
             orig_branch: None,
+            last_error: None,
+            wip: None,
         }),
     })
     .unwrap();
@@ -517,6 +519,8 @@ fn sync_state_serializes_to_camel_case() {
         commit_message: Some("修复跳跃".into()),
         committed_rev: None,
         orig_branch: None,
+        last_error: None,
+        wip: None,
     })
     .unwrap();
     assert_eq!(
@@ -546,6 +550,8 @@ fn sync_state_serializes_to_camel_case() {
         committed_rev: Some(11),
         // 横幅要点名是哪个分支：中途 HEAD 停在 svn/base 上，工具栏显示的不是它（2026-10-14 E2E）
         orig_branch: Some("e2e8".into()),
+        last_error: None,
+        wip: None,
     })
     .unwrap();
     assert_eq!(out["committedRev"], 11);
