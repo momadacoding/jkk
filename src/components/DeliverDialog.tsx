@@ -156,7 +156,7 @@ export function useDeliverDialog() {
   // key 与「只关自己」的理由同 useConfirm（2026-09-28 E2E 场景 2、PR #49 Codex review #5）
   const dialog = pending ? (
     <Dialog
-      key={pending.id}
+      key={`deliver-${pending.id}`}
       request={pending}
       onDone={() => setPending((p) => (p?.id === pending.id ? null : p))}
     />

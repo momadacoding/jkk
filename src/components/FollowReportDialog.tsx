@@ -387,7 +387,7 @@ export function useFollowReportDialog() {
   // key 与「只关自己」的理由同 useConfirm
   const dialog = pending ? (
     <Dialog
-      key={pending.id}
+      key={`follow-report-${pending.id}`}
       request={pending}
       onDone={() => setPending((p) => (p?.id === pending.id ? null : p))}
     />
