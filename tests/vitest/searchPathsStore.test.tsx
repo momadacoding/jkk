@@ -70,18 +70,47 @@ describe('useSearchPaths', () => {
     expect(api.svnReadLogPaths).toHaveBeenLastCalledWith('C:/repo', [5])
   })
 
-  it('读的时候切了仓库：旧仓库的结果不写进新仓库', async () => {
-    let release: (v: unknown) => void = () => {}
+  it('读的时候切了仓库：旧仓库那一轮的失败不挂到新仓库上', async () => {
+    // 旧仓库 C:/a 的那一批拖到切换之后才失败；少了守卫的话，它的 gitError 会写进新仓库的状态
+    let fail: (e: unknown) => void = () => {}
     api.readCommitPaths.mockImplementationOnce(
-      (_p: string, oids: string[]) => new Promise((r) => { release = () => r(gitRows(oids)) }),
+      () => new Promise((_r, j) => { fail = j }),
     )
     let path = 'C:/a'
     const { result, rerender } = renderHook(() => useSearchPaths(path, [commit('g1')], true, false))
     path = 'C:/b'
     rerender()
-    await act(async () => { release(undefined) })
     await waitFor(() => expect(api.readCommitPaths).toHaveBeenCalledWith('C:/b', ['g1']))
-    await waitFor(() => expect(result.current.lookup.git.size).toBe(1))
-    expect(api.readCommitPaths).toHaveBeenCalledTimes(2)
+    await act(async () => { fail('旧仓库的错') })
+    await waitFor(() => expect(result.current.lookup.git.get('g1')).toEqual(['g1.txt']))
+    expect(result.current.status.gitError).toBeNull()
+  })
+
+  it('补拉失败后清空再搜：重新联网、错误提示消失', async () => {
+    api.svnFetchLogPaths.mockRejectedValueOnce('连不上服务器')
+    const list = [commit('svn:7', { vcs: 'svn', svnRev: 7 })]
+    let searching = true
+    const { result, rerender } = renderHook(() => useSearchPaths('C:/repo', list, searching, true))
+    await waitFor(() => expect(result.current.status.svnError).toBe('连不上服务器'))
+    searching = false
+    rerender()
+    searching = true
+    rerender()
+    await waitFor(() => expect(result.current.lookup.svn.get(7)).toEqual(['r7.lua']))
+    expect(api.svnFetchLogPaths).toHaveBeenCalledTimes(2)
+    expect(result.current.status.svnError).toBeNull()
+  })
+
+  it('标签关掉后，跑到一半的那一轮不再发请求', async () => {
+    let release: () => void = () => {}
+    api.readCommitPaths.mockImplementationOnce(
+      (_p: string, oids: string[]) => new Promise((r) => { release = () => r(gitRows(oids)) }),
+    )
+    const many = Array.from({ length: 450 }, (_, i) => commit(`g${i}`))
+    const { unmount } = renderHook(() => useSearchPaths('C:/repo', many, true, false))
+    await waitFor(() => expect(api.readCommitPaths).toHaveBeenCalledTimes(1))
+    unmount()
+    await act(async () => { release() })
+    expect(api.readCommitPaths).toHaveBeenCalledTimes(1)
   })
 })

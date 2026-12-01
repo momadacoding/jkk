@@ -197,7 +197,7 @@ fn paths_cache_degrades_to_empty_and_round_trips() {
     c.revs.insert(
         72020,
         StoredPaths {
-            paths: strs(&["LuaScripts/Map/MapMarchMgr.lua"]),
+            svn_paths: strs(&["/trunk/Client/LuaScripts/Map/MapMarchMgr.lua"]),
             truncated: false,
         },
     );
@@ -243,7 +243,7 @@ fn fetch_then_read_back_without_network() {
     assert_eq!(got.len(), 4, "{got:?}");
     assert_eq!(by_rev(1), strs(&["Code", "Code/A.cs", "Code/B.cs"]));
     assert_eq!(by_rev(2), strs(&["Code/A.cs"]));
-    // 白名单外的改动丢掉，但这个 revision 记成空列表，下次不再补
+    // 白名单外的改动换算后没有，但这个 revision 记下了，下次不再补
     assert!(by_rev(3).is_empty());
     assert_eq!(by_rev(4), strs(&["Code/空 格.cs"]));
 
@@ -254,6 +254,39 @@ fn fetch_then_read_back_without_network() {
 
     // 写进的是单独的路径文件，没动历史缓存
     assert!(paths_cache_path(&wc).exists());
+
+    // 存的是 SVN 仓库里的原始路径，白名单外的也在：以后白名单或 external 变了，按当时的单元
+    // 重新换算就能搜到，不会被当初的换算结果永久挡住（独立 review 中危第 3 条）
+    let uuid = svn_out(fx.path(), &["info", "--show-item", "repos-uuid", "--", &wc])
+        .trim()
+        .to_string();
+    let cache = read_paths_cache(&wc, &uuid);
+    assert_eq!(cache.revs[&3].svn_paths, strs(&["/Other", "/Other/x.txt"]));
+    assert_eq!(cache.revs[&4].svn_paths, strs(&["/Code/空 格.cs"]));
+}
+
+#[test]
+fn stored_raw_paths_are_converted_with_the_current_units() {
+    // 路径文件里预先放一条白名单外的原始路径：读的时候按当前单元换算，丢掉不在单元下的
+    let fx = svn_repo();
+    init(&fx);
+    let wc = fx.wc_str();
+    let uuid = svn_out(fx.path(), &["info", "--show-item", "repos-uuid", "--", &wc])
+        .trim()
+        .to_string();
+    let mut c = PathsCache::new(&uuid);
+    c.revs.insert(
+        1,
+        StoredPaths {
+            svn_paths: strs(&["/Code/A.cs", "/Other/x.txt"]),
+            truncated: true,
+        },
+    );
+    write_paths_cache(&wc, &c).unwrap();
+    let got = read_log_paths(&wc, &[1]).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].paths, strs(&["Code/A.cs"]));
+    assert!(got[0].truncated, "原始路径截断过，换算后仍要说明");
 }
 
 #[test]

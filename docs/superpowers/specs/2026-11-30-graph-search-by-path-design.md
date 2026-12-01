@@ -91,8 +91,10 @@ pub struct CommitPaths {
 
 ```json
 { "version": 1, "uuid": "<仓库 uuid>",
-  "revs": { "72020": { "paths": ["LuaScripts/Map/MapMarchMgr.lua"], "truncated": false } } }
+  "revs": { "72020": { "svnPaths": ["/trunk/Client/LuaScripts/Map/MapMarchMgr.lua"], "truncated": false } } }
 ```
+
+存的是 `svn log -v` 给的**仓库根相对原始路径**，不是换算后的本地路径；每次读时用当前的单元换算。白名单改了、`svn update` 带来新的 external 之后，原来没落在单元下的路径也能搜到（独立 review 中危第 3 条）。
 
 为什么不往 `CachedRev` 里加字段：
 
@@ -110,8 +112,8 @@ pub struct CommitPaths {
 数据怎么来（只在搜索时按需补，不改现有拉取；与初稿的差异见「核对记录」第 4 条）：
 
 1. 只读本地：`svn_read_log_paths(path, revs)`，读路径文件，不联网，测试约束同 `svn_read_log_never_touches_the_network`（`src-tauri/tests/svn_backend.rs:704`）。
-2. 按需补拉：`svn_fetch_log_paths(path, revs)`，联网。把还没有路径的 revision 每 100 个一组，发 `svn log -v --xml -c r1,r2,… -- <Repository Root>`（与 `fetch_anchor` 同样打给 Repository Root：一条命令覆盖所有 target，且路径在 HEAD 上被删掉也不影响）。Repository Root 读不了（报错）时退回逐个同 uuid 的 target URL 发同样的命令，合并结果。高于 HEAD 的 revision 先滤掉，免得一条 `No such revision` 炸掉整组。请求了但没返回的 revision 记成空列表，下次不再补。
-3. 补拉结果写回路径文件（进程内一把锁保护「读-改-写」，原子写同 `write_cache`）。
+2. 按需补拉：`svn_fetch_log_paths(path, revs)`，联网。把还没有路径的 revision 每 100 个一组，发 `svn log -v --xml -c r1,r2,… -- <Repository Root>`（与 `fetch_anchor` 同样打给 Repository Root：一条命令覆盖所有 target，且路径在 HEAD 上被删掉也不影响）。Repository Root 读不了时，HEAD 取各同 uuid 单元 URL 的最大值，改动逐个单元 URL 拉、合并结果。高于 HEAD 的 revision 先滤掉，免得一条 `No such revision` 炸掉整组。拿全了的组里，请求了但没返回的 revision 记成空列表，下次不再补；有单元 URL 失败的组只返回给这次搜索、不落盘。
+3. 补拉结果写回路径文件（进程内一把锁保护「读-改-写」，原子写同 `write_cache`）。写不进去只记日志，这次搜索照样用拉到的数据。
 
 `svn_xml::parse_log` 要能解析 `<paths><path action="M" kind="file">…</path></paths>`；不带 `-v` 时没有这个节点，`paths` 为空，现有两个调用方行为不变。
 
@@ -131,6 +133,9 @@ pub struct CommitPaths {
 | 超大提交（美术一次交几万个文件） | 每个提交 / revision 最多存 5000 条，`truncated = true`；搜索栏提示「有 K 个提交只存了部分文件」 |
 | 搜索期间图刷新、切仓库 | 结果按 oid / rev 记，本身不会过期；写回前用 `samePath` 守卫，同 `refreshSvnBranchesBehind`；换仓库清空已读结果 |
 | 补拉期间又开始新的搜索 | 同一时间只跑一个补拉任务，已经在补或补过的 revision 不重复请求 |
+| 补拉失败（断网、没权限） | 这次搜索不再联网，计数旁写一句「连不上 SVN 服务器」之类；清空搜索框再搜时重试一次 |
+| Repository Root 读不了、部分单元 URL 也失败 | 拿到的只给这次搜索用，不写进路径文件，免得把残缺结果永久记下 |
+| 标签关掉时还在读 | 那一轮不再发请求、不再写状态 |
 | 路径文件损坏、uuid 不符 | 整份丢弃，按「没有路径」处理，下次补拉时重写 |
 | 跨仓库 external 的 revision | 不换算（见非目标） |
 | 纯 git 仓库 | 没有 SVN 部分，只走 git 那一路 |

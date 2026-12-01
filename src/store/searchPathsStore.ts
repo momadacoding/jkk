@@ -69,6 +69,30 @@ export function useSearchPaths(
   commitsRef.current = commits
   const [version, setVersion] = useState(0)
   const [status, setStatus] = useState<SearchPathStatus>(IDLE_SEARCH_PATHS)
+  // 标签关掉（RepoTab 卸载）后，跑到一半的那一轮不再发请求、不再写状态
+  const unmounted = useRef(false)
+  useEffect(() => {
+    unmounted.current = false
+    return () => { unmounted.current = true }
+  }, [])
+
+  // 换仓库：状态回到空闲。要排在下面读数的 effect 之前，否则会把新仓库刚设的「正在读取」盖掉
+  useEffect(() => {
+    setStatus(IDLE_SEARCH_PATHS)
+    setVersion((v) => v + 1)
+  }, [repoPath])
+
+  // 每次重新开始搜索都给失败过的一次机会：标签页常驻不卸载，一次网络抖动不能让它从此不再联网、
+  // 错误提示也一直挂着（独立 review 中危第 4 条）。成功读到的留在 Map 里，不会重读
+  useEffect(() => {
+    if (!searching) return
+    const s = session.current
+    if (s.running) return
+    s.svnOffline = false
+    s.triedGit.clear()
+    s.triedSvn.clear()
+    setStatus((old) => (old.gitError || old.svnError ? { ...old, gitError: null, svnError: null } : old))
+  }, [searching])
 
   useEffect(() => {
     if (!searching) return
@@ -77,8 +101,8 @@ export function useSearchPaths(
       s.dirty = true
       return
     }
-    // 当前会话还是不是这个仓库的：切仓库后旧的一轮读回来的东西不能写进新仓库
-    const live = () => session.current === s
+    // 当前会话还是不是这个仓库的、标签还在不在：切仓库后旧的一轮读回来的东西不能写进新仓库
+    const live = () => !unmounted.current && session.current === s
     // 值没变就返回原对象：每轮收尾都会 patch 一次，换成新对象会让上层重渲染、effect 再跑一轮
     const patch = (p: Partial<SearchPathStatus>) => {
       if (!live()) return
@@ -102,6 +126,7 @@ export function useSearchPaths(
           const gitTodo = missingGitOids(commitsRef.current, s.git, s.triedGit)
           if (gitTodo.length > 0) patch({ loadingGit: true })
           for (const batch of chunk(gitTodo, GIT_PATH_BATCH)) {
+            if (!live()) return
             for (const o of batch) s.triedGit.add(o)
             try {
               const rows = await readCommitPaths(s.path, batch)
@@ -137,6 +162,7 @@ export function useSearchPaths(
           const remote = svnTodo.filter((r) => !s.svn.has(r))
           let left = remote.length
           for (const batch of chunk(remote, SVN_PATH_BATCH)) {
+            if (!live()) return
             patch({ svnFetching: left })
             for (const r of batch) s.triedSvn.add(r)
             try {
@@ -145,7 +171,7 @@ export function useSearchPaths(
               takeSvn(rows)
             } catch (err) {
               s.svnOffline = true
-              console.warn('从服务器补 SVN 改动文件失败，本次不再联网：', err)
+              console.warn('从服务器补 SVN 改动文件失败，这次搜索不再联网：', err)
               patch({ svnError: shortPathError(err) })
               break
             }
@@ -160,12 +186,6 @@ export function useSearchPaths(
     }
     void run()
   }, [searching, commits, repoPath, isSvn])
-
-  // 换仓库：状态回到空闲
-  useEffect(() => {
-    setStatus(IDLE_SEARCH_PATHS)
-    setVersion((v) => v + 1)
-  }, [repoPath])
 
   const current = session.current
   // Map 是原地改的，依赖里的 version 只为在读到新一批时换一个引用，让搜索索引重建

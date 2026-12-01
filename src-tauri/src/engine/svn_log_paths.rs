@@ -4,13 +4,19 @@
 //! 历史缓存是打开仓库画图的唯一依据，往它的 `CachedRev` 里加字段就要升版本、旧文件整份作废，
 //! 升级后第一次打开得联网重拉全部历史才画得出图。这份文件坏了只是「搜不到路径」。
 //!
+//! # 缓存存的是 SVN 仓库里的原始路径，不是换算后的本地路径
+//!
+//! 白名单会改、`svn update` 会带来新的 external：存换算后的结果的话，当时没落在任何单元下的路径
+//! 已经丢了，以后单元变了也搜不到（独立 review 中危第 3 条）。所以存 `svn log -v` 给的仓库根相对路径，
+//! 每次读的时候用**当前的**单元换算。
+//!
 //! 只在搜索时按需补拉，不改现有的历史拉取（设计 §10 第 4 条）。
 
 use crate::engine::commit_paths::MAX_PATHS;
 use crate::engine::svn_cli::run_svn;
 use crate::engine::svn_tombstone::decode_url;
 use crate::engine::svn_wc::WcIdentity;
-use crate::engine::svn_xml::parse_log;
+use crate::engine::svn_xml::{parse_log, SvnLogEntry};
 use crate::error::{GitError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,10 +39,12 @@ pub struct RevPaths {
     pub truncated: bool,
 }
 
+/// 路径文件里的一条：`svn log -v` 原样给的仓库根相对路径（已解码，`/trunk/Code/A.cs`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredPaths {
-    pub paths: Vec<String>,
+    pub svn_paths: Vec<String>,
+    /// 原始路径超过上限时只存了前面那些。
     pub truncated: bool,
 }
 
@@ -106,6 +114,7 @@ pub fn write_paths_cache(repo_root: &str, cache: &PathsCache) -> Result<()> {
 }
 
 /// 「读-改-写」路径文件的进程内锁：搜索可能同时补两组，后写的不能把先写的盖掉。
+/// 多个进程同时写最多丢一部分更新，文件不会坏（原子写），下次补拉时补回来。
 fn cache_lock() -> &'static Mutex<()> {
     static LOCK: Mutex<()> = Mutex::new(());
     &LOCK
@@ -180,8 +189,14 @@ pub fn to_repo_paths(
     (out.into_iter().take(MAX_PATHS).collect(), truncated)
 }
 
-fn main_unit(units: &[WcIdentity]) -> Option<&WcIdentity> {
-    units.first()
+/// 用当前的单元把存下的原始路径换算出来。
+fn convert(units: &[WcIdentity], uuid: &str, rev: u64, stored: &StoredPaths) -> RevPaths {
+    let (paths, truncated) = to_repo_paths(units, uuid, &stored.svn_paths);
+    RevPaths {
+        rev,
+        paths,
+        truncated: truncated || stored.truncated,
+    }
 }
 
 /// 读路径文件里已有的那些 revision，**不联网**（`svn info` 只读工作副本）。没有的不在结果里。
@@ -190,43 +205,87 @@ pub fn read_log_paths(repo_root: &str, revs: &[u64]) -> Result<Vec<RevPaths>> {
         return Ok(Vec::new());
     }
     let units = crate::engine::svn_wc::units_cached(repo_root)?;
-    let Some(main) = main_unit(&units) else {
+    let Some(main) = units.first() else {
         return Ok(Vec::new());
     };
     let cache = read_paths_cache(repo_root, &main.uuid);
     Ok(revs
         .iter()
         .filter_map(|r| {
-            cache.revs.get(r).map(|s| RevPaths {
-                rev: *r,
-                paths: s.paths.clone(),
-                truncated: s.truncated,
-            })
+            cache
+                .revs
+                .get(r)
+                .map(|s| convert(&units, &main.uuid, *r, s))
         })
         .collect())
 }
 
-fn log_verbose(
-    repo_root: &str,
-    url: &str,
-    list: &str,
-) -> Result<Vec<crate::engine::svn_xml::SvnLogEntry>> {
+fn log_verbose(repo_root: &str, url: &str, list: &str) -> Result<Vec<SvnLogEntry>> {
     // target 不过 peg_safe：`svn log` 对 `URL@` 报 File not found（svn_log.rs 文件头）
     let xml = run_svn(repo_root, &["log", "-v", "--xml", "-c", list, "--", url])?;
     parse_log(&xml)
 }
 
+/// 一组 revision 从哪里拉到的，决定「没返回」能不能当成「没改过东西」。
+enum Fetched {
+    /// Repository Root 一条命令拿全了：没返回的 revision 确实没有改动。
+    Complete(Vec<SvnLogEntry>),
+    /// Root 读不了，逐个单元 URL 拉的，而且全部成功：没碰过任何单元的 revision 不返回，也算完整。
+    AllUnits(Vec<SvnLogEntry>),
+    /// 有单元 URL 失败了：拿到的是一部分。这一组不落盘，免得把残缺的结果永久记下。
+    Partial(Vec<SvnLogEntry>),
+}
+
+fn fetch_chunk(
+    repo_root: &str,
+    repos_root: &str,
+    root_ok: bool,
+    unit_urls: &[String],
+    list: &str,
+) -> Result<Fetched> {
+    let mut root_err = None;
+    if root_ok {
+        match log_verbose(repo_root, repos_root, list) {
+            Ok(e) => return Ok(Fetched::Complete(e)),
+            Err(e) => root_err = Some(e),
+        }
+    }
+    let mut acc = Vec::new();
+    let (mut ok, mut last_err) = (0usize, root_err);
+    for url in unit_urls {
+        match log_verbose(repo_root, url, list) {
+            Ok(e) => {
+                ok += 1;
+                acc.extend(e);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match (ok, last_err) {
+        (0, Some(e)) => Err(e),
+        (0, None) => Err(GitError::new(
+            "svn_log_no_working_copy",
+            "没有可以拉改动文件的工作副本。",
+        )),
+        (n, _) if n == unit_urls.len() => Ok(Fetched::AllUnits(acc)),
+        _ => Ok(Fetched::Partial(acc)),
+    }
+}
+
 /// 从服务器补拉这些 revision 的改动路径，写进路径文件，返回 HEAD 以内每个请求的 revision 一条。
 ///
-/// **走网络**。打给 Repository Root（同 `svn_log::fetch_anchor`）：一条命令覆盖所有单元，路径在 HEAD
-/// 被删也不影响。Root 读不了（报错）时退回逐个同仓库单元的 URL，合并结果——没碰过某个 URL 的
-/// revision 不列出、不报错（设计 §3 实测）。请求了但哪里都没返回的 revision 记成空列表，下次不再补。
+/// **走网络**。先打 Repository Root（同 `svn_log::fetch_anchor`）：一条命令覆盖所有单元，路径在 HEAD
+/// 被删也不影响。Root 读不了（authz 只放行子目录）时，HEAD 和改动都改从逐个同仓库单元的 URL 拿——
+/// 没碰过某个 URL 的 revision 不列出、不报错（设计 §3 实测）。
+///
+/// 拿全了的组里，请求了但没返回的 revision 记成空列表，下次不再补；有单元失败的组只返回、不落盘。
+/// 路径文件写不进去只记日志：数据已经拉到了，这次搜索照样能用（独立 review 中危第 4 条）。
 pub fn fetch_log_paths(repo_root: &str, revs: &[u64]) -> Result<Vec<RevPaths>> {
     if revs.is_empty() {
         return Ok(Vec::new());
     }
     let units = crate::engine::svn_wc::units_cached(repo_root)?;
-    let Some(main) = main_unit(&units) else {
+    let Some(main) = units.first() else {
         return Err(GitError::new(
             "svn_log_no_working_copy",
             "白名单没有覆盖到任何工作副本，拉不了改动文件。",
@@ -234,8 +293,29 @@ pub fn fetch_log_paths(repo_root: &str, revs: &[u64]) -> Result<Vec<RevPaths>> {
     };
     let uuid = main.uuid.clone();
     let repos_root = main.repos_root.trim_end_matches('/').to_string();
-    // 高于 HEAD 的一个 revision 会让整条命令 `No such revision`，先滤掉
-    let head = crate::engine::svn_log::head_revision(repo_root, &repos_root)?;
+    let mut unit_urls: Vec<String> = Vec::new();
+    for u in units.iter().filter(|u| u.uuid.eq_ignore_ascii_case(&uuid)) {
+        let url = u.url.trim_end_matches('/').to_string();
+        if !unit_urls.iter().any(|x| x.eq_ignore_ascii_case(&url)) {
+            unit_urls.push(url);
+        }
+    }
+
+    // 高于 HEAD 的一个 revision 会让整条命令 `No such revision`，先滤掉。Root 读不了时取各单元
+    // HEAD 的最大值（同一个仓库，HEAD 本来就是同一个数；拿不到的单元跳过）
+    let (head, root_ok) = match crate::engine::svn_log::head_revision(repo_root, &repos_root) {
+        Ok(h) => (h, true),
+        Err(root_err) => {
+            let best = unit_urls
+                .iter()
+                .filter_map(|u| crate::engine::svn_log::head_revision(repo_root, u).ok())
+                .max();
+            match best {
+                Some(h) => (h, false),
+                None => return Err(root_err),
+            }
+        }
+    };
     let mut want: Vec<u64> = revs
         .iter()
         .copied()
@@ -244,72 +324,61 @@ pub fn fetch_log_paths(repo_root: &str, revs: &[u64]) -> Result<Vec<RevPaths>> {
     want.sort_unstable_by(|a, b| b.cmp(a));
     want.dedup();
 
-    let mut fallback_urls: Vec<String> = Vec::new();
-    for u in units.iter().filter(|u| u.uuid.eq_ignore_ascii_case(&uuid)) {
-        let url = u.url.trim_end_matches('/').to_string();
-        if !fallback_urls.iter().any(|x| x.eq_ignore_ascii_case(&url)) {
-            fallback_urls.push(url);
-        }
-    }
-
-    let mut got: Vec<RevPaths> = Vec::new();
+    let mut out: Vec<RevPaths> = Vec::new();
+    let mut keep: Vec<(u64, StoredPaths)> = Vec::new();
     for chunk in want.chunks(FETCH_CHUNK) {
         let list = chunk
             .iter()
             .map(|r| r.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let entries = match log_verbose(repo_root, &repos_root, &list) {
-            Ok(e) => e,
-            Err(root_err) => {
-                let mut acc = Vec::new();
-                let mut any_ok = false;
-                for url in &fallback_urls {
-                    if let Ok(e) = log_verbose(repo_root, url, &list) {
-                        any_ok = true;
-                        acc.extend(e);
-                    }
-                }
-                if !any_ok {
-                    // 已经补到的先存下，再报这一组的错
-                    store(repo_root, &uuid, &got)?;
-                    return Err(root_err);
-                }
-                acc
+        let fetched = match fetch_chunk(repo_root, &repos_root, root_ok, &unit_urls, &list) {
+            Ok(f) => f,
+            Err(e) => {
+                // 已经补到的先存下，再报这一组的错
+                store(repo_root, &uuid, &keep);
+                return Err(e);
             }
         };
+        let (entries, complete) = match fetched {
+            Fetched::Complete(e) | Fetched::AllUnits(e) => (e, true),
+            Fetched::Partial(e) => (e, false),
+        };
         for rev in chunk {
-            let raw: Vec<String> = entries
+            let mut raw: Vec<String> = entries
                 .iter()
                 .filter(|e| e.revision == *rev)
                 .flat_map(|e| e.paths.iter().cloned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
                 .collect();
-            let (paths, truncated) = to_repo_paths(&units, &uuid, &raw);
-            got.push(RevPaths {
-                rev: *rev,
-                paths,
+            let truncated = raw.len() > MAX_PATHS;
+            raw.truncate(MAX_PATHS);
+            let stored = StoredPaths {
+                svn_paths: raw,
                 truncated,
-            });
+            };
+            out.push(convert(&units, &uuid, *rev, &stored));
+            if complete {
+                keep.push((*rev, stored));
+            }
         }
     }
-    store(repo_root, &uuid, &got)?;
-    Ok(got)
+    store(repo_root, &uuid, &keep);
+    Ok(out)
 }
 
-fn store(repo_root: &str, uuid: &str, got: &[RevPaths]) -> Result<()> {
+/// 把补到的写进路径文件。失败只记日志，不让整次补拉失败。
+fn store(repo_root: &str, uuid: &str, got: &[(u64, StoredPaths)]) {
     if got.is_empty() {
-        return Ok(());
+        return;
     }
     let _guard = cache_lock().lock().unwrap_or_else(|p| p.into_inner());
     let mut cache = read_paths_cache(repo_root, uuid);
-    for r in got {
-        cache.revs.insert(
-            r.rev,
-            StoredPaths {
-                paths: r.paths.clone(),
-                truncated: r.truncated,
-            },
-        );
+    for (rev, stored) in got {
+        cache.revs.insert(*rev, stored.clone());
     }
-    write_paths_cache(repo_root, &cache)
+    if let Err(e) = write_paths_cache(repo_root, &cache) {
+        log::warn!("SVN 改动文件缓存没写进去，下次搜索要重新补：{}", e.message);
+    }
 }

@@ -12,7 +12,7 @@
 | 4 SVN 命令 | 完成 | `engine/svn_log_paths.rs`、`commands/search.rs`、`lib.rs` | 同上 8/8；fmt、clippy 干净 |
 | 5 前端匹配 | 完成 | `src/engine/commitSearch.ts`、`src/engine/searchPaths.ts`、`tests/vitest/commitSearch.test.ts`、`tests/vitest/searchPaths.test.ts` | vitest 通过 |
 | 6 前端取数与界面 | 完成 | `src/store/repoStore.ts`（3 个 invoke 包装）、`src/store/searchPathsStore.ts`、`GraphView.tsx`、`RepoTab.tsx`、`styles.css`、`tests/vitest/GraphView.test.tsx`、`tests/vitest/searchPathsStore.test.tsx` | vitest 通过 |
-| 7 验证 | 进行中 | `tests/svn_write_guard.rs`（放行表加 `search.rs`） | `pnpm build`、`pnpm test` 117 文件 / 2179 条；`cargo fmt --check`、`cargo clippy --all-targets` 干净；`cargo test` 分 9 批跑完全部 125 个测试二进制 + 库单测，全过；`pnpm tauri dev` E2E 见下；独立 review 待做 |
+| 7 验证 | 进行中 | `tests/svn_write_guard.rs`（放行表加 `search.rs`） | `pnpm build`、`pnpm test` 117 文件 / 2179 条；`cargo fmt --check`、`cargo clippy --all-targets` 干净；`cargo test` 分 9 批跑完全部 125 个测试二进制 + 库单测，全过；`pnpm tauri dev` E2E 见下；独立 review 已做，修复后复跑 `pnpm build`、`pnpm test`（117 文件 / 2181 条）、fmt、clippy、受影响的 9 个测试二进制 |
 
 ## 决策条目
 
@@ -51,6 +51,25 @@
   - SVN 混合 fixture（经 `svn_init_hybrid` 初始化，r1–r3 + 一个本地提交）：补拉前 `svn_read_log_paths` 返回空；`svn_fetch_log_paths` 参数名写错报 `missing required key revs`。搜索后高亮本地提交、r2、r1，不高亮 r3；`.git/mygitclient-svnpaths.json` 写出 3 个 revision。
   - 把 SVN 仓库挪走、删掉路径文件后重载再搜：本地提交照样命中，计数旁显示「SVN 提交的改动文件没补到（连不上 SVN 服务器）」。
   - 验完删掉 `%APPDATA%` / `%LOCALAPPDATA%` 下的 `com.momadacoding.jkk.e2esearch`。
+
+### 独立 review（2026-12-01，opus review agent，审 `240b57a`）
+
+结论：无高危，4 条中危、8 条低危。处理如下（修复见第二个提交）：
+
+| 条目 | 处理 |
+|---|---|
+| 中 1：Root 的 `svn info` 失败时直接报错，退回逐个 URL 的路走不到 | 修：Root 拿不到 HEAD 时取各同 uuid 单元 URL 的最大 HEAD，改动也直接逐个单元拉 |
+| 中 2：退回时部分 URL 失败，残缺结果被永久落盘 | 修：`Fetched::{Complete, AllUnits, Partial}`；只有拿全的组落盘，`Partial` 只返回给这次搜索 |
+| 中 3：路径文件存换算后的本地路径，白名单 / external 变了不作废 | 修：改存仓库根相对的原始 SVN 路径（`svnPaths`），每次读时按当前单元换算。版本号仍是 1：本功能还没发布过，不存在旧格式文件 |
+| 中 4：一次补拉失败后这个标签页永不再联网；错误提示一直挂着；写缓存失败让整次补拉报错 | 修：搜索从空变非空时清掉离线标记、试过的集合和错误；后端 `store` 失败只记日志、仍返回数据 |
+| 低 5：跨仓库 external 的 `svn:N` 节点会挂上主仓库同号 revision 的路径 | 不修，记录：图上本来就把多个 target 的 revision 按号合并，`check_single_repository` 在 preflight 里拦跨仓库；要区分得让节点带 uuid，超出本期 |
+| 低 6：一批里有一个坏 oid，整批 200 个都没路径 | 不修，记录：oid 都来自本仓库的 `load_graph`，坏 oid 只可能是对象库损坏；退回到逐个重试会把一次损坏放大成 200 次进程 |
+| 低 7：计划要求的非 UTF-8 退回用例没做，日志却写「偏离计划：无」 | 修：补 `non_utf8_file_name_falls_back_to_git`（`git mktree` 造 Latin-1 名字），断言进程内报错、退回后列出 `caf\u{fffd}.txt`。前面 Task 1 的「偏离计划：无」不对，以此条为准 |
+| 低 8：性能目标没有测量 | 修：补 `#[ignore]` 的 `perf_5000_commits_in_batches_of_200`（fast-import 造 2000 文件的树 + 5000 个提交）。实测 debug 1151 ms、release 371 ms，release 达到 1 s 目标。`svn log -c` 在 https 上的往返次数仍未核实，留到 jkk 验收 |
+| 低 9：路径文件每批整份读写；前端每批全量重建索引 | 不修，记录：一次请求只写一次；8000 个 revision 时约 80 批，可接受。真遇到再改成攒批写 |
+| 低 10：标签关掉后那一轮继续发请求 | 修：`unmounted` 标志并进 `live()`，每批开始前检查；补用例 |
+| 低 11：切仓库时「正在读取」被随后的重置 effect 盖掉 | 修：重置 effect 移到读数 effect 之前 |
+| 低 12：「切仓库」用例删掉守卫也照样通过 | 修：改成旧仓库那一批在切换后失败，断言新仓库的 `gitError` 为空；临时去掉 `patch` 里的 `live()` 检查，确认这条用例会失败，再恢复 |
 
 ### 环境
 

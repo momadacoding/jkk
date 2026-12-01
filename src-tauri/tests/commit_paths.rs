@@ -207,3 +207,101 @@ fn huge_commit_is_truncated() {
     assert!(got[0].truncated);
     assert_eq!(got[0].paths[0], "f/00000.txt");
 }
+
+/// 设计 §6 的性能目标：5000 条提交的纯 git 仓库，第一次搜索后 1 s 内路径到齐。
+/// 手动跑：`cargo test --release --test commit_paths perf_ -- --ignored --nocapture`。
+#[test]
+#[ignore]
+fn perf_5000_commits_in_batches_of_200() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = repo();
+    let d = dir.path();
+    // 一棵 20 个目录 × 100 个文件的树，之后 5000 个提交各改一个文件
+    let mut s = String::from("commit refs/heads/main\ncommitter T <t@t> 0 +0000\ndata 4\ninit\n");
+    for i in 0..2000 {
+        s += &format!(
+            "M 100644 inline d{:02}/f{:03}.txt\ndata 2\n{:02}\n",
+            i % 20,
+            i / 20,
+            i % 100
+        );
+    }
+    for i in 0..5000 {
+        s += &format!(
+            "commit refs/heads/main\ncommitter T <t@t> {} +0000\ndata 3\nc{}\nM 100644 inline d{:02}/f{:03}.txt\ndata 6\n{:06}\n",
+            i + 1,
+            i % 10,
+            i % 20,
+            i % 100,
+            i
+        );
+    }
+    let mut child = Command::new("git")
+        .current_dir(d)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("git not found");
+    child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+    let oids: Vec<String> = git(d, &["rev-list", "main"])
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(oids.len(), 5001);
+
+    let started = std::time::Instant::now();
+    let mut total = 0;
+    for batch in oids.chunks(200) {
+        total += read_commit_paths(s_path(&dir), batch).unwrap().len();
+    }
+    let ms = started.elapsed().as_millis();
+    println!("5001 个提交、每批 200：{ms} ms");
+    assert_eq!(total, 5001);
+}
+
+fn s_path(p: &TempDir) -> &str {
+    p.path().to_str().unwrap()
+}
+
+/// `git mktree`：从标准输入读树条目，字节原样，造得出 Windows 上建不了的文件名。
+fn mktree(dir: &Path, input: &[u8]) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .arg("mktree")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("git not found");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn non_utf8_file_name_falls_back_to_git() {
+    // 进程内比较碰到非 UTF-8 名字整次报 unsupported，要整批退回 git 命令（计划 Task 1 的退回用例）
+    let dir = repo();
+    let d = dir.path();
+    write(d, "a.txt", "a");
+    let base = commit(d, "base");
+    let blob = git(d, &["rev-parse", "HEAD:a.txt"]);
+    let mut entries = format!("100644 blob {blob}\ta.txt\n").into_bytes();
+    entries.extend_from_slice(format!("100644 blob {blob}\t").as_bytes());
+    entries.extend_from_slice(b"caf\xe9.txt\n"); // Latin-1 的 é，不是合法 UTF-8
+    let tree = mktree(d, &entries);
+    let oid = git(d, &["commit-tree", &tree, "-p", &base, "-m", "latin1"]);
+
+    assert!(
+        commits_changed_paths(s(&dir), std::slice::from_ref(&oid)).is_err(),
+        "前提：进程内读不了非 UTF-8 名字"
+    );
+    let got = read_commit_paths(s(&dir), &[oid.clone(), base.clone()]).unwrap();
+    // git 命令照样列出来；名字过一遍 from_utf8_lossy，坏的字节换成 U+FFFD
+    assert_eq!(paths_of(&got, &oid), ["caf\u{fffd}.txt"]);
+    assert_eq!(paths_of(&got, &base), ["a.txt"]);
+}
