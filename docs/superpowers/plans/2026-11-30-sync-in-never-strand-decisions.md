@@ -14,7 +14,7 @@
 | 5 lastError + 状态摘要 | 完成 | `svn_journal.rs`（`LastError`）、`svn_sync_in.rs`（`remember_failure`、`wip_where`）、`commands/svn.rs` | `--test svn_journal`、`--test svn_backend`、`cut_off` |
 | 6 前端恢复框 | 完成 | `src/engine/syncRecovery.ts`、`SyncRecoveryDialog.tsx`、`svnSyncFlow.ts`、`BaselineBanner.tsx`、`RepoTab.tsx`、`svnJournal.ts`、layout 场景 | `pnpm build`、`pnpm test` 2180/2180、`pnpm test:layout` 230/230 |
 | review 修复 | 完成 | 见下方「独立 review」一节 | 见该节 |
-| 7 真实窗口 E2E | 未开始 | | |
+| 7 真实窗口 E2E | 完成 | 无代码产出；结果见下方 Task 7 一节 | `pnpm tauri dev`（worktree 的 `app.exe`，独立 identifier）+ Playwright 走 CDP，五种情况全部符合预期 |
 
 ## 决策条目
 
@@ -110,3 +110,23 @@
 | 低 5 `wip_where` 让 `svn_sync_state` 多起最多 3 个 git 进程 | 不改 | 只在有未收尾记录时才起（平时 `unfinished` 为空）；那时界面本来就停在需要这些数字的状态 |
 | 低 6 `lib.rs` 注释「release 根本不装」过时 | 接受 | 改成「setup 里它排在这之后」 |
 | 低 7 计划写的「update 没换 git 管文件时直接回原分支」没有用例 | 部分 | 无锁的这条路由现有的 `a_server_unreachable_when_s5_starts_returns_to_the_original_branch` 覆盖（`settle` 不起作用、走原回退）。「有锁、Clean up 成功、没换 git 管文件」要在 update 失败与 Clean up 之间恰好松开文件，fixture 里做不成确定性的，没有写 |
+
+### Task 7 真实窗口 E2E（2026-12-01）
+
+做法：scratchpad 里建临时 SVN fixture（与 `hybrid_with_colleague` 同形，白名单 `Code/`、扩展名 `.cs`）；`pnpm tauri dev`
+带独立 identifier（不碰安装版和 dev 的配置），核对运行的是 worktree 的 `app.exe`；Playwright `connectOverCDP` 驱动窗口，
+用 Node 以「读写删」共享开着文件模拟 Zed。跑完删掉了 fixture 和那个 identifier 的配置、日志目录。
+
+| 情况 | 结果 |
+|---|---|
+| 1 文件被占时点「更新」 | 预览就报错，点名 `Code/B.cs —— Node.js JavaScript Runtime (PID …)`；分支仍是 `work`，没有记录 |
+| 2 预览之后、update 进行中才被占 | 26.9 s 后 update 失败、自动 Clean up 13.2 s 后同样被挡；更新确认框收起，恢复框出现，写明下一步、「分支 work 上没有新提交，1 个没提交的文件在 stash 里」、上次失败原话；未收尾横幅不再出现 |
+| 3 重开（reload） | 直接是恢复框 |
+| 4 还占着点「继续」→ 松开再点 | 第一次：框不关，显示新原因；第二次：自动 Clean up 0.3 s、update 0.2 s，回到 `work`，`New.cs` 放回，记录删掉 |
+| 5 同样现场点「放弃这次更新，回到 work」 | 回到 `work`，`New.cs` 放回，`A.cs` 保留服务器内容，记录删掉 |
+| 日志 | `%LOCALAPPDATA%\<identifier>\logs\jkk.log` 里有入口开始 / 结局原话、svn 原话与耗时、Clean up 结果、被占文件 |
+
+- **计划没写的坑**：锁内复核会再探测一次占用，所以「预览之后才打开」的现场必须在 S3 切到 `svn/base` 之后才占文件
+  （E2E 脚本轮询 `.git/HEAD`）。这也说明事前拦截在执行时确实又查了一遍。
+- **遗留**：第一次跑情况 5 时，恢复框刚撤掉就点「更新」，点击被丢掉了，没有任何反应：上一个流程还在刷新，`exclusive`
+  静默忽略了这次点击（既有行为，不是这次引入的）。重跑时点一次就弹出了确认框。没有改。
