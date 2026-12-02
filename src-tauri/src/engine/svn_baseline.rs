@@ -346,6 +346,22 @@ impl TempIndex {
             .collect())
     }
 
+    /// 候选索引里全部条目的路径 → blob OID（`ls-files --stage -z`，走 libgit2）。
+    ///
+    /// 只给录制被拦下之后的核对用（`svn_init::changed_during_recording`）：比的是录进去的内容。
+    pub fn blob_oids(&self, repo_root: &str) -> Result<BTreeMap<String, String>> {
+        let out = self.listing(repo_root, ListAs::Stage)?;
+        // 每条形如 `<mode> <oid> <stage>\t<path>`，路径里可以有空格，按第一个 `\t` 切
+        Ok(out
+            .split('\0')
+            .filter_map(|rec| {
+                let (meta, path) = rec.split_once('\t')?;
+                let oid = meta.split_whitespace().nth(1)?;
+                Some((path.to_string(), oid.to_string()))
+            })
+            .collect())
+    }
+
     /// 把候选索引写成一棵 tree，返回它的 OID。
     pub fn write_tree(&self, repo_root: &str) -> Result<String> {
         Ok(self.git(repo_root, &["write-tree"])?.trim().to_string())

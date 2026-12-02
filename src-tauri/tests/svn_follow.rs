@@ -20,10 +20,13 @@ use app_lib::engine::svn_cli::with_scan_cache;
 use app_lib::engine::svn_config::{read_config, write_config};
 use app_lib::engine::svn_follow::fault::{self, Crashed, Point};
 use app_lib::engine::svn_follow::{
-    follow, git_version_ok, manual_follow, resume_follow, FollowOutcome, FollowReport,
+    follow, follow_auto, git_version_ok, manual_follow, resume_follow, AutoFollowOutcome,
+    FollowOutcome, FollowReport,
 };
 use app_lib::engine::svn_follow_mark::{mark_path, read_mark, write_mark};
-use app_lib::engine::svn_init::{rebuild_baseline, record_mixed};
+use app_lib::engine::svn_init::{
+    changed_during_recording, explain_lying, rebuild_baseline, record_mixed,
+};
 use app_lib::engine::svn_journal::{self, Flow, FollowStep, Journal, Phase};
 use app_lib::engine::svn_leak::LeakVerdict;
 use app_lib::engine::svn_lock;
@@ -4027,4 +4030,230 @@ fn follow_falls_back_to_an_empty_index_when_the_old_base_has_files_outside_the_w
         !files.lines().any(|l| l == "Code/readme.txt"),
         "退回空索引重录，不是 W 的文件不进新基线：{files}"
     );
+}
+
+// —— 录制期间文件被改（计划 2026-12-02-record-files-changed）——
+//
+// 现场：导表工具在跟进进行的那几秒里重写了几个干净的文件。前置校验的 status 说它们干净（没换成
+// SVN 版本），体检的 svn diff 却看到与服务器不同，于是报 `svn_baseline_lying`。这里用外层扫描缓存
+// 造「status 之后才改」的时序：缓存里的 status 是改之前读的。
+
+const CHANGED: &str = "svn_record_files_changed";
+
+/// 白名单 `Code/` 下的磁盘内容录进一份新的候选索引（同录制的 `git add -A`）。
+fn indexed(fx: &SvnFixture) -> TempIndex {
+    let wc = fx.wc_str();
+    let idx = TempIndex::empty(&wc).unwrap();
+    idx.add_all(&wc, &["Code/".to_string()]).unwrap();
+    idx
+}
+
+fn changed_of(fx: &SvnFixture, idx: &TempIndex, files: &[&str]) -> Vec<String> {
+    let wc = fx.wc_str();
+    let cfg = read_config(&wc).unwrap();
+    let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+    let found = changed_during_recording(&wc, &cfg, idx, &files)
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    found.all().into_iter().collect()
+}
+
+fn explained_code(fx: &SvnFixture, idx: &TempIndex, files: &[&str]) -> (String, String) {
+    let wc = fx.wc_str();
+    let cfg = read_config(&wc).unwrap();
+    let map = read_base_map(&wc, "svn/base").unwrap();
+    let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+    let e = explain_lying(&wc, &cfg, idx, &map, &files, "基线没有推进。");
+    (e.code, e.message)
+}
+
+#[test]
+fn a_file_rewritten_after_the_status_scan_is_reported_as_changed_during_recording() {
+    let fx = hybrid_with_colleague();
+    fx.colleague_commits("Code/C.cs", "c\n");
+    svn_update(&fx, "Code/C.cs");
+    let base = oid(&fx, "svn/base");
+    let head = oid(&fx, "HEAD");
+
+    let out = with_scan_cache(|| {
+        let seen = check_sync(&fx.wc_str()).unwrap();
+        assert!(
+            matches!(seen.verdict, SyncVerdict::ExternallyAdvanced { .. }),
+            "前提：缓存里的判定是有新内容，{:?}",
+            seen.verdict
+        );
+        // 导表工具重写了一个干净的文件，不提交
+        write(&fx, A, "a-tool\n");
+        follow_auto(&fx.wc_str(), "auto1").unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+    });
+
+    let AutoFollowOutcome::Skipped { code, message, .. } = out else {
+        panic!("应当没自动跟进：{out:?}");
+    };
+    assert_eq!(code, CHANGED, "{message}");
+    assert!(
+        message.starts_with("有 1 个文件在录基线的这几秒里被改了"),
+        "{message}"
+    );
+    assert!(message.contains("不是基线出了问题"), "{message}");
+    assert!(message.contains(A), "列出被改的文件：{message}");
+    assert!(!message.contains("基线体检没通过"), "{message}");
+    assert_eq!(oid(&fx, "svn/base"), base);
+    assert_eq!(oid(&fx, "HEAD"), head);
+    assert_eq!(read(&fx, A), "a-tool\n", "磁盘不动");
+    assert_no_residue(&fx);
+}
+
+#[test]
+fn a_standalone_recording_reports_a_file_rewritten_after_the_status_scan_the_same_way() {
+    let fx = hybrid_with_colleague();
+    let base = oid(&fx, "svn/base");
+    let cfg = read_config(&fx.wc_str()).unwrap();
+    let err = with_scan_cache(|| {
+        check_sync(&fx.wc_str()).unwrap();
+        write(&fx, A, "a-tool\n");
+        record_mixed(&fx.wc_str(), &cfg, &TempIndex::empty(&fx.wc_str()).unwrap())
+    })
+    .expect_err("录制期间被改的文件不能录进基线");
+    assert_eq!(err.code, CHANGED, "{}", err.message);
+    assert!(err.message.contains("基线没有推进。"), "{}", err.message);
+    assert!(err.message.contains(A), "{}", err.message);
+    assert_eq!(oid(&fx, "svn/base"), base);
+}
+
+#[test]
+fn a_file_whose_disk_differs_from_the_recorded_blob_counts_as_changed() {
+    // `git add` 之后才被改：录进去的 blob 与此刻的磁盘不同，SVN 那边说干净也算
+    let fx = hybrid_with_colleague();
+    let idx = indexed(&fx);
+    idx.replace_blob(&fx.wc_str(), A, b"what git add saw\n")
+        .unwrap();
+    assert_eq!(changed_of(&fx, &idx, &[A]), vec![A.to_string()]);
+}
+
+#[test]
+fn a_file_svn_now_calls_modified_counts_as_changed() {
+    // status 之后、`git add` 之前被改：录进去的就是改过的内容，只有 SVN 看得出来
+    let fx = hybrid_with_colleague();
+    write(&fx, A, "a-tool\n");
+    let idx = indexed(&fx);
+    assert_eq!(changed_of(&fx, &idx, &[A]), vec![A.to_string()]);
+}
+
+#[test]
+fn a_file_deleted_after_recording_counts_as_changed() {
+    let fx = hybrid_with_colleague();
+    let idx = indexed(&fx);
+    std::fs::remove_file(fx.wc().join(A)).unwrap();
+    assert_eq!(changed_of(&fx, &idx, &[A]), vec![A.to_string()]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_held_open_exclusively_counts_as_changed_instead_of_failing_the_check() {
+    // 独立 review 低-1：导表工具正以独占方式写着。读不了就是还在变；让整次核对失败的话，报回的
+    // 又是「基线体检没通过」
+    use std::os::windows::fs::OpenOptionsExt;
+    let fx = hybrid_with_colleague();
+    let idx = indexed(&fx);
+    let _held = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(fx.wc().join(A))
+        .unwrap();
+    assert_eq!(changed_of(&fx, &idx, &[A]), vec![A.to_string()]);
+}
+
+#[test]
+fn a_clean_file_or_one_missing_from_the_candidate_index_does_not_count_as_changed() {
+    // 不在候选索引里的（墓碑对应的文件在服务器上又出现了）是真问题；内容与录入相同、SVN 也说
+    // 干净的同样是
+    let fx = hybrid_with_colleague();
+    let idx = indexed(&fx);
+    assert!(changed_of(&fx, &idx, &["Code/Gone.cs", B]).is_empty());
+}
+
+#[test]
+fn an_unchanged_file_whose_recorded_blob_kept_crlf_does_not_count_as_changed() {
+    // 独立 review 中-1：建库时 autocrlf 关着，录进去的 blob 带 CRLF；之后打开了 autocrlf。`git add`
+    // 见到索引里已有 CRLF 就不归一（safer-crlf），`hash-object` 不读索引、照样归一成 LF，两者对不上。
+    // 文件其实没动，不能算被改了。
+    //
+    // 混合仓库平时有 `.git/info/attributes` 的 `* -text`，autocrlf 不起作用；规则缺失（被删、老版本建的
+    // 库，`svn_init` 的 `has_eol_rule` 会在重建时补回）时才是这个形态，所以先把它去掉
+    let fx = hybrid_with_colleague();
+    std::fs::remove_file(fx.wc().join(".git/info/attributes")).unwrap();
+    write(&fx, B, "b1\r\n");
+    tortoise_commit(&fx, B);
+    git(&fx, &["config", "core.autocrlf", "false"]);
+    let idx = indexed(&fx);
+    git(&fx, &["config", "core.autocrlf", "true"]);
+    assert!(changed_of(&fx, &idx, &[B]).is_empty());
+}
+
+#[test]
+fn a_check_that_cannot_finish_keeps_the_refusal_as_a_lying_baseline() {
+    // 核对本身没做成（这里是单元枚举失败）：宁可照旧停下。A 只有 SVN 那条路认得出（录入的就是改过
+    // 的内容），核对做成了就该换码——先确认这一点，失败路径的断言才有意义
+    let fx = hybrid_with_colleague();
+    let wc = fx.wc_str();
+    write(&fx, A, "a-tool\n");
+    let idx = indexed(&fx);
+    let (code, message) = explained_code(&fx, &idx, &[A]);
+    assert_eq!(code, CHANGED, "前提：核对做成时换码，{message}");
+
+    let mut cfg = read_config(&wc).unwrap();
+    cfg.whitelist = vec!["Nope/".to_string()];
+    let map = read_base_map(&wc, "svn/base").unwrap();
+    let e = explain_lying(&wc, &cfg, &idx, &map, &[A.to_string()], "基线没有推进。");
+    assert_eq!(e.code, "svn_baseline_lying", "{}", e.message);
+}
+
+#[test]
+fn one_unexplained_file_keeps_the_whole_refusal_as_a_lying_baseline() {
+    let fx = hybrid_with_colleague();
+    let idx = indexed(&fx);
+    idx.replace_blob(&fx.wc_str(), A, b"what git add saw\n")
+        .unwrap();
+
+    let (code, message) = explained_code(&fx, &idx, &[A]);
+    assert_eq!(code, CHANGED, "{message}");
+    assert!(
+        message.starts_with("有 1 个文件在录基线的这几秒里被改了"),
+        "{message}"
+    );
+
+    let (code, message) = explained_code(&fx, &idx, &[A, B]);
+    assert_eq!(
+        code, "svn_baseline_lying",
+        "混着真问题时照旧停下：{message}"
+    );
+    assert!(message.starts_with("基线体检没通过"), "文案不变：{message}");
+}
+
+#[test]
+fn changed_files_with_spaces_and_chinese_names_are_recognised() {
+    // svn.exe 按系统代码页取命令行参数，中文路径放上去会变成 `?`、被静默当成干净。核对的两条路
+    // 都要认得它：内容比对（走 stdin）与 SVN 的 status
+    let fx = hybrid_with_colleague();
+    let by_content = "Code/中 文 a.cs";
+    let by_svn = "Code/中 文 b.cs";
+    write(&fx, by_content, "x1\n");
+    write(&fx, by_svn, "y1\n");
+    // 不在命令行上写中文路径：`add --force` 递归收进未版本化文件
+    svn_cmd(
+        &fx.wc(),
+        &["add", "--force", "--non-interactive", "--", "Code@"],
+    );
+    svn_cmd(
+        &fx.wc(),
+        &["commit", "-m", "r2 cjk", "--non-interactive", "--", "Code@"],
+    );
+    write(&fx, by_svn, "y-tool\n");
+    let idx = indexed(&fx);
+    idx.replace_blob(&fx.wc_str(), by_content, b"what git add saw\n")
+        .unwrap();
+
+    let mut want = vec![by_content.to_string(), by_svn.to_string()];
+    want.sort();
+    assert_eq!(changed_of(&fx, &idx, &[by_content, by_svn]), want);
 }

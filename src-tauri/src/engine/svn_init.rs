@@ -13,8 +13,8 @@ use crate::engine::git_cli::{run_git, run_git_code};
 use crate::engine::svn_attributes::{has_eol_rule, restore_attributes, write_attributes};
 use crate::engine::svn_base_blobs::{BaseBlobs, Saving};
 use crate::engine::svn_baseline::{
-    git_dir, hash_blob, publish_baseline, refresh_index_stat, swap_index_to_tree, IndexEdit,
-    TempIndex,
+    git_dir, hash_blob, hash_blob_dry, publish_baseline, refresh_index_stat, swap_index_to_tree,
+    IndexEdit, TempIndex,
 };
 use crate::engine::svn_basemap::{read_base_map, BaseMap};
 use crate::engine::svn_cli::{run_svn, RunAhead};
@@ -598,7 +598,8 @@ fn record_mixed_with(
     let scope = WScope::for_repo(repo, cfg)?;
 
     // 映射 + R3b。`files` 是基线树里的文件：映射的键取录出来的树（分析 §6.2：不从 status 推）。
-    // Lying / 漏收的判定放在阶段**里面**：初始化的耗时表要把失败标在体检上
+    // 漏收的判定放在阶段**里面**：初始化的耗时表要把失败标在体检上。Lying 例外，先带着清单出来
+    // （`Lied`），写树结束之后再核对是不是录制期间被改了（`explain_lying`）
     let mut audit = |files: &BTreeSet<String>, clock: &mut PhaseClock| {
         let recorded = compute_map(&pre.repos_root, &pre.uuid, files, nodes, BTreeMap::new())?;
         // 守卫活到体检结束：体检拿走提前准备好的那份，没拿走的随它作废
@@ -614,7 +615,7 @@ fn record_mixed_with(
             Some(ahead) => Some(clock.run("等预跑的体检（svn diff）", || Ok(ahead.adopt()))?),
             None => None,
         };
-        let (health, new_gone) = clock.run("基线体检（svn diff）", || {
+        let checked = clock.run("基线体检（svn diff）", || {
             match check_baseline_map_with_nodes(
                 repo,
                 svn_url,
@@ -634,14 +635,20 @@ fn record_mixed_with(
                 HealthMap::Verified {
                     health: Health::Lying { files },
                     ..
-                } => Err(lying_error(&recorded, &files, tail)),
-                HealthMap::Verified { health, new_gone } => Ok((health, new_gone)),
+                } => Ok(Err(files)),
+                HealthMap::Verified { health, new_gone } => Ok(Ok((health, new_gone))),
             }
         })?;
-        Ok::<_, GitError>((recorded, health, new_gone))
+        Ok::<_, GitError>(match checked {
+            Ok((health, new_gone)) => Ok((recorded, health, new_gone)),
+            Err(files) => Err(Lied {
+                map: recorded,
+                files,
+            }),
+        })
     };
 
-    let (tree, files, (recorded, health, new_gone)) = match mode {
+    let (tree, files, audited) = match mode {
         RecordMode::Standalone => {
             let tree = clock.run("写树（git write-tree）", || idx.write_tree(repo))?;
             let files = tree_files(repo, &tree)?;
@@ -683,6 +690,15 @@ fn record_mixed_with(
                 audit(&files, clock)?
             };
             (tree, files, audited)
+        }
+    };
+    // 两种模式到这里都没有别的线程在动候选索引了
+    let (recorded, health, new_gone) = match audited {
+        Ok(a) => a,
+        Err(lied) => {
+            return clock.run("核对被拦下的文件", || {
+                Err(explain_lying(repo, cfg, idx, &lied.map, &lied.files, tail))
+            })
         }
     };
     // 墓碑与 floor 的保留规则只在 compute_map 里写一处，合进去时再算一次
@@ -746,6 +762,199 @@ fn lying_error(map: &BaseMap, files: &[String], tail: &str) -> GitError {
         format!(
             "基线体检没通过：磁盘内容与服务器上的 {} 不一致，共 {} 处。{tail}\n{}",
             describe_map(map),
+            files.len(),
+            listed(files)
+        ),
+    )
+}
+
+/// 体检拦下（`Health::Lying`）的文件，连同按哪份映射比的。先不转成错误：跟进模式下体检与写树
+/// 并行，写树会改名候选索引，Windows 上同时读它可能让改名失败，核对（[`explain_lying`]）要等写树
+/// 结束才做。
+struct Lied {
+    map: BaseMap,
+    files: Vec<String>,
+}
+
+/// 录制被体检拦下的文件里，哪些是录制期间被改了（计划 2026-12-02-record-files-changed）。
+#[derive(Debug, Default)]
+pub struct ChangedDuringRecording {
+    /// 磁盘上读不了（没了、正被独占着写），或者内容与录进候选索引的不同：`git add` 之后被改。
+    pub content: BTreeSet<String>,
+    /// 内容与录入相同，但 SVN 此刻说它有本地修改：前置校验的 status 之后、`git add` 之前被改，
+    /// 录进去的就是改过的内容。
+    pub svn: BTreeSet<String>,
+}
+
+impl ChangedDuringRecording {
+    pub fn all(&self) -> BTreeSet<String> {
+        self.content.union(&self.svn).cloned().collect()
+    }
+}
+
+/// 核对体检拦下的 `files` 是不是录制期间被改了。`idx` 是这次录制的候选索引，必须已经没有别的
+/// 线程在写（见 [`Lied`]）。
+///
+/// 一个文件算被改了，要满足下面任一条：
+///
+/// | 条件 | 怎么查 |
+/// |---|---|
+/// | 在候选索引里，磁盘上读不了（没了、正被独占着写） | 读文件 |
+/// | 磁盘内容与录进候选索引的不同 | [`same_as_recorded`] 对比 [`TempIndex::blob_oids`] |
+/// | SVN 此刻说它有本地修改 | 对它所在单元的根跑一次 `svn status`，不读扫描缓存 |
+///
+/// 不在候选索引里的（墓碑对应的文件在服务器上又出现了）不算：那是真问题。
+///
+/// # 为什么 status 跑在单元根上，不逐个文件问
+///
+/// svn.exe 按系统代码页取命令行参数，中文路径放上去变成 `?`：`svn status` 报 W155010 却退出 0、
+/// 一条 entry 都没有（日志「计划没写的坑」实测），被改的中文文件会被静默当成干净；`status` 也不收
+/// `--targets`。单元根是体检的 `svn diff` 本来就放在命令行上的写法。代价是遍历整个单元，所以只在
+/// 内容比不出来的时候跑，而且只在被拦下时才走到这里。
+pub fn changed_during_recording(
+    repo: &str,
+    cfg: &SvnConfig,
+    idx: &TempIndex,
+    files: &[String],
+) -> Result<ChangedDuringRecording> {
+    let mut out = ChangedDuringRecording::default();
+    if files.is_empty() {
+        return Ok(out);
+    }
+    let blobs = idx.blob_oids(repo)?;
+    let mut rest: Vec<&String> = Vec::new();
+    for (f, recorded) in files
+        .iter()
+        .filter_map(|f| blobs.get(f).map(|oid| (f, oid)))
+    {
+        if same_as_recorded(repo, f, recorded)? {
+            rest.push(f);
+        } else {
+            out.content.insert(f.clone());
+        }
+    }
+    if rest.is_empty() {
+        return Ok(out);
+    }
+    let modified = modified_by_svn(repo, cfg, &rest)?;
+    out.svn = rest
+        .into_iter()
+        .filter(|f| modified.contains(*f))
+        .cloned()
+        .collect();
+    Ok(out)
+}
+
+/// 磁盘上的 `f` 此刻与录进候选索引的 blob（`recorded`）是不是同一份内容。
+///
+/// - 读不了算不同：不在了（`git add` 之后被删）、变成了目录、或者正被别的程序独占着写（导表工具，
+///   独立 review 低-1）。原来整批 `hash-object` 时任何一个读不了都让整次核对失败，退回成
+///   「基线体检没通过」，偏偏就是要修的那个场景。
+/// - 先比原样字节的 blob（进程内算，不起进程）。比上了就是没动过：录进去的 blob 带着 CRLF 时（
+///   `core.autocrlf` 开着、规则文件 `* -text` 又不在，`git add` 见索引里已有 CRLF 就不归一），按过滤
+///   规则算的会归一成 LF、对不上（独立 review 中-1）。
+/// - 再按 `git add` 的过滤规则算（[`hash_blob_dry`]，用的是刚读出的字节，不会读到更新的内容）。
+fn same_as_recorded(repo: &str, f: &str, recorded: &str) -> Result<bool> {
+    let bytes = match std::fs::read(std::path::Path::new(repo).join(f)) {
+        Ok(b) => b,
+        Err(e) => {
+            log::info!("核对被拦下的文件：`{f}` 读不了（{e}），算录制期间被改了");
+            return Ok(false);
+        }
+    };
+    let raw = git2::Oid::hash_object(git2::ObjectType::Blob, &bytes)
+        .map_err(|e| GitError::new("svn_init", format!("算 `{f}` 的 blob 失败：{e}")))?;
+    if raw.to_string() == recorded {
+        return Ok(true);
+    }
+    Ok(hash_blob_dry(repo, f, &bytes)? == recorded)
+}
+
+/// `files` 所在单元里 SVN 此刻说有本地修改的路径（仓库相对路径）。不在任何单元底下的文件不问。
+fn modified_by_svn(repo: &str, cfg: &SvnConfig, files: &[&String]) -> Result<BTreeSet<String>> {
+    use crate::engine::svn_cli::{chunk_targets, run_svn_fresh, MAX_TARGETS_CMDLINE};
+    let units = enumerate_wcs(repo, &cfg.whitelist)?;
+    let roots: BTreeSet<String> = files
+        .iter()
+        .filter_map(|f| crate::engine::svn_wc::unit_of(&units, f))
+        .map(|(i, _)| crate::engine::svn_wc::peg_safe(units[i].wc_root.trim_end_matches('/')))
+        .collect();
+    // 空 target 的 svn status 会作用于整个工作副本
+    if roots.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let roots: Vec<String> = roots.into_iter().collect();
+    // 不带 `-v`：只列有改动的条目。`--ignore-externals`：单元各管各的，嵌套的 external 自己是单元
+    let head = ["status", "--xml", "--ignore-externals", "--"];
+    let mut modified = BTreeSet::new();
+    for batch in chunk_targets(&head, &roots, MAX_TARGETS_CMDLINE) {
+        let mut args: Vec<&str> = head.to_vec();
+        args.extend(batch.iter().map(String::as_str));
+        for e in crate::engine::svn_xml::parse_status_entries(&run_svn_fresh(repo, &args)?)? {
+            // external 根只是一条标记；其余不是 normal 的（modified、missing、replaced……）都是改了
+            if e.item != "normal" && e.item != "external" {
+                modified.insert(e.path);
+            }
+        }
+    }
+    Ok(modified)
+}
+
+/// 体检拦下 `files` 之后给调用方的错误：全部都是录制期间被改了（[`changed_during_recording`]）的
+/// 报 `svn_record_files_changed`，前端会自动再试；否则照旧 `svn_baseline_lying`。
+///
+/// 只有整次失败都能用「文件在变」解释时，自动重试才有意义；混着真问题、或者核对本身没做成，宁可
+/// 停下。
+pub fn explain_lying(
+    repo: &str,
+    cfg: &SvnConfig,
+    idx: &TempIndex,
+    map: &BaseMap,
+    files: &[String],
+    tail: &str,
+) -> GitError {
+    let found = match changed_during_recording(repo, cfg, idx, files) {
+        Ok(f) => f,
+        Err(e) => {
+            log::warn!(
+                "体检拦下 {} 个文件，核对它们是不是录制期间被改了没做成，按基线体检没通过报：{}",
+                files.len(),
+                e.message
+            );
+            return lying_error(map, files, tail);
+        }
+    };
+    let changed = found.all();
+    log::info!(
+        "体检拦下 {} 个文件，{} 个在录制期间被改了（SVN 说有修改 {} 个、内容与录入不同 {} 个）：{}",
+        files.len(),
+        changed.len(),
+        found.svn.len(),
+        found.content.len(),
+        files
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("、")
+    );
+    if !files.is_empty() && files.iter().all(|f| changed.contains(f)) {
+        files_changed_error(files, tail)
+    } else {
+        lying_error(map, files, tail)
+    }
+}
+
+/// 录基线的这几秒里文件被改了（导表工具正在写）。
+///
+/// 不以「不用处理」开头（独立 review 低-2）：初始化、重建、更新也报这个码，那里没有自动重试，要人
+/// 再点一次。自动跟进的横幅由前端在还会自动再试时补上（`filesChangedRetry`）。
+fn files_changed_error(files: &[String], tail: &str) -> GitError {
+    GitError::new(
+        "svn_record_files_changed",
+        format!(
+            "有 {} 个文件在录基线的这几秒里被改了（比如导表工具正在写），不是基线出了问题，\
+             这次没用它们录基线。{tail}等它们写完再试一次就行。\n{}",
             files.len(),
             listed(files)
         ),

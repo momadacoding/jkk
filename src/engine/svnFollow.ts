@@ -357,7 +357,48 @@ export function describeAutoFollowSkip(message: string): string {
  * 都不变，现场键还是原来那个，记成「试过」就再也不自动了。不记的话，判定下一次写回时会再试一次；
  * 还拦着也只是多一遍 `svn status`（预检在录制与服务器体检之前就拒绝了）。
  */
-export const RECHECK_SKIPS: ReadonlySet<string> = new Set(['svn_preflight_conflicted'])
+export const RECHECK_SKIPS: ReadonlySet<string> = new Set(['svn_preflight_conflicted', 'svn_record_files_changed'])
+
+/**
+ * 录基线的那几秒里文件被改了（后端 `svn_init::files_changed_error`，计划 2026-12-02-record-files-changed）：
+ * 导表工具正在写。在 `RECHECK_SKIPS` 里：在 TortoiseSVN 里撤销改动会改 wc.db，判定写回后再试。
+ * 文件写完却没撤销时 wc.db 不变，所以另外定时再试（`filesChangedRetry`）。
+ */
+export const FILES_CHANGED_SKIP = 'svn_record_files_changed'
+/** 被 `FILES_CHANGED_SKIP` 拦下之后等多久再试。导表写一批文件通常几秒。 */
+export const FILES_CHANGED_RETRY_MS = 5000
+/** 同一现场最多自动试几次（含第一次）。每次是一遍录制，公司机器上约 7 秒。 */
+export const FILES_CHANGED_MAX_TRIES = 3
+
+/** 同一现场被 `FILES_CHANGED_SKIP` 拦下了几次。 */
+export interface AutoRetry {
+  key: string
+  count: number
+}
+
+/**
+ * 又被 `FILES_CHANGED_SKIP` 拦下一次：新的计数、要不要定时再试、横幅上的原因。
+ *
+ * 现场键变了（SVN 又有新内容、HEAD 变了）计数从 1 起。原因写在后端文案的第一行末尾，后面的文件清单
+ * 不动：写在清单之后容易看不见。还会自动再试时第一句先说「不用处理」；不再定时就要人点「跟进」了，
+ * 不能这么说（独立 review 低-2）。后端文案不带这句：初始化、重建也报这个码，那里没有自动重试。
+ */
+export function filesChangedRetry(
+  prev: AutoRetry | null,
+  key: string,
+  message: string,
+): { retry: AutoRetry; again: boolean; message: string } {
+  const count = prev?.key === key ? prev.count + 1 : 1
+  const again = count < FILES_CHANGED_MAX_TRIES
+  const note = again
+    ? `${FILES_CHANGED_RETRY_MS / 1000} 秒后自动再试。`
+    : `已经自动试了 ${count} 次，文件还在变。写完后点「跟进」；在 TortoiseSVN 里撤销改动后也会自动再试。`
+  const cut = message.indexOf('\n')
+  const lead = again ? '不用处理：' : ''
+  const text =
+    cut < 0 ? `${lead}${message}${note}` : `${lead}${message.slice(0, cut)}${note}${message.slice(cut)}`
+  return { retry: { key, count }, again, message: text }
+}
 
 /** 横幅原因里一组文件最多点名几个，同后端 `svn_follow::SUMMARY_NAMES`。 */
 const HELD_NAMES = 5
