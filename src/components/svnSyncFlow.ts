@@ -19,7 +19,11 @@ import {
 import { needsRecovery } from '../engine/syncRecovery'
 import {
   AUTO_FOLLOW_OFF,
+  FILES_CHANGED_RETRY_MS,
+  FILES_CHANGED_SKIP,
   RECHECK_SKIPS,
+  filesChangedRetry,
+  type AutoRetry,
   describeCheckoutBehind,
   describeFollowConflict,
   describeFollowConflictModel,
@@ -148,6 +152,11 @@ export interface SvnSyncFlowDeps {
    */
   autoTried: { current: string | null }
   /**
+   * 同一现场被「录制期间文件被改了」（`FILES_CHANGED_SKIP`）拦下了几次，决定还要不要定时再试
+   * （`filesChangedRetry`）。只有这里读写。用 ref 的理由同 `autoTried`：流程每次渲染都重建。
+   */
+  autoRetry: { current: AutoRetry | null }
+  /**
    * 跟进并刷新完之后**此刻**的判定与 HEAD。要现读：流程在跑的这几秒里，闭包里的 state 还是发起时的。
    * 可以抛，流程接住。
    */
@@ -160,6 +169,8 @@ export interface SvnSyncFlowDeps {
    * 跟进后的刷新会写回新的判定，调用方那一次检查落在流程还在走的时候，被 `running` 挡掉、不记现场，
    * 流程收尾之后没有别的东西再触发它。新现场已经记成试过（只剩留下的文件）时这一次是空转；
    * 没记（跟进期间又来了新内容、读不出现场）就照常自动试。被拦下时不调：现场没变，调了就是原地打转。
+   * 例外是「录制期间文件被改了」（`FILES_CHANGED_SKIP`）：现场已经放掉，等几秒再调，最多几次见
+   * `filesChangedRetry`。
    */
   nudgeAutoFollow: () => void
   /** 暂时性原因重试前的等待。测试里换成立即返回。 */
@@ -547,19 +558,24 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
    * 只在横幅上写一行原因、完成时挂一条不打断操作的提示。出错（动过 ref 之后才失败）照常进错误条，
    * 文案里写着此刻的状态。
    */
-  /** 返回这次有没有跟进成（`done`）：成了，调用方在 `running` 放开之后叫醒一次（`nudgeAutoFollow`）。 */
-  const autoFollow = async (key: string): Promise<boolean> => {
+  /**
+   * 返回之后要不要叫醒调用方（`nudgeAutoFollow`），由调用方在 `running` 放开之后做：
+   * - `done`：跟进成了，立刻叫醒
+   * - `retry`：被「录制期间文件被改了」拦下，等 `FILES_CHANGED_RETRY_MS` 再叫醒，现场已经放掉
+   * - `null`：不叫醒
+   */
+  const autoFollow = async (key: string): Promise<'done' | 'retry' | null> => {
     // 又检测到一次新的 SVN 变化：不管这次自动不自动，上一次的提示都过时了
     d.clearAutoFollowed()
     // 先看开关：关着时横幅照旧，连 merge driver 的原因也不该写（review 中-2）
     if (!(await d.autoFollowEnabled())) {
       d.setAutoFollowSkip(null)
-      return false
+      return null
     }
     const risk = await d.mergeRiskForAuto()
     if (risk) {
       d.setAutoFollowSkip({ key, message: risk })
-      return false
+      return null
     }
     d.setFollowing(true)
     let outcome: AutoFollowOutcome
@@ -581,20 +597,24 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
       })
     } catch (err) {
       d.reportError(err)
-      return false
+      return null
     } finally {
       d.setFollowing(false)
     }
     if (outcome.kind === 'skipped') {
+      // 录制期间文件被改了：数这是同一现场的第几次，决定还要不要定时再试
+      const changed =
+        outcome.code === FILES_CHANGED_SKIP ? filesChangedRetry(d.autoRetry.current, key, outcome.message) : null
+      if (changed) d.autoRetry.current = changed.retry
       d.setAutoFollowSkip(
         outcome.code === AUTO_FOLLOW_OFF
           ? null
-          : { key, message: outcome.message, conflict: outcome.conflict },
+          : { key, message: changed?.message ?? outcome.message, conflict: outcome.conflict },
       )
-      // 原因在工作副本里（SVN 冲突）：处理掉之后现场键不变，不放掉就再也不自动了。
+      // 原因在工作副本里（SVN 冲突、文件正在被写）：处理掉之后现场键不变，不放掉就再也不自动了。
       // 期间记下的已经是别的现场时不动它
       if (RECHECK_SKIPS.has(outcome.code) && d.autoTried.current === key) d.autoTried.current = null
-      return false
+      return changed?.again ? 'retry' : null
     }
     const { left, pin } = await sceneLeftBy(outcome.report)
     d.setHeldBack(pin)
@@ -607,7 +627,7 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
     }
     perfMark('autoFollow.done')
     d.showAutoFollowed(outcome.report)
-    return true
+    return 'done'
   }
 
   /**
@@ -684,12 +704,14 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
      */
     handleAutoFollow: (key: string): boolean => {
       if (d.running.current) return false
-      // 用盒子的理由同 `svnUpdate`。`then` 排在 `exclusive` 的 finally 之后：叫醒时 `running` 已经放开
-      const box = { done: false }
+      // 用盒子的理由同 `svnUpdate`。`then` 排在 `exclusive` 的 finally 之后：叫醒时 `running` 已经放开。
+      // 定时再试的等待也在这里：等的时候不占着 `running`，「跟进」按钮照样点得动
+      const box: { next: 'done' | 'retry' | null } = { next: null }
       void exclusive(async () => {
-        box.done = await autoFollow(key)
-      }).then(() => {
-        if (box.done) d.nudgeAutoFollow()
+        box.next = await autoFollow(key)
+      }).then(async () => {
+        if (box.next === 'retry') await d.wait(FILES_CHANGED_RETRY_MS)
+        if (box.next) d.nudgeAutoFollow()
       })
       return true
     },

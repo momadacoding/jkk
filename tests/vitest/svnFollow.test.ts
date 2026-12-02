@@ -11,6 +11,10 @@ import {
   describeFollowOutcome,
   describeFollowReport,
   driftDiffTarget,
+  FILES_CHANGED_MAX_TRIES,
+  FILES_CHANGED_SKIP,
+  filesChangedRetry,
+  RECHECK_SKIPS,
   describeManualFollow,
   describeManualFollowAction,
   describeManualFollowOutcome,
@@ -1877,5 +1881,54 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
     expect(s?.title).toBe('按磁盘内容解决的冲突')
     expect(s?.count).toBe(1)
     expect(describeFollowReport(report).sections.some((x) => x.id === 'diskResolved')).toBe(false)
+  })
+})
+
+describe('录制期间文件被改：自动再试（计划 2026-12-02-record-files-changed）', () => {
+  // 后端的文案：第一行是原因，后面是文件清单
+  const message =
+    '不用处理：有 1 个文件在录基线的这几秒里被改了。基线没有推进。等它们写完再试一次就行。\n  - Code/A.cs'
+
+  it('被它拦下时放掉现场：撤销改动会改 wc.db，判定写回后要能再试', () => {
+    expect(FILES_CHANGED_SKIP).toBe('svn_record_files_changed')
+    expect(RECHECK_SKIPS.has(FILES_CHANGED_SKIP)).toBe(true)
+  })
+
+  it('第一次被拦：计数从 1 开始，定时再试，原因那一行末尾写上', () => {
+    const r = filesChangedRetry(null, 'k1', message)
+    expect(r.retry).toEqual({ key: 'k1', count: 1 })
+    expect(r.again).toBe(true)
+    expect(r.message).toBe(
+      '不用处理：有 1 个文件在录基线的这几秒里被改了。基线没有推进。等它们写完再试一次就行。5 秒后自动再试。\n  - Code/A.cs',
+    )
+  })
+
+  it(`同一现场第 ${FILES_CHANGED_MAX_TRIES} 次还被拦：不再定时，告诉人怎么办`, () => {
+    let prev: { key: string; count: number } | null = null
+    const again: boolean[] = []
+    let last = ''
+    for (let i = 0; i < FILES_CHANGED_MAX_TRIES; i++) {
+      const r = filesChangedRetry(prev, 'k1', message)
+      prev = r.retry
+      again.push(r.again)
+      last = r.message
+    }
+    expect(again).toEqual([true, true, false])
+    expect(prev).toEqual({ key: 'k1', count: 3 })
+    expect(last).toContain(
+      '已经自动试了 3 次，文件还在变。写完后点「跟进」；在 TortoiseSVN 里撤销改动后也会自动再试。',
+    )
+    expect(last).not.toContain('5 秒后自动再试')
+    expect(last.endsWith('\n  - Code/A.cs')).toBe(true)
+  })
+
+  it('现场键变了：计数清零', () => {
+    const r = filesChangedRetry({ key: 'k1', count: 3 }, 'k2', message)
+    expect(r.retry).toEqual({ key: 'k2', count: 1 })
+    expect(r.again).toBe(true)
+  })
+
+  it('没有文件清单的文案：直接接在末尾', () => {
+    expect(filesChangedRetry(null, 'k1', '被改了。').message).toBe('被改了。5 秒后自动再试。')
   })
 })

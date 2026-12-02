@@ -93,6 +93,7 @@ function deps(log: string[], confirm?: (r: ConfirmRequest) => Promise<boolean>):
     },
     autoFollowEnabled: async () => true,
     autoTried: { current: null },
+    autoRetry: { current: null },
     sceneAfterFollow: async () => {
       log.push('sceneAfterFollow')
       return { sync: null, head: null }
@@ -792,6 +793,112 @@ describe('handleAutoFollow（事故分析 6.12）', () => {
       await vi.waitFor(() => expect(d.running.current).toBe(false))
 
       expect(d.autoTried.current).toBe('k9')
+    })
+  })
+
+  describe('录制期间文件被改（计划 2026-12-02-record-files-changed）：放掉现场，5 秒后自动再试', () => {
+    const skipChanged = () =>
+      vi.mocked(store.svnFollowAuto).mockResolvedValue({
+        kind: 'skipped',
+        code: 'svn_record_files_changed',
+        message: '被改了。\n  - Code/A.cs',
+      })
+    const withNudge = (log: string[]): SvnSyncFlowDeps => ({
+      ...deps(log),
+      nudgeAutoFollow: () => log.push('nudge'),
+    })
+    const once = async (d: SvnSyncFlowDeps, log: string[], key: string) => {
+      const before = log.length
+      if (createSvnSyncFlow(d).handleAutoFollow(key)) d.autoTried.current = key
+      await vi.waitFor(() => expect(log.slice(before).some((l) => l.startsWith(`autoSkip:${key}|`))).toBe(true))
+      await vi.waitFor(() => expect(d.running.current).toBe(false))
+      // 叫醒排在 `exclusive` 之后，再等一拍
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      return log.slice(before)
+    }
+
+    it('放掉现场，等 5 秒叫醒一次；原因行写着会自动再试', async () => {
+      const log: string[] = []
+      skipChanged()
+      const d = withNudge(log)
+      const seen = await once(d, log, 'k1')
+
+      expect(d.autoTried.current).toBeNull()
+      expect(seen).toContain('autoSkip:k1|被改了。5 秒后自动再试。\n  - Code/A.cs')
+      const w = seen.indexOf('wait:5000')
+      expect(w).toBeGreaterThan(-1)
+      expect(seen.indexOf('nudge')).toBeGreaterThan(w)
+      expect(d.autoRetry.current).toEqual({ key: 'k1', count: 1 })
+    })
+
+    it('同一现场第 3 次还被拦：不再定时，现场照样放掉', async () => {
+      const log: string[] = []
+      skipChanged()
+      const d = withNudge(log)
+      await once(d, log, 'k1')
+      await once(d, log, 'k1')
+      const third = await once(d, log, 'k1')
+
+      expect(third).not.toContain('wait:5000')
+      expect(third).not.toContain('nudge')
+      expect(third.find((l) => l.startsWith('autoSkip:k1|'))).toContain('已经自动试了 3 次')
+      expect(d.autoTried.current).toBeNull()
+      expect(store.svnFollowAuto).toHaveBeenCalledTimes(3)
+    })
+
+    it('现场键变了：计数清零，照样定时', async () => {
+      const log: string[] = []
+      skipChanged()
+      const d = withNudge(log)
+      await once(d, log, 'k1')
+      await once(d, log, 'k1')
+      const other = await once(d, log, 'k2')
+
+      expect(other).toContain('wait:5000')
+      expect(d.autoRetry.current).toEqual({ key: 'k2', count: 1 })
+    })
+
+    it('等的这 5 秒不占着 running：手动「跟进」照样点得动', async () => {
+      const log: string[] = []
+      skipChanged()
+      let release = () => {}
+      const d: SvnSyncFlowDeps = {
+        ...withNudge(log),
+        wait: (ms) => {
+          log.push(`wait:${ms}`)
+          return new Promise<void>((resolve) => {
+            release = resolve
+          })
+        },
+      }
+      const flow = createSvnSyncFlow(d)
+      flow.handleAutoFollow('k1')
+      await vi.waitFor(() => expect(log).toContain('wait:5000'))
+      expect(d.running.current).toBe(false)
+
+      vi.mocked(store.svnFollow).mockResolvedValue({ kind: 'done', report })
+      await flow.handleFollow()
+      expect(store.svnFollow).toHaveBeenCalledTimes(1)
+      expect(log).not.toContain('nudge')
+
+      release()
+      await vi.waitFor(() => expect(log).toContain('nudge'))
+    })
+
+    it('别的原因不计数、不定时', async () => {
+      const log: string[] = []
+      vi.mocked(store.svnFollowAuto).mockResolvedValue({
+        kind: 'skipped',
+        code: 'svn_baseline_lying',
+        message: '基线体检没通过',
+      })
+      const d = withNudge(log)
+      const seen = await once(d, log, 'k1')
+
+      expect(seen).not.toContain('wait:5000')
+      expect(seen).not.toContain('nudge')
+      expect(d.autoTried.current).toBe('k1')
+      expect(d.autoRetry.current).toBeNull()
     })
   })
 })

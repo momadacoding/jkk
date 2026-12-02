@@ -66,6 +66,7 @@ import {
   heldBackFor,
   keepOnNewFollow,
   type AutoFollowSkip,
+  type AutoRetry,
   type FollowConflictFile,
   type FollowReport,
   type HeldBackPin,
@@ -358,6 +359,8 @@ export function RepoTab({
   // 流程（svnSyncFlow）也写它：部分跟进后剩下的现场直接记成试过；被 SVN 冲突拦下的现场放掉，
   // 判定下一次写回时再试
   const autoTried = useRef<string | null>(null)
+  // 同一现场被「录制期间文件被改了」拦下的次数，流程据此定时再试（`filesChangedRetry`）。理由同 `autoTried`
+  const autoRetry = useRef<AutoRetry | null>(null)
   // 流程在下面 loading 的提前 return 之后才建出来，effect 经这个 ref 调它
   const autoFollowRef = useRef<((key: string) => boolean) | null>(null)
   // 应用内「提交」从提交前的检查到 commit 结束（review 中-3）：提交前的检查会刷新判定，effect 不能在
@@ -1333,6 +1336,7 @@ export function RepoTab({
       }
     },
     autoTried,
+    autoRetry,
     // 都现读：流程跑了几秒，闭包里的 state 还是发起时的。`freshSvnSync` 比一次 wc.db 戳、从 ref 取最新的
     // 结论。跟进带回了判定（`applyFollowedSync`）时没有新记戳，比的是跟进前那次检测的戳：跟进期间 wc.db
     // 变过（TortoiseSVN 又提交了、changelist 补挂）就会跑一遍全量检测，没变就是带回的那份结论
