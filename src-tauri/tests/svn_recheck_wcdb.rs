@@ -9,10 +9,11 @@
 mod svn_fixtures;
 
 use app_lib::engine::svn_config::BASELINE_BRANCH;
-use app_lib::engine::svn_nodes::{compute_map, read_node_status, NodeStatus};
+use app_lib::engine::svn_nodes::{compute_map, only_ignored_below, read_node_status, NodeStatus};
 use app_lib::engine::svn_sync::judge_nodes;
 use app_lib::engine::svn_wc::enumerate_wcs;
-use app_lib::engine::svn_wcdb::node_statuses;
+use app_lib::engine::svn_wcdb::{node_statuses, node_statuses_confirming};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use svn_fixtures::{hybrid_with_colleague, svn_cmd, svn_repo_interrupted_update, SvnFixture};
@@ -100,6 +101,15 @@ fn baseline_files(fx: &SvnFixture) -> BTreeSet<String> {
         .collect()
 }
 
+/// 读 wc.db 的一种方式：仓库根、白名单 → 节点或退回原因。
+type Reader<'a> = &'a dyn Fn(&str, &[String]) -> Result<Vec<NodeStatus>, String>;
+
+/// 发布前复核实际的读法（计划 2026-12-02-follow-speedup-2.md §3.1）：只含 svn 不管的条目的受控目录
+/// 交给真实的 svn 确认。
+fn confirmed(root: &str, whitelist: &[String]) -> Result<Vec<NodeStatus>, String> {
+    node_statuses_confirming(root, whitelist, &|dirs| only_ignored_below(root, dirs))
+}
+
 /// 两条路结果相同，且走的是 wc.db（`node_statuses` 返回 `Ok`）。
 fn assert_equivalent(fx: &SvnFixture) {
     assert_equivalent_with(fx, &code());
@@ -107,7 +117,12 @@ fn assert_equivalent(fx: &SvnFixture) {
 
 /// 同 [`assert_equivalent`]，换一组白名单（仓库根仍是 wc1，判定读的仍是配置里的 `Code/`）。
 fn assert_equivalent_with(fx: &SvnFixture, whitelist: &[String]) {
-    let by_db = assert_same_nodes(&fx.wc_str(), whitelist);
+    assert_equivalent_by(fx, whitelist, &|r, w| node_statuses(r, w));
+}
+
+/// 同 [`assert_equivalent_with`]，wc.db 那条路用 `read` 读。
+fn assert_equivalent_by(fx: &SvnFixture, whitelist: &[String], read: Reader) {
+    let by_db = assert_same_nodes_by(&fx.wc_str(), whitelist, read);
     let by_svn = via_svn(fx, whitelist);
 
     // 基线树里的文件，外加两边都有的全部文件路径（映射对它们也要给出同一个标签）
@@ -129,8 +144,12 @@ fn assert_equivalent_with(fx: &SvnFixture, whitelist: &[String]) {
 /// 在任意仓库根上比两条路推出的节点（投影逐条相等），返回 wc.db 那份。也比 `compute_map`：键取全部
 /// 带 revision 的文件节点。
 fn assert_same_nodes(root: &str, whitelist: &[String]) -> Vec<NodeStatus> {
+    assert_same_nodes_by(root, whitelist, &|r, w| node_statuses(r, w))
+}
+
+fn assert_same_nodes_by(root: &str, whitelist: &[String], read: Reader) -> Vec<NodeStatus> {
     let by_svn = via_svn_at(root, whitelist);
-    let by_db = node_statuses(root, whitelist)
+    let by_db = read(root, whitelist)
         .unwrap_or_else(|why| panic!("白名单 {whitelist:?} 下这个形态应当认得出，实际退回：{why}"));
     assert_eq!(
         by_db,
@@ -155,7 +174,11 @@ fn assert_same_nodes(root: &str, whitelist: &[String]) -> Vec<NodeStatus> {
 
 /// 走不了 wc.db，退回的原因属于 `kind` 这一类。
 fn assert_falls_back(fx: &SvnFixture, whitelist: &[String], kind: &str) {
-    match node_statuses(&fx.wc_str(), whitelist) {
+    assert_falls_back_by(fx, whitelist, kind, &|r, w| node_statuses(r, w));
+}
+
+fn assert_falls_back_by(fx: &SvnFixture, whitelist: &[String], kind: &str, read: Reader) {
+    match read(&fx.wc_str(), whitelist) {
         Ok(nodes) => panic!("应当退回（{kind}），实际读出了 {} 个节点", nodes.len()),
         Err(why) => assert!(
             why.starts_with(&format!("{kind}：")),
@@ -360,7 +383,152 @@ fn a_versioned_directory_holding_only_unversioned_files_falls_back() {
     // svn 那条路列出未版本控制的文件，`dir_revs` 因此把这个目录算成目录；wc.db 那条路看不到它们
     let fx = with_extras();
     write(&fx, "Code/Empty/stray.txt", "s\n");
-    assert_falls_back(&fx, &code(), "受控目录里只有 svn 不管的条目");
+    assert_falls_back(&fx, &code(), HIDDEN);
+    // 交给 svn 确认也一样：未版本控制的条目不放行（`svn rm --keep-local` 之类留下的东西）
+    assert_falls_back_by(&fx, &code(), HIDDEN, &confirmed);
+}
+
+/// 「受控目录里只有 svn 不管的条目」这一类退回。
+const HIDDEN: &str = "受控目录里只有 svn 不管的条目";
+
+/// 在 `rel` 目录**里面**设目录属性，target 是 `.`：本机 svn 按 ACP 1252 转换命令行参数，中文参数会
+/// 变成 `?`（决策日志 Task 1）。
+fn prop_in(fx: &SvnFixture, rel: &str, prop: &str, value: &str) {
+    let defs = fx.path().join("prop.txt");
+    std::fs::write(&defs, value).unwrap();
+    svn_cmd(
+        &fx.wc().join(rel),
+        &[
+            "propset",
+            prop,
+            "-F",
+            defs.to_str().unwrap(),
+            ".",
+            "--non-interactive",
+        ],
+    );
+}
+
+/// `Code/Empty` 设好 `svn:ignore` 并提交，里面放现场那样的两个被忽略文件，外加一个被忽略的子目录。
+fn with_ignored_only() -> SvnFixture {
+    let fx = with_extras();
+    prop_in(&fx, "Code/Empty", "svn:ignore", "*.asset*\nIgDir\n");
+    svn(
+        &fx,
+        &["commit", "-m", "ignore", "--depth", "empty", "Code/Empty"],
+    );
+    write(&fx, "Code/Empty/AkWwiseProjectData.asset", "a\n");
+    write(&fx, "Code/Empty/AkWwiseProjectData.asset.meta", "m\n");
+    write(&fx, "Code/Empty/IgDir/in.txt", "i\n");
+    fx
+}
+
+/// 使用报告 2026-12-02 2.2：受控目录里只有被忽略的文件（现场是 `Assets/Wwise/Editor/ProjectData`）。
+/// svn 那条路同样丢掉 ignored，两边都不把它当成有子项的目录，交给 svn 确认之后不必退回。
+#[test]
+fn a_versioned_directory_holding_only_ignored_files_reads_the_same() {
+    let fx = with_ignored_only();
+    // 前提：不确认就退回，测的正是现场那一类
+    assert_falls_back(&fx, &code(), HIDDEN);
+    let root = fx.wc_str();
+    let asked: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
+    let read = |r: &str, w: &[String]| {
+        node_statuses_confirming(r, w, &|dirs| {
+            asked.borrow_mut().push(dirs.to_vec());
+            only_ignored_below(&root, dirs)
+        })
+    };
+    assert_equivalent_by(&fx, &code(), &read);
+    assert!(
+        asked
+            .borrow()
+            .iter()
+            .all(|d| d == &vec!["Code/Empty".to_string()]),
+        "只确认那一个目录，而且一次问完：{:?}",
+        asked.borrow()
+    );
+}
+
+#[test]
+fn a_directory_with_its_own_property_edit_holding_only_ignored_files_reads_the_same() {
+    // 目录自身在 svn status 里也会列出来（props="modified"），它不算「子项」
+    let fx = with_ignored_only();
+    svn(&fx, &["propset", "jkk:note", "x", "Code/Empty"]);
+    assert_equivalent_by(&fx, &code(), &confirmed);
+}
+
+#[test]
+fn files_ignored_by_inherited_global_ignores_read_the_same() {
+    // 忽略规则来自上层目录的 `svn:global-ignores`：由 svn 判断，jkk 不重写忽略规则
+    let fx = with_extras();
+    prop_in(&fx, "Code", "svn:global-ignores", "*.asset\n");
+    svn(
+        &fx,
+        &["commit", "-m", "global ignores", "--depth", "empty", "Code"],
+    );
+    write(&fx, "Code/Empty/x.asset", "a\n");
+    assert_falls_back(&fx, &code(), HIDDEN);
+    assert_equivalent_by(&fx, &code(), &confirmed);
+}
+
+#[test]
+fn ignored_and_unversioned_files_together_fall_back() {
+    let fx = with_ignored_only();
+    write(&fx, "Code/Empty/stray.txt", "s\n");
+    assert_falls_back_by(&fx, &code(), HIDDEN, &confirmed);
+}
+
+#[test]
+fn a_confirmation_that_errors_falls_back() {
+    let fx = with_ignored_only();
+    let read =
+        |r: &str, w: &[String]| node_statuses_confirming(r, w, &|_| Err("svn 起不来".to_string()));
+    assert_falls_back_by(&fx, &code(), HIDDEN, &read);
+    let why = read(&fx.wc_str(), &code()).unwrap_err();
+    assert!(
+        why.contains("svn 起不来"),
+        "日志要写出确认出了什么错：{why}"
+    );
+}
+
+/// 建几个受控目录（名字可以带中文），每个设 `svn:ignore` 并放一个被忽略的文件。
+/// `svn add --force Code` 不带中文参数（见 [`prop_in`]）。
+fn add_ignored_only_dirs(fx: &SvnFixture, names: &[String]) {
+    for n in names {
+        std::fs::create_dir_all(fx.wc().join(n)).unwrap();
+    }
+    svn(fx, &["add", "--force", "Code"]);
+    svn(fx, &["commit", "-m", "dirs"]);
+    for n in names {
+        prop_in(fx, n, "svn:ignore", "*.asset\n");
+        write(fx, &format!("{n}/x.asset"), "a\n");
+    }
+    svn(fx, &["commit", "-m", "ignores"]);
+    svn(fx, &["update"]);
+}
+
+#[test]
+fn directories_named_with_spaces_chinese_and_at_signs_read_the_same() {
+    let fx = with_extras();
+    let names = ["Code/音 频 @x".to_string(), "Code/a b@c".to_string()];
+    add_ignored_only_dirs(&fx, &names);
+    assert_falls_back(&fx, &code(), HIDDEN);
+    assert_equivalent_by(&fx, &code(), &confirmed);
+}
+
+#[test]
+fn too_many_non_ascii_directories_fall_back() {
+    // 含非 ASCII 字符的目录只能一个一个确认（每个一个 svn 进程），太多时不如直接退回
+    use app_lib::engine::svn_nodes::MAX_CONFIRM_ONE_BY_ONE;
+    let fx = with_extras();
+    let names: Vec<String> = (0..=MAX_CONFIRM_ONE_BY_ONE)
+        .map(|i| format!("Code/目录{i}"))
+        .collect();
+    add_ignored_only_dirs(&fx, &names);
+    assert_falls_back_by(&fx, &code(), HIDDEN, &confirmed);
+    // 少一个就照样认得出：拿掉一个目录里的文件，它就没有要确认的条目了
+    std::fs::remove_file(fx.wc().join(&names[0]).join("x.asset")).unwrap();
+    assert_equivalent_by(&fx, &code(), &confirmed);
 }
 
 #[test]

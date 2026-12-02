@@ -291,6 +291,13 @@ fn follow_drops_intermediate_commits_of_own_svn_commit() {
         "commit 变空，分支到新基线"
     );
     assert_eq!(rep.dropped, vec![c.clone()]);
+    assert_eq!(
+        rep.commit_subjects,
+        [(c.clone(), "中间版本".to_string())]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+        "重放变空丢弃的 commit 带说明"
+    );
     assert_eq!(rep.rewritten, vec![(c, vec![A.to_string()])]);
     assert_eq!(show(&fx, "HEAD:Code/A.cs"), "a3");
     assert!(modified_paths(&fx).is_empty());
@@ -920,7 +927,7 @@ fn follow_after_external_no_ff_merge_uses_all_committed_shortcut() {
     let base = oid(&fx, "svn/base");
     git(&fx, &["checkout", "-q", "-b", "topic"]);
     write(&fx, A, "a2\n");
-    commit_all(&fx, "topic");
+    let t = commit_all(&fx, "topic");
     git(&fx, &["checkout", "-q", "work"]);
     git(
         &fx,
@@ -935,6 +942,16 @@ fn follow_after_external_no_ff_merge_uses_all_committed_shortcut() {
     assert_ne!(oid(&fx, "HEAD"), head);
     assert_eq!(oid(&fx, "svn/base^"), base);
     assert_eq!(rep.dropped.len(), 2, "merge 与 topic 的 commit 都收掉了");
+    // 捷径收掉的 commit 同样带说明
+    assert_eq!(
+        rep.commit_subjects,
+        [
+            (t, "topic".to_string()),
+            (head.clone(), "merge topic".to_string())
+        ]
+        .into_iter()
+        .collect::<BTreeMap<_, _>>()
+    );
     assert!(git(&fx, &["status", "--porcelain"]).is_empty());
     assert!(
         rep.moved_branches.contains(&"topic".to_string()),
@@ -1407,7 +1424,15 @@ fn follow_conflict_publishes_only_baseline() {
             details,
             base,
             disk_ready,
+            commit_subjects,
         } => {
+            // 冲突框写出是哪个提交，不只是 hash（计划 2026-12-02-follow-speedup-2.md §3.3）
+            assert_eq!(
+                commit_subjects,
+                [(c.clone(), "git 里的版本".to_string())]
+                    .into_iter()
+                    .collect::<BTreeMap<_, _>>()
+            );
             assert_eq!(base, oid(&fx, "svn/base"));
             // 磁盘上就是 SVN 的新版本（TortoiseSVN 提交的那一份）：第一版不给磁盘按钮（设计 2026-11-25 §10）
             assert!(!disk_ready, "{details:?}");

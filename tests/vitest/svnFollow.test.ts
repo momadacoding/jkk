@@ -562,6 +562,44 @@ describe('describeFollowReport', () => {
     expect(describeFollowReport(r).tone).toBe('ok')
   })
 
+  it('计划 2026-12-02：丢弃的 commit 与各节的组名写出提交说明，不只是 hash', () => {
+    const d = 'd'.repeat(40)
+    const e = 'e'.repeat(40)
+    const g = 'g'.repeat(40)
+    const r: FollowReport = {
+      ...report,
+      dropped: [d, 'x'.repeat(40)],
+      rewritten: [[e, ['Code/A.cs']]],
+      notRewritten: [[g, ['Code/B.cs']]],
+      snapshot: [[g, ['Code/C.cs']]],
+      diskResolved: [[e, ['Code/D.cs']]],
+      // x 没有说明（说明为空的后端不发），g 的说明前后有空白
+      commitSubjects: { [d]: '中间版本', [e]: '改了 A', [g]: '  调 UI  ' },
+    }
+    const dropped = section(r, 'dropped')!.groups[0].items
+    // 说明是主文字，hash 放 meta；没有说明的照旧只有 hash
+    expect(dropped).toEqual([{ text: '中间版本', meta: 'd'.repeat(10) }, { text: 'x'.repeat(10) }])
+    expect(section(r, 'rewritten')!.groups[0].label).toBe(`commit ${'e'.repeat(10)}「改了 A」`)
+    expect(section(r, 'diskResolved')!.groups[0].label).toBe(`commit ${'e'.repeat(10)}「改了 A」`)
+    expect(section(r, 'notRewritten')!.groups[0].label).toBe(`commit ${'g'.repeat(10)}「调 UI」`)
+    expect(section(r, 'snapshot')!.groups[0].label).toBe(`commit ${'g'.repeat(10)}「调 UI」`)
+  })
+
+  it('计划 2026-12-02：旧后端没有 commitSubjects、或说明是空的，与原来一样只显示 hash', () => {
+    const d = 'd'.repeat(40)
+    const e = 'e'.repeat(40)
+    for (const commitSubjects of [undefined, {}, { [d]: '', [e]: '   ' }]) {
+      const r: FollowReport = {
+        ...report,
+        dropped: [d],
+        rewritten: [[e, ['Code/A.cs']]],
+        ...(commitSubjects ? { commitSubjects } : {}),
+      }
+      expect(section(r, 'dropped')!.groups[0].items).toEqual([{ text: 'd'.repeat(10) }])
+      expect(section(r, 'rewritten')!.groups[0].label).toBe(`commit ${'e'.repeat(10)}`)
+    }
+  })
+
   it('计划 2026-11-27：F2 ① 核对没通过、照常重放的路径单独成节，说明为什么没换', () => {
     const r: FollowReport = { ...report, notRewritten: [['g'.repeat(40), ['Code/A.cs']]] }
     const s = section(r, 'notRewritten')!
@@ -977,6 +1015,18 @@ describe('describeFollowConflict', () => {
     expect(m.confirmLabel).toBe('手动跟进')
     expect(m.busyLabel).toBe(describeManualFollow().busyLabel)
     expect(m.warning).toBe(describeManualFollow().warning)
+  })
+
+  it('计划 2026-12-02：冲突提示写出是哪个提交', () => {
+    const at = 'c'.repeat(40)
+    const named = { ...conflict, commitSubjects: { [at]: '改了 A' } }
+    expect(describeFollowOutcome(named).detail).toContain(`把提交 ${'c'.repeat(10)}「改了 A」 重放上去时有冲突`)
+    expect(describeFollowConflictModel(named).intro).toContain(
+      `把提交 ${'c'.repeat(10)}「改了 A」 重放到新基线上时`,
+    )
+    // 旧后端：只有 hash
+    expect(describeFollowOutcome(conflict).detail).toContain(`把提交 ${'c'.repeat(10)} 重放上去时有冲突`)
+    expect(describeFollowConflictModel(conflict).intro).toContain(`把提交 ${'c'.repeat(10)} 重放到新基线上时`)
   })
 })
 

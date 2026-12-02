@@ -172,6 +172,11 @@ export interface FollowReport {
    * 2026-11-25-follow-resolve-with-disk）。旧后端没有。
    */
   diskResolved?: [string, string[]][]
+  /**
+   * 上面几个列表里出现的 commit → 提交说明（计划 2026-12-02-follow-speedup-2 §3.3）。说明为空的不列；
+   * 旧后端、旧 journal 没有，照旧只显示 hash。
+   */
+  commitSubjects?: Record<string, string>
   /** 钉着换入之前的原始索引与暂存 blob 的 ref。 */
   pinnedRef: string | null
   /** 判定依据（C1h）：钩子健康时按本机事件，否则按作者 + 失焦快照。 */
@@ -237,6 +242,8 @@ export type FollowOutcome =
        * 旧后端没有。
        */
       diskReady?: boolean
+      /** `at`、`details` 的 `commit`、`snapshot` 里出现的 commit → 提交说明。旧后端没有。 */
+      commitSubjects?: Record<string, string>
     }
   /** 什么都没动：前置条件不满足，或者准备阶段失败。 */
   | { kind: 'refused'; code: string; message: string }
@@ -763,7 +770,25 @@ function changeGroups(r: FollowReport): FollowReportSection['groups'] {
   ]
 }
 
-const commitLabel = (c: string) => `commit ${c.slice(0, 10)}`
+/** commit → 提交说明（后端的 `commitSubjects`）。 */
+type Subjects = Record<string, string> | undefined
+
+/**
+ * `0a90131279「说明」`：hash 之外写出是哪个提交（2026-12-02 使用报告：只有 hash 看不出是什么）。
+ * 没有说明（旧后端、说明为空）时只有 hash。
+ */
+function commitName(c: string, subjects: Subjects): string {
+  const s = subjects?.[c]?.trim()
+  return s ? `${c.slice(0, 10)}「${s}」` : c.slice(0, 10)
+}
+
+const commitLabel = (c: string, subjects: Subjects) => `commit ${commitName(c, subjects)}`
+
+/** 「丢弃的 commit」一行：有说明时说明是主文字、hash 是 meta，没有时只有 hash。 */
+function droppedItem(c: string, subjects: Subjects): ReportItem {
+  const s = subjects?.[c]?.trim()
+  return s ? { text: s, meta: c.slice(0, 10) } : { text: c.slice(0, 10) }
+}
 
 /**
  * 跟进报告的展示模型（分析 §6.10、§6.12）。
@@ -917,7 +942,10 @@ export function describeFollowReport(r: FollowReport): FollowReportModel {
       title: '按基线对齐的快照内容',
       level: 'attention',
       note: `${SNAPSHOT_NOTE}重放时直接采用了新基线的版本。`,
-      groups: snapshot.map(([c, paths]) => ({ label: commitLabel(c), items: plain(paths) })),
+      groups: snapshot.map(([c, paths]) => ({
+        label: commitLabel(c, r.commitSubjects),
+        items: plain(paths),
+      })),
     },
     {
       id: 'notRewritten',
@@ -930,7 +958,7 @@ export function describeFollowReport(r: FollowReport): FollowReportModel {
         '更早的 commit 在同一个文件上已经照常重放，后面的只能跟着重放；核对时出错。' +
         '分支里会留着这些改动；如果和磁盘对不上，对比后再决定留哪一边。',
       groups: (r.notRewritten ?? []).map(([c, paths]) => ({
-        label: commitLabel(c),
+        label: commitLabel(c, r.commitSubjects),
         items: plain(paths),
       })),
     },
@@ -1020,7 +1048,10 @@ export function describeFollowReport(r: FollowReport): FollowReportModel {
       title: '换成 SVN 版本的路径',
       level: 'info',
       note: '这些路径你已经提交到了 SVN，commit 里的版本让位给 SVN 的版本。',
-      groups: r.rewritten.map(([c, paths]) => ({ label: commitLabel(c), items: plain(paths) })),
+      groups: r.rewritten.map(([c, paths]) => ({
+        label: commitLabel(c, r.commitSubjects),
+        items: plain(paths),
+      })),
     },
     {
       id: 'diskResolved',
@@ -1028,7 +1059,7 @@ export function describeFollowReport(r: FollowReport): FollowReportModel {
       level: 'info',
       note: '这些文件重放时冲突，按你在冲突框里的选择直接用了磁盘上的内容（你在 SVN 里合并好的结果），commit 里就是磁盘上的样子。',
       groups: (r.diskResolved ?? []).map(([c, paths]) => ({
-        label: commitLabel(c),
+        label: commitLabel(c, r.commitSubjects),
         items: plain(paths),
       })),
     },
@@ -1037,7 +1068,8 @@ export function describeFollowReport(r: FollowReport): FollowReportModel {
       title: '丢弃的 commit',
       level: 'info',
       note: '这些 commit 的内容都已经在 SVN 上，重放之后变空，不再保留。',
-      groups: [{ label: '', items: plain(r.dropped.map((c) => c.slice(0, 10))) }],
+      // 说明放主文字、hash 放灰色的 meta：`.follow-meta` 是 11px、最宽 45%，说明放进去照样难读
+      groups: [{ label: '', items: r.dropped.map((c) => droppedItem(c, r.commitSubjects)) }],
     },
   ]
   const listed = candidates
@@ -1167,7 +1199,8 @@ export function describeFollowOutcome(o: Exclude<FollowOutcome, { kind: 'done' }
             COME_BACK_NOTE,
           ]
         : [
-            `基线已经发布，但把提交 ${o.at.slice(0, 10)} 重放上去时有冲突：\n${listed(conflictLines(o))}`,
+            `基线已经发布，但把提交 ${commitName(o.at, o.commitSubjects)} 重放上去时有冲突：\n` +
+              listed(conflictLines(o)),
             ...previewSection(o.details ?? []),
             '分支和暂存区都没动。这需要人来判断：点「手动跟进」，未提交的改动会先收起来，分支重放到' +
               '新基线上，冲突由你解决，最后再把改动放回来。这一步会写工作区里的文件。',
@@ -1329,8 +1362,8 @@ export function describeFollowConflictModel(
     title: '跟进遇到冲突',
     intro:
       (commits > 1
-        ? `基线已经发布，但把分支上的提交重放到新基线上时（从 ${o.at.slice(0, 10)} 起 ${commits} 个提交），有 ${n} 个文件冲突。`
-        : `基线已经发布，但把提交 ${o.at.slice(0, 10)} 重放到新基线上时，有 ${n} 个文件冲突。`) +
+        ? `基线已经发布，但把分支上的提交重放到新基线上时（从 ${commitName(o.at, o.commitSubjects)} 起 ${commits} 个提交），有 ${n} 个文件冲突。`
+        : `基线已经发布，但把提交 ${commitName(o.at, o.commitSubjects)} 重放到新基线上时，有 ${n} 个文件冲突。`) +
       '分支和暂存区都没动。',
     files,
     diskReady,
