@@ -380,7 +380,8 @@ export interface AutoRetry {
  * 又被 `FILES_CHANGED_SKIP` 拦下一次：新的计数、要不要定时再试、横幅上的原因。
  *
  * 现场键变了（SVN 又有新内容、HEAD 变了）计数从 1 起。原因写在后端文案的第一行末尾，后面的文件清单
- * 不动：写在清单之后容易看不见。
+ * 不动：写在清单之后容易看不见。还会自动再试时第一句先说「不用处理」；不再定时就要人点「跟进」了，
+ * 不能这么说（独立 review 低-2）。后端文案不带这句：初始化、重建也报这个码，那里没有自动重试。
  */
 export function filesChangedRetry(
   prev: AutoRetry | null,
@@ -393,7 +394,9 @@ export function filesChangedRetry(
     ? `${FILES_CHANGED_RETRY_MS / 1000} 秒后自动再试。`
     : `已经自动试了 ${count} 次，文件还在变。写完后点「跟进」；在 TortoiseSVN 里撤销改动后也会自动再试。`
   const cut = message.indexOf('\n')
-  const text = cut < 0 ? `${message}${note}` : `${message.slice(0, cut)}${note}${message.slice(cut)}`
+  const lead = again ? '不用处理：' : ''
+  const text =
+    cut < 0 ? `${lead}${message}${note}` : `${lead}${message.slice(0, cut)}${note}${message.slice(cut)}`
   return { retry: { key, count }, again, message: text }
 }
 

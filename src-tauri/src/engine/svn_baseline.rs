@@ -362,38 +362,6 @@ impl TempIndex {
             .collect())
     }
 
-    /// 磁盘上这些文件此刻按 `git add` 的规则算出的 blob OID，与 `paths` 同序。不写对象库。
-    ///
-    /// 用 `hash-object --stdin-paths`：读的是磁盘文件，按各自路径套用行尾过滤器，与 `git add` 相同
-    /// （[`hash_blob`] 不能用它，那里给的是内存里的内容）。带上这份索引的 `GIT_INDEX_FILE`：
-    /// `core.autocrlf` 要看索引里已有的 blob 带不带 CRLF，`git add` 看的就是这份。路径走 stdin，
-    /// 中文与空格原样传，不受 Windows 命令行的代码页影响。
-    ///
-    /// 空列表返回空、不起进程。任何一个文件读不了整批 `Err`。
-    pub fn hash_disk(&self, repo_root: &str, paths: &[String]) -> Result<Vec<String>> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut input = Vec::new();
-        for p in paths {
-            input.extend_from_slice(normalize_entry_path(p)?.as_bytes());
-            input.push(b'\n');
-        }
-        let out = self.git_stdin(repo_root, &["hash-object", "--stdin-paths"], &input)?;
-        let oids: Vec<String> = out.lines().map(|l| l.trim().to_string()).collect();
-        if oids.len() != paths.len() {
-            return Err(GitError::new(
-                "svn_baseline_hash_object",
-                format!(
-                    "算 {} 个文件的 blob，git 只给回 {} 个",
-                    paths.len(),
-                    oids.len()
-                ),
-            ));
-        }
-        Ok(oids)
-    }
-
     /// 把候选索引写成一棵 tree，返回它的 OID。
     pub fn write_tree(&self, repo_root: &str) -> Result<String> {
         Ok(self.git(repo_root, &["write-tree"])?.trim().to_string())

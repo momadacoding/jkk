@@ -1887,14 +1887,14 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
 describe('录制期间文件被改：自动再试（计划 2026-12-02-record-files-changed）', () => {
   // 后端的文案：第一行是原因，后面是文件清单
   const message =
-    '不用处理：有 1 个文件在录基线的这几秒里被改了。基线没有推进。等它们写完再试一次就行。\n  - Code/A.cs'
+    '有 1 个文件在录基线的这几秒里被改了。基线没有推进。等它们写完再试一次就行。\n  - Code/A.cs'
 
   it('被它拦下时放掉现场：撤销改动会改 wc.db，判定写回后要能再试', () => {
     expect(FILES_CHANGED_SKIP).toBe('svn_record_files_changed')
     expect(RECHECK_SKIPS.has(FILES_CHANGED_SKIP)).toBe(true)
   })
 
-  it('第一次被拦：计数从 1 开始，定时再试，原因那一行末尾写上', () => {
+  it('第一次被拦：计数从 1 开始，定时再试；先说不用处理，原因那一行末尾写上', () => {
     const r = filesChangedRetry(null, 'k1', message)
     expect(r.retry).toEqual({ key: 'k1', count: 1 })
     expect(r.again).toBe(true)
@@ -1919,6 +1919,8 @@ describe('录制期间文件被改：自动再试（计划 2026-12-02-record-fil
       '已经自动试了 3 次，文件还在变。写完后点「跟进」；在 TortoiseSVN 里撤销改动后也会自动再试。',
     )
     expect(last).not.toContain('5 秒后自动再试')
+    // 要人点「跟进」了，不能再说不用处理（独立 review 低-2）
+    expect(last).not.toContain('不用处理')
     expect(last.endsWith('\n  - Code/A.cs')).toBe(true)
   })
 
@@ -1929,6 +1931,6 @@ describe('录制期间文件被改：自动再试（计划 2026-12-02-record-fil
   })
 
   it('没有文件清单的文案：直接接在末尾', () => {
-    expect(filesChangedRetry(null, 'k1', '被改了。').message).toBe('被改了。5 秒后自动再试。')
+    expect(filesChangedRetry(null, 'k1', '被改了。').message).toBe('不用处理：被改了。5 秒后自动再试。')
   })
 })

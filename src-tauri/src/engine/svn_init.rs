@@ -13,8 +13,8 @@ use crate::engine::git_cli::{run_git, run_git_code};
 use crate::engine::svn_attributes::{has_eol_rule, restore_attributes, write_attributes};
 use crate::engine::svn_base_blobs::{BaseBlobs, Saving};
 use crate::engine::svn_baseline::{
-    git_dir, hash_blob, publish_baseline, refresh_index_stat, swap_index_to_tree, IndexEdit,
-    TempIndex,
+    git_dir, hash_blob, hash_blob_dry, publish_baseline, refresh_index_stat, swap_index_to_tree,
+    IndexEdit, TempIndex,
 };
 use crate::engine::svn_basemap::{read_base_map, BaseMap};
 use crate::engine::svn_cli::{run_svn, RunAhead};
@@ -779,7 +779,7 @@ struct Lied {
 /// 录制被体检拦下的文件里，哪些是录制期间被改了（计划 2026-12-02-record-files-changed）。
 #[derive(Debug, Default)]
 pub struct ChangedDuringRecording {
-    /// 磁盘上没了，或者内容与录进候选索引的不同：`git add` 之后被改。
+    /// 磁盘上读不了（没了、正被独占着写），或者内容与录进候选索引的不同：`git add` 之后被改。
     pub content: BTreeSet<String>,
     /// 内容与录入相同，但 SVN 此刻说它有本地修改：前置校验的 status 之后、`git add` 之前被改，
     /// 录进去的就是改过的内容。
@@ -799,8 +799,8 @@ impl ChangedDuringRecording {
 ///
 /// | 条件 | 怎么查 |
 /// |---|---|
-/// | 在候选索引里，磁盘上没了 | 读文件元数据 |
-/// | 磁盘内容与录进候选索引的不同 | [`TempIndex::hash_disk`] 对比 [`TempIndex::blob_oids`] |
+/// | 在候选索引里，磁盘上读不了（没了、正被独占着写） | 读文件 |
+/// | 磁盘内容与录进候选索引的不同 | [`same_as_recorded`] 对比 [`TempIndex::blob_oids`] |
 /// | SVN 此刻说它有本地修改 | 对它所在单元的根跑一次 `svn status`，不读扫描缓存 |
 ///
 /// 不在候选索引里的（墓碑对应的文件在服务器上又出现了）不算：那是真问题。
@@ -822,28 +822,17 @@ pub fn changed_during_recording(
         return Ok(out);
     }
     let blobs = idx.blob_oids(repo)?;
-    let mut on_disk: Vec<String> = Vec::new();
-    for f in files.iter().filter(|f| blobs.contains_key(*f)) {
-        match std::fs::metadata(std::path::Path::new(repo).join(f)) {
-            Ok(m) if m.is_file() => on_disk.push(f.clone()),
-            Ok(_) => {
-                out.content.insert(f.clone());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                out.content.insert(f.clone());
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    for (f, now) in on_disk.iter().zip(idx.hash_disk(repo, &on_disk)?) {
-        if blobs.get(f) != Some(&now) {
+    let mut rest: Vec<&String> = Vec::new();
+    for (f, recorded) in files
+        .iter()
+        .filter_map(|f| blobs.get(f).map(|oid| (f, oid)))
+    {
+        if same_as_recorded(repo, f, recorded)? {
+            rest.push(f);
+        } else {
             out.content.insert(f.clone());
         }
     }
-    let rest: Vec<&String> = on_disk
-        .iter()
-        .filter(|f| !out.content.contains(*f))
-        .collect();
     if rest.is_empty() {
         return Ok(out);
     }
@@ -854,6 +843,31 @@ pub fn changed_during_recording(
         .cloned()
         .collect();
     Ok(out)
+}
+
+/// 磁盘上的 `f` 此刻与录进候选索引的 blob（`recorded`）是不是同一份内容。
+///
+/// - 读不了算不同：不在了（`git add` 之后被删）、变成了目录、或者正被别的程序独占着写（导表工具，
+///   独立 review 低-1）。原来整批 `hash-object` 时任何一个读不了都让整次核对失败，退回成
+///   「基线体检没通过」，偏偏就是要修的那个场景。
+/// - 先比原样字节的 blob（进程内算，不起进程）。比上了就是没动过：录进去的 blob 带着 CRLF 时（
+///   `core.autocrlf` 开着、规则文件 `* -text` 又不在，`git add` 见索引里已有 CRLF 就不归一），按过滤
+///   规则算的会归一成 LF、对不上（独立 review 中-1）。
+/// - 再按 `git add` 的过滤规则算（[`hash_blob_dry`]，用的是刚读出的字节，不会读到更新的内容）。
+fn same_as_recorded(repo: &str, f: &str, recorded: &str) -> Result<bool> {
+    let bytes = match std::fs::read(std::path::Path::new(repo).join(f)) {
+        Ok(b) => b,
+        Err(e) => {
+            log::info!("核对被拦下的文件：`{f}` 读不了（{e}），算录制期间被改了");
+            return Ok(false);
+        }
+    };
+    let raw = git2::Oid::hash_object(git2::ObjectType::Blob, &bytes)
+        .map_err(|e| GitError::new("svn_init", format!("算 `{f}` 的 blob 失败：{e}")))?;
+    if raw.to_string() == recorded {
+        return Ok(true);
+    }
+    Ok(hash_blob_dry(repo, f, &bytes)? == recorded)
 }
 
 /// `files` 所在单元里 SVN 此刻说有本地修改的路径（仓库相对路径）。不在任何单元底下的文件不问。
@@ -931,13 +945,16 @@ pub fn explain_lying(
     }
 }
 
-/// 录基线的这几秒里文件被改了（导表工具正在写）。第一句先说要不要操作：不用。
+/// 录基线的这几秒里文件被改了（导表工具正在写）。
+///
+/// 不以「不用处理」开头（独立 review 低-2）：初始化、重建、更新也报这个码，那里没有自动重试，要人
+/// 再点一次。自动跟进的横幅由前端在还会自动再试时补上（`filesChangedRetry`）。
 fn files_changed_error(files: &[String], tail: &str) -> GitError {
     GitError::new(
         "svn_record_files_changed",
         format!(
-            "不用处理：有 {} 个文件在录基线的这几秒里被改了（比如导表工具正在写），这次没用它们录基线。\
-             {tail}等它们写完再试一次就行。\n{}",
+            "有 {} 个文件在录基线的这几秒里被改了（比如导表工具正在写），不是基线出了问题，\
+             这次没用它们录基线。{tail}等它们写完再试一次就行。\n{}",
             files.len(),
             listed(files)
         ),

@@ -9,7 +9,7 @@
 | 0 准备 | 完成 | 本文件、计划 | worktree `worktree-record-files-changed`，基点 `4dd846c`（本地 master；fetch 时沙箱没有网络，未能核对远端） |
 | 1 后端 | 完成 | `src-tauri/src/engine/svn_init.rs`、`svn_baseline.rs`（`TempIndex::blob_oids` / `hash_disk`）、`tests/svn_follow.rs` 8 个新用例 | 新用例先对桩跑出 7 个失败（两条集成用例报的正是 `svn_baseline_lying`），实现后 9 个相关用例全过（含原有的 `a_stale_scan_cache_cannot_record_a_lying_baseline`） |
 | 2 前端 | 完成 | `src/engine/svnFollow.ts`、`src/components/svnSyncFlow.ts`、`RepoTab.tsx`、`tests/vitest/svnFollow.test.ts` 5 个、`svnSyncFlow.test.ts` 5 个新用例 | 两个测试文件 277 个用例全过 |
-| 3 验证与 review | 进行中 | | `pnpm build` 过；`pnpm test` 120 个文件 2222 个用例全过；`cargo fmt --check`、`cargo clippy --all-targets` 无告警；`cargo test` 分三批跑完 129 个测试二进制全过，`--doc` 过 |
+| 3 验证与 review | 完成 | 独立 review（opus 子 agent）：无高危；中-1、低-1、低-2、低-4 已修，低-3 接受。修完新增 Rust 用例 3 个 | 修完重跑：`pnpm build` 过；`pnpm test` 120 个文件 2222 个用例全过；`cargo fmt --check`、`cargo clippy --all-targets` 无告警；`cargo test` 分三批跑完 129 个测试二进制全过，`--doc` 过 |
 
 ## Task 1 后端
 
@@ -28,17 +28,31 @@
 - **核对失败时整次报 `svn_baseline_lying`。** 计划没写核对本身出错（进程失败、文件读不了）时怎么办。按「混着真问题时宁可停下」的原则，退回原来的码，`jkk.log` 记一条 warn。
 - **单独录制模式的体检失败不再标在「基线体检」阶段。** 原来 Lying 在 `clock.run("基线体检（svn diff）")` 里面就转成错误；现在体检阶段返回 Lying 清单，转错误放在随后的「核对被拦下的文件」阶段里，初始化的耗时表把失败标在这一阶段。没有测试依赖原来的标法。
 - **用例的位置与名字。** 计划写的「核对函数直接测」五条合成了六个用例：「SVN 说有修改」单独一个（`a_file_svn_now_calls_modified_counts_as_changed`，status 之后、`git add` 之前被改），「不在候选索引里」与「内容相同、SVN 也说干净」合成一个。中文路径用例两条路各放一个文件，确认 status 输出里的中文路径对得上。
-- **`hash_disk` 带候选索引的 `GIT_INDEX_FILE`。** 计划只写了 `hash-object --stdin-paths`。`core.autocrlf` 的「索引里已有 CRLF 就不归一」看的是当前索引，`git add` 看的是候选索引，两边对齐才不会把行尾差异误判成「被改了」。
+- **内容比对不用 `hash-object --stdin-paths`。** 计划写的是它。第一版照做（`TempIndex::hash_disk`，带候选索引的 `GIT_INDEX_FILE`，以为这样能对齐 `git add` 的行尾规则），独立 review 指出两处问题，已改掉，见下面「独立 review」。现在是 Rust 里读出字节，先比原样字节的 blob（git2 进程内算），对不上再用 `hash_blob_dry`（`hash-object --path --stdin`，与 `git add` 同一套过滤）算刚读出的那份字节（`svn_init::same_as_recorded`）。`hash_disk` 已删除。
+
+### 独立 review（2026-12-02，opus 子 agent，按 §13）
+
+结论：无高危。
+
+| 条目 | 处理 |
+|---|---|
+| 中-1：带 `GIT_INDEX_FILE` 并不能让 `hash-object` 走「索引里已有 CRLF 就不归一」的规则（review 实测 git 2.51.2）。录入的 blob 带 CRLF、`autocrlf` 开着时，没动过的文件会被判成「内容不同」，一次真 Lying 可能被误报成新码 | 已修：先比原样字节的 blob。新增 `an_unchanged_file_whose_recorded_blob_kept_crlf_does_not_count_as_changed` |
+| 低-1：导表工具独占着文件时 `hash-object` 整批失败，核对退回成「基线体检没通过」，正是要修的场景 | 已修：读不了的单个文件算被改了，不让整次核对失败。新增 `a_file_held_open_exclusively_counts_as_changed_instead_of_failing_the_check`（Windows，`share_mode(0)`） |
+| 低-2：第 3 次之后横幅是「不用处理：……点「跟进」」，自相矛盾；初始化、重建也报这个码，那里没有自动重试 | 已修：后端文案不再以「不用处理」开头，改说「不是基线出了问题」；前端只在还会自动再试时加「不用处理：」 |
+| 低-3：定时器与 wc.db 触发的重试叠加时，最多多出 1 次尝试 | 接受：计数封住了新定时器，不会循环；多一次就是多一遍录制，约 7 秒 |
+| 低-4：缺「核对本身失败 → 退回 lying」与 autocrlf 的用例 | 已补：`a_check_that_cannot_finish_keeps_the_refusal_as_a_lying_baseline`、上面的 CRLF 用例 |
 
 ### 计划没写的坑（续）
 
-- **`svn_baseline.rs` 里已有一条注释说「不能改用 `--stdin-paths`」**（`hash_blob_inner`）。那条说的是给内存里的内容算 blob；这里要的正是磁盘文件按自己路径过滤，两者不冲突，`hash_disk` 的文档里写明了。
+- **混合仓库平时 autocrlf 不起作用。** `.git/info/attributes` 固定有 `* -text`（`svn_attributes::EOL_RULE`）。CRLF 用例第一次写的时候没去掉这条规则，修之前就通过了，测的不是 review 说的形态。去掉规则后用例在修之前失败、修之后通过。规则缺失的仓库是真实存在的：被删掉，或者是老版本建的库（`has_eol_rule` 会在重建时补回）。
+- **「核对失败」用例第一版测不出那条路。** 被拦的是一个干净文件，核对就算做成了也会报 lying。改成只有 SVN 那条路认得出的文件，并先断言核对做成时会换码。
+- **TDD 的顺序（review 修复）。** CRLF 用例确认过修之前失败。独占用例没有单独对修之前的代码跑；按旧代码的路径（`hash-object` 整批报错 → `changed_of` 里 `unwrap` panic）它一定失败。
 
 ### 为什么这么改是安全的
 
 - 只改「被拦下之后报什么码」。体检判据、拦不拦、动不动 ref 都没变：两种码都是 `Err`，一个 ref 都不动（集成用例断言了 `svn/base`、`HEAD` 不动、没有残留）。
 - 换码要求**全部**被拦文件都能用「录制期间被改了」解释；核对本身出错退回原码。最坏情况是一次真问题被误认成「文件在变」：前端最多再自动试 2 次（每次一遍录制，约 7 秒），之后停下等人，横幅写着要点「跟进」。体检照样每次都拦，不会录出撒谎的基线。
-- 核对只读：`ls-files --stage`（libgit2）、`hash-object` 不带 `-w`、`svn status`。不写对象库、不改索引、不碰工作副本。
+- 核对只读：`ls-files --stage`（libgit2）、读文件、`hash-object` 不带 `-w`、`svn status`。不写对象库、不改索引、不碰工作副本。
 - 跟进模式下核对放在写树线程 `join` 之后，不与写树争候选索引文件。
 
 ## Task 2 前端

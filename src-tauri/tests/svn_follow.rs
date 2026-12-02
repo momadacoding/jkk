@@ -4091,9 +4091,10 @@ fn a_file_rewritten_after_the_status_scan_is_reported_as_changed_during_recordin
     };
     assert_eq!(code, CHANGED, "{message}");
     assert!(
-        message.starts_with("不用处理"),
-        "第一句先说要不要操作：{message}"
+        message.starts_with("有 1 个文件在录基线的这几秒里被改了"),
+        "{message}"
     );
+    assert!(message.contains("不是基线出了问题"), "{message}");
     assert!(message.contains(A), "列出被改的文件：{message}");
     assert!(!message.contains("基线体检没通过"), "{message}");
     assert_eq!(oid(&fx, "svn/base"), base);
@@ -4146,6 +4147,22 @@ fn a_file_deleted_after_recording_counts_as_changed() {
     assert_eq!(changed_of(&fx, &idx, &[A]), vec![A.to_string()]);
 }
 
+#[cfg(windows)]
+#[test]
+fn a_file_held_open_exclusively_counts_as_changed_instead_of_failing_the_check() {
+    // 独立 review 低-1：导表工具正以独占方式写着。读不了就是还在变；让整次核对失败的话，报回的
+    // 又是「基线体检没通过」
+    use std::os::windows::fs::OpenOptionsExt;
+    let fx = hybrid_with_colleague();
+    let idx = indexed(&fx);
+    let _held = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(fx.wc().join(A))
+        .unwrap();
+    assert_eq!(changed_of(&fx, &idx, &[A]), vec![A.to_string()]);
+}
+
 #[test]
 fn a_clean_file_or_one_missing_from_the_candidate_index_does_not_count_as_changed() {
     // 不在候选索引里的（墓碑对应的文件在服务器上又出现了）是真问题；内容与录入相同、SVN 也说
@@ -4153,6 +4170,42 @@ fn a_clean_file_or_one_missing_from_the_candidate_index_does_not_count_as_change
     let fx = hybrid_with_colleague();
     let idx = indexed(&fx);
     assert!(changed_of(&fx, &idx, &["Code/Gone.cs", B]).is_empty());
+}
+
+#[test]
+fn an_unchanged_file_whose_recorded_blob_kept_crlf_does_not_count_as_changed() {
+    // 独立 review 中-1：建库时 autocrlf 关着，录进去的 blob 带 CRLF；之后打开了 autocrlf。`git add`
+    // 见到索引里已有 CRLF 就不归一（safer-crlf），`hash-object` 不读索引、照样归一成 LF，两者对不上。
+    // 文件其实没动，不能算被改了。
+    //
+    // 混合仓库平时有 `.git/info/attributes` 的 `* -text`，autocrlf 不起作用；规则缺失（被删、老版本建的
+    // 库，`svn_init` 的 `has_eol_rule` 会在重建时补回）时才是这个形态，所以先把它去掉
+    let fx = hybrid_with_colleague();
+    std::fs::remove_file(fx.wc().join(".git/info/attributes")).unwrap();
+    write(&fx, B, "b1\r\n");
+    tortoise_commit(&fx, B);
+    git(&fx, &["config", "core.autocrlf", "false"]);
+    let idx = indexed(&fx);
+    git(&fx, &["config", "core.autocrlf", "true"]);
+    assert!(changed_of(&fx, &idx, &[B]).is_empty());
+}
+
+#[test]
+fn a_check_that_cannot_finish_keeps_the_refusal_as_a_lying_baseline() {
+    // 核对本身没做成（这里是单元枚举失败）：宁可照旧停下。A 只有 SVN 那条路认得出（录入的就是改过
+    // 的内容），核对做成了就该换码——先确认这一点，失败路径的断言才有意义
+    let fx = hybrid_with_colleague();
+    let wc = fx.wc_str();
+    write(&fx, A, "a-tool\n");
+    let idx = indexed(&fx);
+    let (code, message) = explained_code(&fx, &idx, &[A]);
+    assert_eq!(code, CHANGED, "前提：核对做成时换码，{message}");
+
+    let mut cfg = read_config(&wc).unwrap();
+    cfg.whitelist = vec!["Nope/".to_string()];
+    let map = read_base_map(&wc, "svn/base").unwrap();
+    let e = explain_lying(&wc, &cfg, &idx, &map, &[A.to_string()], "基线没有推进。");
+    assert_eq!(e.code, "svn_baseline_lying", "{}", e.message);
 }
 
 #[test]
@@ -4165,7 +4218,7 @@ fn one_unexplained_file_keeps_the_whole_refusal_as_a_lying_baseline() {
     let (code, message) = explained_code(&fx, &idx, &[A]);
     assert_eq!(code, CHANGED, "{message}");
     assert!(
-        message.contains("不用处理：有 1 个文件在录基线的这几秒里被改了"),
+        message.starts_with("有 1 个文件在录基线的这几秒里被改了"),
         "{message}"
     );
 

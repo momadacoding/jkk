@@ -824,7 +824,7 @@ describe('handleAutoFollow（事故分析 6.12）', () => {
       const seen = await once(d, log, 'k1')
 
       expect(d.autoTried.current).toBeNull()
-      expect(seen).toContain('autoSkip:k1|被改了。5 秒后自动再试。\n  - Code/A.cs')
+      expect(seen).toContain('autoSkip:k1|不用处理：被改了。5 秒后自动再试。\n  - Code/A.cs')
       const w = seen.indexOf('wait:5000')
       expect(w).toBeGreaterThan(-1)
       expect(seen.indexOf('nudge')).toBeGreaterThan(w)
