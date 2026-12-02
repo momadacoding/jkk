@@ -114,6 +114,7 @@ import {
 } from '../engine/svnMismatch'
 import { createSingleFlight } from '@/engine/singleFlight'
 import { samePath } from '../engine/path'
+import { branchOfWorktree, worktreeOfBranch } from '../engine/sidebarLink'
 import { isProtectedBaseline, visibleSections } from '../engine/capabilities'
 import { describeDiscard } from '../engine/discardConfirm'
 import { countConflicts, operationControls, repoStateBanner, type OperationControls } from '../engine/conflicts'
@@ -122,7 +123,7 @@ import { MergeDriverBanner } from './MergeDriverBanner'
 import { mergeRiskConfirm, triggersMerge } from '@/engine/mergeDrivers'
 import { useConfirm } from './ConfirmDialog'
 import { save } from '@tauri-apps/plugin-dialog'
-import type { CommitNode } from '../engine/types'
+import type { CommitNode, Worktree } from '../engine/types'
 import { commitBeforeFollowWarning } from '@/engine/svnCommitGuard'
 import {
   commitMenu,
@@ -261,6 +262,7 @@ export function RepoTab({
   }, [state.status])
   const [selectedBranch, setSelectedBranch] = useState<string | null>(null)
   const [selectedTag, setSelectedTag] = useState<string | null>(null)
+  /** 选中的 worktree 的路径。不存名字：名字是目录名，不同位置的同名目录会撞。 */
   const [selectedWorktree, setSelectedWorktree] = useState<string | null>(null)
   // 侧边栏单击定位的请求计数，见 GraphView 的 `revealSeq`
   const [revealSeq, setRevealSeq] = useState(0)
@@ -886,12 +888,17 @@ export function RepoTab({
     await refreshUpstream(path)
   }, [state.path, refreshGraph, refreshUpstream])
 
-  /** 单击分支：只选中并把 graph 定位到它的 tip，不碰工作区。 */
+  /**
+   * 单击分支：只选中并把 graph 定位到它的 tip，不碰工作区。
+   *
+   * 检出着它的 worktree 一并高亮；没有就清掉 worktree 的旧选中，免得两边各亮一个不相干的。
+   */
   const handleSelectBranch = useCallback((name: string, hash: string) => {
     setSelectedBranch(name)
+    setSelectedWorktree(worktreeOfBranch(state.worktrees, state.refs, name, hash)?.path ?? null)
     setViewMode('commits') // 否则在 Local Changes 视图下点分支毫无反馈
     revealCommit(hash)
-  }, [revealCommit])
+  }, [revealCommit, state.worktrees, state.refs])
 
   /**
    * 单击 tag：只选中并把 graph 定位到它指向的提交，不碰工作区。
@@ -932,9 +939,11 @@ export function RepoTab({
     })
   }, [runAndRefresh, clearError, state.headHash, state.path, refreshHead, refreshGraph, refreshStatus, refreshUpstream])
 
-  /** 单击 worktree：把 graph 定位到它的 HEAD，同样不碰工作区。 */
-  const handleSelectWorktree = useCallback((headHash: string, name: string) => {
-    setSelectedWorktree(name)
+  /** 单击 worktree：把 graph 定位到它的 HEAD，同样不碰工作区。它检出的本地分支一并高亮。 */
+  const handleSelectWorktree = useCallback((wt: Worktree) => {
+    const { head: headHash, name } = wt
+    setSelectedWorktree(wt.path)
+    setSelectedBranch(branchOfWorktree(state.refs, wt))
     setViewMode('commits')
     // 游离 HEAD 指向的提交可能不在任何分支上，也就不在这张图里。
     // 直接选中会留下一个悬空的 selectedId——详情面板空白且毫无解释，
@@ -944,7 +953,7 @@ export function RepoTab({
       return
     }
     revealCommit(headHash)
-  }, [revealCommit, state.commits, reportError])
+  }, [revealCommit, state.commits, state.refs, reportError])
 
   /**
    * 文件历史 / Blame 里的「在提交图中定位」。
@@ -1616,9 +1625,7 @@ export function RepoTab({
                 openPaths={openPaths}
                 onOpenInNewTab={onOpenInNewTab}
                 onSelect={handleSelectWorktree}
-                selectedPath={
-                  state.worktrees.find((w) => w.name === selectedWorktree)?.path ?? null
-                }
+                selectedPath={selectedWorktree}
                 onCreate={(name) => runAndRefresh('create_worktree', { name }, async () => await refreshWorktrees(state.path!))}
                 onDelete={handleDeleteWorktree}
               />
