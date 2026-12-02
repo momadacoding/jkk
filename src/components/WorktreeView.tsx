@@ -20,8 +20,13 @@ interface WorktreeViewProps {
    */
   onDelete: (worktreePath: string, force: boolean) => Promise<void>
   onCreate: (name: string) => void
-  /** 单击：把 graph 定位到该 worktree 的 HEAD。传入完整 oid。 */
-  onSelect: (headHash: string, name: string) => void
+  /**
+   * 单击：把 graph 定位到该 worktree 的 HEAD。
+   *
+   * 传整个 worktree 而不是名字：名字取的是目录名，`C:/a/app` 和 `C:/b/app` 会重名，
+   * 按名字回查会选中另一行。
+   */
+  onSelect: (worktree: Worktree) => void
   /** 当前被单击选中的 worktree 路径。 */
   selectedPath: string | null
 }
@@ -77,7 +82,7 @@ export function WorktreeView({
             ].filter(Boolean).join(' ')}
             title={`${wt.path}\n单击定位到它的 HEAD · ${isOpen ? '双击切到它的标签页' : '双击在新标签页打开'} · 右键更多操作`}
             // 单击只定位，不碰工作区——与分支列表保持一致的交互
-            onClick={() => onSelect(wt.head, wt.name)}
+            onClick={() => onSelect(wt)}
             // 不加 isOpen 判断：App 的 openInNewTab 本来就会「已开就切过去」，
             // 在这里拦一道只会让双击已打开的 worktree 毫无反应
             onDoubleClick={() => onOpenInNewTab(wt.path)}
