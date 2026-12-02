@@ -465,17 +465,30 @@ impl SupersedeBlobs {
         max_bytes: u64,
     ) -> Self {
         let mut me = Self::default();
-        let mut triples: Vec<[Option<&str>; 3]> = Vec::new();
+        let mut checks: Vec<(&str, Option<&str>, &str)> = Vec::new();
         for (e, paths) in items {
             for p in paths.iter() {
                 if let Pre::Check { svn, base, mine } = pre_check(e, p, false) {
-                    triples.push([Some(svn), base, Some(mine)]);
+                    checks.push((svn, base, mine));
                 }
             }
         }
+        // 新文件的合并基础是空 blob：先写进对象库，再和别的 blob 一样经 `cat-file` 读（有 replace ref
+        // 时读到的与原来逐个读的一样，独立 review 第 6 条）。算不出来的那几组不预读，核对时照旧报错
+        me.empty = if checks.iter().any(|(_, base, _)| base.is_none()) {
+            hash_empty(repo)
+                .map_err(|e| log::warn!("F2 ①：预读时算不出空 blob：{}", e.message))
+                .ok()
+        } else {
+            None
+        };
+        let empty = me.empty.clone();
+        let triples: Vec<[&str; 3]> = checks
+            .iter()
+            .filter_map(|(svn, base, mine)| Some([*svn, base.or(empty.as_deref())?, *mine]))
+            .collect();
         let oids: Vec<&str> = triples
             .iter()
-            .flatten()
             .flatten()
             .copied()
             .collect::<BTreeSet<&str>>()
@@ -495,18 +508,18 @@ impl SupersedeBlobs {
         let mut want: BTreeSet<&str> = BTreeSet::new();
         let mut total: u64 = 0;
         for t in &triples {
-            let three: Vec<&str> = t.iter().flatten().copied().collect();
-            let Some(sizes) = three
+            let Some(sizes) = t
                 .iter()
                 .map(|o| me.sizes.get(*o).copied())
                 .collect::<Option<Vec<u64>>>()
             else {
                 continue;
             };
-            let pick: Vec<&str> = if sizes.iter().any(|n| *n > MAX_BYTES) {
-                three[..1].to_vec()
+            // 一组里的 OID 可能相同（比如 SVN 版本与父版本相同）：去重之后再算字节数，否则同一份算两次
+            let pick: BTreeSet<&str> = if sizes.iter().any(|n| *n > MAX_BYTES) {
+                [t[0]].into_iter().collect()
             } else {
-                three
+                t.iter().copied().collect()
             };
             let add: u64 = pick
                 .iter()
@@ -545,14 +558,23 @@ impl SupersedeBlobs {
         if let Some(b) = &self.empty {
             return Ok(b.clone());
         }
-        let b = run_git_stdin(repo, &["hash-object", "-w", "--stdin"], b"")?
-            .trim()
-            .to_string();
-        self.sizes.insert(b.clone(), 0);
-        self.contents.insert(b.clone(), Vec::new());
+        let b = hash_empty(repo)?;
         self.empty = Some(b.clone());
         Ok(b)
     }
+
+    /// 缓存里 `oid` 的内容（测试核对预读真的命中了用）。
+    #[doc(hidden)]
+    pub fn cached(&self, oid: &str) -> Option<&[u8]> {
+        self.contents.get(oid).map(Vec::as_slice)
+    }
+}
+
+/// 把空 blob 写进对象库，返回它的 OID。
+fn hash_empty(repo: &str) -> Result<String> {
+    Ok(run_git_stdin(repo, &["hash-object", "-w", "--stdin"], b"")?
+        .trim()
+        .to_string())
 }
 
 /// 一次 `git cat-file --batch-check=%(objectsize)` 量 `oids` 的大小。不存在的对象（输出 `<名字> missing`）

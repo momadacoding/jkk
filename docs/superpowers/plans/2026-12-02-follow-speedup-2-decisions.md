@@ -10,7 +10,7 @@
 | 1 ① 复核走 wc.db | 完成 | `svn_wcdb.rs`（`node_statuses_confirming`、`confirmedDirs`）、`svn_nodes.rs`（`only_ignored_below`）、`svn_follow.rs`（`still_valid` 改调）、`tests/svn_recheck_wcdb.rs`（+7 个场景） | 桩下 5 个等价测试失败；实现后 `cargo test --test svn_recheck_wcdb` 26 过 1 忽略 |
 | 2 ② supersede 批量读 blob | 完成 | `svn_follow_disk.rs`（`SupersedeEntries`、`Pre`/`pre_check`、`SupersedeBlobs`、`parse_batch`）、`git_cli.rs`（`run_git_stdin_bytes`）、`svn_follow.rs`（`supersede_plan`）、`tests/svn_follow_supersede_budget.rs`、`tests/svn_supersede_blobs.rs` | 预算测试改前 `cat-file` 40、`hash-object` 3（失败），改后 2 / 2；`svn_supersede_blobs` 4 过；`svn_follow` 144、`svn_follow_hooks` 40、`svn_follow_snapshot` 12、两个旧预算测试全过；clippy 无告警 |
 | 3 提交说明 | 完成 | `svn_follow.rs`（`commit_subjects`、`note_subjects`、`manual_subjects`）、`src/engine/svnFollow.ts`、`tests/vitest/svnFollow.test.ts`、`tests/layout/harness.tsx`、`tests/svn_backend.rs`、`tests/svn_follow.rs` | `svn_follow` 144、`svn_backend` 36、`pnpm build`、`pnpm test` 2227、`pnpm test:layout` 230 全过；harness 截图核对 |
-| 4 验证与 review | 未开始 | | |
+| 4 验证与 review | 完成 | 提交 `146fbf9`；review 修复另一提交，新增 `tests/svn_recheck_wcdb_follow.rs` | `cargo fmt --check`、`cargo clippy --all-targets` 无告警；`cargo test --lib` 251 过；129 个集成测试二进制分 5 批全部 ok；`pnpm build`、`pnpm test` 2227、`pnpm test:layout` 230 全过。独立 review：无阻断，8 条全部处理；修复后 `svn_recheck_wcdb` 26、`svn_recheck_wcdb_follow` 1、`svn_supersede_blobs` 5、`svn_follow_supersede_budget` 1、`svn_follow` 144、`svn_follow_hooks` 40、`svn_follow_snapshot` 12、`pnpm test` 2227、`pnpm test:layout` 230 全过 |
 
 ## 决策条目
 
@@ -33,7 +33,7 @@
   - 纯 ASCII 目录从仓库根带 `@` 一次传：输出路径是 `E@y\x.tmp`，**不带** peg 的 `@`，归一后与目录前缀直接比。
   - `--depth immediates --no-ignore` 对被忽略的子目录只列一条 `I`，不往下列；全量 `status -v --no-ignore` 也不往下列，两边一致。
   - 目录自身只改属性时在输出里有一条（`props="modified"`），按「目录自身」跳过。
-- **偏离计划**：含非 ASCII 字符的目录逐个在目录里跑（每个一个 svn 进程），超过 `MAX_CONFIRM_ONE_BY_ONE = 8` 个直接答「不是」、退回全量 `svn status`。8 是按「全量 status 约 1.1–1.3 s、一个 svn 进程 0.1–0.15 s」估的，未在现场实测。ACP 936 的机器上中文相对路径大概能直接传，但没有实测，不按机器区分。
+- **偏离计划**：含非 ASCII 字符的目录逐个在目录里跑（每个一个 svn 进程），超过 `MAX_CONFIRM_ONE_BY_ONE = 8` 个时报错、退回全量 `svn status`。8 是按「全量 status 约 1.1–1.3 s、一个 svn 进程 0.1–0.15 s」估的，未在现场实测。ACP 936 的机器上中文相对路径大概能直接传，但没有实测，不按机器区分。
 - **偏离计划**：`node_statuses` 不是「传一个永远答否的确认函数」，而是不传（`None`）：保留在第一个目录上立刻退回、日志原文逐字不变。确认路径下收齐所有目录后只问一次。
 - **为什么安全**：确认只把「svn 也会丢掉的条目」放行。svn 路径 `read_node_status` 丢掉 `item="ignored"`（`svn_nodes.rs:66`），所以只含被忽略条目的受控目录在两条路上都没有子项、`dir_revs` 都不把它当目录。任何非 `ignored` 的子项（`?`、`~`、external）都答「不是」；命令出错、XML 读不懂也退回。等价性由 `assert_equivalent_by` 在 5 种形态上钉住（只含被忽略文件 + 被忽略子目录、目录自身改属性、继承的 `svn:global-ignores`、中文 / 空格 / `@` 目录名、8 个非 ASCII 目录）。
 - **测试覆盖**：退回的 3 种（混入未版本控制文件、只有未版本控制文件、确认出错且日志带原因）；第一个等价测试先断言不确认时退回，证明测的是现场那一类，并断言只问一次、只问那一个目录。
@@ -62,3 +62,18 @@
 - **为什么安全**：只是报告与冲突结局里多一个字段，不是命令签名改动，不新增 invoke。`FollowReport` 的字段带 `serde(default)`，旧 journal 读回由 `a_follow_report_from_before_commit_subjects_reads_back` 钉住；`NeedsManual` 只序列化、不进 journal。说明取自重放用的同一份 `ReplayCommit`，不多起进程。
 - **视觉核对**：Vite dev server + Playwright 打开的有头 Chromium（1100×800，DPR 1）看 `follow-report-long`：「丢弃的 commit」每行的长说明自动换行，hash 灰色靠右；分组名 `commit ffffffffff「…」` 一行放得下。用的是 harness，**没在 Tauri 真实窗口里看**。
 - **待用户看实物再定**：说明在前、hash 在后的排法；说明沿用路径那一列的等宽字体。
+
+### Task 4（独立 review，opus 子代理，2026-12-03）
+
+review 无阻断项，8 条全部处理：
+
+| 第几条 | 级别 | 问题 | 处理 |
+|---|---|---|---|
+| 1 | 应修 | 预读等价测试在缓存为空时也会绿，边缘形态从没证明是从缓存读的 | 加 `SupersedeBlobs::cached`（`doc(hidden)`），新测试 `the_preload_really_serves_each_shape_from_the_cache` 逐个核对 replace ref、9 MB 文本只读 SVN 那份、9 MB 二进制、UTF-16 三份、空 blob、不存在的对象不进缓存 |
+| 2 | 应修 | 冲突框的布局场景没有长说明 | `follow-conflict-long` 加 `commitSubjects`，`pnpm test:layout` 230 过 |
+| 3 | 小 | 超过 8 个非 ASCII 目录时日志说「svn 确认这些条目不全是被忽略的」，与事实不符 | `only_ignored_below` 改为报错，日志写真实原因，退回类别不变；测试断言原因文字 |
+| 4 | 小 | 「一次问完」的断言对空列表也成立 | 改成 `assert_eq!(asked, [["Code/Empty"]])` |
+| 5 | 小 | 没有端到端证明跟进的复核不再退回 | 新测试二进制 `svn_recheck_wcdb_follow.rs`：真实自动跟进，性能记录里每条 `wc.db node status` 都是 `ok: true`、`confirmedDirs ≥ 1` |
+| 6 | 小 | 空 blob 直接塞进缓存，不经 `cat-file`，有 replace ref 时与原来不同 | **偏离 review 建议**：没有只记日志，而是预读时先 `hash-object -w` 再与别的 blob 一起经 `cat-file --batch` 读；`empty_blob()` 不再往缓存里塞东西。进程数不变（`hash-object` 仍一次） |
+| 7 | 小 | 预算测试的模块文档还写着 `hash-object` 不超过 1 个 | 改成不超过 2 个，并写明各是哪个 |
+| 8 | 小 | 同一组里重复的 OID 被算两次字节数；全被挡住时也预读 | 第一点改为先去重再算；第二点只多两个进程、不影响结论，保留 |

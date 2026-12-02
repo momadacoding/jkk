@@ -91,7 +91,7 @@ pub const MAX_CONFIRM_ONE_BY_ONE: usize = 8;
 ///
 /// - svn.exe 按系统 ACP 转换命令行参数，ACP 1252 的机器上中文参数（相对路径也一样）全变成 `?`。
 ///   含非 ASCII 字符的目录各在目录**里面**跑、不带 target；超过 [`MAX_CONFIRM_ONE_BY_ONE`] 个时
-///   直接答「不是」，让调用方退回全量 `svn status`（逐个起进程不比它快）。
+///   报错（不是答「不是」：日志写真实原因），让调用方退回全量 `svn status`（逐个起进程不比它快）。
 /// - 纯 ASCII 的从仓库根一次传，每个过 [`peg_safe`]（目录名里的 `@`）；输出里的路径不带 peg 的 `@`。
 /// - 目录自身也可能出现在输出里（只改了属性时），它不算子项。
 pub fn only_ignored_below(repo: &str, dirs: &[String]) -> std::result::Result<bool, String> {
@@ -112,12 +112,12 @@ pub fn only_ignored_below(repo: &str, dirs: &[String]) -> std::result::Result<bo
             .all(|e| own(e.path.trim_end_matches('/')) || e.item == "ignored"))
     };
     let (ascii, other): (Vec<&String>, Vec<&String>) = dirs.iter().partition(|d| d.is_ascii());
+    // 报成「出错」而不是「不是」：退回日志里写的是真实原因，不是「svn 确认了不全是被忽略的」
     if other.len() > MAX_CONFIRM_ONE_BY_ONE {
-        log::info!(
-            "发布前复核：{} 个含非 ASCII 字符的目录要逐个确认，超过 {MAX_CONFIRM_ONE_BY_ONE} 个，不确认",
+        return Err(format!(
+            "{} 个含非 ASCII 字符的目录要逐个确认，超过 {MAX_CONFIRM_ONE_BY_ONE} 个，不确认",
             other.len()
-        );
-        return Ok(false);
+        ));
     }
     let check = || -> Result<bool> {
         let targets: Vec<String> = ascii

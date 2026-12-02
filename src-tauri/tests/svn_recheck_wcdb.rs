@@ -439,13 +439,11 @@ fn a_versioned_directory_holding_only_ignored_files_reads_the_same() {
         })
     };
     assert_equivalent_by(&fx, &code(), &read);
-    assert!(
-        asked
-            .borrow()
-            .iter()
-            .all(|d| d == &vec!["Code/Empty".to_string()]),
-        "只确认那一个目录，而且一次问完：{:?}",
-        asked.borrow()
+    // `assert_equivalent_by` 只读一次 wc.db：确认也只问一次，问的就是那一个目录
+    assert_eq!(
+        *asked.borrow(),
+        vec![vec!["Code/Empty".to_string()]],
+        "只确认那一个目录，而且一次问完"
     );
 }
 
@@ -526,6 +524,12 @@ fn too_many_non_ascii_directories_fall_back() {
         .collect();
     add_ignored_only_dirs(&fx, &names);
     assert_falls_back_by(&fx, &code(), HIDDEN, &confirmed);
+    // 日志写的是真实原因，不是「svn 确认了不全是被忽略的」（独立 review 第 3 条）
+    let why = confirmed(&fx.wc_str(), &code()).unwrap_err();
+    assert!(
+        why.contains("含非 ASCII 字符的目录") && !why.contains("svn 确认这些条目"),
+        "{why}"
+    );
     // 少一个就照样认得出：拿掉一个目录里的文件，它就没有要确认的条目了
     std::fs::remove_file(fx.wc().join(&names[0]).join("x.asset")).unwrap();
     assert_equivalent_by(&fx, &code(), &confirmed);

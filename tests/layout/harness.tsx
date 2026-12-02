@@ -169,6 +169,12 @@ function FollowConflict() {
       preview: null,
       disk: { kind: 'usable' },
     })),
+    // 开头那句写出冲突的提交说明（计划 2026-12-02-follow-speedup-2 §3.3），说明可能很长
+    commitSubjects: {
+      ['c'.repeat(40)]:
+        '小婉问答：把联盟主界面的入口改成按钮，顺带修掉切页时的闪烁、对话框关不掉、红点不消失、' +
+        '切到后台再回来时列表滚动位置丢失这几个问题，另外把调试日志的开关挪到设置页',
+    },
   })
   return (
     <OpenOnMount

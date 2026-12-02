@@ -229,6 +229,43 @@ fn preloaded_and_one_by_one_reach_the_same_verdicts() {
     );
 }
 
+/// 上面的等价测试里，预读要是悄悄失败（缓存为空），两边都走逐个读，测试照样绿（独立 review 第 1 条）。
+/// 这里核对各种形态真的是从缓存里读的，读到的就是 `cat-file blob` 会读到的那一份。
+#[test]
+fn the_preload_really_serves_each_shape_from_the_cache() {
+    let fx = fixture();
+    let e = entries(&fx);
+    let pre = SupersedeBlobs::preload(&fx.repo, &[(&e, &fx.paths)]);
+    let at = |rev: &str, path: &str| git(&fx.repo, &["rev-parse", &format!("{rev}:{path}")]);
+    let blob_of = |oid: &str| {
+        app_lib::engine::git_cli::run_git_bytes(&fx.repo, &["cat-file", "blob", oid]).unwrap()
+    };
+    // replace ref：缓存按原 OID 存，内容是替换后的，与 `cat-file blob` 一样
+    let replaced = at(&fx.new_base, "replaced.txt");
+    assert_eq!(pre.cached(&replaced), Some(&b"R\nq\nadd\n"[..]));
+    assert_eq!(
+        pre.cached(&replaced).unwrap(),
+        blob_of(&replaced).as_slice()
+    );
+    // 9 MB 的一组只读 SVN 那一份
+    let big = at(&fx.new_base, "bigtext.txt");
+    assert_eq!(pre.cached(&big).map(<[u8]>::len), Some(blob_of(&big).len()));
+    assert!(pre.cached(&at(&fx.commit, "bigtext.txt")).is_none());
+    assert!(pre.cached(&at(&fx.new_base, "bigbin.bin")).is_some());
+    // UTF-16 的三份都读了
+    for rev in [&fx.parent, &fx.commit, &fx.new_base] {
+        assert!(pre.cached(&at(rev, "bom.txt")).is_some(), "{rev}");
+    }
+    // 新文件的合并基础：空 blob 同样经 `cat-file` 读
+    let empty = run_git_stdin(&fx.repo, &["hash-object", "--stdin"], b"")
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(pre.cached(&empty), Some(&b""[..]));
+    // 不存在的对象不进缓存
+    assert!(pre.cached(&at(&fx.commit, "ghost.txt")).is_none());
+}
+
 #[test]
 fn a_small_preload_limit_reaches_the_same_verdicts() {
     let fx = fixture();
