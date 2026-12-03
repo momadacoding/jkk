@@ -167,6 +167,15 @@ export function DeleteBranchDialog({
   const [busyAttempt, setBusyAttempt] = useState(0)
   /** 占用面板正在结束某个进程：这时点删除会和它并发，先禁掉。 */
   const [endingHolder, setEndingHolder] = useState(false)
+  /**
+   * 后端说脏了 / 坏了的那个 worktree 的路径；再点删除时对它带 force。
+   *
+   * 以前这里没有这一层：后端那段说明写着「确认要删的话可以继续」，可这个框每次都发
+   * `force: false`，点多少次都撞同一个错，脏 worktree 检出的分支在这里永远删不掉。
+   *
+   * 记路径而不是一个布尔：PR 列表晚到的重查可能换了 worktree，用户确认的只是上一个。
+   */
+  const [forceWorktreePath, setForceWorktreePath] = useState<string | null>(null)
   const [alsoRemote, setAlsoRemote] = useState(false)
   /**
    * 探测答了「远程上已经没有」的那条远程分支，形如 `origin\0feat/x`。
@@ -269,6 +278,8 @@ export function DeleteBranchDialog({
   // 用户根本没机会决定要不要连远程一起删
   const ready = info !== null
   const unmerged = info === null ? null : unmergedNote(info, mergedPullRequests)
+  /** 这一次删除会对 worktree 带 force；按钮文案跟着换，和侧边栏的删除框一致。 */
+  const forcing = alsoWorktree && info?.worktree != null && info.worktree.path === forceWorktreePath
 
   /**
    * 跑删除，跑完之前弹框留在原地。
@@ -287,6 +298,7 @@ export function DeleteBranchDialog({
       alsoRemote,
       alsoWorktree,
       remoteGone,
+      forceWorktree: forcing,
     })
     busyRef.current = true
     setBusy(true)
@@ -296,7 +308,13 @@ export function DeleteBranchDialog({
         setCompleted((steps) => [...steps, step])
       })
     } catch (err) {
-      setBusyAttempt((n) => (toErrorCode(err) === WORKTREE_BUSY ? n + 1 : 0))
+      const code = toErrorCode(err)
+      // 脏和坏都是「用户确认后可以继续」的，其余（锁住、目录被占用）再点也没用。
+      // 这两个码只有删 worktree 那一步会报，所以 targets.worktreePath 就是被拦的那个
+      if ((code === 'worktree_dirty' || code === 'worktree_broken') && targets.worktreePath) {
+        setForceWorktreePath(targets.worktreePath)
+      }
+      setBusyAttempt((n) => (code === WORKTREE_BUSY ? n + 1 : 0))
       setDeleteError(toErrorMessage(err))
       busyRef.current = false
       setBusy(false)
@@ -374,7 +392,11 @@ export function DeleteBranchDialog({
                 type="checkbox"
                 checked={alsoWorktree}
                 disabled={busy}
-                onChange={(e) => setAlsoWorktree(e.target.checked)}
+                onChange={(e) => {
+                  setAlsoWorktree(e.target.checked)
+                  // 取消勾选等于收回了确认：再勾上时 worktree 可能已经变了，得重新查一次脏
+                  if (!e.target.checked) setForceWorktreePath(null)
+                }}
               />
               <span>Also delete worktree</span>
               <span className="dlg-value"><FolderGlyph />{info.worktree.name}</span>
@@ -438,7 +460,7 @@ export function DeleteBranchDialog({
             disabled={!ready || busy || endingHolder}
             onClick={() => void confirm()}
           >
-            {busy ? 'Deleting…' : 'Delete'}
+            {busy ? 'Deleting…' : forcing ? '仍要删除' : 'Delete'}
           </button>
         </div>
       </div>

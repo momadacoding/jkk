@@ -39,7 +39,7 @@ const MERGED_PR: PullRequest = {
   url: 'https://example.invalid/pr/7',
 }
 
-type Targets = { remote: unknown; worktreePath: string | null; staleRemote?: unknown }
+type Targets = { remote: unknown; worktreePath: string | null; staleRemote?: unknown; forceWorktree?: boolean }
 type OnStepDone = (step: BranchDeletionStep) => void
 
 /** 一个手动放行的 Promise：用来让「带合并点的重查」停在半路。 */
@@ -155,6 +155,124 @@ describe('DeleteBranchDialog', () => {
       remote: { remote: 'origin', branch: 'feat/x' },
       worktreePath: null,
       staleRemote: null,
+    })
+  })
+
+  describe('worktree 脏或坏了：确认后带 force 重删', () => {
+    const WITH_WORKTREE: DeleteInfo = { ...INFO, worktree: { name: 'wt', path: 'C:/wt' } }
+    // Tauri 的 invoke 失败时抛的是序列化后的普通对象，不是 Error
+    const rejection = (code: string) => ({ code, message: `${code} 的说明` })
+    const forcedButton = () => screen.getByRole('button', { name: '仍要删除' }) as HTMLButtonElement
+
+    it.each(['worktree_dirty', 'worktree_broken'])(
+      '%s：按钮换成「仍要删除」，再点一次那一步带 force（以前每次都发 force:false，永远删不掉）',
+      async (code) => {
+        invokeMock.mockResolvedValue(WITH_WORKTREE)
+        const onConfirm = vi
+          .fn<(targets: Targets, onStepDone: OnStepDone) => Promise<void>>()
+          .mockRejectedValueOnce(rejection(code))
+          .mockResolvedValue(undefined)
+
+        render(retryDialog(onConfirm))
+        await waitFor(() => expect(deleteButton().disabled).toBe(false))
+        fireEvent.click(deleteButton())
+        expect(await screen.findByText(new RegExp(`${code} 的说明`))).toBeTruthy()
+        expect(onConfirm.mock.calls[0][0]).not.toHaveProperty('forceWorktree')
+
+        fireEvent.click(forcedButton())
+        await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(2))
+        expect(onConfirm.mock.calls[1][0]).toMatchObject({ worktreePath: 'C:/wt', forceWorktree: true })
+      },
+    )
+
+    it('别的失败（比如被锁）不升级：再点也照旧不带 force', async () => {
+      invokeMock.mockResolvedValue(WITH_WORKTREE)
+      const onConfirm = vi
+        .fn<(targets: Targets, onStepDone: OnStepDone) => Promise<void>>()
+        .mockRejectedValueOnce(rejection('worktree_locked'))
+        .mockResolvedValue(undefined)
+
+      render(retryDialog(onConfirm))
+      await waitFor(() => expect(deleteButton().disabled).toBe(false))
+      fireEvent.click(deleteButton())
+      expect(await screen.findByText(/worktree_locked 的说明/)).toBeTruthy()
+      expect(screen.queryByRole('button', { name: '仍要删除' })).toBeNull()
+
+      fireEvent.click(deleteButton())
+      await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(2))
+      expect(onConfirm.mock.calls[1][0]).not.toHaveProperty('forceWorktree')
+    })
+
+    it('撞上脏之后取消勾选 worktree：按钮退回 Delete，不带 force', async () => {
+      invokeMock.mockResolvedValue(WITH_WORKTREE)
+      const onConfirm = vi
+        .fn<(targets: Targets, onStepDone: OnStepDone) => Promise<void>>()
+        .mockRejectedValueOnce(rejection('worktree_dirty'))
+        .mockResolvedValue(undefined)
+
+      render(retryDialog(onConfirm))
+      await waitFor(() => expect(deleteButton().disabled).toBe(false))
+      fireEvent.click(deleteButton())
+      await screen.findByRole('button', { name: '仍要删除' })
+
+      fireEvent.click(screen.getByRole('checkbox', { name: /Also delete worktree/ }))
+      fireEvent.click(deleteButton())
+      await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(2))
+      expect(onConfirm.mock.calls[1][0]).toMatchObject({ worktreePath: null })
+      expect(onConfirm.mock.calls[1][0]).not.toHaveProperty('forceWorktree')
+    })
+
+    it('取消再勾上 worktree：之前的确认作废，重新按不带 force 查一次脏', async () => {
+      invokeMock.mockResolvedValue(WITH_WORKTREE)
+      const onConfirm = vi
+        .fn<(targets: Targets, onStepDone: OnStepDone) => Promise<void>>()
+        .mockRejectedValueOnce(rejection('worktree_dirty'))
+        .mockResolvedValue(undefined)
+
+      render(retryDialog(onConfirm))
+      await waitFor(() => expect(deleteButton().disabled).toBe(false))
+      fireEvent.click(deleteButton())
+      await screen.findByRole('button', { name: '仍要删除' })
+
+      const box = screen.getByRole('checkbox', { name: /Also delete worktree/ })
+      fireEvent.click(box)
+      fireEvent.click(box)
+      fireEvent.click(deleteButton())
+      await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(2))
+      expect(onConfirm.mock.calls[1][0]).toMatchObject({ worktreePath: 'C:/wt' })
+      expect(onConfirm.mock.calls[1][0]).not.toHaveProperty('forceWorktree')
+    })
+
+    it('重查换了 worktree：上一个的确认不沿用到新的那个上', async () => {
+      let current = WITH_WORKTREE
+      invokeMock.mockImplementation(async () => current)
+      const onConfirm = vi
+        .fn<(targets: Targets, onStepDone: OnStepDone) => Promise<void>>()
+        .mockRejectedValueOnce(rejection('worktree_dirty'))
+        .mockResolvedValue(undefined)
+      const withPrs = (prs: PullRequest[]) => (
+        <DeleteBranchDialog
+          repoPath="C:\\repo"
+          name="feat/x"
+          capabilities={ALL_CAPABILITIES}
+          mergedPullRequests={prs}
+          onCancel={() => {}}
+          onConfirm={onConfirm}
+        />
+      )
+
+      const { rerender } = render(withPrs([]))
+      await waitFor(() => expect(deleteButton().disabled).toBe(false))
+      fireEvent.click(deleteButton())
+      await screen.findByRole('button', { name: '仍要删除' })
+
+      current = { ...WITH_WORKTREE, worktree: { name: 'wt2', path: 'C:/wt2' } }
+      rerender(withPrs([MERGED_PR]))
+      await waitFor(() => expect(screen.getByText('wt2')).toBeTruthy())
+      fireEvent.click(deleteButton())
+      await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(2))
+      expect(onConfirm.mock.calls[1][0]).toMatchObject({ worktreePath: 'C:/wt2' })
+      expect(onConfirm.mock.calls[1][0]).not.toHaveProperty('forceWorktree')
     })
   })
 
