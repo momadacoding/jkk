@@ -146,6 +146,38 @@ pub fn write_config(repo_root: &str, cfg: &SvnConfig) -> Result<()> {
 /// 这个文件每次刷新都有人读，写一半被读到就是一条「配置坏了」的红条。
 pub fn set_svn_user(repo_root: &str, user: &str) -> Result<()> {
     read_config(repo_root)?;
+    edit_keys(repo_root, |fields| match user.trim() {
+        "" => {
+            fields.remove("svnUser");
+        }
+        me => {
+            fields.insert("svnUser".to_string(), me.into());
+        }
+    })
+}
+
+/// 改扩展名清单（「纳入更多扩展名」，计划 2026-12-03）。`extensions` 是**完整的新清单**。
+///
+/// 与 [`set_svn_user`] 同一个理由不走 [`write_config`]：只动这一个键，白名单原样、不认识的字段原样。
+/// 不在这里过 [`validate_new_extensions`]：旧版本写下的扩展名过不了它，而清单是整个写回的。新追加的
+/// 那几项由调用方（`svn_extend`）单独查；这里只保证写进去的东西读得回来（过 [`validate`]）。
+///
+/// **只改配置。** exclude 与基线必须在同一把锁里跟着换，单独调它会让三者不一致，各处报
+/// `include_set_mismatch`（计划 §3）。
+pub fn set_extensions(repo_root: &str, extensions: &[String]) -> Result<()> {
+    let mut cfg = read_config(repo_root)?;
+    cfg.extensions = extensions.to_vec();
+    validate(&cfg)?;
+    edit_keys(repo_root, |fields| {
+        fields.insert("extensions".to_string(), extensions.into());
+    })
+}
+
+/// 读出配置文件的 JSON 对象，交给 `edit` 改，再整个原子地写回。键序不保证，JSON 不在乎。
+fn edit_keys(
+    repo_root: &str,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<()> {
     let path = config_path(repo_root);
     let bad = |e: serde_json::Error| GitError::new("svn_config", format!("配置文件读写失败: {e}"));
     let mut doc: serde_json::Value =
@@ -153,14 +185,7 @@ pub fn set_svn_user(repo_root: &str, user: &str) -> Result<()> {
     let fields = doc
         .as_object_mut()
         .ok_or_else(|| GitError::new("svn_config", "配置文件不是 JSON 对象"))?;
-    match user.trim() {
-        "" => {
-            fields.remove("svnUser");
-        }
-        me => {
-            fields.insert("svnUser".to_string(), me.into());
-        }
-    }
+    edit(fields);
     let json = serde_json::to_string_pretty(&doc).map_err(bad)?;
     // 临时文件名每次不同（Review 3 第 3 条）：固定的名字下两次写同时进来，一边的 rename 会把另一边
     // 的临时文件拿走
@@ -183,7 +208,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 与 `svn_follow_index` 换入索引同一口径（W24）。
 const RENAME_BACKOFF_MS: [u64; 6] = [50, 100, 150, 250, 400, 550];
 
-fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
     for wait in RENAME_BACKOFF_MS {
         match std::fs::rename(from, to) {
             Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) => {

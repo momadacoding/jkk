@@ -42,6 +42,7 @@ pub mod svn_deliver;
 pub mod svn_dirty;
 pub mod svn_dirty_verify;
 pub mod svn_exclude;
+pub mod svn_extend;
 pub mod svn_externals;
 pub mod svn_file_history;
 pub mod svn_follow;

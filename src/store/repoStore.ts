@@ -59,6 +59,7 @@ import type {
   PinnedExternal,
   RebuildReport,
 } from '../engine/svnInit'
+import type { AppendReport, ExtensionsPreview } from '../engine/svnExtensions'
 import { samePath } from '../engine/path'
 import type {
   AutoFollowOutcome,
@@ -308,6 +309,27 @@ export function svnInitHybrid(
 /** 重建基线。**会移动基线指针**；不动 HEAD、不动索引、不动磁盘。 */
 export function svnRebuildBaseline(path: string): Promise<RebuildReport> {
   return invoke<RebuildReport>('svn_rebuild_baseline', { path })
+}
+
+/** 现在的扩展名清单（`.git/mygitclient.json` 的 `extensions`）。 */
+export function svnExtensions(path: string): Promise<string[]> {
+  return invoke<string[]>('svn_extensions', { path })
+}
+
+/** 「纳入更多扩展名」的预览。纯读：本地 `svn status`，不写任何文件。参数名都是单词，不涉及大小写转换。 */
+export function svnExtensionsPreview(
+  path: string,
+  extensions: string[],
+): Promise<ExtensionsPreview> {
+  return invoke<ExtensionsPreview>('svn_extensions_preview', { path, extensions })
+}
+
+/**
+ * 纳入更多扩展名：写配置、重新生成 exclude、重建基线。**会移动基线指针**，调用前必须先让用户看过预览并确认。
+ * 不动 HEAD、索引、磁盘；当前分支要接着「跟进」才会包含新纳入的文件。
+ */
+export function svnAppendExtensions(path: string, extensions: string[]): Promise<AppendReport> {
+  return invoke<AppendReport>('svn_append_extensions', { path, extensions })
 }
 
 /**

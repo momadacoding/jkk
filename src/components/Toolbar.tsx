@@ -62,6 +62,11 @@ interface ToolbarProps {
   checkBlockedReason?: string | null
   /** 「SVN ▾」菜单里的「TortoiseSVN 钩子…」。没传时不渲染这一项。 */
   onOpenHooks?: () => void
+  /**
+   * 「SVN ▾」菜单里的「纳入更多扩展名…」（计划 2026-12-03）。没传时不渲染这一项；同步没收尾时
+   * （`svnBlockedReason` 非空）置灰：纳入会移动基线，与「更新」「交付」同一道门。
+   */
+  onOpenExtensions?: () => void
 }
 
 export function Toolbar({
@@ -76,6 +81,7 @@ export function Toolbar({
   onCheckBaseline,
   checkBlockedReason = null,
   onOpenHooks,
+  onOpenExtensions,
 }: ToolbarProps) {
   const ctrl = useCtrlHeld()
   const { menu: svnMenu, openAt: openSvnMenu, close: closeSvnMenu } = useContextMenu()
@@ -89,6 +95,14 @@ export function Toolbar({
         }]
       : []),
     ...(onOpenHooks ? [{ label: 'TortoiseSVN 钩子…', onSelect: onOpenHooks }] : []),
+    ...(onOpenExtensions
+      ? [{
+          label: '纳入更多扩展名…',
+          onSelect: onOpenExtensions,
+          disabled: svnBlockedReason !== null,
+          title: svnBlockedReason ?? '让白名单目录里更多扩展名的文件（如 .md）也归 jkk 管',
+        }]
+      : []),
   ]
   const [busy, setBusy] = useState<ToolbarAction | null>(null)
   const [updating, setUpdating] = useState(false)

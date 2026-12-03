@@ -26,6 +26,9 @@ import {
   svnInitHybrid,
   svnPreflightCheck,
   svnRebuildBaseline,
+  svnExtensions,
+  svnExtensionsPreview,
+  svnAppendExtensions,
   svnCheckBaseline,
   svnGetUser,
   svnMigrateEol,
@@ -46,6 +49,7 @@ import {
 import { useSvnConflictsDialog } from './SvnConflictsDialog'
 import type { SvnConflict } from '../engine/svnConflicts'
 import TsvnHooksDialog from './TsvnHooksDialog'
+import SvnExtensionsDialog from './SvnExtensionsDialog'
 import { toErrorCode, toErrorMessage } from '../engine/errors'
 import type { ConflictSide, TakeSideResult } from '../engine/conflictView'
 import type { HookHealth, TsvnHooksStatus } from '../engine/tsvnHooks'
@@ -375,6 +379,11 @@ export function RepoTab({
   const [hooksDialog, setHooksDialog] = useState<TsvnHooksStatus | null>(null)
   const [hooksBusy, setHooksBusy] = useState(false)
   const [hooksError, setHooksError] = useState<string | null>(null)
+  // 「纳入更多扩展名」框：`null` = 没开；开着时清单可能还在读（`current: null`）
+  const [extensionsDialog, setExtensionsDialog] = useState<{
+    current: string[] | null
+    error?: string
+  } | null>(null)
   // 「更新」或「交付」流程是否在走（svnSyncFlow / svnSyncOutFlow 共用一个：两个确认框会
   // 互相顶替，PR #49 Codex review #5）。hook 必须排在下面 loading 的提前 return 之前
   const syncFlowRunning = useRef(false)
@@ -1364,6 +1373,34 @@ export function RepoTab({
   })
   autoFollowRef.current = handleAutoFollow
 
+  // 「SVN ▾ → 纳入更多扩展名…」（计划 2026-12-03）。状态在组件前部（hook 不能排在提前 return 之后）
+  const openExtensions = () => {
+    setExtensionsDialog({ current: null })
+    svnExtensions(repoPath)
+      .then((current) => setExtensionsDialog((d) => (d ? { current } : d)))
+      // 打开时会先收拾上一次没收尾的纳入，收拾不了的原因要让人看见，不能一直「读取中…」
+      .catch((err) =>
+        setExtensionsDialog((d) => (d ? { current: null, error: toErrorMessage(err) } : d)),
+      )
+  }
+  /**
+   * 纳入：后端写配置、换 exclude、重建基线（失败时原样还原，错误由框显示）。成功后关框，接着走现成的「跟进」：
+   * 当前分支此刻落后新基线，冲突框、报告框、落后分支提示都在那条流程里。
+   */
+  const appendExtensions = async (extensions: string[]) => {
+    await svnAppendExtensions(repoPath, extensions)
+    setExtensionsDialog(null)
+    try {
+      await refreshSvnSync(repoPath)
+    } catch (err) {
+      reportError(err)
+      return
+    }
+    await handleFollow()
+    void fetchSvnLog(repoPath)
+    void refreshSvnAudit(repoPath)
+  }
+
   // 「交付」与横幅上交付那一组按钮。`running` 与更新共用
   const { handleSvnDeliver, handleSyncOutAction } = createSvnSyncOutFlow({
     running: syncFlowRunning,
@@ -1575,7 +1612,17 @@ export function RepoTab({
           state.svnSyncState,
         )}
         onOpenHooks={() => void openHooks()}
+        onOpenExtensions={openExtensions}
       />
+      {extensionsDialog && (
+        <SvnExtensionsDialog
+          current={extensionsDialog.current}
+          loadError={extensionsDialog.error}
+          preview={(extensions) => svnExtensionsPreview(repoPath, extensions)}
+          append={appendExtensions}
+          onClose={() => setExtensionsDialog(null)}
+        />
+      )}
       <div className="repo-path-bar" title={state.path ?? ''}>{state.path} @ {state.head}</div>
       <div style={{ flex: 1, overflow: 'hidden' }}>
         {/* 不给 Group 传 id：库按 id 在全局注册表里找 Group，多个仓库标签同时挂载时

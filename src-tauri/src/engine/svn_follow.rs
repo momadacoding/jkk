@@ -2270,7 +2270,7 @@ fn check_git_version(repo: &str) -> Result<()> {
 }
 
 /// HEAD 附着在非基线分支上。
-fn attached_branch(repo: &str) -> Result<String> {
+pub(crate) fn attached_branch(repo: &str) -> Result<String> {
     match current_branch(repo)? {
         None => Err(GitError::new(
             "svn_follow_detached_head",
@@ -2285,7 +2285,7 @@ fn attached_branch(repo: &str) -> Result<String> {
 }
 
 /// 外部 git 正拿着索引锁：这时动手，基线发布之后拼索引才失败。
-fn require_index_free(repo: &str) -> Result<()> {
+pub(crate) fn require_index_free(repo: &str) -> Result<()> {
     let lock = git_dir(repo)?.join("index.lock");
     if lock.exists() {
         return Err(GitError::new(
@@ -2305,7 +2305,7 @@ fn require_index_free(repo: &str) -> Result<()> {
 /// 通常就是 `svn/base`。分支落后（上次只发布了基线、用户切到了旧分支）时更早。commit 清单
 /// 两种写法相同（`A..B` 本来就排除 A 的全部祖先），差别在「外部变了什么」：只看 `svn/base..NEW`
 /// 会漏掉上一个基线带进来的路径，F2 ① 与 F3 都看不到它们。
-fn branch_baseline(repo: &str, head: &str, base: &str) -> Result<String> {
+pub(crate) fn branch_baseline(repo: &str, head: &str, base: &str) -> Result<String> {
     let unrelated = || {
         GitError::new(
             "svn_follow_branch_unrelated",

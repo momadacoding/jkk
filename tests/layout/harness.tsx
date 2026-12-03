@@ -19,7 +19,9 @@ import { SettingsDialog } from '@/components/SettingsDialog'
 import SyncRecoveryDialog from '@/components/SyncRecoveryDialog'
 import SvnInitWizard from '@/components/SvnInitWizard'
 import { TabBar } from '@/components/TabBar'
+import { SvnExtensionsDialog } from '@/components/SvnExtensionsDialog'
 import { TsvnHooksDialog } from '@/components/TsvnHooksDialog'
+import type { ExtensionsPreview } from '@/engine/svnExtensions'
 import { ALL_CAPABILITIES } from '@/engine/capabilities'
 import { describeDiscard } from '@/engine/discardConfirm'
 import { describeFollowConflictModel, type FollowReport } from '@/engine/svnFollow'
@@ -33,6 +35,22 @@ const paths = (n: number) =>
   Array.from({ length: n }, (_, i) => `Assets/Scripts/Gameplay/Battle/Skill/SkillEffect${i}.cs`)
 const LONG_ERROR = paths(200).join('\n')
 const noop = () => {}
+
+/** 「纳入更多扩展名」的预览：几百个本地改过 / 已 svn add 的文件，`blocked` 时再挂一长串挡住追加的。 */
+const extensionsPreview = (blocked: boolean): ExtensionsPreview => {
+  const md = (n: number) => paths(n).map((p) => p.replace(/\.cs$/, '.md'))
+  return {
+    current: ['.cs'],
+    added: ['.md', '.json', '.txt', '.cs.meta'],
+    files: 1234,
+    modified: { total: 480, paths: md(200) },
+    svnAdded: { total: 260, paths: md(200) },
+    unversioned: 544,
+    blocking: blocked
+      ? { total: 300, paths: md(200).map((path, i) => ({ path, status: i % 2 ? 'deleted' : 'missing' })) }
+      : { total: 0, paths: [] },
+  }
+}
 
 // 名字在框里单行省略，不会撑高；长名字只是确认省略之后说明文字照样排得下
 const LONG_NAME = `feat/${'very-long-branch-name-'.repeat(6)}end`
@@ -452,6 +470,24 @@ const SCENES: Record<string, () => ReactNode> = {
         files: paths(66),
         split: () => Promise.reject(new Error(LONG_ERROR)),
       }}
+      onClose={noop}
+    />
+  ),
+  'svn-extensions-blocked-long': () => (
+    <SvnExtensionsDialog
+      current={Array.from({ length: 18 }, (_, i) => `.ext${i}`)}
+      initialText=".md, .json, .txt, .cs.meta"
+      preview={() => Promise.resolve(extensionsPreview(true))}
+      append={() => Promise.reject(new Error(LONG_ERROR))}
+      onClose={noop}
+    />
+  ),
+  'svn-extensions-append-error': () => (
+    <SvnExtensionsDialog
+      current={['.cs', '.lua']}
+      initialText=".md"
+      preview={() => Promise.resolve(extensionsPreview(false))}
+      append={() => Promise.reject(new Error(LONG_ERROR))}
       onClose={noop}
     />
   ),

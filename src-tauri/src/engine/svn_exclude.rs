@@ -7,22 +7,33 @@
 use crate::error::{GitError, Result};
 use std::io::Write;
 
-/// 生成文件的第一行。也是「这个 exclude 是不是我们写的」的唯一判据
+/// 生成文件的第一行。与 [`LEGACY_HEADERS`] 一起是「这个 exclude 是不是我们写的」的唯一判据
 /// ——[`write_exclude`] 靠它决定要不要先备份用户原有的内容。
 ///
-/// 只在建库时写一次（[`write_exclude`] 唯一的调用点在 `git init` 之后），改
-/// `mygitclient.json`、重建基线都不会让它重新生成。打开仓库时重新生成也不对——
-/// 纳入集合与基线绑定，换一套规则而基线不变，新纳入的 SVN 文件会被 git 当成
-/// 未跟踪的新文件。
+/// 写入时机只有两个：建库（`git init` 之后），和「纳入更多扩展名」（`svn_extend`，与配置、
+/// 基线在同一把锁里一起换）。直接改 `mygitclient.json`、重建基线、打开仓库都不会让它重新
+/// 生成——纳入集合与基线绑定，换一套规则而基线不变，新纳入的 SVN 文件会被 git 当成未跟踪的
+/// 新文件。
 ///
-/// 文件头只陈述这件事，不给出路：应用里目前没有改白名单 / 扩展名的入口，初始化向导
-/// 也不接受已经是混合仓库的目录（第二轮独立 review）。写「需要重新初始化」会把人
-/// 引向手工删 `.git`，丢掉提交和 stash。
-///
-/// 旧版本的文字（「改动会在下次打开仓库时被覆盖」）与实现不符，已改掉。不需要
-/// 兼容旧文字：`write_exclude` 只在刚 `git init` 的仓库上跑，那里只有 git 的模板。
+/// 写「需要重新初始化」会把人引向手工删 `.git`，丢掉提交和 stash（第二轮独立 review），
+/// 所以文件头指向应用里的入口。
 pub const GENERATED_HEADER: &str =
-    "# 由 mygitclient 建库时生成，请勿手工编辑。之后修改 mygitclient.json 不会让这里的规则重新生成。";
+    "# 由 mygitclient 生成，请勿手工编辑。要纳入更多扩展名请用应用里的「SVN ▾ → 纳入更多扩展名…」；直接修改 mygitclient.json 不会让这里的规则重新生成。";
+
+/// 以前版本写过的文件头。**必须一直认**：「纳入更多扩展名」会在已经建好的仓库上重写 exclude，
+/// 只认新文字的话，我们自己生成的规则会被当成用户的原件备份成 `exclude.bak`，之后用户真有原件
+/// 时反而备份不进去（`write_exclude` 不覆盖已有的备份）。
+///
+/// 两条都随正式版发布过：第一条 2026-09-14（ca304d6，v0.10.0 起），第二条 2026-10-30（#93）。
+pub const LEGACY_HEADERS: &[&str] = &[
+    "# 由 mygitclient 自动生成，请勿手工编辑——改动会在下次打开仓库时被覆盖。",
+    "# 由 mygitclient 建库时生成，请勿手工编辑。之后修改 mygitclient.json 不会让这里的规则重新生成。",
+];
+
+/// 这一行是不是我们写的文件头（新旧都算）。
+pub(crate) fn is_our_header(line: Option<&str>) -> bool {
+    line.is_some_and(|l| l == GENERATED_HEADER || LEGACY_HEADERS.contains(&l))
+}
 
 /// 生成规则文本。
 ///
@@ -167,7 +178,7 @@ pub fn write_exclude(repo_root: &str, content: &str) -> Result<()> {
     let target = info.join("exclude");
 
     if let Ok(existing) = std::fs::read_to_string(&target) {
-        let ours = existing.lines().next() == Some(GENERATED_HEADER);
+        let ours = is_our_header(existing.lines().next());
         let has_rules = existing
             .lines()
             .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
@@ -187,7 +198,9 @@ pub fn write_exclude(repo_root: &str, content: &str) -> Result<()> {
         // 少了这一步，断电后可能 rename 生效了而内容还是空的。
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, &target).map_err(|e| {
+    // 纳入更多扩展名时在开着的仓库上重写：文件监听的 `git status`、杀毒软件可能正读着它，
+    // Windows 上直接 rename 会撞 os error 5 / 32，用带退避的替换
+    crate::engine::svn_config::replace_file(&tmp, &target).map_err(|e| {
         // rename 失败时把临时文件清掉，别在 .git/info 里留垃圾
         let _ = std::fs::remove_file(&tmp);
         GitError::new("io", format!("替换 .git/info/exclude 失败: {e}"))

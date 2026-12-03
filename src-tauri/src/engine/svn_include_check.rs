@@ -577,6 +577,14 @@ pub(crate) fn mismatch_report(
     if !blamed.is_empty() {
         msg.push_str(&gitignore_advice(repo_root, &blamed, versioned_tail));
     }
+    // 纳入扩展名中途退出时配置、规则已经换了、基线没换，各处都在这里报。不指出来，没人会想到
+    // 去打开那个框（独立 review 第 M3 条）
+    if crate::engine::svn_extend::interrupted(repo_root) {
+        msg.push_str(
+            "\n\n上一次「纳入更多扩展名」没有收尾（.git 里留着 *.jkk-append.bak）。\
+             打开「SVN ▾ → 纳入更多扩展名…」，jkk 会先把它收拾好。",
+        );
+    }
     msg
 }
 

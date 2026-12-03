@@ -550,6 +550,12 @@ UUID**（`svn info --xml` 的 `<uuid>`）。UUID 才是仓库身份，URL 可能
 .svn/                         ← 必须有，且必须在最后一行！见下
 ```
 
+> **2026-12-03 补：什么时候重新生成。** 建库时写一次；之后只有「SVN ▾ → 纳入更多扩展名…」会按新配置
+> 重新生成，而且与改配置、重建基线放在同一把同步锁里一起做，失败时配置与 exclude 逐字节还原（计划
+> `docs/superpowers/plans/2026-12-03-svn-append-extensions.md`）。直接手改 `mygitclient.json` 不会让
+> exclude 跟着变，三者不一致时纳入集合核对报 `include_set_mismatch`。只支持追加扩展名，不支持删除、
+> 不支持改白名单。
+
 #### 为什么 `.svn/` 必须排在最后一行
 
 白名单**可以**落在 external 内（§6.5 P4），而 external 根自己就有一个真实的 `.svn`
