@@ -26,6 +26,7 @@ use crate::engine::svn_sync::status_targets;
 use crate::engine::svn_wc::{peg_safe, WcIdentity};
 use crate::error::{GitError, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 pub use crate::engine::svn_xml::{parse_node_status, NodeStatus};
 
@@ -75,6 +76,73 @@ pub fn read_node_status(
         }
     }
     Ok(merged.into_values().collect())
+}
+
+/// 含非 ASCII 字符的目录最多逐个确认几个（[`only_ignored_below`]）。
+pub const MAX_CONFIRM_ONE_BY_ONE: usize = 8;
+
+/// 每个目录除自身外是不是只有被忽略的条目：发布前复核读 wc.db 时，「受控目录里只有 svn 不管的条目」
+/// 交给它确认（[`crate::engine::svn_wcdb::node_statuses_confirming`]，计划 2026-12-02-follow-speedup-2.md §3.1）。
+///
+/// `dirs` 是仓库相对路径。是不是被忽略由 svn 按同一份配置判断（`svn:ignore`、继承的
+/// `svn:global-ignores`、config 的 `global-ignores`），这里不重写忽略规则。不进扫描缓存：必须读此刻的磁盘。
+///
+/// # 怎么传路径（实测见决策日志 Task 1）
+///
+/// - svn.exe 按系统 ACP 转换命令行参数，ACP 1252 的机器上中文参数（相对路径也一样）全变成 `?`。
+///   含非 ASCII 字符的目录各在目录**里面**跑、不带 target；超过 [`MAX_CONFIRM_ONE_BY_ONE`] 个时
+///   报错（不是答「不是」：日志写真实原因），让调用方退回全量 `svn status`（逐个起进程不比它快）。
+/// - 纯 ASCII 的从仓库根一次传，每个过 [`peg_safe`]（目录名里的 `@`）；输出里的路径不带 peg 的 `@`。
+/// - 目录自身也可能出现在输出里（只改了属性时），它不算子项。
+pub fn only_ignored_below(repo: &str, dirs: &[String]) -> std::result::Result<bool, String> {
+    use crate::engine::svn_cli::{chunk_targets, run_svn_fresh, MAX_TARGETS_CMDLINE};
+    use crate::engine::svn_xml::parse_status_entries;
+    const HEAD: [&str; 6] = [
+        "status",
+        "--xml",
+        "--no-ignore",
+        "--depth",
+        "immediates",
+        "--",
+    ];
+    // `own` 判断一条输出是不是目录自身
+    let all_ignored = |xml: &str, own: &dyn Fn(&str) -> bool| -> Result<bool> {
+        Ok(parse_status_entries(xml)?
+            .iter()
+            .all(|e| own(e.path.trim_end_matches('/')) || e.item == "ignored"))
+    };
+    let (ascii, other): (Vec<&String>, Vec<&String>) = dirs.iter().partition(|d| d.is_ascii());
+    // 报成「出错」而不是「不是」：退回日志里写的是真实原因，不是「svn 确认了不全是被忽略的」
+    if other.len() > MAX_CONFIRM_ONE_BY_ONE {
+        return Err(format!(
+            "{} 个含非 ASCII 字符的目录要逐个确认，超过 {MAX_CONFIRM_ONE_BY_ONE} 个，不确认",
+            other.len()
+        ));
+    }
+    let check = || -> Result<bool> {
+        let targets: Vec<String> = ascii
+            .iter()
+            .map(|d| peg_safe(d.trim_end_matches('/')))
+            .collect();
+        let plain: BTreeSet<&str> = ascii.iter().map(|d| d.trim_end_matches('/')).collect();
+        for batch in chunk_targets(&HEAD, &targets, MAX_TARGETS_CMDLINE) {
+            let mut args: Vec<&str> = HEAD.to_vec();
+            args.extend(batch.iter().map(String::as_str));
+            if !all_ignored(&run_svn_fresh(repo, &args)?, &|p| plain.contains(p))? {
+                return Ok(false);
+            }
+        }
+        for d in &other {
+            let inside = Path::new(repo).join(d.trim_end_matches('/'));
+            // 不带 target：作用于当前目录，输出里目录自身是 `.`
+            let xml = run_svn_fresh(&inside.to_string_lossy(), &HEAD[..5])?;
+            if !all_ignored(&xml, &|p| p == ".")? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    check().map_err(|e| e.message)
 }
 
 /// 节点里的目录及其 revision：`nodes` 里别的节点的祖先（含白名单根）。

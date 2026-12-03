@@ -762,7 +762,8 @@ fn query_changelists(db: &Connection, sub: &str) -> rusqlite::Result<ChangelistR
 ///
 /// - 不列未版本控制、被忽略的条目。两个调用方本来就跳过它们，唯一的影响是 `dir_revs`：一个只剩
 ///   未版本控制文件的受控目录，在 svn 那条路上因为有子项而算目录。所以推出来的节点里没有子孙的受控
-///   目录要读一次磁盘，除 `.svn` 外有任何条目就整次退回。
+///   目录要读一次磁盘，除 `.svn` 外有任何条目就整次退回（[`node_statuses_confirming`] 先交给调用方
+///   确认是不是只有被忽略的条目）。
 /// - 结果与 [`crate::engine::svn_nodes::read_node_status`] 同样按路径升序、同样去重（external 根留带
 ///   revision 的那条）。
 ///
@@ -777,11 +778,36 @@ pub fn node_statuses(
     repo_root: &str,
     whitelist: &[String],
 ) -> std::result::Result<Vec<NodeStatus>, String> {
+    read_recorded(repo_root, whitelist, None)
+}
+
+/// 「只含 svn 不管的条目」的受控目录（仓库相对路径）→ 它们除自身外是不是只有被忽略的条目。
+pub type OnlyIgnored<'a> = &'a dyn Fn(&[String]) -> std::result::Result<bool, String>;
+
+/// 同 [`node_statuses`]，但「受控目录里只有 svn 不管的条目」先交给 `only_ignored` 确认：它说这些目录
+/// 除自身外只有被忽略的条目，就不退回（计划 2026-12-02-follow-speedup-2.md §3.1）。
+///
+/// svn 那条路（[`crate::engine::svn_nodes::read_node_status`]）同样丢掉 `item="ignored"`，这种目录在两条
+/// 路上都没有子项，结果相同。确认由调用方给：本模块不起 svn 进程。确认说「不是」或出错时照旧整次退回，
+/// 类别不变。
+pub fn node_statuses_confirming(
+    repo_root: &str,
+    whitelist: &[String],
+    only_ignored: OnlyIgnored,
+) -> std::result::Result<Vec<NodeStatus>, String> {
+    read_recorded(repo_root, whitelist, Some(only_ignored))
+}
+
+fn read_recorded(
+    repo_root: &str,
+    whitelist: &[String],
+    only_ignored: Option<OnlyIgnored>,
+) -> std::result::Result<Vec<NodeStatus>, String> {
     let started = perf::enabled().then(perf::now_ms);
     let out = if fault::hit(Point::NodeStatusRefused).is_err() {
         Err(Refusal::new("测试注入", "认不出这个工作副本".to_string()))
     } else {
-        collect_node_statuses(repo_root, whitelist)
+        collect_node_statuses(repo_root, whitelist, only_ignored)
     };
     if let Some(ts) = started {
         let mut rec = perf::Record::rust("query", "wc.db node status");
@@ -789,8 +815,9 @@ pub fn node_statuses(
         rec.dur = perf::now_ms() - ts;
         rec.ok = out.is_ok();
         match &out {
-            Ok(nodes) => {
+            Ok((nodes, confirmed)) => {
                 rec.meta.insert("nodes".into(), nodes.len().into());
+                rec.meta.insert("confirmedDirs".into(), (*confirmed).into());
             }
             // 只记类别，不带路径：性能记录要能按类计数
             Err(r) => {
@@ -799,7 +826,8 @@ pub fn node_statuses(
         }
         perf::record(&rec);
     }
-    out.map_err(|r| format!("{}：{}", r.kind, r.detail))
+    out.map(|(nodes, _)| nodes)
+        .map_err(|r| format!("{}：{}", r.kind, r.detail))
 }
 
 /// [`node_statuses`] 认不出的原因：`kind` 是固定的类别（进性能记录），`detail` 带路径（进日志）。
@@ -820,10 +848,12 @@ struct Derived {
     dir: bool,
 }
 
+/// 推出来的节点，外加交给确认、确认通过的目录个数（进性能记录）。
 fn collect_node_statuses(
     repo_root: &str,
     whitelist: &[String],
-) -> std::result::Result<Vec<NodeStatus>, Refusal> {
+    only_ignored: Option<OnlyIgnored>,
+) -> std::result::Result<(Vec<NodeStatus>, usize), Refusal> {
     let mut merged: BTreeMap<String, Derived> = BTreeMap::new();
     for w in whitelist {
         let unit = norm(w);
@@ -846,8 +876,8 @@ fn collect_node_statuses(
             "推出来的节点里一个带服务器 revision 的都没有".to_string(),
         ));
     }
-    dirs_hiding_unversioned(repo_root, &merged)?;
-    Ok(merged.into_values().map(|d| d.node).collect())
+    let confirmed = dirs_hiding_unversioned(repo_root, &merged, only_ignored)?;
+    Ok((merged.into_values().map(|d| d.node).collect(), confirmed))
 }
 
 /// 去重规则与 `read_node_status` 相同：已有带 revision 的、或新来的没有 revision，就留旧的。
@@ -862,10 +892,16 @@ fn merge(merged: &mut BTreeMap<String, Derived>, d: Derived) {
 
 /// 推出来的节点里没有子孙的受控目录，磁盘上除 `.svn` 外还有东西时退回（[`node_statuses`] 的第一条差别）。
 /// 目录在磁盘上不存在时没有东西可藏：svn 把它列成 missing，同样没有子项。
+///
+/// 有 `only_ignored` 时不在第一个这样的目录上退回，而是收齐了一次交给它确认
+/// （[`node_statuses_confirming`]）。返回确认通过的目录个数。
 fn dirs_hiding_unversioned(
     repo_root: &str,
     merged: &BTreeMap<String, Derived>,
-) -> std::result::Result<(), Refusal> {
+    only_ignored: Option<OnlyIgnored>,
+) -> std::result::Result<usize, Refusal> {
+    // (目录, 磁盘上看到的第一个条目)：退回时写进日志
+    let mut hiding: Vec<(String, String)> = Vec::new();
     for (path, d) in merged {
         if !d.dir || d.node.item == "external" {
             continue;
@@ -899,17 +935,43 @@ fn dirs_hiding_unversioned(
                 name == ".svn"
             };
             if !is_admin {
-                return Err(Refusal::new(
-                    "受控目录里只有 svn 不管的条目",
-                    format!(
-                        "受控目录 `{path}` 里没有受控的子项，却有 `{}`",
-                        ent.file_name().to_string_lossy()
-                    ),
-                ));
+                let seen = name.to_string_lossy().to_string();
+                if only_ignored.is_none() {
+                    return Err(hidden(&[(path.clone(), seen)], None));
+                }
+                hiding.push((path.clone(), seen));
+                break;
             }
         }
     }
-    Ok(())
+    let Some(confirm) = only_ignored else {
+        return Ok(0);
+    };
+    if hiding.is_empty() {
+        return Ok(0);
+    }
+    let dirs: Vec<String> = hiding.iter().map(|(p, _)| p.clone()).collect();
+    match confirm(&dirs) {
+        Ok(true) => Ok(dirs.len()),
+        Ok(false) => Err(hidden(&hiding, Some("svn 确认这些条目不全是被忽略的"))),
+        Err(e) => Err(hidden(
+            &hiding,
+            Some(&format!("向 svn 确认是不是只有被忽略的条目时出错：{e}")),
+        )),
+    }
+}
+
+/// 「受控目录里只有 svn 不管的条目」的退回。`why` 是确认的结论；没有确认时为 `None`，原因与原来逐字相同。
+fn hidden(dirs: &[(String, String)], why: Option<&str>) -> Refusal {
+    let (path, seen) = &dirs[0];
+    let mut detail = format!("受控目录 `{path}` 里没有受控的子项，却有 `{seen}`");
+    if dirs.len() > 1 {
+        detail.push_str(&format!("（共 {} 个这样的目录）", dirs.len()));
+    }
+    if let Some(why) = why {
+        detail.push_str(&format!("；{why}"));
+    }
+    Refusal::new("受控目录里只有 svn 不管的条目", detail)
 }
 
 /// NODES 的一行（[`nodes_in`]）。

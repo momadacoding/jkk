@@ -23,10 +23,13 @@
 //!
 //! 只读 git 对象与磁盘；唯一的写入是把磁盘内容写成 blob（`hash-object -w`），之后拼树要用它。
 
-use crate::engine::git_cli::{run_git, run_git_bytes, run_git_code_bytes, run_git_stdin};
+use crate::engine::git_cli::{
+    run_git, run_git_bytes, run_git_code_bytes, run_git_stdin, run_git_stdin_bytes,
+};
 use crate::engine::git_read;
 use crate::engine::svn_replay::{entries_at, ConflictStage, ReplayCodes, Resolution};
 use crate::error::{GitError, Result};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -308,57 +311,37 @@ const BINARY_PROBE: usize = 8000;
 /// 直接放行的几种：两边已经相同、有一边删了文件或不是普通文件（整个文件的操作，不存在只提交一部分）、
 /// 二进制（TortoiseSVN 只能整个提交）。不放行：带 UTF-16 / UTF-32 BOM 的文本（字节里有 NUL，逐行核对
 /// 不了，又不是二进制）、超过 8 MB 的文本、核对时出错。
+///
+/// `entries` 是 [`SupersedeEntries::read`] 读好的三份树条目；`blobs` 是整次核对共用的 blob 缓存
+/// （[`SupersedeBlobs::preload`]），缓存里没有的照旧单个读。
 pub fn supersede_safe(
     repo: &str,
     commit: &str,
-    parent: &str,
-    new_base: &str,
+    entries: &SupersedeEntries,
     paths: &BTreeSet<String>,
     blocked: &BTreeSet<String>,
-    codes: &ReplayCodes,
-) -> Result<SupersedeCheck> {
-    let in_c = entries_at(repo, commit, paths, codes)?;
-    let in_p = entries_at(repo, parent, paths, codes)?;
-    let in_n = entries_at(repo, new_base, paths, codes)?;
-    let regular = |e: &(String, String)| e.0 == "100644" || e.0 == "100755";
-    let mut empty_blob: Option<String> = None;
+    blobs: &mut SupersedeBlobs,
+) -> SupersedeCheck {
     let mut out = SupersedeCheck::default();
     for p in paths {
-        let (c, par, n) = (in_c.get(p), in_p.get(p), in_n.get(p));
-        // 先看 blocked：这个提交没改它时也不能放回 `safe`，否则之后的提交又能换它了
-        if blocked.contains(p) {
-            if c != par {
-                out.refused.insert(p.clone());
+        let (svn, base, mine) = match pre_check(entries, p, blocked.contains(p)) {
+            Pre::Safe => {
+                out.safe.insert(p.clone());
+                continue;
             }
-            continue;
-        }
-        if c == par {
-            out.safe.insert(p.clone());
-            continue;
-        }
-        let (Some(c), Some(n)) = (c, n) else {
-            out.safe.insert(p.clone());
-            continue;
+            Pre::Refused => {
+                out.refused.insert(p.clone());
+                continue;
+            }
+            Pre::Untouched => continue,
+            Pre::Check { svn, base, mine } => (svn, base, mine),
         };
-        if c.1 == n.1 || !regular(c) || !regular(n) || par.is_some_and(|e| !regular(e)) {
-            out.safe.insert(p.clone());
-            continue;
-        }
         let verdict = (|| {
-            let base = match par {
-                Some(e) => e.1.clone(),
-                None => match &empty_blob {
-                    Some(b) => b.clone(),
-                    None => {
-                        let b = run_git_stdin(repo, &["hash-object", "-w", "--stdin"], b"")?
-                            .trim()
-                            .to_string();
-                        empty_blob = Some(b.clone());
-                        b
-                    }
-                },
+            let base = match base {
+                Some(b) => b.to_string(),
+                None => blobs.empty_blob(repo)?,
             };
-            supersede_ok(repo, &n.1, &base, &c.1)
+            supersede_ok(repo, svn, &base, mine, blobs)
         })();
         let short = crate::engine::svn_util::short(commit);
         match verdict {
@@ -379,7 +362,287 @@ pub fn supersede_safe(
             }
         }
     }
-    Ok(out)
+    out
+}
+
+/// [`supersede_safe`] 要比的三份树条目（只含 `paths`）：提交、父提交、新基线。路径 → (mode, blob)。
+pub struct SupersedeEntries {
+    commit: BTreeMap<String, (String, String)>,
+    parent: BTreeMap<String, (String, String)>,
+    new_base: BTreeMap<String, (String, String)>,
+}
+
+impl SupersedeEntries {
+    /// 进程内读（[`entries_at`]），读不了时交回 git 命令。
+    pub fn read(
+        repo: &str,
+        commit: &str,
+        parent: &str,
+        new_base: &str,
+        paths: &BTreeSet<String>,
+        codes: &ReplayCodes,
+    ) -> Result<Self> {
+        Ok(Self {
+            commit: entries_at(repo, commit, paths, codes)?,
+            parent: entries_at(repo, parent, paths, codes)?,
+            new_base: entries_at(repo, new_base, paths, codes)?,
+        })
+    }
+}
+
+/// 一条路径不读 blob 就有的结论，或者要核对的三个 blob。[`supersede_safe`] 与预读
+/// （[`SupersedeBlobs::preload`]）共用这一份判法：各写一份的话，改了一边，预读就读错了 blob。
+enum Pre<'a> {
+    Safe,
+    Refused,
+    /// 被挡住、这个提交又没改它：既不放进 `safe`，也不放进 `refused`。
+    Untouched,
+    /// `base` 为 `None`：父提交里没有这个文件，合并基础是空 blob。
+    Check {
+        svn: &'a str,
+        base: Option<&'a str>,
+        mine: &'a str,
+    },
+}
+
+fn pre_check<'a>(e: &'a SupersedeEntries, p: &str, blocked: bool) -> Pre<'a> {
+    let regular = |e: &(String, String)| e.0 == "100644" || e.0 == "100755";
+    let (c, par, n) = (e.commit.get(p), e.parent.get(p), e.new_base.get(p));
+    // 先看 blocked：这个提交没改它时也不能放回 `safe`，否则之后的提交又能换它了
+    if blocked {
+        return if c != par {
+            Pre::Refused
+        } else {
+            Pre::Untouched
+        };
+    }
+    if c == par {
+        return Pre::Safe;
+    }
+    let (Some(c), Some(n)) = (c, n) else {
+        return Pre::Safe;
+    };
+    if c.1 == n.1 || !regular(c) || !regular(n) || par.is_some_and(|e| !regular(e)) {
+        return Pre::Safe;
+    }
+    Pre::Check {
+        svn: &n.1,
+        base: par.map(|e| e.1.as_str()),
+        mine: &c.1,
+    }
+}
+
+/// 预读最多读这么多字节的 blob 内容，超出的核对时照旧单个读。
+///
+/// 拍的数：12-02 那次 7 个文件都是几十 KB 的脚本；贴图、模型是二进制，超过 8 MB 时只读 SVN 那一份。
+pub const PRELOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// F2 ① 核对要读的 blob（计划 `2026-12-02-follow-speedup-2.md` §3.2）：一次 `supersede_plan` 共用一份。
+///
+/// 2026-12-02 现场 7 个文件的核对起了 28 个 `cat-file`（每个文件 1 个量大小 + 3 个读内容）。这里先用
+/// 一个 `--batch-check` 量全部大小、一个 `--batch` 读全部内容，核对时先查缓存。只是提速：预读出错、
+/// 对象不存在、超过上限的都不进缓存，核对时照旧单个读、照原样报错，结论与原来逐字节相同。
+///
+/// 仍然只走 git 命令（理由见 [`supersede_ok`]）。`--batch` 与 `cat-file blob`、`--batch-check` 一样认
+/// replace ref（2026-12-02 实测，决策日志 Task 2），三者读到的是同一份。
+#[derive(Default)]
+pub struct SupersedeBlobs {
+    sizes: BTreeMap<String, u64>,
+    contents: BTreeMap<String, Vec<u8>>,
+    empty: Option<String>,
+}
+
+impl SupersedeBlobs {
+    /// 按 `items`（每个提交的树条目与要核对的路径）预读。不看 `blocked`：多读几个不影响结论。
+    pub fn preload(repo: &str, items: &[(&SupersedeEntries, &BTreeSet<String>)]) -> Self {
+        Self::preload_within(repo, items, PRELOAD_MAX_BYTES)
+    }
+
+    /// 同 [`Self::preload`]，内容最多读 `max_bytes`（测试用小上限）。
+    pub fn preload_within(
+        repo: &str,
+        items: &[(&SupersedeEntries, &BTreeSet<String>)],
+        max_bytes: u64,
+    ) -> Self {
+        let mut me = Self::default();
+        let mut checks: Vec<(&str, Option<&str>, &str)> = Vec::new();
+        for (e, paths) in items {
+            for p in paths.iter() {
+                if let Pre::Check { svn, base, mine } = pre_check(e, p, false) {
+                    checks.push((svn, base, mine));
+                }
+            }
+        }
+        // 新文件的合并基础是空 blob：先写进对象库，再和别的 blob 一样经 `cat-file` 读（有 replace ref
+        // 时读到的与原来逐个读的一样，独立 review 第 6 条）。算不出来的那几组不预读，核对时照旧报错
+        me.empty = if checks.iter().any(|(_, base, _)| base.is_none()) {
+            hash_empty(repo)
+                .map_err(|e| log::warn!("F2 ①：预读时算不出空 blob：{}", e.message))
+                .ok()
+        } else {
+            None
+        };
+        let empty = me.empty.clone();
+        let triples: Vec<[&str; 3]> = checks
+            .iter()
+            .filter_map(|(svn, base, mine)| Some([*svn, base.or(empty.as_deref())?, *mine]))
+            .collect();
+        let oids: Vec<&str> = triples
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<&str>>()
+            .into_iter()
+            .collect();
+        if oids.is_empty() {
+            return me;
+        }
+        match batch_sizes(repo, &oids) {
+            Ok(s) => me.sizes = s,
+            Err(e) => {
+                log::warn!("F2 ①：预读 blob 时量不了大小，改为逐个读：{}", e.message);
+                return me;
+            }
+        }
+        // 与 `supersede_ok` 的读法相同：三个都不超过 8 MB 才读三个，否则只读 SVN 那一份
+        let mut want: BTreeSet<&str> = BTreeSet::new();
+        let mut total: u64 = 0;
+        for t in &triples {
+            let Some(sizes) = t
+                .iter()
+                .map(|o| me.sizes.get(*o).copied())
+                .collect::<Option<Vec<u64>>>()
+            else {
+                continue;
+            };
+            // 一组里的 OID 可能相同（比如 SVN 版本与父版本相同）：去重之后再算字节数，否则同一份算两次
+            let pick: BTreeSet<&str> = if sizes.iter().any(|n| *n > MAX_BYTES) {
+                [t[0]].into_iter().collect()
+            } else {
+                t.iter().copied().collect()
+            };
+            let add: u64 = pick
+                .iter()
+                .filter(|o| !want.contains(*o))
+                .map(|o| me.sizes[*o])
+                .sum();
+            if total + add > max_bytes {
+                continue;
+            }
+            total += add;
+            want.extend(pick);
+        }
+        if want.is_empty() {
+            return me;
+        }
+        let want: Vec<&str> = want.into_iter().collect();
+        let input: String = want.iter().map(|o| format!("{o}\n")).collect();
+        let read = run_git_stdin_bytes(repo, &["cat-file", "--batch"], input.as_bytes())
+            .and_then(|out| parse_batch(&out, &want));
+        match read {
+            // 与量出来的大小对不上的不收：判二进制、判 8 MB 都按大小来
+            Ok(got) => {
+                me.contents = got
+                    .into_iter()
+                    .filter(|(o, b)| me.sizes.get(o) == Some(&(b.len() as u64)))
+                    .collect();
+            }
+            Err(e) => log::warn!("F2 ①：预读 blob 内容出错，改为逐个读：{}", e.message),
+        }
+        me
+    }
+
+    /// 空 blob（新文件的合并基础）。`merge-file --object-id` 要从对象库读它，所以要 `-w` 写进去；
+    /// 它不是虚拟对象（2026-12-02 实测，没写过的空 blob `cat-file` 报 bad file）。一次核对只算一次。
+    fn empty_blob(&mut self, repo: &str) -> Result<String> {
+        if let Some(b) = &self.empty {
+            return Ok(b.clone());
+        }
+        let b = hash_empty(repo)?;
+        self.empty = Some(b.clone());
+        Ok(b)
+    }
+
+    /// 缓存里 `oid` 的内容（测试核对预读真的命中了用）。
+    #[doc(hidden)]
+    pub fn cached(&self, oid: &str) -> Option<&[u8]> {
+        self.contents.get(oid).map(Vec::as_slice)
+    }
+}
+
+/// 把空 blob 写进对象库，返回它的 OID。
+fn hash_empty(repo: &str) -> Result<String> {
+    Ok(run_git_stdin(repo, &["hash-object", "-w", "--stdin"], b"")?
+        .trim()
+        .to_string())
+}
+
+/// 一次 `git cat-file --batch-check=%(objectsize)` 量 `oids` 的大小。不存在的对象（输出 `<名字> missing`）
+/// 不收。
+fn batch_sizes(repo: &str, oids: &[&str]) -> Result<BTreeMap<String, u64>> {
+    let input: String = oids.iter().map(|o| format!("{o}\n")).collect();
+    let out = run_git_stdin(
+        repo,
+        &["cat-file", "--batch-check=%(objectsize)"],
+        input.as_bytes(),
+    )?;
+    let lines: Vec<&str> = out.lines().collect();
+    if lines.len() != oids.len() {
+        return Err(GitError::new(
+            "svn_follow_disk",
+            format!(
+                "git cat-file --batch-check 回了 {} 行，问的是 {} 个对象",
+                lines.len(),
+                oids.len()
+            ),
+        ));
+    }
+    Ok(oids
+        .iter()
+        .zip(lines)
+        .filter_map(|(o, l)| l.trim().parse::<u64>().ok().map(|n| (o.to_string(), n)))
+        .collect())
+}
+
+/// 把 `git cat-file --batch` 的输出按请求的顺序切开：每个对象是一行 `<名字> <类型> <大小>`、内容、一个 LF；
+/// 不存在的是一行 `<名字> missing`。
+///
+/// 按请求的顺序配对，不认头一行里的名字。只收 blob。格式不对就整个报错，调用方丢掉整份预读。
+pub fn parse_batch(out: &[u8], oids: &[&str]) -> Result<BTreeMap<String, Vec<u8>>> {
+    let bad = |why: &str| {
+        GitError::new(
+            "svn_follow_disk",
+            format!("git cat-file --batch 的输出读不懂：{why}"),
+        )
+    };
+    let mut rest = out;
+    let mut got = BTreeMap::new();
+    for oid in oids {
+        let nl = rest
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or_else(|| bad("少了对象"))?;
+        let header = std::str::from_utf8(&rest[..nl]).map_err(|_| bad("头一行不是文本"))?;
+        rest = &rest[nl + 1..];
+        match header.split(' ').collect::<Vec<_>>().as_slice() {
+            [_, "missing"] | [_, "ambiguous"] => continue,
+            [_, kind, size] => {
+                let size: usize = size.parse().map_err(|_| bad("大小不是整数"))?;
+                if rest.len() <= size || rest[size] != b'\n' {
+                    return Err(bad("内容长度与大小对不上"));
+                }
+                if *kind == "blob" {
+                    got.insert(oid.to_string(), rest[..size].to_vec());
+                }
+                rest = &rest[size + 1..];
+            }
+            _ => return Err(bad("头一行格式不对")),
+        }
+    }
+    if !rest.is_empty() {
+        return Err(bad("多出了内容"));
+    }
+    Ok(got)
 }
 
 /// `parent → commit` 改过的路径里落在 `within` 的那些。进程内读不了时交回 `git diff-tree`。
@@ -424,34 +687,50 @@ pub fn touched_paths(
 /// 只走 git 命令：与 [`remerge`] 读到的是同一份内容。libgit2 在 SHA-256 仓库、有 replace ref 时读不了
 /// 或读到的不一样（第二轮独立 review 第 1 条）。先取大小：有一份超过 8 MB 时只读 SVN 那一份判二进制，
 /// 提交前后的两份不读（第 2 条）。
-fn supersede_ok(repo: &str, svn: &str, base: &str, mine: &str) -> Result<bool> {
+///
+/// 大小与内容先查 `blobs`（预读），没有的照旧起进程读。
+fn supersede_ok(
+    repo: &str,
+    svn: &str,
+    base: &str,
+    mine: &str,
+    blobs: &SupersedeBlobs,
+) -> Result<bool> {
     let bad = || GitError::new("svn_follow_disk", "git cat-file --batch-check 的输出读不懂");
-    let sizes = run_git_stdin(
-        repo,
-        &["cat-file", "--batch-check=%(objectsize)"],
-        format!("{svn}\n{base}\n{mine}\n").as_bytes(),
-    )?
-    .lines()
-    .map(|l| l.trim().parse::<u64>().map_err(|_| bad()))
-    .collect::<Result<Vec<u64>>>()?;
+    let sizes = match [svn, base, mine].map(|o| blobs.sizes.get(o).copied()) {
+        [Some(a), Some(b), Some(c)] => vec![a, b, c],
+        _ => run_git_stdin(
+            repo,
+            &["cat-file", "--batch-check=%(objectsize)"],
+            format!("{svn}\n{base}\n{mine}\n").as_bytes(),
+        )?
+        .lines()
+        .map(|l| l.trim().parse::<u64>().map_err(|_| bad()))
+        .collect::<Result<Vec<u64>>>()?,
+    };
     if sizes.len() != 3 {
         return Err(bad());
     }
-    let read = |oid: &str| run_git_bytes(repo, &["cat-file", "blob", oid]);
+    let read = |oid: &str| -> Result<Cow<[u8]>> {
+        match blobs.contents.get(oid) {
+            Some(b) => Ok(Cow::Borrowed(b.as_slice())),
+            None => run_git_bytes(repo, &["cat-file", "blob", oid]).map(Cow::Owned),
+        }
+    };
     if sizes.iter().any(|n| *n > MAX_BYTES) {
         // TortoiseSVN 提交的那一版是二进制（贴图、模型），就是整个提交的；是文本就不核对、不换
         return Ok(is_binary(&read(svn)?));
     }
-    let blobs = [read(svn)?, read(base)?, read(mine)?];
-    if blobs.iter().any(|b| wide_bom(b)) {
+    let three = [read(svn)?, read(base)?, read(mine)?];
+    if three.iter().any(|b| wide_bom(b)) {
         return Ok(false);
     }
-    if blobs.iter().any(|b| is_binary(b)) {
+    if three.iter().any(|b| is_binary(b)) {
         return Ok(true);
     }
-    let [svn_bytes, ..] = blobs;
+    let [svn_bytes, ..] = three;
     Ok(match remerge(repo, svn, base, mine)? {
-        Remerged::Clean(merged) => merged == svn_bytes,
+        Remerged::Clean(merged) => merged.as_slice() == &*svn_bytes,
         Remerged::Conflict(t) => t.outside_matches(&svn_bytes) == Some(true),
     })
 }

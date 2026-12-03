@@ -69,7 +69,8 @@ use crate::engine::svn_changelist;
 use crate::engine::svn_cli::{bypass_scan_cache, with_scan_cache};
 use crate::engine::svn_config::{read_config, SvnConfig, BASELINE_BRANCH};
 use crate::engine::svn_follow_disk::{
-    check_disk, supersede_safe, touched_paths, DiskCheck, SupersedeCheck,
+    check_disk, supersede_safe, touched_paths, DiskCheck, SupersedeBlobs, SupersedeCheck,
+    SupersedeEntries,
 };
 use crate::engine::svn_follow_index::{
     judge_staging, prepare_index, prepare_index_with, rename_lock_into_index, ComposeReport,
@@ -181,6 +182,9 @@ pub enum FollowOutcome {
         /// 每个冲突文件都能直接用磁盘内容，带着替换试重放整条分支也没有别的冲突：冲突框显示
         /// 「用磁盘上的内容跟进」（设计 2026-11-25-follow-resolve-with-disk）。
         disk_ready: bool,
+        /// `at`、`details` 的 `commit`、`snapshot` 里出现的 commit → 提交说明，同
+        /// [`FollowReport::commit_subjects`]。
+        commit_subjects: BTreeMap<String, String>,
     },
     /// 什么都没动：前置条件不满足，或者准备阶段失败。
     Refused {
@@ -269,6 +273,11 @@ pub struct FollowReport {
     /// （设计 2026-11-25-follow-resolve-with-disk）。这些文件在提交里就是磁盘上的样子。
     #[serde(default)]
     pub disk_resolved: Vec<(String, Vec<String>)>,
+    /// 上面 `dropped` / `rewritten` / `snapshot` / `not_rewritten` / `disk_resolved` 里出现的 commit →
+    /// 提交说明（`%s`），报告里在 hash 旁边写出是哪个提交（计划 2026-12-02-follow-speedup-2.md §3.3）。
+    /// 说明为空的不列。旧 journal 里没有这个字段，前端照旧只显示 hash。
+    #[serde(default)]
+    pub commit_subjects: BTreeMap<String, String>,
     /// 钉着换入之前的原始索引与暂存 blob 的 ref。没拼过索引时（只发布了基线）是 `None`。
     #[serde(default)]
     pub pinned_ref: Option<String>,
@@ -1399,7 +1408,57 @@ fn needs_manual(m: &ManualNeeded) -> FollowOutcome {
         details: m.details.clone(),
         base: m.base.clone(),
         disk_ready: m.disk_ready,
+        commit_subjects: m.commit_subjects.clone(),
     }
+}
+
+/// `wanted` 里的 commit → 提交说明，取自重放用的那份 `commits`（不多起进程）。说明为空、不在
+/// `commits` 里的不列（计划 2026-12-02-follow-speedup-2.md §3.3）。
+fn subjects_of<'a>(
+    commits: &[ReplayCommit],
+    wanted: impl IntoIterator<Item = &'a str>,
+) -> BTreeMap<String, String> {
+    let wanted: BTreeSet<&str> = wanted.into_iter().collect();
+    commits
+        .iter()
+        .filter(|c| wanted.contains(c.oid.as_str()) && !c.subject.is_empty())
+        .map(|c| (c.oid.clone(), c.subject.clone()))
+        .collect()
+}
+
+/// 给报告里出现的 commit 补上说明（[`FollowReport::commit_subjects`]）。已有的不覆盖：其他分支与当前
+/// 分支共享的 commit，说明本来就相同。
+fn note_subjects(report: &mut FollowReport, commits: &[ReplayCommit]) {
+    let found = {
+        let listed = report.dropped.iter().map(String::as_str).chain(
+            [
+                &report.rewritten,
+                &report.snapshot,
+                &report.not_rewritten,
+                &report.disk_resolved,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|(c, _)| c.as_str()),
+        );
+        subjects_of(commits, listed)
+    };
+    for (oid, subject) in found {
+        report.commit_subjects.entry(oid).or_insert(subject);
+    }
+}
+
+/// 冲突框里出现的 commit 的说明（[`FollowOutcome::NeedsManual`] 的 `commit_subjects`）。
+fn manual_subjects(
+    commits: &[ReplayCommit],
+    at: &str,
+    details: &[ConflictDetail],
+    snapshot: &PathsByCommit,
+) -> BTreeMap<String, String> {
+    let wanted = std::iter::once(at)
+        .chain(details.iter().filter_map(|d| d.commit.as_deref()))
+        .chain(snapshot.iter().map(|(c, _)| c.as_str()));
+    subjects_of(commits, wanted)
 }
 
 /// 冲突文件能不能直接用磁盘上的内容（[`crate::engine::svn_follow_disk`]）。
@@ -1642,6 +1701,7 @@ struct ManualNeeded {
     details: Vec<ConflictDetail>,
     base: String,
     disk_ready: bool,
+    commit_subjects: BTreeMap<String, String>,
 }
 
 /// 准备阶段对「用磁盘上的内容跟进」做什么（设计 2026-11-25-follow-resolve-with-disk）。
@@ -2021,6 +2081,27 @@ fn supersede_plan(
         }
     }
     let everything: BTreeSet<String> = eligible.values().flatten().cloned().collect();
+    // 要核对的 commit 的树条目先读齐，blob 一次预读（计划 2026-12-02-follow-speedup-2.md §3.2：现场 7 个
+    // 文件起了 28 个 cat-file）。条目与下面循环里用的是同一份，不多读
+    let mut entries: BTreeMap<String, Result<SupersedeEntries>> = BTreeMap::new();
+    for c in chain.iter().filter(|c| !c.local_only) {
+        if let [parent] = c.parents.as_slice() {
+            let read = SupersedeEntries::read(
+                repo,
+                &c.oid,
+                parent,
+                new_base,
+                &eligible[&c.oid],
+                &FOLLOW_CODES,
+            );
+            entries.insert(c.oid.clone(), read);
+        }
+    }
+    let items: Vec<(&SupersedeEntries, &BTreeSet<String>)> = entries
+        .iter()
+        .filter_map(|(oid, e)| e.as_ref().ok().map(|e| (e, &eligible[oid])))
+        .collect();
+    let mut blobs = SupersedeBlobs::preload(repo, &items);
     // 每个 commit 之后还能换的路径
     let mut open_after: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for c in &chain {
@@ -2039,22 +2120,20 @@ fn supersede_plan(
         }
         let paths = &eligible[&c.oid];
         let blocked: BTreeSet<String> = paths.difference(&open).cloned().collect();
-        let check = supersede_safe(
-            repo,
-            &c.oid,
-            parent,
-            new_base,
-            paths,
-            &blocked,
-            &FOLLOW_CODES,
-        )
-        .unwrap_or_else(|e| {
-            log::warn!("F2 ① 换之前的核对出错，这个 commit 照常重放：{}", e.message);
-            SupersedeCheck {
-                safe: BTreeSet::new(),
-                refused: touched_paths(repo, parent, &c.oid, paths).unwrap_or_default(),
+        let check = match entries.get(&c.oid) {
+            Some(Ok(e)) => supersede_safe(repo, &c.oid, e, paths, &blocked, &mut blobs),
+            other => {
+                let why = match other {
+                    Some(Err(e)) => e.message.as_str(),
+                    _ => "没读到树条目",
+                };
+                log::warn!("F2 ① 换之前的核对出错，这个 commit 照常重放：{why}");
+                SupersedeCheck {
+                    safe: BTreeSet::new(),
+                    refused: touched_paths(repo, parent, &c.oid, paths).unwrap_or_default(),
+                }
             }
-        });
+        };
         open_after.insert(c.oid.clone(), check.safe.clone());
         plan.insert(c.oid.clone(), check);
     }
@@ -2554,6 +2633,8 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                     (files, details, false)
                 }
             };
+            let snapshot = manual_snapshot(&commits, &snapshot, &scope);
+            let commit_subjects = manual_subjects(&commits, &at, &details, &snapshot);
             (
                 Target::Conflict(ManualNeeded {
                     at,
@@ -2561,10 +2642,11 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                     leaks,
                     acknowledged_leaks,
                     stale_disk: false,
-                    snapshot: manual_snapshot(&commits, &snapshot, &scope),
+                    snapshot,
                     details,
                     base: new_base.clone(),
                     disk_ready,
+                    commit_subjects,
                 }),
                 Vec::new(),
             )
@@ -2575,6 +2657,8 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                 local_only_leaks(repo, &branch, &commits, &paths, &new_base)?,
                 who.acknowledged(),
             );
+            let snapshot = manual_snapshot(&commits, &snapshot, &scope);
+            let commit_subjects = manual_subjects(&commits, &old_head, &[], &snapshot);
             (
                 Target::Conflict(ManualNeeded {
                     at: old_head.clone(),
@@ -2582,10 +2666,11 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                     leaks,
                     acknowledged_leaks,
                     stale_disk: true,
-                    snapshot: manual_snapshot(&commits, &snapshot, &scope),
+                    snapshot,
                     details: Vec::new(),
                     base: new_base.clone(),
                     disk_ready: false,
+                    commit_subjects,
                 }),
                 Vec::new(),
             )
@@ -2601,6 +2686,8 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
             let (snap, own) = split_snapshot(rewritten, &commits, &superseded, &snapshot, &scope);
             report.rewritten = own;
             report.snapshot = snap;
+            // `not_rewritten` 在重放之前就按同一份 `commits` 填好了，这里一并补说明
+            note_subjects(&mut report, &commits);
             // 只是告警：核对本身出错（文件被独占锁住之类）不能让跟进失败（review 第 6 条）
             report.drift = drift_paths(repo, &new_base, &tip, &paths).unwrap_or_else(|e| {
                 log::warn!("核对重放结果与磁盘时出错，跳过：{}", e.message);
@@ -3530,6 +3617,7 @@ fn plan_other(
                     report.snapshot.push(r);
                 }
             }
+            note_subjects(report, &commits);
             Ok(Ok(tip))
         }
         Ok(Replayed::Conflict { at, files, .. }) => Ok(Err(format!(
@@ -3737,21 +3825,24 @@ fn still_valid(repo: &str, plan: &Plan) -> Result<Recheck> {
     //
     // 先直接读 wc.db（计划 2026-11-30-follow-record-speedup.md §4.3）：这份节点只给映射与发布后的判定用，
     // 两者都不需要「文件改没改」，wc.db 里的节点记录就够，省一遍全量 `svn status`（现场 2.2 s），持锁时间
-    // 同样缩短。认不出的形态（冲突、move、替换、switch、写锁……）整次退回原来的 svn 路径，结论与原来相同
+    // 同样缩短。认不出的形态（冲突、move、替换、switch、写锁……）整次退回原来的 svn 路径，结论与原来相同。
+    // 只含被忽略条目的受控目录先问 svn 确认（计划 2026-12-02-follow-speedup-2.md §3.1：现场每次都因为
+    // 一个只放着被忽略文件的目录整次退回）
     let cfg = read_config(repo)?;
-    let nodes =
-        bypass_scan_cache(
-            || match crate::engine::svn_wcdb::node_statuses(repo, &cfg.whitelist) {
-                Ok(nodes) => Ok(nodes),
-                Err(why) => {
-                    log::info!("发布前复核读不了 wc.db，改用 svn status：{why}");
-                    with_scan_cache(|| {
-                        let wcs = enumerate_wcs(repo, &cfg.whitelist)?;
-                        read_node_status(repo, &cfg.whitelist, &wcs)
-                    })
-                }
-            },
-        )?;
+    let only_ignored = |dirs: &[String]| crate::engine::svn_nodes::only_ignored_below(repo, dirs);
+    let nodes = bypass_scan_cache(|| {
+        match crate::engine::svn_wcdb::node_statuses_confirming(repo, &cfg.whitelist, &only_ignored)
+        {
+            Ok(nodes) => Ok(nodes),
+            Err(why) => {
+                log::info!("发布前复核读不了 wc.db，改用 svn status：{why}");
+                with_scan_cache(|| {
+                    let wcs = enumerate_wcs(repo, &cfg.whitelist)?;
+                    read_node_status(repo, &cfg.whitelist, &wcs)
+                })
+            }
+        }
+    })?;
     let files = tree_files(repo, &plan.new_base)?;
     let same = matches!(
         compute_map(&map.repos_root, &map.uuid, &files, &nodes, map.gone.clone()),

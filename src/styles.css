@@ -1651,6 +1651,11 @@ body {
   font-family: inherit;
 }
 
+/* 提交说明是一句话，不是路径：用正文字体 */
+.follow-items li.prose .follow-path {
+  font-family: inherit;
+}
+
 .follow-more {
   margin: 4px 0 0 10px;
   padding: 0;

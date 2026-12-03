@@ -1028,6 +1028,9 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
         }],
         base: "b".into(),
         disk_ready: false,
+        commit_subjects: [("c".to_string(), "改了 A".to_string())]
+            .into_iter()
+            .collect(),
     })
     .unwrap();
     assert_eq!(
@@ -1064,6 +1067,7 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
             }],
             "base": "b",
             "diskReady": false,
+            "commitSubjects": { "c": "改了 A" },
         })
     );
     // 能用时前端 `ConflictDetail.disk` 读到 `{ kind: 'usable' }`
@@ -1203,6 +1207,9 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
             behind_branches: vec![("old".into(), "冲突".into())],
             pinned_ref: Some("refs/mygitclient/follow/x".into()),
             disk_resolved: vec![("c4".into(), vec!["Code/K.cs".into()])],
+            commit_subjects: [("c1".to_string(), "中间版本".to_string())]
+                .into_iter()
+                .collect(),
             evidence: Evidence::Hooks,
             evidence_cutoff_ms: Some(42),
             leaks: vec![Leak {
@@ -1247,6 +1254,11 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
     assert_eq!(r["changes"][0]["author"], serde_json::Value::Null);
     assert_eq!(r["removed"][0], "Code/Old.cs");
     assert_eq!(r["dropped"][0], "c1");
+    assert_eq!(
+        r["commitSubjects"],
+        serde_json::json!({ "c1": "中间版本" }),
+        "实际 {v}"
+    );
     assert_eq!(r["rewritten"][0], serde_json::json!(["c2", ["Code/A.cs"]]));
     assert_eq!(r["snapshot"][0], serde_json::json!(["c3", ["Code/B.cs"]]));
     assert_eq!(
@@ -1376,6 +1388,28 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
     let back: Leak = serde_json::from_value(l.clone()).unwrap();
     assert_eq!(back.hunks[0].preview.as_deref(), Some("+log"));
     assert_eq!(back.hunks[1].preview, None);
+}
+
+/// journal 里存着报告（`svn_journal`）：加 `commitSubjects` 之前写下的报告要能读回，说明为空
+/// （计划 2026-12-02-follow-speedup-2.md §3.3）。
+#[test]
+fn a_follow_report_from_before_commit_subjects_reads_back() {
+    use app_lib::engine::svn_follow::FollowReport;
+    let mut v = serde_json::to_value(FollowReport {
+        dropped: vec!["c1".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        v.as_object_mut()
+            .unwrap()
+            .remove("commitSubjects")
+            .is_some(),
+        "前提：新报告里有这个字段 {v}"
+    );
+    let back: FollowReport = serde_json::from_value(v).unwrap();
+    assert_eq!(back.dropped, vec!["c1".to_string()]);
+    assert!(back.commit_subjects.is_empty());
 }
 
 #[test]

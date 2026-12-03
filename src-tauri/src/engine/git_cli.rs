@@ -311,6 +311,18 @@ pub fn run_git_stdin_env(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// 同 [`run_git_stdin`]，但 stdout 原样返回字节：`cat-file --batch` 输出的是 blob 内容，可能不是 UTF-8，
+/// 字符串化会把非法字节换成 U+FFFD。
+pub fn run_git_stdin_bytes(path: &str, args: &[&str], stdin_bytes: &[u8]) -> Result<Vec<u8>> {
+    let (output, written) = pipe_through(path, args, stdin_bytes, &[])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        return Err(GitError::new("git_cli", stderr));
+    }
+    written?;
+    Ok(output.stdout)
+}
+
 /// 让 git 从 stdin 读 NUL 分隔的路径。由 [`run_git_paths`] 自己接在参数末尾，调用方不拼。
 ///
 /// `add` / `reset` / `checkout` / `rm` 都认（git 2.26 起 `rm` 也认）；`ls-files`、`ls-tree`
