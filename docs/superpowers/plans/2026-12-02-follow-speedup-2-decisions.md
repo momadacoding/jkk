@@ -77,3 +77,16 @@ review 无阻断项，8 条全部处理：
 | 6 | 小 | 空 blob 直接塞进缓存，不经 `cat-file`，有 replace ref 时与原来不同 | **偏离 review 建议**：没有只记日志，而是预读时先 `hash-object -w` 再与别的 blob 一起经 `cat-file --batch` 读；`empty_blob()` 不再往缓存里塞东西。进程数不变（`hash-object` 仍一次） |
 | 7 | 小 | 预算测试的模块文档还写着 `hash-object` 不超过 1 个 | 改成不超过 2 个，并写明各是哪个 |
 | 8 | 小 | 同一组里重复的 OID 被算两次字节数；全被挡住时也预读 | 第一点改为先去重再算；第二点只多两个进程、不影响结论，保留 |
+
+### 合并 master 与第二次 review（`/code-review medium`，2026-12-03）
+
+- 合进 master 的 PR 233（与本 PR 同改 `tests/svn_follow.rs`、`svnFollow.ts`、`svnFollow.test.ts`，无文本冲突）后重跑：`pnpm build`、`pnpm test` 2237、clippy、`--lib` 251、`svn_follow` 155、`svn_backend` 36 及本 PR 的 4 个测试二进制全过。
+- 第二次 review 5 条，都是小问题：
+
+| 第几条 | 问题 | 处理 |
+|---|---|---|
+| 1 | 「丢弃的 commit」里的提交说明用的是路径的等宽字体 | 改：`ReportItem` 加 `prose`，有说明的条目标上，`li.prose .follow-path` 用正文字体（同 `li.more` 的写法）。Task 3 「待用户看实物再定」的字体一项就此定下；`pnpm test:layout` 230 过 |
+| 2 | 确认路径下，前面已有要确认的目录、后面读不了目录时，退回类别写成「读不了目录」 | 不改：前面那些目录还没确认，不能说它们就是原因；读不了目录才是这次停下的真实原因。不确认的路径（`node_statuses`）仍在第一个目录上立刻退回，类别不变 |
+| 3 | 确认命令没带 `--ignore-externals`，目录下有 external 时答「不是」 | 不改：有意保守（见 Task 1「为什么安全」）。wc.db 里 external 本身是 `merged` 的一项，挂了 external 的目录有子项、不会进确认清单；若 svn 在确认里列出 wc.db 没有的 external，说明两边对不上，退回才对 |
+| 4 | 非线性 commit 之后的 commit 路径全被挡住，仍读条目、预读 blob | 不改：树条目改动前就逐个读；预读有 64 MiB 上限、只多一次读；而且重放要求线性，这种链本来就重放不了 |
+| 5 | 中文目录的工作目录拼成 `C:\repo\Code/音 频`，混用分隔符 | 不改：`directories_named_with_spaces_chinese_and_at_signs_read_the_same` 用的正是 `Code/音 频 @x`，在 Windows 上确认通过（`assert_equivalent_by`），混用分隔符实测可用 |

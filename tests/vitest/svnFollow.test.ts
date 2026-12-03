@@ -581,8 +581,11 @@ describe('describeFollowReport', () => {
       commitSubjects: { [d]: '中间版本', [e]: '改了 A', [g]: '  调 UI  ' },
     }
     const dropped = section(r, 'dropped')!.groups[0].items
-    // 说明是主文字，hash 放 meta；没有说明的照旧只有 hash
-    expect(dropped).toEqual([{ text: '中间版本', meta: 'd'.repeat(10) }, { text: 'x'.repeat(10) }])
+    // 说明是主文字，hash 放 meta；没有说明的照旧只有 hash。说明是一句话、不是路径，标成 prose 用正文字体
+    expect(dropped).toEqual([
+      { text: '中间版本', meta: 'd'.repeat(10), prose: true },
+      { text: 'x'.repeat(10) },
+    ])
     expect(section(r, 'rewritten')!.groups[0].label).toBe(`commit ${'e'.repeat(10)}「改了 A」`)
     expect(section(r, 'diskResolved')!.groups[0].label).toBe(`commit ${'e'.repeat(10)}「改了 A」`)
     expect(section(r, 'notRewritten')!.groups[0].label).toBe(`commit ${'g'.repeat(10)}「调 UI」`)

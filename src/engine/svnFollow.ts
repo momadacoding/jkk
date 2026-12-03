@@ -617,6 +617,8 @@ export interface ReportItem {
   meta?: string
   /** 「…还有 N 个」那一行。 */
   more?: boolean
+  /** 主文字是一句话（提交说明）而不是路径：用正文字体，不用路径的等宽字体。 */
+  prose?: boolean
   /**
    * 能用外部工具对比时，要比的那个文件（仓库相对路径）。行数说不清差在哪，复杂的改动只能看 diff，
    * 所以「对不上」的每个文件旁边放一个「对比」（报告框决定有没有可用的工具）。
@@ -828,7 +830,7 @@ const commitLabel = (c: string, subjects: Subjects) => `commit ${commitName(c, s
 /** 「丢弃的 commit」一行：有说明时说明是主文字、hash 是 meta，没有时只有 hash。 */
 function droppedItem(c: string, subjects: Subjects): ReportItem {
   const s = subjects?.[c]?.trim()
-  return s ? { text: s, meta: c.slice(0, 10) } : { text: c.slice(0, 10) }
+  return s ? { text: s, meta: c.slice(0, 10), prose: true } : { text: c.slice(0, 10) }
 }
 
 /**

@@ -232,7 +232,7 @@ function Section({
                 {g.items.map((item, i) => {
                   const action = item.compare && runCompare ? compareOf?.(item.compare) : null
                   return (
-                    <li key={i} className={item.more ? 'more' : undefined}>
+                    <li key={i} className={item.more ? 'more' : item.prose ? 'prose' : undefined}>
                       <span className="follow-path">{item.text}</span>
                       {/* 放在路径外面：选中路径复制时不带上按钮的字 */}
                       {action && item.compare && (
