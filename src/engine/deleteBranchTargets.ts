@@ -25,6 +25,11 @@ export interface DeleteBranchChoice {
   alsoWorktree: boolean
   /** 探测明确答了「远程上已经没有这条分支」。没探测过、问不到都是 false。 */
   remoteGone?: boolean
+  /**
+   * 后端已经说过这个 worktree 脏了 / 坏了，用户看过那段说明又点了一次删除。
+   * 只在同一个 worktree 上有效，由确认框负责核对。
+   */
+  forceWorktree?: boolean
 }
 
 /** 这一次删除真正会发出去的目标。 */
@@ -38,6 +43,11 @@ export interface DeleteBranchTargets {
    * 同名分支，勾选框就指向一条用户没选过的分支。
    */
   staleRemote: { remote: string; branch: string } | null
+  /**
+   * 删 worktree 那一步带 force：跳过后端的脏检查，目录照样进回收站。
+   * 只在 `worktreePath` 非空时可能为 true。
+   */
+  forceWorktree?: boolean
 }
 
 /** 远程分支坐标的字符串形式，当 effect 依赖与比较用。弹框里所有比较都走它，免得两处拼法不一致。 */
@@ -75,7 +85,10 @@ export function deleteBranchTargets(
   const staleRemote = coord && choice.remoteGone ? coord : null
   const worktreePath =
     caps.worktrees && choice.alsoWorktree && info.worktree ? info.worktree.path : null
-  return { remote, worktreePath, staleRemote }
+  // 没有要删的 worktree 时不带这个字段：force 只对那一步有意义
+  return worktreePath && choice.forceWorktree
+    ? { remote, worktreePath, staleRemote, forceWorktree: true }
+    : { remote, worktreePath, staleRemote }
 }
 
 /** 做完就回不了头、重试时不能再做一遍的步骤。本地分支是最后一步，它做完序列就结束了。 */
@@ -85,7 +98,8 @@ export type BranchDeletionStep = 'worktree' | 'remote'
 export interface BranchDeletionSteps {
   /** 只跑远程护栏，不删任何东西。被拒时抛错。 */
   checkRemote: (remote: NonNullable<DeleteBranchTargets['remote']>) => Promise<void>
-  deleteWorktree: (worktreePath: string) => Promise<void>
+  /** `force` 为真时跳过后端的脏检查，见 `DeleteBranchTargets.forceWorktree`。 */
+  deleteWorktree: (worktreePath: string, force: boolean) => Promise<void>
   deleteRemote: (remote: NonNullable<DeleteBranchTargets['remote']>) => Promise<void>
   deleteLocal: () => Promise<void>
   /** 清掉一条远程已经没有的分支在本地的过期跟踪 ref。只读本地配置，不走网络。失败只记日志。 */
@@ -113,13 +127,13 @@ export interface BranchDeletionSteps {
  * 没做完的步骤。
  */
 export async function runBranchDeletion(
-  { remote, worktreePath, staleRemote }: DeleteBranchTargets,
+  { remote, worktreePath, staleRemote, forceWorktree }: DeleteBranchTargets,
   onStepDone: (step: BranchDeletionStep) => void,
   steps: BranchDeletionSteps,
 ): Promise<void> {
   if (worktreePath && remote) await steps.checkRemote(remote)
   if (worktreePath) {
-    await steps.deleteWorktree(worktreePath)
+    await steps.deleteWorktree(worktreePath, forceWorktree === true)
     onStepDone('worktree')
   }
   if (remote) {

@@ -101,8 +101,18 @@ describe('runBranchDeletion', () => {
     await runBranchDeletion({ remote: remoteTarget, worktreePath: 'C:/wt/x' }, vi.fn(), steps)
     expect(calls).toEqual(['checkRemote', 'deleteWorktree', 'deleteRemote', 'deleteLocal'])
     expect(steps.checkRemote).toHaveBeenCalledWith(remoteTarget)
-    expect(steps.deleteWorktree).toHaveBeenCalledWith('C:/wt/x')
+    expect(steps.deleteWorktree).toHaveBeenCalledWith('C:/wt/x', false)
     expect(steps.deleteRemote).toHaveBeenCalledWith(remoteTarget)
+  })
+
+  it('用户确认过脏 worktree：删 worktree 那一步带 force', async () => {
+    const { steps } = recordSteps()
+    await runBranchDeletion(
+      { remote: null, worktreePath: 'C:/wt/x', staleRemote: null, forceWorktree: true },
+      vi.fn(),
+      steps,
+    )
+    expect(steps.deleteWorktree).toHaveBeenCalledWith('C:/wt/x', true)
   })
 
   it('预检被拒时什么都不删：worktree 删了就回不来', async () => {
@@ -242,6 +252,17 @@ describe('deleteBranchTargets', () => {
       worktreePath: null,
       staleRemote: null,
     })
+  })
+
+  it('确认过的 force 只跟着 worktree 目标走：没有 worktree 目标就不带', () => {
+    const forced = { ...bothChecked, forceWorktree: true }
+    expect(deleteBranchTargets(ALL_CAPABILITIES, info, forced).forceWorktree).toBe(true)
+    expect(deleteBranchTargets(ALL_CAPABILITIES, info, bothChecked).forceWorktree).toBeFalsy()
+    // 取消了「同时删 worktree」、或后端不管理 worktree：没有要删的 worktree，force 无从谈起
+    expect(deleteBranchTargets(ALL_CAPABILITIES, info, { ...forced, alsoWorktree: false }).forceWorktree)
+      .toBeFalsy()
+    expect(deleteBranchTargets({ ...ALL_CAPABILITIES, worktrees: false }, info, forced).forceWorktree)
+      .toBeFalsy()
   })
 
   it('两种能力互不牵连', () => {

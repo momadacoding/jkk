@@ -821,10 +821,10 @@ export function RepoTab({
     if (!path) return
     await runBranchDeletion(targets, onStepDone, {
       checkRemote: ({ remote, branch }) => checkRemoteDeletable(path, remote, branch),
-      deleteWorktree: async (worktreePath) => {
-        // 不带 force：worktree 里有未提交的东西时要拦下来，这层保护和从侧边栏
-        // 删是一致的。错误会抛给确认框显示
-        await invoke('delete_worktree', { path, worktreePath, force: false })
+      deleteWorktree: async (worktreePath, force) => {
+        // 第一次不带 force：worktree 里有未提交的东西时要拦下来，这层保护和从侧边栏
+        // 删是一致的。错误抛给确认框显示，用户看过之后再点一次才带 force
+        await invoke('delete_worktree', { path, worktreePath, force })
         // 就在这一步之后关，而不是等整套删完：后面的远程/本地分支还可能失败，
         // 那时候目录已经没了，标签不关照样是个死标签，侧边栏那一栏同理。
         // 不等这次刷新：它既不该拦住后面的步骤，也不该拖住这一步的进度上报
