@@ -68,6 +68,30 @@ describe('Toolbar 的「SVN ▾」菜单（设计 2026-11-25 §7）', () => {
     expect(item.title).toBe('SVN 侧有新内容，先跟进')
   })
 
+  it('「纳入更多扩展名…」点了打开框；同步没收尾时置灰，悬停说明原因', async () => {
+    const onOpenExtensions = vi.fn()
+    const props = {
+      branch: 'work',
+      upstream: null,
+      onRun: async () => {},
+      commandContext: { worktree: 'C:/wc1', branch: 'work', headHash: null },
+      capabilities: NO_GIT_ONLY_CAPABILITIES,
+      onSvnUpdate: async () => {},
+      onOpenExtensions,
+    }
+    const { unmount } = render(<Toolbar {...props} svnBlockedReason={null} />)
+    fireEvent.click(svnButton('svn-menu'))
+    fireEvent.click(screen.getByRole('button', { name: '纳入更多扩展名…' }))
+    await waitFor(() => expect(onOpenExtensions).toHaveBeenCalledTimes(1))
+    unmount()
+
+    render(<Toolbar {...props} svnBlockedReason="上次更新没有收尾" />)
+    fireEvent.click(svnButton('svn-menu'))
+    const item = screen.getByRole('button', { name: '纳入更多扩展名…' }) as HTMLButtonElement
+    expect(item.disabled).toBe(true)
+    expect(item.title).toBe('上次更新没有收尾')
+  })
+
   it('普通 git 仓库没有这个菜单', () => {
     render(
       <Toolbar

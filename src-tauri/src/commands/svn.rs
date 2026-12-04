@@ -13,7 +13,11 @@
 //! `#[serde(rename_all = "camelCase")]`，并在 `tests/svn_backend.rs` 里用断言钉住
 //! 序列化后的字段名。
 
-use crate::engine::svn_config::set_svn_user;
+use crate::engine::svn_config::{read_config, set_svn_user};
+use crate::engine::svn_extend::{
+    append_extensions, interrupted, preview_extensions, settle_interrupted, AppendReport,
+    ExtensionsPreview,
+};
 use crate::engine::svn_externals::PinnedExternal;
 use crate::engine::svn_follow::branches_behind;
 use crate::engine::svn_follow_mark::{
@@ -89,6 +93,53 @@ pub fn svn_rebuild_baseline(path: String) -> Result<RebuildReport, GitError> {
     let _lock = hold_for_baseline_move(&path)?;
     // 基线丢失时从零录一条，这是丢失之后唯一的出路（第 70 条）
     rebuild_or_recover_baseline(&path)
+}
+
+/// 现在的扩展名清单：「纳入更多扩展名」框打开时显示。只读配置文件。
+///
+/// JS 侧：`invoke('svn_extensions', { path })`。
+#[tauri::command(async)]
+pub fn svn_extensions(path: String) -> Result<Vec<String>, GitError> {
+    // 上一次纳入没收尾时先收拾（拿锁），框里显示的清单才和基线对得上。没有备份时纯读、不拿锁，
+    // 同步进行中也能打开框
+    if interrupted(&path) {
+        let _lock = hold_for_baseline_move(&path)?;
+        settle_interrupted(&path)?;
+    }
+    Ok(read_config(&path)?.extensions)
+}
+
+/// 「纳入更多扩展名」的预览（计划 2026-12-03 §4.1）。**纯读**：本地 `svn status`，不联网、不写文件。
+///
+/// JS 侧：`invoke('svn_extensions_preview', { path, extensions })`。同步进行中报 `sync_in_progress`，
+/// 理由同 [`svn_sync_status`]。
+#[tauri::command(async)]
+pub fn svn_extensions_preview(
+    path: String,
+    extensions: Vec<String>,
+) -> Result<ExtensionsPreview, GitError> {
+    if detect_repo_kind(&path) != RepoKind::SvnHybrid {
+        return Err(GitError::new(
+            "svn_not_hybrid",
+            "这个目录不是已初始化的混合仓库，没有扩展名清单可改。",
+        ));
+    }
+    let _read = svn_lock::background_read(&path)?;
+    preview_extensions(&path, &extensions)
+}
+
+/// 纳入更多扩展名：写配置、重新生成 exclude、重建基线（计划 2026-12-03 §4.2）。失败时配置与 exclude
+/// 原样还原。不动 HEAD、索引和磁盘；当前分支随后由前端发起的「跟进」移到新基线上。
+///
+/// JS 侧：`invoke('svn_append_extensions', { path, extensions })`。**前端必须先过确认框**：它移动
+/// `svn/base` 指针，与 [`svn_rebuild_baseline`] 同等分量。
+#[tauri::command(async)]
+pub fn svn_append_extensions(
+    path: String,
+    extensions: Vec<String>,
+) -> Result<AppendReport, GitError> {
+    let _lock = hold_for_baseline_move(&path)?;
+    append_extensions(&path, &extensions)
 }
 
 /// 移动基线之前拿同步锁，**持到命令结束**（PR #49 Codex review #3）。
@@ -212,8 +263,34 @@ pub fn svn_pinned_externals(path: String) -> Result<Vec<PinnedExternal>, GitErro
 /// 流程自己在锁内调 `check_sync` 不受影响。
 #[tauri::command(async)]
 pub fn svn_sync_status(path: String) -> Result<SyncStatus, GitError> {
+    settle_interrupted_append(&path);
     let _read = svn_lock::background_read(&path)?;
     check_sync(&path)
+}
+
+/// 上一次「纳入更多扩展名」中途退出（最常见的是重建跑到一半关了窗口）时，配置与 exclude 已经换了、
+/// 基线没换，三者里两者一致，纳入集合核对不报错，没有任何地方提示，新纳入的文件挂成未跟踪
+/// （第二轮 review 第 M-A 条）。打开仓库、刷新都会来查同步状态，在这里顺手收拾。
+///
+/// 尽力而为：拿不到锁（纳入正在跑、别的同步在跑）就留到下一次；收拾失败只记日志，不让同步状态
+/// 跟着失败。认不出备份的情况由打开框（[`svn_extensions`]）把原因摆出来。拿锁在
+/// `background_read` 之前：反过来会等到自己登记的读上。
+fn settle_interrupted_append(path: &str) {
+    if !interrupted(path) {
+        return;
+    }
+    let settled = hold_for_baseline_move(path).and_then(|lock| {
+        let r = settle_interrupted(path);
+        drop(lock);
+        r
+    });
+    if let Err(e) = settled {
+        log::warn!(
+            "没能收拾上一次纳入扩展名留下的备份：[{}] {}",
+            e.code,
+            e.message
+        );
+    }
 }
 
 /// 每个工作副本根的 revision。

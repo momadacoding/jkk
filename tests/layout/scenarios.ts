@@ -59,6 +59,20 @@ export const SCENARIOS: LayoutScenario[] = [
     component: 'SvnConflictsDialog',
     clickFirst: { selector: '.conflict-compare button >> nth=1', thenShows: '本地的改动丢掉' },
   },
+  // 点「预览」：几百个本地改过 / 已 svn add 的文件，再挂一长串挡住追加的，「纳入」置灰，按钮条仍要够得着
+  {
+    id: 'svn-extensions-blocked-long',
+    component: 'SvnExtensionsDialog',
+    clickPrimary: true,
+    afterPrimaryShows: '请先在 TortoiseSVN 里提交或还原它们',
+  },
+  // 先预览（主按钮此时是「预览」），再点「纳入」：后端失败的长错误要看得见
+  {
+    id: 'svn-extensions-append-error',
+    component: 'SvnExtensionsDialog',
+    clickFirst: { selector: 'button.primary', thenShows: '会纳入 1234 个文件' },
+    clickPrimary: true,
+  },
   { id: 'tsvn-hooks-long', component: 'TsvnHooksDialog' },
   // 报告里那个 Local-Only commit 改了 66 个文件；勾一个、点拆分，后端失败的长错误要看得见
   {

@@ -5,8 +5,9 @@
 //! 每个字段都会被送进 git 或 svn 的命令行（spec §6.2.1）。
 
 use app_lib::engine::svn_config::{
-    normalize_whitelist_entry, read_config, set_svn_user, validate, validate_new_extensions,
-    validate_whitelist_against_disk, write_config, DisabledGitignore, SvnConfig,
+    normalize_whitelist_entry, read_config, set_extensions, set_svn_user, validate,
+    validate_new_extensions, validate_whitelist_against_disk, write_config, DisabledGitignore,
+    SvnConfig,
 };
 use std::fs;
 use tempfile::TempDir;
@@ -154,6 +155,63 @@ fn concurrent_set_svn_user_calls_do_not_collide_on_the_temp_file() {
         .filter(|n| n.contains(".tmp"))
         .collect();
     assert!(leftovers.is_empty(), "临时文件都该收掉：{leftovers:?}");
+}
+
+#[test]
+fn set_extensions_changes_only_that_key_and_keeps_what_it_does_not_know() {
+    // 「纳入更多扩展名」只该改这一个键（计划 2026-12-03 §4.2 第 4 步）。经 SvnConfig 走一遍会规范化
+    // 白名单、丢掉这个版本不认识的字段——这个文件是用户手写的，也可能是更新的版本写的
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let path = dir.path().join(".git").join("mygitclient.json");
+    fs::write(
+        &path,
+        r#"{
+  "version": 1,
+  "mode": "svn-git",
+  "svnUrl": "https://svn.example.com/game/trunk",
+  "whitelist": ["Assets\\Scripts\\"],
+  "extensions": [".cs"],
+  "baselineBranch": "svn/base",
+  "futureField": {"keep": true}
+}
+"#,
+    )
+    .unwrap();
+
+    set_extensions(&root, &[".cs".to_string(), ".md".to_string()]).unwrap();
+
+    let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(doc["extensions"], serde_json::json!([".cs", ".md"]));
+    assert_eq!(doc["futureField"], serde_json::json!({"keep": true}));
+    assert_eq!(
+        doc["whitelist"],
+        serde_json::json!(["Assets\\Scripts\\"]),
+        "白名单原样写回，不规范化"
+    );
+    assert_eq!(read_config(&root).unwrap().extensions, [".cs", ".md"]);
+    let leftovers: Vec<String> = fs::read_dir(dir.path().join(".git"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn set_extensions_refuses_a_list_that_would_not_read_back() {
+    // 写进去就读不出来的配置会让仓库每次打开都报错：空清单、不以点开头的都在写之前拒绝，文件不动
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    write_config(&root, &ok_config()).unwrap();
+    let path = dir.path().join(".git").join("mygitclient.json");
+    let before = fs::read(&path).unwrap();
+    for bad in [vec![], vec!["md".to_string()]] {
+        let err = set_extensions(&root, &bad).expect_err("必须拒绝");
+        assert_eq!(err.code, "svn_config", "{bad:?}");
+        assert_eq!(fs::read(&path).unwrap(), before, "{bad:?}：文件必须不动");
+    }
 }
 
 #[test]

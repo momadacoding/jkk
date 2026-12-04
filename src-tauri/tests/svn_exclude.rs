@@ -6,7 +6,9 @@
 //! 而这个模块存在的全部理由就是后者（spec §6.3）。
 
 use app_lib::engine::svn_baseline::TempIndex;
-use app_lib::engine::svn_exclude::{generate_exclude, write_exclude, GENERATED_HEADER};
+use app_lib::engine::svn_exclude::{
+    generate_exclude, write_exclude, GENERATED_HEADER, LEGACY_HEADERS,
+};
 use app_lib::engine::svn_include_check::{dry_run_include_set, expected_set, verify_include_set};
 use app_lib::engine::svn_scope::WScope;
 use std::collections::BTreeSet;
@@ -592,6 +594,35 @@ fn the_generated_header_says_config_edits_do_not_regenerate_it() {
     assert!(!header.contains("覆盖"), "不能承诺会被自动覆盖：{header}");
     // 应用里没有重新初始化的入口，不能把人引过去（第二轮独立 review）
     assert!(!header.contains("重新初始化"), "{header}");
+    // 有了「纳入更多扩展名」之后，要改规则的人得知道去哪里改（计划 2026-12-03）
+    assert!(
+        header.contains("纳入更多扩展名"),
+        "必须指向应用里的入口：{header}"
+    );
+}
+
+#[test]
+fn an_exclude_written_under_the_old_header_is_still_recognised_as_ours() {
+    // 「纳入更多扩展名」会在**已经建好的**仓库上重写 exclude，那里的文件头是旧文字。只认新文字的话，
+    // 我们自己生成的规则会被当成用户的原件备份成 exclude.bak，下一次用户真有原件时反而备份不进去。
+    for old in LEGACY_HEADERS {
+        let dir = workdir();
+        let info = dir.path().join(".git").join("info");
+        fs::write(
+            info.join("exclude"),
+            format!("{old}\n/*\n!/Code/\n/Code/**\n!/Code/**/\n!/Code/**/*.cs\n.svn/\n"),
+        )
+        .unwrap();
+        write_rules(dir.path(), &strs(&["Code/"]), &strs(&[".cs", ".md"]));
+        assert!(
+            !info.join("exclude.bak").exists(),
+            "旧文件头 {old:?} 的 exclude 是我们写的，不该被备份"
+        );
+        let now = fs::read_to_string(info.join("exclude")).unwrap();
+        assert_eq!(now.lines().next(), Some(GENERATED_HEADER));
+    }
+    assert!(!LEGACY_HEADERS.is_empty());
+    assert!(!LEGACY_HEADERS.contains(&GENERATED_HEADER));
 }
 
 #[test]
