@@ -9,7 +9,7 @@
 | 0 fixture 实测 | 完成（第 3 项在 Task 1 里做） | 本文件 Task 0 节 | scratchpad 临时仓库，SlikSvn 1.14.2 |
 | 1 A1 放行规则 | 完成 | `svn_conflict.rs`（`stops_update`、`touches_whitelist`、`describe_groups`）、`svn_sync_in.rs`、`svn_sync_check.rs`、`tests/svn_sync_in.rs` | `cargo test --lib svn_conflict` 4 过；`--test svn_sync_in` 117 过；`--test svn_conflict` 12 过；`--test svn_sync_check` 35 过；fmt、clippy 干净 |
 | 2 A2 树冲突说明 | 完成 | `svn_xml.rs`（`TreeConflictDetail`、`parse_info_tree_conflicts`）、`svn_conflict.rs::list_conflicts`、`svnConflicts.ts`（`treeNote`、文案）、`SvnConflictsDialog.tsx`、layout harness | `--test svn_xml` 过；`--test svn_conflict` 13 过；vitest 冲突列表 33 过；`pnpm build` 过 |
-| 3 A3 去掉确认清单 | 未开始 | | |
+| 3 A3 去掉确认清单 | 完成（真实窗口验证并到 Task 5） | `svn_sync_check.rs`（删 `outside_changes`）、`svn_sync_in.rs`（删 `confirmed_outside`、unseen 复核、`sync_in_needs_reconfirm`）、10 个 Rust 测试文件、`svnSyncIn.ts`、`svnSyncFlow.ts`（删重新预览循环）、vitest、layout harness | `--test svn_sync_in` 117、`svn_sync_check` 30、`svn_backend` 36、`svn_sync_out` 52、`svn_sync_out_check` 18、`svn_respect` 11、`svn_baseline_guard` 14、`file_history_svn` 34、`catch_up_network_budget` 1 全过；fmt、clippy 干净；`pnpm build` 过；`pnpm test` 2270 过 |
 | 4 B 恢复框 | 未开始 | | |
 | 4b B2 改动提醒 | 未开始 | | |
 | 5 验证与 review | 未开始 | | |
@@ -85,3 +85,21 @@
 ### 为什么这么改是安全的
 
 - 只加只读的 `svn info --xml` 与文案；`resolvable`、解决按钮、`current_conflict` 的拒绝逻辑都没动。
+
+## Task 3
+
+### 偏离计划
+
+- `sync_in_needs_reconfirm` 那条测试没有直接删，改写成「确认之后才被碰到的美术文件不用再确认」，断言更新照常做完（`Done { new_rev: 2 }`、没有记录、没有 stash）。删掉的话，「锁内复核不再拦它」这个新行为就没有测试守着。
+- `svn_sync_check.rs` 里只测清单内容的 6 条测试删了，测更新行为的留着、只去掉清单断言。另加 `a_local_change_git_does_not_manage_needs_no_confirmation_and_is_not_lost`：没有清单、不用确认，但 `update_to_head` 之后本地那份还在（`Art/x.psd.mine` 是本地内容）。这条是设计 §5.3「svn update 不丢本地改动」的回归测试。
+- 交付（sync_out）同名的 `outside_changes` / `confirmed_outside` / `sync_out_needs_reconfirm` / `PREVIEW_REFRESHED_NOTE` 都没动，`needsFreshPreview` 只剩交付那一个码。
+
+### 计划没写的坑
+
+- `SyncInExpect` 没有 `deny_unknown_fields`，旧前端多传 `confirmedOutside` 照常反序列化。`svn_backend.rs` 的 IPC 形状测试保留那个字段做输入，在库内测试 `an_old_frontend_sending_confirmed_outside_is_still_accepted` 里也守着。
+- `tests/svn_sync_in.rs` 原来有 3 个测试断言 `e.confirmed_outside == [...]` 其实在确认「清单里有它」，删断言后这些测试仍然测更新结果（冲突留在工作副本里），没有变空。
+
+### 为什么这么改是安全的
+
+- 删的是提示与一次确认，不是保护：svn update 本身不覆盖本地改动（Task 0 实测，冲突时留 `.mine`），白名单外的冲突 Task 1 起不再卡住更新，更新完弹冲突列表。
+- 锁内复核里分支名、HEAD、基线 OID 三项照旧比对（`verify_expect`），只去掉了清单那一项。

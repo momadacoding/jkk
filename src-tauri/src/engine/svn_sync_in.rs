@@ -59,8 +59,8 @@ pub struct SyncInExpect {
     pub orig_branch: String,
     pub orig_head: String,
     pub baseline_oid: String,
-    /// 用户在确认框里看过并同意的「白名单外会被碰到的文件」。
-    pub confirmed_outside: Vec<String>,
+    // 原来还有 `confirmed_outside`（确认框里那份「白名单外会被碰到的文件」），设计 2026-12-05 §5.3
+    // 去掉了清单。没有 `deny_unknown_fields`：旧前端多传这个字段也照常反序列化
 }
 
 /// 一次 `sync_in` / 继续 / 放弃的结局。**冲突不是错误**，是正常出口（spec §7.4）。
@@ -222,24 +222,6 @@ fn verify_expect(p: &SyncInPreview, e: &SyncInExpect, caught_up: Option<u64>) ->
             format!(
                 "从你确认到现在，分支或基线被改动过（可能是别的 git 工具）。\
                  {done}请重新点一次「更新」。"
-            ),
-        ));
-    }
-    // 接管之后走不到这里：复核沿用重建之前那次的清单（`recheck_sync_in_after_catch_up`），
-    // 而它已经在重建之前比过了（独立 review 第 7 条）。所以这句不分接管与否
-    let unseen: Vec<String> = p
-        .outside_changes
-        .iter()
-        .filter(|f| !e.confirmed_outside.contains(f))
-        .cloned()
-        .collect();
-    if !unseen.is_empty() {
-        return Err(GitError::new(
-            "sync_in_needs_reconfirm",
-            format!(
-                "从你确认到现在，又多了几个这次更新会碰到、而 git 管不到的文件：\n{}\n\
-                 你的文件和分支都还没动，请重新点一次「更新」看一下完整清单。",
-                list_paths(&unseen)
             ),
         ));
     }
@@ -2649,7 +2631,6 @@ mod tests {
             baseline_rev: 3,
             target_rev: 4,
             catch_up_rev: None,
-            outside_changes: Vec::new(),
         }
     }
 
@@ -2658,8 +2639,17 @@ mod tests {
             orig_branch: p.orig_branch.clone(),
             orig_head: p.orig_head.clone(),
             baseline_oid: p.baseline_oid.clone(),
-            confirmed_outside: p.outside_changes.clone(),
         }
+    }
+
+    /// 设计 2026-12-05 §5.3：旧前端还会带上 `confirmedOutside`，照常反序列化，不报参数错。
+    #[test]
+    fn an_old_frontend_sending_confirmed_outside_is_still_accepted() {
+        let e: SyncInExpect = serde_json::from_str(
+            r#"{"origBranch":"work","origHead":"h1","baselineOid":"b1","confirmedOutside":["Art/x.psd"]}"#,
+        )
+        .unwrap();
+        assert_eq!(e.orig_branch, "work");
     }
 
     /// 第 75 号 issue M4：接管（重建基线）之后的复核没过时，基线已经动过了，不能再说「没有做任何修改」。

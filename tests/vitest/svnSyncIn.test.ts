@@ -16,22 +16,16 @@ const preview: SyncInPreview = {
   baselineRev: 1,
   targetRev: 3,
   catchUpRev: null,
-  outsideChanges: [],
 }
 
 describe('expectFromPreview', () => {
   it('把预览里的事实原样带回去做锁内复核', () => {
-    const p = { ...preview, outsideChanges: ['Art/x.psd'] }
-    const e = expectFromPreview(p)
-    expect(e).toEqual({
+    expect(expectFromPreview(preview)).toEqual({
       // 分支名也要带：切到指向同一提交的另一条分支时 OID 不变（PR #49 review 第三轮 #6）
       origBranch: 'work',
-      origHead: p.origHead,
-      baselineOid: p.baselineOid,
-      confirmedOutside: ['Art/x.psd'],
+      origHead: preview.origHead,
+      baselineOid: preview.baselineOid,
     })
-    // 拷贝而不是共享：确认框之后预览对象被改，不能悄悄改掉已确认的清单
-    expect(e.confirmedOutside).not.toBe(p.outsideChanges)
   })
 })
 
@@ -49,12 +43,12 @@ describe('describeSyncInPreview', () => {
     expect(m.message).toContain('没有比 r1 更新的提交')
   })
 
-  it('白名单外会被碰到的文件必须列出来，并用危险色', () => {
-    // spec §7.2.1：git 对它们没有任何恢复手段，确认只授权 update
-    const m = describeSyncInPreview({ ...preview, outsideChanges: ['Art/boss.psd'] })
-    expect(m.warning).toContain('Art/boss.psd')
-    expect(m.warning).toContain('TortoiseSVN')
-    expect(m.danger).toBe(true)
+  it('不再列「git 管不到的文件」，确认按钮不标红（设计 2026-12-05 §5.3）', () => {
+    // svn update 不丢本地改动，白名单外的冲突也不卡更新：那份红色清单只剩「可能要去 TortoiseSVN」的预告
+    const m = describeSyncInPreview(preview)
+    expect(m.danger).toBeFalsy()
+    expect(m.warning).toBe(STAGING_NOTE)
+    expect(m.warning).not.toContain('git 管不到')
   })
 
   it('总是说明「已暂存」状态不会保留（计划 A8）', () => {
@@ -265,7 +259,7 @@ describe('文案按纯文本渲染', () => {
     const texts: string[] = []
     const push = (m: { title: string; message: string; warning?: string }) =>
       texts.push(m.title, m.message, m.warning ?? '')
-    push(describeSyncInPreview({ ...preview, outsideChanges: ['Art/boss.psd'] }))
+    push(describeSyncInPreview(preview))
     push(describeSyncInPreview({ ...preview, targetRev: 1 }))
     push(describeSyncInPreview({ ...preview, catchUpRev: 2 }))
     for (const p of ['start', 'stashed', 'capturing-baseline', 'rebase', 'applying-stash']) {

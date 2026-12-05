@@ -375,7 +375,6 @@ const SCENES: Record<string, () => ReactNode> = {
           baselineRev: 100,
           targetRev: 120,
           catchUpRev: 110,
-          outsideChanges: paths(20),
         }),
         action: async () => {
           throw new Error(LONG_ERROR)

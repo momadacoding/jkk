@@ -44,7 +44,6 @@ fn expect(fx: &SvnFixture) -> SyncInExpect {
         orig_branch: p.orig_branch,
         orig_head: p.orig_head,
         baseline_oid: p.baseline_oid,
-        confirmed_outside: p.outside_changes,
     }
 }
 fn sync(fx: &SvnFixture) -> SyncInOutcome {
@@ -275,15 +274,17 @@ fn a_second_sync_while_one_is_running_is_refused() {
 }
 
 #[test]
-fn new_outside_changes_since_the_preview_require_reconfirmation() {
-    // §7.2 第 7 条：确认之后出现了用户没看过的「会被碰到的美术文件」
+fn a_file_git_does_not_manage_touched_after_the_preview_needs_no_reconfirmation() {
+    // 设计 2026-12-05 §5.3：确认之后才出现的「会被碰到的美术文件」原来要重新确认
+    // （`sync_in_needs_reconfirm`）。清单去掉之后照常更新，冲突留给冲突列表
     let fx = hybrid_with_colleague();
     let e = expect(&fx);
     write(&fx, "Art/x.psd", "psd-local\n");
     fx.colleague_commits("Art/x.psd", "psd-server\n");
-    let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
-    assert_eq!(err.code, "sync_in_needs_reconfirm");
-    assert!(err.message.contains("Art/x.psd"));
+    assert_eq!(
+        run_sync_in(&fx.wc_str(), &e).unwrap(),
+        SyncInOutcome::Done { new_rev: 2 }
+    );
     assert_eq!(phase(&fx), None);
     assert_eq!(our_stashes(&fx), 0);
 }
@@ -1627,7 +1628,6 @@ fn a_held_file_the_update_would_replace_is_refused_before_anything_moves() {
         orig_branch: "work".into(),
         orig_head: head.clone(),
         baseline_oid: git(&fx, &["rev-parse", "svn/base"]),
-        confirmed_outside: Vec::new(),
     };
     let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
     drop(held);
@@ -1976,7 +1976,6 @@ fn a_content_conflict_outside_git_no_longer_rolls_back() {
     fx.colleague_commits("Code/A.cs", "a2\n");
     write(&fx, "Code/B.cs", "b-wip\n");
     let e = expect(&fx);
-    assert_eq!(e.confirmed_outside, vec!["Art/x.psd".to_string()]);
 
     let out = run_sync_in(&fx.wc_str(), &e).unwrap();
 
@@ -1996,7 +1995,6 @@ fn a_property_conflict_outside_git_no_longer_rolls_back() {
     fx.colleague_commits("Code/A.cs", "a2\n");
     write(&fx, "Code/B.cs", "b-wip\n");
     let e = expect(&fx);
-    assert_eq!(e.confirmed_outside, vec!["Art/x.psd".to_string()]);
 
     let out = run_sync_in(&fx.wc_str(), &e).unwrap();
 
@@ -2016,7 +2014,6 @@ fn a_conflict_on_a_non_code_file_inside_the_whitelist_is_let_through() {
     fx.colleague_commits("Code/A.cs", "a2\n");
     write(&fx, "Code/B.cs", "b-wip\n");
     let e = expect(&fx);
-    assert_eq!(e.confirmed_outside, vec!["Code/ui.png".to_string()]);
 
     let out = run_sync_in(&fx.wc_str(), &e).unwrap();
 

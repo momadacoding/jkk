@@ -18,7 +18,7 @@ import * as store from '@/store/repoStore'
 import { createSvnSyncFlow, type SvnSyncFlowDeps } from '@/components/svnSyncFlow'
 import type { ConfirmRequest } from '@/components/ConfirmDialog'
 import { autoFollowKey, heldBackScene, type SyncAfterFollow } from '@/engine/svnFollow'
-import { PREVIEW_REFRESHED_NOTE, type SyncInPreview } from '@/engine/svnSyncIn'
+import type { SyncInPreview } from '@/engine/svnSyncIn'
 
 const preview: SyncInPreview = {
   origBranch: 'work',
@@ -27,7 +27,6 @@ const preview: SyncInPreview = {
   baselineRev: 1,
   targetRev: 2,
   catchUpRev: null,
-  outsideChanges: [],
 }
 
 /** 记下每一步的先后，断言「先清旧错误、再做事」。 */
@@ -1730,7 +1729,6 @@ describe('handleSvnUpdate', () => {
       origBranch: 'work',
       origHead: preview.origHead,
       baselineOid: preview.baselineOid,
-      confirmedOutside: [],
     })
     expect(log).toContain('refreshSvnSyncState')
     expect(titles).toEqual(['更新', '知道了'])
@@ -2348,15 +2346,10 @@ describe('rebase 冲突时的「我已解决，继续」不再弹确认框（202
   })
 })
 
-describe('「更新」执行时清单变了（2026-11-27 事故报告第 ⑦ 条）', () => {
-  // 原来报错后框不关、按钮还能点，再点用的仍是打开那一刻的预览，于是一直报「又多了几个文件」
-  const fresh: SyncInPreview = { ...preview, outsideChanges: ['Art/b.png.meta'] }
-  const stale = { code: 'sync_in_needs_reconfirm', message: '又多了几个文件' }
-
+describe('「更新」执行出错时不重新预览（设计 2026-12-05 §5.3）', () => {
   /** 像真弹框一样：action 抛错就留在原地（这里记下错误后当用户关掉了）。 */
-  const dialog = (asked: ConfirmRequest[], answers: boolean[] = []) => async (r: ConfirmRequest) => {
+  const dialog = (asked: ConfirmRequest[]) => async (r: ConfirmRequest) => {
     asked.push(r)
-    if (answers[asked.length - 1] === false) return false
     try {
       await r.action?.()
     } catch {
@@ -2365,48 +2358,7 @@ describe('「更新」执行时清单变了（2026-11-27 事故报告第 ⑦ 条
     return true
   }
 
-  it('关掉旧框、重新预览，新框列出新清单并说明为什么又问一次；确认后按新预览执行', async () => {
-    const log: string[] = []
-    const asked: ConfirmRequest[] = []
-    vi.mocked(store.svnSyncInPreview).mockResolvedValueOnce(preview).mockResolvedValueOnce(fresh)
-    vi.mocked(store.svnSyncIn).mockRejectedValueOnce(stale).mockResolvedValueOnce({ kind: 'done' } as never)
-
-    await createSvnSyncFlow(deps(log, dialog(asked))).handleSvnUpdate()
-
-    expect(store.svnSyncInPreview).toHaveBeenCalledTimes(2)
-    expect(asked).toHaveLength(2)
-    expect(asked[1].message).toContain(PREVIEW_REFRESHED_NOTE)
-    expect(asked[1].warning).toContain('Art/b.png.meta')
-    expect(vi.mocked(store.svnSyncIn).mock.calls[1][1].confirmedOutside).toEqual(['Art/b.png.meta'])
-    expect(log.some((l) => l.startsWith('reportError'))).toBe(false)
-  })
-
-  it('新框取消：不再执行', async () => {
-    const asked: ConfirmRequest[] = []
-    vi.mocked(store.svnSyncInPreview).mockResolvedValueOnce(preview).mockResolvedValueOnce(fresh)
-    vi.mocked(store.svnSyncIn).mockRejectedValueOnce(stale)
-
-    await createSvnSyncFlow(deps([], dialog(asked, [true, false]))).handleSvnUpdate()
-
-    expect(asked).toHaveLength(2)
-    expect(store.svnSyncIn).toHaveBeenCalledTimes(1)
-  })
-
-  it('重新预览被拒（比如这时工作副本被锁了）：报错，不再弹框', async () => {
-    const log: string[] = []
-    const asked: ConfirmRequest[] = []
-    vi.mocked(store.svnSyncInPreview)
-      .mockResolvedValueOnce(preview)
-      .mockRejectedValueOnce({ code: 'sync_in_wc_locked' })
-    vi.mocked(store.svnSyncIn).mockRejectedValueOnce(stale)
-
-    await createSvnSyncFlow(deps(log, dialog(asked))).handleSvnUpdate()
-
-    expect(asked).toHaveLength(1)
-    expect(log).toContain('reportError:sync_in_wc_locked')
-  })
-
-  it('别的错误照旧留在框里，不重新预览：`sync_in_state_changed` 也会在半路抛出，那时记录与 stash 还在', async () => {
+  it('错误留在框里，不重新预览：`sync_in_state_changed` 也会在半路抛出，那时记录与 stash 还在', async () => {
     const asked: ConfirmRequest[] = []
     vi.mocked(store.svnSyncInPreview).mockResolvedValueOnce(preview)
     vi.mocked(store.svnSyncIn).mockRejectedValueOnce({ code: 'sync_in_state_changed' })
@@ -2445,18 +2397,6 @@ describe('确认框里执行失败之后也刷新（第 75 号 issue，PR 第 49
     await createSvnSyncFlow(deps(log, dialog(log))).handleSvnUpdate()
 
     expect(tail(log)).toEqual([...REFRESH, 'dialogError:sync_in_update_failed'])
-  })
-
-  it('更新：清单变了要重新预览——不刷新（报这个错时什么都还没动），重新预览之后执行成功才刷新', async () => {
-    const log: string[] = []
-    vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
-    vi.mocked(store.svnSyncIn)
-      .mockRejectedValueOnce({ code: 'sync_in_needs_reconfirm' })
-      .mockResolvedValueOnce({ kind: 'done', newRev: 2 })
-
-    await createSvnSyncFlow(deps(log, dialog(log))).handleSvnUpdate()
-
-    expect(tail(log)).toEqual(REFRESH)
   })
 
   it('横幅上的放弃（走确认框）失败：先刷新，错误留在框里', async () => {

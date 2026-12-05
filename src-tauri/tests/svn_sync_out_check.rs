@@ -40,7 +40,6 @@ fn update(fx: &SvnFixture) {
             orig_branch: p.orig_branch,
             orig_head: p.orig_head,
             baseline_oid: p.baseline_oid,
-            confirmed_outside: p.outside_changes,
         },
     )
     .unwrap();

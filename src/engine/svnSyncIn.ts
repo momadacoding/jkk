@@ -20,7 +20,6 @@ export interface SyncInPreview {
    * revision；计划 Task 5 起只提交不更新、局部更新也接管，floor 可能等于 `baselineRev`。
    */
   catchUpRev: number | null
-  outsideChanges: string[]
 }
 
 /** 后端 `svn_sync_in::SyncInExpect`。 */
@@ -29,7 +28,6 @@ export interface SyncInExpect {
   origBranch: string
   origHead: string
   baselineOid: string
-  confirmedOutside: string[]
 }
 
 /** 后端 `svn_sync_in::SyncInOutcome`。 */
@@ -103,7 +101,6 @@ export function expectFromPreview(p: SyncInPreview): SyncInExpect {
     origBranch: p.origBranch,
     origHead: p.origHead,
     baselineOid: p.baselineOid,
-    confirmedOutside: [...p.outsideChanges],
   }
 }
 
@@ -206,16 +203,17 @@ export const STAGING_NOTE =
   '暂存的版本与磁盘不同的文件，暂存的那一份会留在 stash 里，结束时会告诉你。'
 
 /**
- * 执行时后端发现：这次会碰到的文件和确认时看到的不一样（2026-11-27 事故报告第 ⑦ 条）。
+ * 「交付」执行时后端发现：这次会碰到的文件和确认时看到的不一样（2026-11-27 事故报告第 ⑦ 条）。
  *
  * 弹框的 `action` 抛错时框留在原地、按钮还能点，可再点用的仍是打开那一刻的预览，于是一直报同一句。
- * 这两个错误码只在锁内复核里报（`verify_expect`），那时用户的文件和分支都还没动，也没有记录要收尾，
- * 所以可以关掉旧框、重新预览、让用户对着新清单再确认。要先跟上基线时，`svn/base` 可能已经在这次
- * 执行里跟上了（`catch_up` 重建之后又复核一次），重新预览看到的就是跟上之后的现场。
- * `sync_in_state_changed` 不算：它也会在流程半路抛出，那时记录与 stash 还在。
+ * 这个错误码只在锁内复核里报，那时用户的文件和分支都还没动，也没有记录要收尾，所以可以关掉旧框、
+ * 重新预览、让用户对着新清单再确认。
+ *
+ * 「更新」原来也有一个（`sync_in_needs_reconfirm`），设计 2026-12-05 §5.3 去掉确认框里的清单时
+ * 一起删了。`sync_in_state_changed` 不算：它也会在流程半路抛出，那时记录与 stash 还在。
  */
 export function needsFreshPreview(code: string | null): boolean {
-  return code === 'sync_in_needs_reconfirm' || code === 'sync_out_needs_reconfirm'
+  return code === 'sync_out_needs_reconfirm'
 }
 
 /** 重新预览之后的那个框开头加这句，说清为什么又问一次。 */
@@ -245,23 +243,15 @@ export function describeSyncInPreview(p: SyncInPreview): SyncConfirmModel {
         ? `服务器上没有比 r${from} 更新的提交。仍会走一遍流程，让基线记账与工作副本保持一致。`
         : `服务器上没有比 r${from} 更新的提交，这次只做上面的整理。`
       : `把 r${from} 更新到 r${p.targetRev}：未提交的改动先收起来，更新完之后把分支 ${p.origBranch} 重放到新基线上，再把改动放回来。`
-  const message = catchUp + update
-  const parts: string[] = []
-  if (p.outsideChanges.length > 0) {
-    parts.push(
-      '下面这些文件 git 管不到、你本地改过、这次更新又会碰到它们。' +
-        '出现冲突时只能回 TortoiseSVN 处理，本应用没有它们的备份：\n' +
-        listFiles(p.outsideChanges),
-    )
-  }
-  parts.push(STAGING_NOTE)
+  // 原来这里还列「git 管不到、你本地改过、这次更新又会碰到」的文件，非空就把确认按钮标红。设计
+  // 2026-12-05 §5.3 去掉了：svn update 不丢本地改动，白名单外的冲突也不再卡住更新，更新完有冲突
+  // 会弹一次冲突列表
   return {
     title: '更新',
-    message,
-    warning: parts.join('\n\n'),
+    message: catchUp + update,
+    warning: STAGING_NOTE,
     confirmLabel: '更新',
     busyLabel: '正在更新…',
-    danger: p.outsideChanges.length > 0,
   }
 }
 
