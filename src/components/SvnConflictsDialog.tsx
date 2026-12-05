@@ -240,6 +240,7 @@ function Dialog({ request, onDone }: { request: Pending; onDone: () => void }) {
                 <li key={row.path} className="conflict-file">
                   <div className="follow-path">{row.path}</div>
                   <div className="conflict-origin">{row.kind}</div>
+                  {row.note && <div className="conflict-note">{row.note}</div>}
                 </li>
               ))}
             </ul>

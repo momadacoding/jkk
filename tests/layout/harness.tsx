@@ -225,7 +225,9 @@ function SvnConflicts() {
       dir: false,
       gitManaged: false,
       resolvable: true,
+      stopsUpdate: false,
       mergeable: i % 3 !== 2,
+      treeDetail: null,
     })),
     ...paths(20).map((path, i) => ({
       path,
@@ -235,7 +237,10 @@ function SvnConflicts() {
       dir: false,
       gitManaged: i % 2 === 1,
       resolvable: false,
+      stopsUpdate: i % 2 === 1,
       mergeable: false,
+      // 树冲突那一行下面带一段说明（设计 2026-12-05 §5.2），最长的是「改过 × 删除」
+      treeDetail: i % 2 === 0 ? { operation: 'update', action: 'delete', reason: 'edit', kind: 'file' } : null,
     })),
   ]
   return (

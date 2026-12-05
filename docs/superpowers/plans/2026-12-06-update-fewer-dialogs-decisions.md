@@ -8,7 +8,7 @@
 |---|---|---|---|
 | 0 fixture 实测 | 完成（第 3 项在 Task 1 里做） | 本文件 Task 0 节 | scratchpad 临时仓库，SlikSvn 1.14.2 |
 | 1 A1 放行规则 | 完成 | `svn_conflict.rs`（`stops_update`、`touches_whitelist`、`describe_groups`）、`svn_sync_in.rs`、`svn_sync_check.rs`、`tests/svn_sync_in.rs` | `cargo test --lib svn_conflict` 4 过；`--test svn_sync_in` 117 过；`--test svn_conflict` 12 过；`--test svn_sync_check` 35 过；fmt、clippy 干净 |
-| 2 A2 树冲突说明 | 未开始 | | |
+| 2 A2 树冲突说明 | 完成 | `svn_xml.rs`（`TreeConflictDetail`、`parse_info_tree_conflicts`）、`svn_conflict.rs::list_conflicts`、`svnConflicts.ts`（`treeNote`、文案）、`SvnConflictsDialog.tsx`、layout harness | `--test svn_xml` 过；`--test svn_conflict` 13 过；vitest 冲突列表 33 过；`pnpm build` 过 |
 | 3 A3 去掉确认清单 | 未开始 | | |
 | 4 B 恢复框 | 未开始 | | |
 | 4b B2 改动提醒 | 未开始 | | |
@@ -69,3 +69,19 @@
 - 放行的条件是「不是 W-file，且不碰白名单」。S6–S7 只录白名单（`run_preflight` / `record_mixed`），白名单外的节点不进 nodeRevs、不进基线树；实测四种形状（改 + 删、目录改 + 删、改 + 替换、未加入 + 新增）和目录属性冲突都照常做完、`check_sync` 为 `InSync`。
 - 判定偏向停下：不区分大小写、等于根也算、上级也算、工作副本根 `.` 也算。误判只会让更新停下（现状），不会多放行。
 - 放行后冲突留在工作副本里，下次「更新」的前置检查（`sync_in_svn_conflicted`）照旧拦下，`the_next_update_is_refused_until_the_conflict_is_resolved` 不变。
+
+## Task 2
+
+### 偏离计划
+
+- 列表开头没有写设计 §5.2 的「更新已经做完。……」：冲突列表由 `offerSvnConflicts()` 在更新做完、前置检查拒绝、交付冲突等多处弹出，它不知道是哪一种。改成不分场合都对的说法：只剩要去 TortoiseSVN 的时候写「下面 N 处冲突要在 TortoiseSVN 里处理，处理之前不能再『更新』。」；有能在 jkk 里解决的时候沿用原句。两种都去掉了「或交付」。更新做完本身不弹通知（`describeSyncOutcome` 对 `done` 返回 null），所以用户看到的就是确认框 + 这一个列表。
+- 树冲突说明在 Rust 侧是「尽力而为」：`svn info` 读失败只记日志、这一行不写说明，列表照常给。原来的 `read_info_conflicts` 失败会让整张列表报错，树冲突说明只是文字，不值得让列表打不开。
+- 「其他」组合的兜底文案拼成 svn 自己的句式（`local file moved-away, incoming file edit upon update`）：`svn info --xml` 不给那句人话，`svn status` 里的人话就是按这几个属性拼的。
+
+### 计划没写的坑
+
+- 树冲突在 `svn info --xml` 里是 `<entry>` 下单独的 `<tree-conflict>`，现有 `parse_info_conflicts` 只认 `<conflict>`，读不到。新写了 `parse_info_tree_conflicts`，测试输入用 Task 0 抓到的真实 XML（属性顺序每次不同、CRLF）。
+
+### 为什么这么改是安全的
+
+- 只加只读的 `svn info --xml` 与文案；`resolvable`、解决按钮、`current_conflict` 的拒绝逻辑都没动。

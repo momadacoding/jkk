@@ -28,7 +28,8 @@ use crate::engine::svn_lock;
 use crate::engine::svn_scope::WScope;
 use crate::engine::svn_sync_check::list_paths;
 use crate::engine::svn_xml::{
-    parse_info_conflicts, parse_update_status, InfoConflict, UpdateStatusEntry,
+    parse_info_conflicts, parse_info_tree_conflicts, parse_update_status, InfoConflict,
+    TreeConflictDetail, UpdateStatusEntry,
 };
 use crate::error::{GitError, Result};
 use std::collections::BTreeSet;
@@ -57,6 +58,8 @@ pub struct SvnConflict {
     /// 能交给外部合并工具：可放行、有内容冲突、svn 留下了「我的」那一份（二进制冲突没有）。
     /// 只有 [`list_conflicts`] 会填，分类时一律为假。
     pub mergeable: bool,
+    /// 树冲突两边各做了什么。只有 [`list_conflicts`] 会填（且 svn 给得出时），分类时一律为 `None`。
+    pub tree_detail: Option<TreeConflictDetail>,
 }
 
 /// 用户在冲突列表上选的解法。
@@ -161,11 +164,12 @@ impl SvnConflict {
             resolvable: !structural && !git_managed,
             stops_update: git_managed || (structural && touches_whitelist(&e.path, roots)),
             mergeable: false,
+            tree_detail: None,
         }
     }
 }
 
-/// 冲突列表（给界面）：整个工作副本的冲突，可放行的补上能否外部合并。
+/// 冲突列表（给界面）：整个工作副本的冲突，可放行的补上能否外部合并，树冲突补上两边各做了什么。
 pub fn list_conflicts(repo: &str) -> Result<Vec<SvnConflict>> {
     let cfg = read_config(repo)?;
     let mut all = read_conflicts(repo, &cfg, None)?;
@@ -184,14 +188,37 @@ pub fn list_conflicts(repo: &str) -> Result<Vec<SvnConflict>> {
             }
         }
     }
+    // 树冲突两边各做了什么（设计 2026-12-05 §5.2）。只是说明文字：读不到就不写，列表照常给，
+    // 不让一条说明拖垮整张列表
+    let trees: Vec<String> = all
+        .iter()
+        .filter(|c| c.tree)
+        .map(|c| c.path.clone())
+        .collect();
+    for chunk in trees.chunks(50) {
+        match run_svn_info(repo, chunk).and_then(|xml| parse_info_tree_conflicts(&xml)) {
+            Ok(details) => {
+                for (path, d) in details {
+                    if let Some(c) = all.iter_mut().find(|c| c.path == path) {
+                        c.tree_detail = Some(d);
+                    }
+                }
+            }
+            Err(e) => log::warn!(target: "svn_conflict", "{repo}：读树冲突说明失败：{}", e.message),
+        }
+    }
     Ok(all)
 }
 
-fn read_info_conflicts(repo: &str, paths: &[String]) -> Result<Vec<(String, Vec<InfoConflict>)>> {
+fn run_svn_info(repo: &str, paths: &[String]) -> Result<String> {
     let pegged: Vec<String> = paths.iter().map(|p| format!("{p}@")).collect();
     let mut args = vec!["info", "--xml", "--"];
     args.extend(pegged.iter().map(String::as_str));
-    parse_info_conflicts(&run_svn(repo, &args)?)
+    run_svn(repo, &args)
+}
+
+fn read_info_conflicts(repo: &str, paths: &[String]) -> Result<Vec<(String, Vec<InfoConflict>)>> {
+    parse_info_conflicts(&run_svn_info(repo, paths)?)
 }
 
 /// 文本冲突的三方文件都在时返回它。

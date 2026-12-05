@@ -12,9 +12,19 @@ const X: SvnConflict = {
   dir: false,
   gitManaged: false,
   resolvable: true,
+  stopsUpdate: false,
   mergeable: true,
+  treeDetail: null,
 }
-const TREE: SvnConflict = { ...X, path: 'Art/Old', text: false, tree: true, resolvable: false, mergeable: false }
+const TREE: SvnConflict = {
+  ...X,
+  path: 'Art/Old',
+  text: false,
+  tree: true,
+  resolvable: false,
+  mergeable: false,
+  treeDetail: { operation: 'update', action: 'delete', reason: 'edit', kind: 'file' },
+}
 
 function open(over: Partial<SvnConflictsRequest> = {}) {
   let left: SvnConflict[] = [X, TREE]
@@ -56,6 +66,11 @@ describe('SvnConflictsDialog', () => {
     expect(screen.getByText('树冲突')).toBeTruthy()
     expect(screen.queryByRole('button', { name: /^Art\/Old：/ })).toBeNull()
     expect(document.activeElement).toBe(btn('关闭'))
+  })
+
+  it('树冲突那一行下面写出服务器做了什么、怎么选（设计 2026-12-05 §5.2）', async () => {
+    open()
+    expect(await screen.findByText(/服务器删了（或移走了）这个文件，你本地改过/)).toBeTruthy()
   })
 
   it('「用服务器的」先在行里确认；确认之后才解决，解决完重读列表', async () => {
