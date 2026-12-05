@@ -260,7 +260,7 @@ fn check_sync_in_uncached(repo_root: &str, asked: Option<&SyncInPreview>) -> Res
     for e in &st.entries {
         if e.is_conflicted() {
             // 分组只为文案（设计 2026-11-28 §2.2）：哪一种都照旧拒绝
-            conflicted.push(SvnConflict::classify(repo_root, e, &w_files));
+            conflicted.push(SvnConflict::classify(repo_root, e, &w_files, scope.roots()));
             continue;
         }
         if w_files.contains(&e.path) {

@@ -1,16 +1,23 @@
 //! 工作副本里的 SVN 冲突：分类、列表、解决、外部合并（设计 2026-11-28-update-conflict-resolve-in-jkk）。
 //!
-//! # 哪些冲突 jkk 能放行、能解决
+//! 冲突分两个维度（设计 2026-12-05-update-fewer-dialogs §5.1）：卡不卡更新、jkk 能不能解。
 //!
-//! 只有**可放行的冲突**（[`SvnConflict::resolvable`]）：不是树冲突、不是目录、不是 W-file。
+//! # 哪些冲突卡住更新
+//!
+//! [`SvnConflict::stops_update`]：W-file（含 `.gitignore` / `.gitattributes`），或碰到白名单的树冲突、
+//! 目录冲突（[`touches_whitelist`]）。白名单外的不进基线，S6–S11 碰不到，更新照常做完，冲突留在
+//! 工作副本里，下次「更新」前的检查照旧要求先解决。
+//!
+//! # 哪些冲突 jkk 能解决
+//!
+//! 只有 [`SvnConflict::resolvable`]：不是树冲突、不是目录、不是 W-file。
 //!
 //! - 树冲突：命令行上没有干净的非交互解法（预研 §5.1 实测），交给 TortoiseSVN。
 //! - 目录：目录上的属性可能改变哪些文件受 SVN 管理（`svn:externals`、`svn:ignore`）。
 //! - W-file：git 管着它，SVN 冲突标记会被 git 当成内容。`sync_in` 在 S2 把它们换回原版、
 //!   S4 核对干净才 update，正常走不到这里；这一条是兜底。
 //!
-//! 其余的（美术、`.prefab`、`.meta` 等 git 不管的文件上的内容冲突与属性冲突）不进基线，
-//! 更新照常做完，留给用户在冲突列表里解决。
+//! 其余的（美术、`.prefab`、`.meta` 等 git 不管的文件上的内容冲突与属性冲突）留给用户在冲突列表里解决。
 
 use crate::engine::external_diff::{check_rel_path, launcher_error, path_arg};
 use crate::engine::external_launch::{expand_template, spawn_watched, try_lock, ExitReport};
@@ -43,8 +50,10 @@ pub struct SvnConflict {
     pub dir: bool,
     /// W-file（git 管的文件）。
     pub git_managed: bool,
-    /// jkk 能放行、能解决：不是树冲突、不是目录、不是 W-file。
+    /// jkk 能在冲突列表里解决：不是树冲突、不是目录、不是 W-file。
     pub resolvable: bool,
+    /// 卡住更新：W-file，或碰到白名单（[`touches_whitelist`]）的树冲突、目录冲突。
+    pub stops_update: bool,
     /// 能交给外部合并工具：可放行、有内容冲突、svn 留下了「我的」那一份（二进制冲突没有）。
     /// 只有 [`list_conflicts`] 会填，分类时一律为假。
     pub mergeable: bool,
@@ -92,11 +101,32 @@ pub(crate) fn read_conflicts(
         .into_iter()
         .filter(|e| e.is_conflicted())
         .collect();
-    let w = WScope::for_repo(repo, cfg)?.filter(entries.iter().map(|e| e.path.as_str()))?;
+    let scope = WScope::for_repo(repo, cfg)?;
+    let w = scope.filter(entries.iter().map(|e| e.path.as_str()))?;
     Ok(entries
         .iter()
-        .map(|e| SvnConflict::classify(repo, e, &w))
+        .map(|e| SvnConflict::classify(repo, e, &w, scope.roots()))
         .collect())
+}
+
+/// 这条路径碰不碰白名单：**等于**某个白名单根、在某个根之下、或是某个根的上级目录。
+/// `roots` 是 [`WScope::roots`]（正斜杠、无尾斜杠）。
+///
+/// 不区分大小写（设计 §5.1，2026-12-06 修订）：判错的代价不对称，误判成「白名单外」就会放行一个可能
+/// 影响基线的冲突，误判成「白名单内」只是让更新停下。`WScope` 判「在根之下」区分大小写，照搬会偏向放行。
+pub(crate) fn touches_whitelist(path: &str, roots: &[String]) -> bool {
+    let path = path.trim_end_matches('/');
+    // `svn status` 把工作副本根报成 `.`
+    let path = if path == "." { "" } else { path }.to_lowercase();
+    roots.iter().any(|r| {
+        let root = r.to_lowercase();
+        // 空根（整个工作副本都在白名单里）什么都碰
+        root.is_empty()
+            || path.is_empty()
+            || path == root
+            || path.starts_with(&format!("{root}/"))
+            || root.starts_with(&format!("{path}/"))
+    })
 }
 
 /// `.gitignore` / `.gitattributes`（任何一级目录）：扩展名不在列表里，但它们决定哪些文件是 W-file、
@@ -110,10 +140,17 @@ fn is_git_rule_file(path: &str) -> bool {
 }
 
 impl SvnConflict {
-    /// 一个冲突条目分类。`w_files` 是这批条目里的 W-file（[`WScope::filter`] 的结果）。
-    pub(crate) fn classify(repo: &str, e: &UpdateStatusEntry, w_files: &BTreeSet<String>) -> Self {
+    /// 一个冲突条目分类。`w_files` 是这批条目里的 W-file（[`WScope::filter`] 的结果），
+    /// `roots` 是 [`WScope::roots`]。
+    pub(crate) fn classify(
+        repo: &str,
+        e: &UpdateStatusEntry,
+        w_files: &BTreeSet<String>,
+        roots: &[String],
+    ) -> Self {
         let dir = Path::new(repo).join(&e.path).is_dir();
         let git_managed = w_files.contains(&e.path) || is_git_rule_file(&e.path);
+        let structural = e.tree_conflicted || dir;
         Self {
             path: e.path.clone(),
             text: e.item == "conflicted",
@@ -121,7 +158,8 @@ impl SvnConflict {
             tree: e.tree_conflicted,
             dir,
             git_managed,
-            resolvable: !e.tree_conflicted && !dir && !git_managed,
+            resolvable: !structural && !git_managed,
+            stops_update: git_managed || (structural && touches_whitelist(&e.path, roots)),
             mergeable: false,
         }
     }
@@ -360,29 +398,105 @@ pub fn open_conflict_merge(
     .map_err(|e| launcher_error(e, config_path))
 }
 
-/// 冲突按「jkk 能不能放行」分成两组给人看。`refused_hint` 写要回退的那组怎么办。
+/// 卡住更新的那些冲突是什么，按实际出现的种类说（设计 §5.2：不再三类并列）。
+fn stop_kinds(cs: &[&SvnConflict]) -> String {
+    let mut kinds = Vec::new();
+    if cs.iter().any(|c| c.git_managed) {
+        kinds.push("git 管的文件上的冲突");
+    }
+    if cs.iter().any(|c| !c.git_managed && c.tree) {
+        kinds.push("白名单里的树冲突");
+    }
+    if cs.iter().any(|c| !c.git_managed && !c.tree && c.dir) {
+        kinds.push("白名单里的目录冲突");
+    }
+    kinds.join("、")
+}
+
+/// 冲突按「卡不卡更新」「jkk 能不能解」分组给人看。`refused_hint` 写卡住更新的那组怎么办。
 pub(crate) fn describe_groups(conflicts: &[SvnConflict], refused_hint: &str) -> String {
-    let (kept, refused): (Vec<&SvnConflict>, Vec<&SvnConflict>) =
-        conflicts.iter().partition(|c| c.resolvable);
+    let refused: Vec<&SvnConflict> = conflicts.iter().filter(|c| c.stops_update).collect();
+    let tortoise: Vec<&SvnConflict> = conflicts
+        .iter()
+        .filter(|c| !c.stops_update && !c.resolvable)
+        .collect();
+    let kept: Vec<&SvnConflict> = conflicts.iter().filter(|c| c.resolvable).collect();
     let paths =
         |cs: &[&SvnConflict]| list_paths(&cs.iter().map(|c| c.path.clone()).collect::<Vec<_>>());
     let mut parts = Vec::new();
     if !refused.is_empty() {
         parts.push(format!(
-            "下面这些是树冲突、目录上的冲突或 git 管的文件，本应用不处理：\n{}\n{refused_hint}",
+            "下面这些是{}，本应用不处理：\n{}\n{refused_hint}",
+            stop_kinds(&refused),
             paths(&refused)
         ));
     }
-    if !kept.is_empty() {
-        let lead = if refused.is_empty() {
-            "下面这些 git 不管的文件有 SVN 冲突"
+    let lead = |first: bool, what: &str| {
+        if first {
+            format!("下面这些{what}")
         } else {
-            "另有下面这些 git 不管的文件的冲突一起留下了"
-        };
+            format!("另有下面这些{what}一起留下了")
+        }
+    };
+    if !tortoise.is_empty() {
+        let l = lead(parts.is_empty(), "白名单外的树冲突或目录冲突");
         parts.push(format!(
-            "{lead}，可以在本应用的「SVN 冲突列表」里解决（用我的 / 用服务器的 / 用外部工具合并）：\n{}",
+            "{l}，git 不管它们，要在 TortoiseSVN 里处理：\n{}",
+            paths(&tortoise)
+        ));
+    }
+    if !kept.is_empty() {
+        let l = lead(parts.is_empty(), "git 不管的文件的冲突");
+        parts.push(format!(
+            "{l}，可以在本应用的「SVN 冲突列表」里解决（用我的 / 用服务器的 / 用外部工具合并）：\n{}",
             paths(&kept)
         ));
     }
     parts.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::touches_whitelist;
+
+    fn roots(rs: &[&str]) -> Vec<String> {
+        rs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_path_equal_to_under_or_above_a_root_touches_the_whitelist() {
+        let r = roots(&["Assets/Scripts", "Tools/Gen"]);
+        assert!(touches_whitelist("Assets/Scripts", &r), "等于根");
+        assert!(touches_whitelist("Assets/Scripts/A/x.psd", &r), "在根之下");
+        assert!(touches_whitelist("Assets", &r), "根的上级");
+        assert!(touches_whitelist("Tools", &r));
+        assert!(touches_whitelist(".", &r), "工作副本根是所有根的上级");
+        assert!(touches_whitelist("", &r));
+    }
+
+    #[test]
+    fn unrelated_and_lookalike_paths_do_not_touch_the_whitelist() {
+        let r = roots(&["Assets/Scripts"]);
+        assert!(!touches_whitelist("Assets/Bundles/UI/x.prefab", &r));
+        assert!(
+            !touches_whitelist("Assets/ScriptsOld", &r),
+            "前缀相同的兄弟目录"
+        );
+        assert!(!touches_whitelist("Assets/ScriptsOld/x.cs", &r));
+        assert!(!touches_whitelist("Art", &r));
+    }
+
+    #[test]
+    fn case_differences_still_touch_the_whitelist() {
+        // Windows 上白名单是用户手填的，大小写可能与 SVN 报的不一样：判成「碰到」只会让更新停下
+        let r = roots(&["assets/scripts"]);
+        assert!(touches_whitelist("Assets/Scripts/x.psd", &r));
+        assert!(touches_whitelist("ASSETS", &r));
+        assert!(!touches_whitelist("Assets/Bundles", &r));
+    }
+
+    #[test]
+    fn an_empty_root_covers_everything() {
+        assert!(touches_whitelist("Art/x.psd", &roots(&[""])));
+    }
 }

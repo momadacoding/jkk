@@ -350,10 +350,11 @@ pub(crate) fn from_stashed(
     if up.code != 0 {
         return on_update_failed(repo, cfg, j, &up.stderr);
     }
-    // 冲突读整个工作副本（不限白名单）。全是 git 不管的文件上的内容 / 属性冲突时不回退：它们不进
-    // 基线，S6–S11 碰不到它们，留给冲突列表（设计 2026-11-28 §2.1）。有一个不能放行就整次回退
+    // 冲突读整个工作副本（不限白名单）。不卡更新的（git 不管的文件上的内容 / 属性冲突，白名单外的
+    // 树冲突、目录冲突）不进基线，S6–S11 碰不到它们，更新照常做完，留给冲突列表与 TortoiseSVN
+    // （设计 2026-11-28 §2.1、2026-12-05 §5.1）。有一个卡住更新的就停下
     let conflicts = read_conflicts(repo, cfg, None)?;
-    if conflicts.iter().any(|c| !c.resolvable) {
+    if conflicts.iter().any(|c| c.stops_update) {
         return on_update_conflict(repo, cfg, j, &conflicts);
     }
     // S6–S7

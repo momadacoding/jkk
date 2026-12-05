@@ -1,0 +1,71 @@
+# 更新少弹框 实现日志
+
+计划：`2026-12-06-update-fewer-dialogs.md`。设计：`docs/superpowers/specs/2026-12-05-update-fewer-dialogs-design.md`。
+
+## 进度总账
+
+| Task | 状态 | 产出 | 验证 |
+|---|---|---|---|
+| 0 fixture 实测 | 完成（第 3 项在 Task 1 里做） | 本文件 Task 0 节 | scratchpad 临时仓库，SlikSvn 1.14.2 |
+| 1 A1 放行规则 | 完成 | `svn_conflict.rs`（`stops_update`、`touches_whitelist`、`describe_groups`）、`svn_sync_in.rs`、`svn_sync_check.rs`、`tests/svn_sync_in.rs` | `cargo test --lib svn_conflict` 4 过；`--test svn_sync_in` 117 过；`--test svn_conflict` 12 过；`--test svn_sync_check` 35 过；fmt、clippy 干净 |
+| 2 A2 树冲突说明 | 未开始 | | |
+| 3 A3 去掉确认清单 | 未开始 | | |
+| 4 B 恢复框 | 未开始 | | |
+| 4b B2 改动提醒 | 未开始 | | |
+| 5 验证与 review | 未开始 | | |
+
+## Task 0
+
+### 计划没写的坑 / git 与 svn 的真实行为
+
+实测环境：scratchpad 下 `svnadmin create` 的临时仓库，wc1 / wc2 两个检出，`svn update --accept postpone --non-interactive`。
+
+- **树冲突在 `svn info --xml` 里不是 `<conflict type="tree">`**，而是独立的 `<tree-conflict>` 元素，挂在 `<entry>` 下，属性 `operation` / `action` / `reason` / `kind` / `victim`，子元素 `<version side="source-left|source-right" kind revision path-in-repos>`。现有 `parse_info_conflicts` 只认 `<conflict>`，所以树冲突条目解析出空清单，要新写。
+- 观察到的组合（`reason` 是本地、`action` 是服务器）：
+
+  | 场景 | `svn status` 原话 | reason | action | 本地内容 |
+  |---|---|---|---|---|
+  | 本地改 + 服务器删文件 | local file edit, incoming file delete or move upon update | `edit` | `delete` | 还在，`A +` |
+  | 本地改目录里的文件 + 服务器删目录 | local dir edit, incoming dir delete or move upon update | `edit` | `delete`（`kind="dir"`） | 还在，`A +`，里面 `M +` |
+  | 本地改 + 服务器删了又加（替换） | local file edit, incoming replace with file upon update | `edit` | `replace` | 还在，`R +` |
+  | 未加入 SVN + 服务器新增 | local file unversioned, incoming file add upon update | `unversioned` | `add` | 还在，schedule `delete` |
+  | 本地 `svn rm` + 服务器改 | local file delete, incoming file edit upon update | `delete` | `edit` | （本地已删） |
+  | 本地直接删文件（丢失）+ 服务器改 | 无冲突，svn 把文件恢复成新版 | — | — | — |
+  | 本地删目录（丢失）+ 服务器删目录 | 无冲突（Restored 后再删） | — | — | — |
+
+- **`svn update` 不丢本地改动**（设计 §5.3 删除清单的依据）：自动合并（`G`，两边改动都在）、文本冲突（`.mine` / `.r1` / `.r3`，磁盘带标记）、二进制冲突（磁盘是本地那份，`.r1` / `.r3` 旁放）、属性冲突（`.prej`，本地值保留）、上表四种树冲突，本地内容全部还在。
+- **冲突还在时再跑 update**：`Skipped 'Art\c.txt' -- Node remains in conflict`，`Summary of conflicts: Skipped paths: 1`，**退出码 0**。所以旧记录（停在 `sync_in_update_conflict`）升级后点「继续」：S5 退出码 0 → 读冲突 → 按新规则分类，设计 §7 的兼容说法成立。
+
+### Task 0 第 3 项：白名单内非 W 文件的树冲突放不放行（未决 1 定案：不放）
+
+临时把规则改成「只有 git 管的才卡」，在 `hybrid_with_colleague`（白名单 `Code/`、扩展名 `.cs`）里对 `Code/x.psd` 造四种树冲突，跑一次 `run_sync_in`：
+
+| 形状 | 结果 |
+|---|---|
+| 本地改 + 服务器删 | `Done`，`check_sync` 为 `InSync`，下次预览按冲突拒绝 |
+| 未加入 SVN + 服务器新增 | 同上 |
+| 本地 `svn rm` + 服务器改 | 同上 |
+| **本地改 + 服务器替换（`R +`）** | **S6–S7 报 `svn_dirty_replaced_with_history`，记录留着（下次预览 `sync_in_unfinished`），停在基线上** |
+
+替换这一种会把用户卡在记录上，所以白名单内照旧停下，设计 §5.1 表格不变。白名单外的同一形状另写了正式测试（`a_replaced_file_outside_the_whitelist_lets_the_update_finish`），确认录基线碰不到它。
+
+## Task 1
+
+### 偏离计划
+
+- `touches_whitelist` 放在 `svn_conflict.rs` 里、`pub(crate)`，单测写在模块内（`#[cfg(test)]`），没有放到集成测试：它是纯函数，集成测试要把它变成 `pub`。
+- `describe_groups` 从两组改成三组：卡住更新的（按实际种类说，不再三类并列）、白名单外的树冲突 / 目录冲突（去 TortoiseSVN）、jkk 里能解决的。计划只写了「按 `stops_update` 分组」。第二组的文案不写「不影响更新」：同一个函数也给「下次更新前的检查」用，那时任何冲突都拦。
+
+### 计划的错误
+
+- 计划说改写 `a_tree_conflict_rolls_back`、`a_tree_conflict_keeps_the_record_when_git_files_were_updated` 两条；实际还有 4 条用「白名单外目录 `Art` 上的属性冲突」制造停住的用例（`a_property_conflict_on_a_directory_still_rolls_back` 与 `a_rollback_blocked_by_a_server_added_file` 的 3 个调用者）。按新规则它们会照常做完，全部改用工作副本根 `.` 上的属性冲突（白名单的上级，顺带覆盖「上级目录」这条规则）。
+
+### 计划没写的坑
+
+- 不能用白名单目录本身的属性冲突造「停住」：本地改 `Code` 的属性，S4（`dirty_w_files`）先把它当成「基线记的内容不对」拦下（`sync_in_baseline_stale`），走不到 update。白名单目录本身的冲突用「服务器删掉整个 `Code`、本地改过里面的非 W 文件」造（`a_tree_conflict_on_the_whitelist_root_itself_stops_the_update`）。
+
+### 为什么这么改是安全的
+
+- 放行的条件是「不是 W-file，且不碰白名单」。S6–S7 只录白名单（`run_preflight` / `record_mixed`），白名单外的节点不进 nodeRevs、不进基线树；实测四种形状（改 + 删、目录改 + 删、改 + 替换、未加入 + 新增）和目录属性冲突都照常做完、`check_sync` 为 `InSync`。
+- 判定偏向停下：不区分大小写、等于根也算、上级也算、工作副本根 `.` 也算。误判只会让更新停下（现状），不会多放行。
+- 放行后冲突留在工作副本里，下次「更新」的前置检查（`sync_in_svn_conflicted`）照旧拦下，`the_next_update_is_refused_until_the_conflict_is_resolved` 不变。
