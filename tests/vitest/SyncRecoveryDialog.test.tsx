@@ -98,12 +98,35 @@ describe('SyncRecoveryDialog', () => {
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  it('不是冲突停住的：不读冲突，详情展开，「改动没丢」不再是警告样式', () => {
+  it('不是冲突停住的、也没有冲突：不列，详情展开，「改动没丢」不再是警告样式', async () => {
     const loadConflicts = vi.fn(async () => [])
     render(<SyncRecoveryDialog unfinished={unfinished} onChoose={async () => {}} loadConflicts={loadConflicts} />)
-    expect(loadConflicts).not.toHaveBeenCalled()
+    await waitFor(() => expect(loadConflicts).toHaveBeenCalled())
+    expect(screen.queryByRole('list', { name: '要处理的冲突' })).toBeNull()
     expect(screen.getByText(/Zed \(PID 7\)/)).toBeTruthy()
     expect(screen.getByText(/你的改动没丢/).className).not.toContain('dlg-warning')
+  })
+
+  it('「继续」失败、框里显示了这次的错误：详情折起来，同一段原文不出现两遍', async () => {
+    const { rerender } = render(
+      <SyncRecoveryDialog
+        unfinished={unfinished}
+        onChoose={() => Promise.reject(new Error('Audio/a.txt —— Zed (PID 7) 还开着'))}
+      />,
+    )
+    fireEvent.click(button('继续'))
+    await waitFor(() => expect(screen.getByText(/还开着/)).toBeTruthy())
+    // 失败之后 RepoTab 刷新，记录里的原因换成这一次的
+    rerender(
+      <SyncRecoveryDialog
+        unfinished={{
+          ...unfinished,
+          lastError: { code: 'sync_in_files_in_use', message: 'Audio/a.txt —— Zed (PID 7) 还开着', at: 9 },
+        }}
+        onChoose={async () => {}}
+      />,
+    )
+    expect(screen.getAllByText(/还开着/)).toHaveLength(1)
   })
 })
 
@@ -199,6 +222,21 @@ describe('SyncRecoveryDialog：停在冲突上（设计 2026-12-05 §5.4）', ()
     await waitFor(() => expect(screen.getByText('还有 1 处冲突没处理。')).toBeTruthy())
     expect(screen.queryByText('Code/A')).toBeNull()
     expect(screen.queryByText(/很长的原文/)).toBeNull()
+  })
+
+  it('上次「继续」因为别的原因失败（错误码变了），冲突还在：照样列出（2026-12-06 真实窗口验证）', async () => {
+    render(
+      <SyncRecoveryDialog
+        unfinished={{
+          ...stuck,
+          lastError: { code: 'sync_in_edited_while_stranded', message: 'Code/A.cs 被改过', at: 5 },
+        }}
+        onChoose={async () => {}}
+        loadConflicts={async () => [tree('Code/Gone.cs')]}
+      />,
+    )
+    await waitFor(() => expect(screen.getByText('Code/Gone.cs')).toBeTruthy())
+    expect(screen.getByText(/1 处冲突也要先在 TortoiseSVN 里处理/)).toBeTruthy()
   })
 
   it('冲突读不到：详情展开给原文，按钮照样能点', async () => {

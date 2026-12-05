@@ -2,13 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useFocusTrap } from './useFocusTrap'
 import { WarnGlyph } from './ConfirmDialog'
 import type { UnfinishedSync } from '../engine/svnJournal'
-import { opensConflictList, type SvnConflict } from '../engine/svnConflicts'
+import type { SvnConflict } from '../engine/svnConflicts'
 import {
   abortLabel,
   continueFailure,
   describeRecovery,
   describeStrandedEdits,
-  stoppedOnConflicts,
   type RecoveryConflicts,
   type StrandedEdits,
 } from '../engine/syncRecovery'
@@ -67,7 +66,7 @@ function useConflictReader(loadConflicts: Props['loadConflicts']) {
     return r
   }, [flights])
 
-  return { read, setRead, reload }
+  return { read, reload }
 }
 
 /**
@@ -87,21 +86,17 @@ export default function SyncRecoveryDialog({ unfinished, onChoose, loadConflicts
   // Esc 故意什么都不做：这个框没有「关掉」这个出口（见组件说明）。显式传一个空回调，
   // 而不是省略：`dialogGuards.test.ts` 要求每个框都想清楚 Esc 做什么
   useFocusTrap(boxRef, ignoreEscape)
-  const { read, setRead, reload } = useConflictReader(loadConflicts)
-  const onConflicts = stoppedOnConflicts(unfinished)
-  const model = describeRecovery(unfinished, onConflicts ? read : null)
+  const { read, reload } = useConflictReader(loadConflicts)
+  const model = describeRecovery(unfinished, read)
 
-  // 用户去 TortoiseSVN 解决、切回 jkk：窗口获焦时重读，列表随之变短
+  // 不论停住的原因都读：上次「继续」因为别的原因失败时，记录里的错误码变了，冲突却还在（2026-12-06
+  // 真实窗口验证）。用户去 TortoiseSVN 解决、切回 jkk：窗口获焦时重读，列表随之变短
   useEffect(() => {
-    if (!onConflicts) {
-      setRead(null)
-      return
-    }
     void reload()
     const onFocus = () => void reload()
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
-  }, [onConflicts, reload, setRead])
+  }, [reload])
 
   const choose = async (choice: RecoveryChoice) => {
     if (busy) return
@@ -110,13 +105,14 @@ export default function SyncRecoveryDialog({ unfinished, onChoose, loadConflicts
     try {
       await onChoose(choice)
     } catch (err) {
-      // 又是冲突：先重读，第 1 层刷新、错误只说还有几处（`continueFailure`）。这时 `unfinished` 可能
-      // 还是上一次的原因（比如文件被占），按这次的错误码判断
-      setError(continueFailure(err, opensConflictList(err) ? await reload() : null))
+      // 先重读，第 1 层刷新；又是冲突时错误只说还有几处（`continueFailure`）
+      setError(continueFailure(err, await reload()))
     } finally {
       setBusy(null)
     }
   }
+  // 框里正显示这次的错误时，详情折起来：两处是同一段原文（2026-12-06 真实窗口验证）
+  const detailsOpen = !!model.lastFailure?.open && !error
 
   return (
     <div className="dialog-overlay">
@@ -151,10 +147,10 @@ export default function SyncRecoveryDialog({ unfinished, onChoose, loadConflicts
           {model.lastFailure && (
             // 默认开合变了（比如冲突读失败、要看原文了）就按新的默认重来
             <Details
-              key={`${unfinished.lastError?.at}:${model.lastFailure.open}`}
+              key={`${unfinished.lastError?.at}:${detailsOpen}`}
               title={`详情（上次失败 ${model.lastFailure.when}）`}
               message={model.lastFailure.message}
-              defaultOpen={model.lastFailure.open}
+              defaultOpen={detailsOpen}
             />
           )}
         </div>

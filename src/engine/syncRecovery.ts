@@ -49,7 +49,7 @@ export interface RecoveryModel {
   next: string
   /**
    * 要在 TortoiseSVN 里处理的冲突，只列卡住更新的（jkk 里能解决的等更新走完照常弹列表）。
-   * 不是冲突停住的、还没读到、读失败时为 null；读到了但都处理好了是空数组。
+   * 还没读到、读失败时为 null；读到了但一处都没有是空数组。
    */
   conflicts: RecoveryConflictRow[] | null
   /** 第二句：你的改动没丢，在哪。 */
@@ -105,11 +105,17 @@ function stopping(cs: SvnConflict[]): SvnConflict[] {
   return cs.filter((c) => c.stopsUpdate)
 }
 
+/**
+ * `read` 不论停住的原因都要传：上次「继续」可能因为别的原因（比如停住期间文件被改）失败，记录里的错误码
+ * 跟着变了，冲突却还在、照样卡住更新（2026-12-06 真实窗口验证）。
+ */
 export function describeRecovery(u: UnfinishedSync, read: RecoveryConflicts = null): RecoveryModel {
   const onConflicts = stoppedOnConflicts(u)
-  const listed = onConflicts && Array.isArray(read) ? stopping(read) : null
+  const listed = Array.isArray(read) ? stopping(read) : null
   const next = !onConflicts
-    ? nextStep(u)
+    ? listed && listed.length > 0
+      ? `${nextStep(u)}下面 ${listed.length} 处冲突也要先在 TortoiseSVN 里处理。`
+      : nextStep(u)
     : read === 'failed'
       ? '先在 TortoiseSVN 里解决（Resolve）冲突，再点「继续」。哪些冲突写在下面「详情」的原话里。'
       : listed === null

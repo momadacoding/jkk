@@ -428,11 +428,11 @@ fn edited_while_stranded(repo: &str, cfg: &SvnConfig, j: &Journal, dirty: Vec<St
     });
     let (edited, still) = split_stranded(dirty, &conflicted);
     let kept = format!(
-        "记录已保留，分支和{}都没动。",
+        "记录已保留，分支没动{}。",
         if j.stash_oid.is_some() {
-            "stash 里你未提交的改动"
+            "，未提交的改动还在 stash 里"
         } else {
-            "你的提交"
+            ""
         }
     );
     if edited.is_empty() {

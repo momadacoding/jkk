@@ -94,8 +94,16 @@ for (const size of SIZES) {
         // 不超长就什么也没测到（AGENTS.md §8：测试的输入要是实际场景的形态）
         expect((await measure(page)).scrollers).toBeGreaterThan(0)
 
-        const rect = await page.locator('.dialog').boundingBox()
-        await page.mouse.move(rect!.x + rect!.width / 2, rect!.y + rect!.height / 3)
+        // 鼠标放在超出最多的那个滚动区上：多数框是正文，恢复框「继续」失败后详情折起、长的是按钮条上方的错误
+        const rect = await page.evaluate(() => {
+          const scrolling = [...document.querySelectorAll<HTMLElement>('.dialog, .dialog *')].filter(
+            (e) => e.scrollHeight > e.clientHeight + 1 && ['auto', 'scroll'].includes(getComputedStyle(e).overflowY),
+          )
+          scrolling.sort((a, b) => b.scrollHeight - b.clientHeight - (a.scrollHeight - a.clientHeight))
+          const r = scrolling[0].getBoundingClientRect()
+          return { x: r.x, y: r.y, width: r.width, height: r.height }
+        })
+        await page.mouse.move(rect.x + rect.width / 2, rect.y + Math.min(rect.height / 3, 40))
         await page.mouse.wheel(0, 400)
         await expect
           .poll(() =>

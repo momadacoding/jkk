@@ -90,7 +90,7 @@ describe('describeRecovery', () => {
     expect(abortLabel({ ...base, origBranch: undefined })).toBe('放弃这次更新')
   })
 
-  it('不是冲突停住的：不列冲突，详情照旧展开（原文就是下一步，比如要关掉的文件）', () => {
+  it('不是冲突停住的、冲突还没读到：不列，详情照旧展开（原文就是下一步，比如要关掉的文件）', () => {
     const m = describeRecovery({
       ...base,
       lastError: { code: 'sync_in_files_in_use', message: 'Audio/a.txt', at: 0 },
@@ -159,6 +159,17 @@ describe('describeRecovery：停在冲突上（设计 2026-12-05 §5.4）', () =
     expect(m.conflicts).toBeNull()
     expect(m.next).toContain('TortoiseSVN')
     expect(m.lastFailure?.open).toBe(false)
+  })
+
+  it('原因换成了别的（上次「继续」因为文件被改失败），冲突还在：照样列出，下一步补一句', () => {
+    const m = describeRecovery(
+      { ...base, lastError: { code: 'sync_in_edited_while_stranded', message: 'm', at: 0 } },
+      [conflict('Code/Gone.cs')],
+    )
+    expect(m.conflicts?.map((c) => c.path)).toEqual(['Code/Gone.cs'])
+    expect(m.next).toContain('上次失败的说明')
+    expect(m.next).toContain('1 处冲突也要先在 TortoiseSVN 里处理')
+    expect(m.lastFailure?.open).toBe(true)
   })
 
   it('读失败：清单只在原文里，详情展开，下一步指过去', () => {

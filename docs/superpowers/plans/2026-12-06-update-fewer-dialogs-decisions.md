@@ -12,7 +12,7 @@
 | 3 A3 去掉确认清单 | 完成（真实窗口验证并到 Task 5） | `svn_sync_check.rs`（删 `outside_changes`）、`svn_sync_in.rs`（删 `confirmed_outside`、unseen 复核、`sync_in_needs_reconfirm`）、10 个 Rust 测试文件、`svnSyncIn.ts`、`svnSyncFlow.ts`（删重新预览循环）、vitest、layout harness | `--test svn_sync_in` 117、`svn_sync_check` 30、`svn_backend` 36、`svn_sync_out` 52、`svn_sync_out_check` 18、`svn_respect` 11、`svn_baseline_guard` 14、`file_history_svn` 34、`catch_up_network_budget` 1 全过；fmt、clippy 干净；`pnpm build` 过；`pnpm test` 2270 过 |
 | 4 B 恢复框 | 完成（真实窗口验证并到 Task 5） | `syncRecovery.ts`（`stoppedOnConflicts`、`continueFailure`、模型加 `conflicts` 与 `lastFailure.open`）、`SyncRecoveryDialog.tsx`（三层、`loadConflicts`、获焦重读）、`svnSyncFlow.ts`（停住不叠冲突列表）、`RepoTab.tsx`、`styles.css`、`svnConflicts.ts`（导出 `kindOf`）、layout 场景 | vitest `syncRecovery` 19、`SyncRecoveryDialog` 11、`svnSyncFlow` 130 过；`pnpm build` 过；`pnpm test` 2286 过；`pnpm test:layout` 266 过 |
 | 4b B2 改动提醒 | 完成（真实窗口验证并到 Task 5） | `svn_sync_in.rs`（`edited_while_stranded`、`stranded_edits`、`split_stranded`）、`commands/svn_sync.rs`、`lib.rs`、`repoStore.ts`、`useStrandedEdits.ts`、`syncRecovery.ts`（`StrandedEdits`、`nextStrandedEdits`、`describeStrandedEdits`）、`SyncRecoveryDialog.tsx`、`RepoTab.tsx`、layout 场景 | `--test svn_sync_in` 121、lib `conflicted_paths` 1 过；clippy 干净；vitest 相关 51 过，`pnpm test` 2297 过；`pnpm build` 过；`pnpm test:layout` 266 过 |
-| 5 验证与 review | 未开始 | | |
+| 5 验证与 review | 进行中（验证完成，待独立 review） | 真实窗口 E2E 修出的三处（见 Task 5 节）；`tests/layout/dialogs.layout.ts` 滚轮落点 | `cargo fmt --check`、`cargo clippy --all-targets` 干净；130 个集成测试二进制逐个跑共 2462 过，lib 257 过；`pnpm build` 过，`pnpm test` 2300 过，`pnpm test:layout` 266 过；`pnpm tauri dev` 真实窗口走通全流程 |
 
 ## Task 0
 
@@ -148,3 +148,29 @@
 
 - `fresh = false` 时原来那一路（`rolled_back` → `back_to_orig`）第一步就是同一个 `dirty_w_files`，必然失败，不会动任何文件；改成直接报错同样什么都不动，记录原样留着。`kept_server` 非空（放弃没走完）时「继续」在入口就拒绝，走不到这里。
 - 新命令只读，不拿同步锁；同步进行中返回空，不和「继续」抢 wc.db。
+
+## Task 5
+
+### 真实窗口 E2E（2026-12-06）
+
+`scripts/e2e-svn-fixture.ps1` 建临时仓库，`pnpm tauri dev --config` 换 identifier 隔离，核对 `app.exe` 在本 worktree 的 `target\debug` 下；经 CDP 驱动。走的路径：
+
+1. 白名单 `Code/`、`.cs` 初始化混合仓库；同事删掉 `Code/Art.psd`（本地改过）并改 `Code/A.cs`，本地还有一个 W-file WIP。
+2. 「更新」确认框：只有一段说明和暂存提示，没有文件清单，按钮不是红色。
+3. 点「更新」：停在树冲突上，**只出现一个框**，冲突列在第 1 层并带两边各做了什么，详情折叠。
+4. 框开着时外部改 `Code/A.cs`：几秒内出现红字提醒（`svn_sync_stranded_edits` 经 `repo-changed` 触发）。
+5. 点「继续」：报 `sync_in_edited_while_stranded`，给复制、Revert、继续三步，不再出现「体检基线」。
+6. `svn revert Code/A.cs` + `svn resolve --accept working Code/Art.psd`，窗口获焦：红字和冲突清单都收起。
+7. 点「继续」：回到 `work`，r3，WIP 放回，stash 和记录都清掉。
+
+`svn_sync_stranded_edits` 带错参数名（`repoPath`）时报 `missing required key path`：命令已注册，参数名前后端一致。
+
+### 计划没写的坑（E2E 暴露、已修）
+
+- **第 5 步之后冲突清单消失了。**「继续」失败后记录里的错误码换成 `sync_in_edited_while_stranded`，恢复框按错误码判断「是否停在冲突上」，就不读冲突了，可树冲突还在、照样卡住更新。改为不论错误码都读冲突；不是冲突停住时，下一步那句后面补「下面 N 处冲突也要先在 TortoiseSVN 里处理」。`continueFailure` 也不再先判断错误码才重读。
+- **同一段原文出现两遍。**「继续」失败后按钮条上方的错误和展开的「详情」是同一段话。框里正显示这次的错误时，详情折起来。
+- **文案「分支和stash 里你未提交的改动都没动」** 读不通（英文前缺空格、主语糊在一起），改为「记录已保留，分支没动，未提交的改动还在 stash 里。」
+
+### 计划的错误
+
+- `pnpm test:layout` 的「滚轮滚得动」把鼠标固定放在框高 1/3 处。恢复框「继续」失败后详情折起，正文不再超长，长的是按钮条上方的错误（它本身有 `max-height: 30vh` 的滚动区），鼠标落在正文上滚不动。改成放在超出最多的滚动区上；「内容确实超长」那条断言（`scrollers > 0`）不变。
