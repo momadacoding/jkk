@@ -16,7 +16,7 @@ use app_lib::engine::svn_lock;
 use app_lib::engine::svn_preflight::run_preflight;
 use app_lib::engine::svn_sync::{check_sync, SyncVerdict};
 use app_lib::engine::svn_sync_check::preview_sync_in;
-use app_lib::engine::svn_sync_in::{abort_sync, continue_sync};
+use app_lib::engine::svn_sync_in::{abort_sync, continue_sync, stranded_edits};
 use app_lib::engine::svn_sync_in::{run_sync_in, SyncInExpect, SyncInOutcome};
 use app_lib::engine::svn_sync_stash::{drop_wip, stash_wip};
 use svn_fixtures::{hybrid_with_colleague, SvnFixture};
@@ -2242,6 +2242,86 @@ fn a_tree_conflict_in_the_whitelist_keeps_the_record_when_git_files_were_updated
     assert_svn_clean(&fx, "Code/A.cs");
     assert_eq!(baseline_rev(&fx), 2, "基线不推进");
     assert_eq!(phase(&fx), Some(Phase::Stashed), "记录留给「继续」");
+}
+
+/// 停在白名单内的树冲突上（上一条测试的现场），A.cs 已经是服务器新版。
+fn stranded_on_a_tree_conflict(fx: &SvnFixture) {
+    with_non_w_file_in_whitelist(fx);
+    write(fx, "Code/x.psd", "psd-local\n");
+    fx.colleague_commits("Code/A.cs", "a2\n");
+    colleague_deletes(fx, "Code/x.psd");
+    write(fx, "Code/B.cs", "b-wip\n");
+    let err = run_sync_in(&fx.wc_str(), &expect(fx)).unwrap_err();
+    assert_eq!(err.code, "sync_in_update_conflict", "{}", err.message);
+    assert_eq!(git(fx, &["symbolic-ref", "--short", "HEAD"]), "svn/base");
+}
+
+#[test]
+fn nothing_is_reported_while_stranded_if_nobody_touched_a_git_file() {
+    let fx = hybrid_with_colleague();
+    stranded_on_a_tree_conflict(&fx);
+    assert_eq!(stranded_edits(&fx.wc_str()).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn a_git_file_edited_while_stranded_is_named_and_continue_says_why() {
+    // 设计 2026-12-05 §5.5（2026-12-05 第二次停住）：恢复框开着时另一个程序改了 git 管的文件。
+    // 原来「继续」走 S4 → 回退，而回退第一步是同一个判定，必然失败，报的却是「体检基线」「重建基线」
+    let fx = hybrid_with_colleague();
+    stranded_on_a_tree_conflict(&fx);
+    write(&fx, "Code/A.cs", "edited-by-agent\n");
+
+    assert_eq!(stranded_edits(&fx.wc_str()).unwrap(), vec!["Code/A.cs"]);
+
+    let err = continue_sync(&fx.wc_str()).unwrap_err();
+    assert_eq!(err.code, "sync_in_edited_while_stranded", "{}", err.message);
+    assert!(err.message.contains("Code/A.cs"), "{}", err.message);
+    assert!(err.message.contains("Revert"), "{}", err.message);
+    assert!(err.message.contains("「继续」"), "{}", err.message);
+    assert!(!err.message.contains("体检基线"), "{}", err.message);
+    assert!(
+        !err.message.contains("回到原分支也没成功"),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        read(&fx, "Code/A.cs"),
+        "edited-by-agent\n",
+        "一个字节都没覆盖"
+    );
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "svn/base");
+    assert_eq!(phase(&fx), Some(Phase::Stashed), "记录留着");
+    assert_eq!(our_stashes(&fx), 1, "WIP 还在");
+}
+
+#[test]
+fn after_revert_and_resolve_continue_finishes() {
+    let fx = hybrid_with_colleague();
+    stranded_on_a_tree_conflict(&fx);
+    write(&fx, "Code/A.cs", "edited-by-agent\n");
+    assert!(continue_sync(&fx.wc_str()).is_err());
+
+    // 用户照着做：Revert 被改的文件；树冲突在 TortoiseSVN 里保留本地
+    svn_fixtures::svn_cmd(&fx.wc(), &["revert", "Code/A.cs"]);
+    svn_fixtures::svn_cmd(&fx.wc(), &["resolve", "--accept", "working", "Code/x.psd"]);
+    assert_eq!(stranded_edits(&fx.wc_str()).unwrap(), Vec::<String>::new());
+
+    assert_eq!(
+        continue_sync(&fx.wc_str()).unwrap(),
+        SyncInOutcome::Done { new_rev: 4 }
+    );
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(read(&fx, "Code/A.cs"), "a2\n");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
+    assert_eq!(phase(&fx), None);
+}
+
+#[test]
+fn stranded_edits_reports_nothing_when_not_stranded() {
+    // 没有记录、或记录在但 HEAD 不在基线上（还在用户分支上）：不是恢复框的现场
+    let fx = hybrid_with_colleague();
+    write(&fx, "Code/A.cs", "wip\n");
+    assert_eq!(stranded_edits(&fx.wc_str()).unwrap(), Vec::<String>::new());
 }
 
 #[test]

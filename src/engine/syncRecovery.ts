@@ -145,6 +145,44 @@ export function continueFailure(err: unknown, read: RecoveryConflicts): string {
   return toErrorMessage(err)
 }
 
+/** 停住期间被别的程序改过的 git 管的文件（设计 2026-12-05 §5.5）。 */
+export interface StrandedEdits {
+  files: string[]
+  /** 第一次发现的时刻（毫秒）。清单变长不重置：要说的是「从什么时候起有人在改」。 */
+  since: number
+}
+
+/**
+ * 又查了一次之后的状态。清单空了（Revert 了、程序停了）就收起；不空时沿用第一次发现的时刻。
+ */
+export function nextStrandedEdits(
+  prev: StrandedEdits | null,
+  files: string[],
+  now: number,
+): StrandedEdits | null {
+  if (files.length === 0) return null
+  return { files, since: prev?.since ?? now }
+}
+
+const MAX_EDITED_LISTED = 20
+
+function clockSeconds(ms: number): string {
+  const d = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+/** 恢复框里那段红字：什么时候起、哪些文件、先做什么。具体怎么还原由「继续」被拦时的说明给。 */
+export function describeStrandedEdits(e: StrandedEdits): string {
+  const shown = e.files.slice(0, MAX_EDITED_LISTED).map((f) => `· ${f}`)
+  if (e.files.length > MAX_EDITED_LISTED) shown.push(`…还有 ${e.files.length - MAX_EDITED_LISTED} 个`)
+  return (
+    `${clockSeconds(e.since)} 起有程序改了下面这些 git 管的文件。工作区现在是服务器原版，不该有人改它们；` +
+    '先让那个程序停下（后台的 Claude、Codex、导表工具等），否则点「继续」会被拦下：\n' +
+    shown.join('\n')
+  )
+}
+
 /** 「放弃」按钮的文案：点名回到哪个分支。 */
 export function abortLabel(u: UnfinishedSync): string {
   return u.origBranch ? `放弃这次更新，回到 ${u.origBranch}` : '放弃这次更新'

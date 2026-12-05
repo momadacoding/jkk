@@ -7,9 +7,12 @@ import {
   abortLabel,
   continueFailure,
   describeRecovery,
+  describeStrandedEdits,
   stoppedOnConflicts,
   type RecoveryConflicts,
+  type StrandedEdits,
 } from '../engine/syncRecovery'
+import { createSingleFlight } from '../engine/singleFlight'
 
 export type RecoveryChoice = 'syncContinue' | 'syncAbort'
 
@@ -24,19 +27,21 @@ interface Props {
    * 做法同 `SvnConflictsRequest.load`。不传就不列冲突，只有原文。
    */
   loadConflicts?: () => Promise<SvnConflict[]>
+  /**
+   * 停住期间被别的程序改过的 git 管的文件（设计 2026-12-05 §5.5）。RepoTab 收到 `repo-changed` 时查
+   * （`svnSyncStrandedEdits`），没有时为 null。
+   */
+  strandedEdits?: StrandedEdits | null
 }
 
 /**
- * 读冲突，同一时间只跑一个（设计 2026-12-05 §5.4：要跑一遍全量 `svn status`）。跑着的时候又来一次
- * （窗口获焦、「继续」失败）：不另起，等这一轮跑完再跑一轮，返回的总是那之后的结果——第二次要的
- * 正是用户刚在 TortoiseSVN 里处理完的现场。
+ * 读冲突，同一时间只跑一轮（`createSingleFlight`，设计 2026-12-05 §5.4：要跑一遍全量 `svn status`）。
+ * 跑着时又来的（窗口获焦、「继续」失败）等这一轮完再补跑一轮，拿到的总是触发之后的现场。
  */
 function useConflictReader(loadConflicts: Props['loadConflicts']) {
   const [read, setRead] = useState<RecoveryConflicts>(null)
   const load = useRef(loadConflicts)
   load.current = loadConflicts
-  const flight = useRef<Promise<RecoveryConflicts> | null>(null)
-  const again = useRef(false)
   const alive = useRef(true)
   useEffect(() => {
     alive.current = true
@@ -44,36 +49,23 @@ function useConflictReader(loadConflicts: Props['loadConflicts']) {
       alive.current = false
     }
   }, [])
+  const [flights] = useState(createSingleFlight)
 
-  const reload = useCallback((): Promise<RecoveryConflicts> => {
-    const fn = load.current
-    if (!fn) return Promise.resolve(null)
-    if (flight.current) {
-      again.current = true
-      return flight.current
-    }
-    const run = async (): Promise<RecoveryConflicts> => {
-      let result: RecoveryConflicts
-      do {
-        again.current = false
-        try {
-          result = await fn()
-        } catch (err) {
-          // 读失败不挡路：清单退回到原文里（详情展开），按钮照样能点
-          console.warn('恢复框读 SVN 冲突失败：', err)
-          result = 'failed'
-        }
-      } while (again.current)
-      return result
-    }
-    const p = run().then((r) => {
-      flight.current = null
-      if (alive.current) setRead(r)
-      return r
+  const reload = useCallback(async (): Promise<RecoveryConflicts> => {
+    const r = await flights.run('conflicts', async (): Promise<RecoveryConflicts> => {
+      const fn = load.current
+      if (!fn) return null
+      try {
+        return await fn()
+      } catch (err) {
+        // 读失败不挡路：清单退回到原文里（详情展开），按钮照样能点
+        console.warn('恢复框读 SVN 冲突失败：', err)
+        return 'failed'
+      }
     })
-    flight.current = p
-    return p
-  }, [])
+    if (alive.current) setRead(r)
+    return r
+  }, [flights])
 
   return { read, setRead, reload }
 }
@@ -88,7 +80,7 @@ function useConflictReader(loadConflicts: Props['loadConflicts']) {
  * 分三层（设计 2026-12-05 §5.4）：要做什么（停在冲突上时连冲突一起列出，窗口获焦时重读）、
  * 改动在哪（普通说明色）、详情（上次失败的原文，冲突停住时默认折叠）。
  */
-export default function SyncRecoveryDialog({ unfinished, onChoose, loadConflicts }: Props) {
+export default function SyncRecoveryDialog({ unfinished, onChoose, loadConflicts, strandedEdits }: Props) {
   const boxRef = useRef<HTMLDivElement>(null)
   const [busy, setBusy] = useState<RecoveryChoice | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -139,6 +131,12 @@ export default function SyncRecoveryDialog({ unfinished, onChoose, loadConflicts
               <div className="dialog-message">{model.next}</div>
             </div>
           </div>
+          {/* 第 1 层、紧跟标题：正在发生的事比停住的原因更急——不先让那个程序停下，处理完冲突点「继续」也会被拦 */}
+          {strandedEdits && strandedEdits.files.length > 0 && (
+            <div className="dlg-warning recovery-edited" role="alert">
+              {describeStrandedEdits(strandedEdits)}
+            </div>
+          )}
           {model.conflicts && model.conflicts.length > 0 && (
             <ul className="recovery-conflicts" aria-label="要处理的冲突">
               {model.conflicts.map((c) => (

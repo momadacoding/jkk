@@ -48,6 +48,7 @@ use crate::engine::svn_util::{now_secs, pinned_rebase};
 use crate::engine::svn_wc::{enumerate_wcs, peg_safe};
 use crate::engine::svn_xml::{parse_status_entries, StatusEntry};
 use crate::error::{GitError, Result};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// 执行时带回来的预览事实（§7.2 第 7 条：锁内复核要与用户看到的一致）。
@@ -313,7 +314,14 @@ pub(crate) fn from_stashed(
     // S4：直接问 SVN——revision 比对抓不住「外部手工改了 base 文件」（§7.4）
     let dirty = dirty_w_files(repo, cfg)?;
     if !dirty.is_empty() {
-        return on_stale_baseline(repo, cfg, j, fresh, &dirty);
+        // 从中断处接着走：上次停在这里（恢复框开着、锁放开）期间，有别的程序改了 git 管的文件。
+        // 不回退——回退第一步（`back_to_orig` 的 `dirty_w_files`）是同一个判定，必然失败，
+        // 用户原来看到的是「体检基线 / 重建基线」再接一句「回到原分支也没成功」（设计 2026-12-05 §5.5）。
+        // 「放弃」有未走完的写回（`kept_server`）时「继续」已在入口拒绝，走不到这里
+        if !fresh {
+            return Err(edited_while_stranded(repo, cfg, j, dirty));
+        }
+        return on_stale_baseline(repo, cfg, j, &dirty);
     }
     // S5：`--accept postpone` 是硬要求（§7.4）。成败**不看退出码**（计划 A4）
     let started = std::time::Instant::now();
@@ -356,20 +364,103 @@ fn on_checkout_failed(
     rolled_back(repo, cfg, j, Disk::GitOnly, e)
 }
 
+/// 本进程一路从 S0 走到 S4 才会到这里，S5 没跑过，磁盘上被跟踪的内容全是 git 写的（A12）。
+/// 从中断处接着走的那一路见 [`edited_while_stranded`]。
 fn on_stale_baseline(
     repo: &str,
     cfg: &SvnConfig,
     j: &mut Journal,
-    fresh: bool,
     dirty: &[String],
 ) -> Result<SyncInOutcome> {
-    // 本进程一路走到这里才敢按 GitOnly；从崩溃里恢复时不知道 S5 跑没跑（A12）
-    let disk = if fresh {
-        Disk::GitOnly
-    } else {
-        Disk::MaybeUpdated
+    rolled_back(repo, cfg, j, Disk::GitOnly, stale_error(dirty))
+}
+
+/// 工作副本里此刻在冲突中的路径。
+fn conflict_paths(repo: &str, cfg: &SvnConfig) -> Result<HashSet<String>> {
+    Ok(read_conflicts(repo, cfg, None)?
+        .into_iter()
+        .map(|c| c.path)
+        .collect())
+}
+
+/// S4 不干净的 W-file 分成两份：别的程序改过的、还在冲突中的（设计 2026-12-05 §5.5 的 12-06 修订）。
+/// `dirty_w_files` 只看 SVN 里干不干净，分不出是谁改的；冲突中的是停住的原因本身，不是「别的程序改的」。
+fn split_stranded(dirty: Vec<String>, conflicted: &HashSet<String>) -> (Vec<String>, Vec<String>) {
+    dirty.into_iter().partition(|p| !conflicted.contains(p))
+}
+
+/// 只读：恢复框开着期间，有没有别的程序改了 git 管的文件（设计 2026-12-05 §5.5）。恢复框收到
+/// `repo-changed` 时调用，判定与「继续」的 S4 相同，去掉还在冲突中的路径。
+///
+/// 不是恢复框的现场（没有更新的记录、HEAD 不在基线上）、同步正在进行（锁着）、工作副本留着 svn 的
+/// 写锁（被占目录里所有被换的文件都显示 `M`，判断不了）时返回空：这几种情况下报出来的都不是
+/// 「别的程序改的」，S4 和回退时的核对照旧兜着。
+pub fn stranded_edits(repo: &str) -> Result<Vec<String>> {
+    let Some(j) = svn_journal::read(repo)? else {
+        return Ok(Vec::new());
     };
-    rolled_back(repo, cfg, j, disk, stale_error(dirty))
+    if !matches!(j.flow, Flow::SyncIn)
+        || current_branch(repo)?.as_deref() != Some(BASELINE_BRANCH)
+        || svn_lock::is_held(repo)
+    {
+        return Ok(Vec::new());
+    }
+    let cfg = read_config(repo)?;
+    if !locked_wc_roots(repo, &cfg)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dirty = dirty_w_files(repo, &cfg)?;
+    if dirty.is_empty() {
+        return Ok(dirty);
+    }
+    Ok(split_stranded(dirty, &conflict_paths(repo, &cfg)?).0)
+}
+
+/// 「继续」时 S4 不干净：停住期间有别的程序改了 git 管的文件。记录原样留着，说清是哪些、怎么办
+/// （步骤借用 `back_to_orig` 里 `sync_in_unsafe_to_return` 那一条）。只剩还在冲突中的 W-file 时
+/// 报 `sync_in_update_conflict`：恢复框据此列出冲突，与停住时同一个样子。
+fn edited_while_stranded(repo: &str, cfg: &SvnConfig, j: &Journal, dirty: Vec<String>) -> GitError {
+    // 冲突读不出来就当没有：宁可把一个冲突中的文件也说成「被改过」（下一步同样是先处理它），
+    // 也不能因为读不到冲突就报不出原因
+    let conflicted = conflict_paths(repo, cfg).unwrap_or_else(|e| {
+        log::warn!(target: "sync_in", "{repo}：读冲突失败，停住期间的改动不排除冲突路径：{}", e.message);
+        HashSet::new()
+    });
+    let (edited, still) = split_stranded(dirty, &conflicted);
+    let kept = format!(
+        "记录已保留，分支和{}都没动。",
+        if j.stash_oid.is_some() {
+            "stash 里你未提交的改动"
+        } else {
+            "你的提交"
+        }
+    );
+    if edited.is_empty() {
+        return GitError::new(
+            "sync_in_update_conflict",
+            format!(
+                "下面这些 git 管的文件还在冲突中，先用 TortoiseSVN 解决（Resolve），再点「继续」：\n{}\n\n{kept}",
+                list_paths(&still)
+            ),
+        );
+    }
+    let mut message = format!(
+        "更新停住期间，下面这些 git 管的文件被别的程序改过（后台的 Claude、Codex、导表工具等）：\n{}\n\
+         要保留这些改动就先复制到别处备份，再在 TortoiseSVN 里对它们 Revert（还原成服务器版本），\
+         然后再点「继续」。只备份不还原的话，再点「继续」还会被同样拦下。\
+         解决冲突时选了保留本地的文件也在这里，处理方法相同。",
+        list_paths(&edited)
+    );
+    if !still.is_empty() {
+        message.push_str(&format!(
+            "\n\n另外，下面这些还在冲突中，先用 TortoiseSVN 解决（Resolve）：\n{}",
+            list_paths(&still)
+        ));
+    }
+    GitError::new(
+        "sync_in_edited_while_stranded",
+        format!("{message}\n\n{kept}"),
+    )
 }
 
 /// S5 失败。update 已经换掉了 git 管的文件时**不回退**（见 [`updated_by_svn`]），记录停在
@@ -2673,6 +2764,22 @@ mod tests {
             "{}",
             fresh.message
         );
+    }
+
+    /// 设计 2026-12-05 §5.5 的 12-06 修订：还在冲突中的 W-file 是停住的原因，不是「别的程序改的」。
+    /// 冲突的 W-file 在 fixture 里造不出来（S4 保证 update 前全部干净，干净的文件 update 不冲突），
+    /// 所以分组单独测。
+    #[test]
+    fn conflicted_paths_are_not_reported_as_edited_while_stranded() {
+        let conflicted: HashSet<String> = ["Code/C.cs".to_string()].into();
+        let (edited, still) = split_stranded(
+            vec!["Code/A.cs".into(), "Code/C.cs".into(), "Code/B.cs".into()],
+            &conflicted,
+        );
+        assert_eq!(edited, vec!["Code/A.cs", "Code/B.cs"]);
+        assert_eq!(still, vec!["Code/C.cs"]);
+        let (edited, still) = split_stranded(vec!["Code/A.cs".into()], &HashSet::new());
+        assert_eq!((edited, still), (vec!["Code/A.cs".to_string()], vec![]));
     }
 
     /// 第 75 号 issue M3：白名单是空的时候一个文件都查不到，「W-file 全部干净」就成了空话，

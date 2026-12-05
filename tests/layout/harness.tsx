@@ -541,9 +541,11 @@ const SCENES: Record<string, () => ReactNode> = {
       }}
     />
   ),
-  // 停在冲突上（设计 2026-12-05 §5.4）：几十处卡住更新的树冲突各带一段说明，详情里又是长原文
+  // 停在冲突上（设计 2026-12-05 §5.4）：几十处卡住更新的树冲突各带一段说明，详情里又是长原文；
+  // 最上面还有「停住期间被别的程序改过」的红字清单（§5.5）
   'sync-recovery-conflicts-long': () => (
     <SyncRecoveryDialog
+      strandedEdits={{ files: paths(30), since: 1_764_000_000_000 }}
       unfinished={{
         flow: 'sync_in',
         phase: 'stashed',

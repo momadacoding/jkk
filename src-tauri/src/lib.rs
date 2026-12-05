@@ -247,6 +247,7 @@ pub fn run() {
             commands::svn_sync::svn_sync_continue,
             commands::svn_sync::svn_sync_abort,
             commands::svn_sync::svn_update_conflicts,
+            commands::svn_sync::svn_sync_stranded_edits,
             commands::svn_sync::svn_resolve_conflict,
             commands::svn_sync::svn_sync_out_preview,
             commands::svn_sync::svn_sync_out,

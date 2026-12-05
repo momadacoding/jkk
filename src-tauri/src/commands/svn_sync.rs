@@ -105,6 +105,13 @@ pub fn svn_update_conflicts(path: String) -> Result<Vec<SvnConflict>, GitError> 
     list_conflicts(&path)
 }
 
+/// 更新停住、恢复框开着期间，被别的程序改过的 git 管的文件（设计 2026-12-05 §5.5）。只读，不拿同步锁。
+/// JS 侧：`invoke('svn_sync_stranded_edits', { path })`。
+#[tauri::command(async)]
+pub fn svn_sync_stranded_edits(path: String) -> Result<Vec<String>, GitError> {
+    crate::engine::svn_sync_in::stranded_edits(&path)
+}
+
 /// 解决一个 git 不管的文件上的 SVN 冲突。JS 侧：`invoke('svn_resolve_conflict', { path, file, choice })`，
 /// `choice` 是 `'mine' | 'theirs' | 'merged'`。
 ///

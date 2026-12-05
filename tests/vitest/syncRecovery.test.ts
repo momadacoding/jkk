@@ -3,7 +3,9 @@ import {
   abortLabel,
   continueFailure,
   describeRecovery,
+  describeStrandedEdits,
   needsRecovery,
+  nextStrandedEdits,
   stoppedOnConflicts,
 } from '@/engine/syncRecovery'
 import type { SyncState, UnfinishedSync } from '@/engine/svnJournal'
@@ -164,6 +166,39 @@ describe('describeRecovery：停在冲突上（设计 2026-12-05 §5.4）', () =
     expect(m.conflicts).toBeNull()
     expect(m.lastFailure?.open).toBe(true)
     expect(m.next).toContain('详情')
+  })
+})
+
+describe('停住期间被改过的文件（设计 2026-12-05 §5.5）', () => {
+  it('第一次发现记下时刻，之后清单变了也沿用', () => {
+    const first = nextStrandedEdits(null, ['Code/A.cs'], 1000)
+    expect(first).toEqual({ files: ['Code/A.cs'], since: 1000 })
+    expect(nextStrandedEdits(first, ['Code/A.cs', 'Code/B.cs'], 5000)).toEqual({
+      files: ['Code/A.cs', 'Code/B.cs'],
+      since: 1000,
+    })
+  })
+
+  it('清单空了（Revert 了）就收起，再出现时重新计时', () => {
+    const first = nextStrandedEdits(null, ['Code/A.cs'], 1000)
+    expect(nextStrandedEdits(first, [], 2000)).toBeNull()
+    expect(nextStrandedEdits(null, ['Code/A.cs'], 3000)?.since).toBe(3000)
+  })
+
+  it('文案：几点几分几秒起、哪些文件、先让那个程序停下', () => {
+    const text = describeStrandedEdits({ files: ['Code/A.cs'], since: new Date(2026, 11, 5, 10, 41, 35).getTime() })
+    expect(text).toContain('10:41:35 起')
+    expect(text).toContain('· Code/A.cs')
+    expect(text).toContain('先让那个程序停下')
+    expect(text).toContain('Claude')
+  })
+
+  it('文件很多时只列前 20 个', () => {
+    const files = Array.from({ length: 25 }, (_, i) => `Code/F${i}.cs`)
+    const text = describeStrandedEdits({ files, since: 0 })
+    expect(text).toContain('· Code/F19.cs')
+    expect(text).not.toContain('· Code/F20.cs')
+    expect(text).toContain('还有 5 个')
   })
 })
 

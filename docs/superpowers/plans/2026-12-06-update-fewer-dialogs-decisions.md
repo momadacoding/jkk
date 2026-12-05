@@ -11,7 +11,7 @@
 | 2 A2 树冲突说明 | 完成 | `svn_xml.rs`（`TreeConflictDetail`、`parse_info_tree_conflicts`）、`svn_conflict.rs::list_conflicts`、`svnConflicts.ts`（`treeNote`、文案）、`SvnConflictsDialog.tsx`、layout harness | `--test svn_xml` 过；`--test svn_conflict` 13 过；vitest 冲突列表 33 过；`pnpm build` 过 |
 | 3 A3 去掉确认清单 | 完成（真实窗口验证并到 Task 5） | `svn_sync_check.rs`（删 `outside_changes`）、`svn_sync_in.rs`（删 `confirmed_outside`、unseen 复核、`sync_in_needs_reconfirm`）、10 个 Rust 测试文件、`svnSyncIn.ts`、`svnSyncFlow.ts`（删重新预览循环）、vitest、layout harness | `--test svn_sync_in` 117、`svn_sync_check` 30、`svn_backend` 36、`svn_sync_out` 52、`svn_sync_out_check` 18、`svn_respect` 11、`svn_baseline_guard` 14、`file_history_svn` 34、`catch_up_network_budget` 1 全过；fmt、clippy 干净；`pnpm build` 过；`pnpm test` 2270 过 |
 | 4 B 恢复框 | 完成（真实窗口验证并到 Task 5） | `syncRecovery.ts`（`stoppedOnConflicts`、`continueFailure`、模型加 `conflicts` 与 `lastFailure.open`）、`SyncRecoveryDialog.tsx`（三层、`loadConflicts`、获焦重读）、`svnSyncFlow.ts`（停住不叠冲突列表）、`RepoTab.tsx`、`styles.css`、`svnConflicts.ts`（导出 `kindOf`）、layout 场景 | vitest `syncRecovery` 19、`SyncRecoveryDialog` 11、`svnSyncFlow` 130 过；`pnpm build` 过；`pnpm test` 2286 过；`pnpm test:layout` 266 过 |
-| 4b B2 改动提醒 | 未开始 | | |
+| 4b B2 改动提醒 | 完成（真实窗口验证并到 Task 5） | `svn_sync_in.rs`（`edited_while_stranded`、`stranded_edits`、`split_stranded`）、`commands/svn_sync.rs`、`lib.rs`、`repoStore.ts`、`useStrandedEdits.ts`、`syncRecovery.ts`（`StrandedEdits`、`nextStrandedEdits`、`describeStrandedEdits`）、`SyncRecoveryDialog.tsx`、`RepoTab.tsx`、layout 场景 | `--test svn_sync_in` 121、lib `conflicted_paths` 1 过；clippy 干净；vitest 相关 51 过，`pnpm test` 2297 过；`pnpm build` 过；`pnpm test:layout` 266 过 |
 | 5 验证与 review | 未开始 | | |
 
 ## Task 0
@@ -123,3 +123,28 @@
 
 - 只改显示和弹哪个框：「继续」「放弃」调用的命令、记录、撤框条件（`needsRecovery`）都没变。
 - 冲突读不到时退回原来的样子（原文展开），按钮照样能点；jkk 里能解决的冲突在「继续」走完后照常弹列表（`offerAfterOutcome('done')`）。
+
+## Task 4b
+
+### 偏离计划
+
+- 只剩还在冲突中的 W-file、没有别的被改过时，「继续」报 `sync_in_update_conflict` 而不是新码：恢复框据此列出冲突、错误只说还有几处，与停住时同一个样子。
+- 新命令在三种情况下返回空：不是恢复框的现场、同步锁被持有（「继续」正在跑）、工作副本留着 svn 写锁。最后一种计划没写：写锁没清时被占目录里所有被换的文件都显示 `M`（2026-11-30 事故），报出来全是误报。
+- 前端的查询放进 `useStrandedEdits` 钩子（RepoTab 里只剩一行），为了能单测「有改动 / 没改动 / 命令失败 / 别的仓库的事件 / 框撤掉」。命令失败时保留上一次的提醒：一次读失败（撞上 TortoiseSVN 的写锁）不代表那个程序停了。
+- 提醒放在标题和下一步那句之后、冲突清单之前，不在标题上面：标题是框的名字（`aria-label`），压在一段红字下面读不出这是哪个框。
+- 时刻记第一次发现的那一刻，清单变长不重置；清单空了收起，再出现重新计时。
+
+### 计划的错误
+
+- 「`fresh = false` 时 S4 不干净 → 不回退」之外，`on_stale_baseline` 的 `fresh` 参数随之没用了（只剩 `fresh = true` 一条路），改成固定 `Disk::GitOnly`。
+
+### 计划没写的坑
+
+- 冲突中的 W-file 在 fixture 里造不出来：S4 保证 update 前 W-file 全部干净，干净的文件 update 不会冲突。所以「排除冲突路径」用库内单元测试测分组（`conflicted_paths_are_not_reported_as_edited_while_stranded`），集成测试覆盖改了文件、没改、Revert 后走完、不是恢复框现场四种。
+- 解决冲突时在 TortoiseSVN 里选了保留本地的 W-file 不再是冲突、而是 `M`，会被报成「被别的程序改过」。日志里不记停住时的冲突路径（计划取舍：journal 字段不变），文案里加了一句「解决冲突时选了保留本地的文件也在这里，处理方法相同」。
+- 实现时一度用 Write 新建 `src/engine/singleFlight.ts`，覆盖了已有的同名文件（`createSingleFlight`）和它的测试；提交前发现，已用 `git restore` 恢复，改用已有的 `createSingleFlight`。
+
+### 为什么这么改是安全的
+
+- `fresh = false` 时原来那一路（`rolled_back` → `back_to_orig`）第一步就是同一个 `dirty_w_files`，必然失败，不会动任何文件；改成直接报错同样什么都不动，记录原样留着。`kept_server` 非空（放弃没走完）时「继续」在入口就拒绝，走不到这里。
+- 新命令只读，不拿同步锁；同步进行中返回空，不和「继续」抢 wc.db。

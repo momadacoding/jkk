@@ -83,6 +83,21 @@ describe('SyncRecoveryDialog', () => {
     expect(onChoose).toHaveBeenCalledTimes(1)
   })
 
+  it('停住期间有程序改了 git 管的文件：标红列出（设计 2026-12-05 §5.5）', () => {
+    const { rerender } = render(
+      <SyncRecoveryDialog
+        unfinished={unfinished}
+        onChoose={async () => {}}
+        strandedEdits={{ files: ['Code/A.cs'], since: 0 }}
+      />,
+    )
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('· Code/A.cs')
+    expect(alert.className).toContain('dlg-warning')
+    rerender(<SyncRecoveryDialog unfinished={unfinished} onChoose={async () => {}} strandedEdits={null} />)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
   it('不是冲突停住的：不读冲突，详情展开，「改动没丢」不再是警告样式', () => {
     const loadConflicts = vi.fn(async () => [])
     render(<SyncRecoveryDialog unfinished={unfinished} onChoose={async () => {}} loadConflicts={loadConflicts} />)
