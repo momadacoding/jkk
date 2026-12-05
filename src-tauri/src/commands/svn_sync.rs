@@ -102,6 +102,8 @@ fn logged(
 /// 工作副本里的 SVN 冲突（设计 2026-11-28-update-conflict-resolve-in-jkk §3.1）。只读。
 #[tauri::command(async)]
 pub fn svn_update_conflicts(path: String) -> Result<Vec<SvnConflict>, GitError> {
+    // 恢复框获焦就调这里；「继续」查别的 svn 进程前先等它跑完（`RecoveryRead`）
+    let _reading = crate::engine::svn_sync_in::RecoveryRead::start();
     list_conflicts(&path)
 }
 

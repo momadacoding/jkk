@@ -50,6 +50,8 @@ use crate::engine::svn_xml::{parse_status_entries, StatusEntry};
 use crate::error::{GitError, Result};
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// 执行时带回来的预览事实（§7.2 第 7 条：锁内复核要与用户看到的一致）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -299,7 +301,10 @@ pub(crate) fn from_stashed(
         j.left_orig = true;
         svn_journal::write(repo, j)?;
     }
-    if current_branch(repo)?.as_deref() != Some(BASELINE_BRANCH) {
+    // 进来时已经停在基线上：上一次（别的进程、或上次「继续」）切过来之后放开过锁，期间磁盘谁都能改。
+    // 不在基线上（压完 stash、S3 之前退出）则是本进程刚切过来，磁盘上被跟踪的内容全是 git 写的
+    let stranded = current_branch(repo)?.as_deref() == Some(BASELINE_BRANCH);
+    if !stranded {
         if let Err(e) = checkout_verified(repo, cfg, BASELINE_BRANCH, false) {
             return on_checkout_failed(repo, cfg, j, e);
         }
@@ -317,8 +322,10 @@ pub(crate) fn from_stashed(
         // 从中断处接着走：上次停在这里（恢复框开着、锁放开）期间，有别的程序改了 git 管的文件。
         // 不回退——回退第一步（`back_to_orig` 的 `dirty_w_files`）是同一个判定，必然失败，
         // 用户原来看到的是「体检基线 / 重建基线」再接一句「回到原分支也没成功」（设计 2026-12-05 §5.5）。
-        // 「放弃」有未走完的写回（`kept_server`）时「继续」已在入口拒绝，走不到这里
-        if !fresh {
+        // 「放弃」有未走完的写回（`kept_server`）时「继续」已在入口拒绝，走不到这里。
+        // 从中断处接着走、但进来时还没切到基线（压完 stash 就退出了）：S3 是本进程刚做的，与一路走来
+        // 同一个形状，按基线过期回退（独立 review L1）
+        if !fresh && stranded {
             return Err(edited_while_stranded(repo, cfg, j, dirty));
         }
         return on_stale_baseline(repo, cfg, j, &dirty);
@@ -396,10 +403,15 @@ fn split_stranded(dirty: Vec<String>, conflicted: &HashSet<String>) -> (Vec<Stri
 /// 写锁（被占目录里所有被换的文件都显示 `M`，判断不了）时返回空：这几种情况下报出来的都不是
 /// 「别的程序改的」，S4 和回退时的核对照旧兜着。
 pub fn stranded_edits(repo: &str) -> Result<Vec<String>> {
+    let _reading = RecoveryRead::start();
     let Some(j) = svn_journal::read(repo)? else {
         return Ok(Vec::new());
     };
+    // 「放弃」走了一半（`kept_server` 存着、或已在回退）：git 已经往磁盘写了一部分 W-file，与 SVN 的
+    // BASE 对不上的是 jkk 自己写的，报成「别的程序改的」会让用户去找一个不存在的程序（独立 review M2）
     if !matches!(j.flow, Flow::SyncIn)
+        || !j.kept_server.is_empty()
+        || j.rolling_back
         || current_branch(repo)?.as_deref() != Some(BASELINE_BRANCH)
         || svn_lock::is_held(repo)
     {
@@ -409,7 +421,9 @@ pub fn stranded_edits(repo: &str) -> Result<Vec<String>> {
     if !locked_wc_roots(repo, &cfg)?.is_empty() {
         return Ok(Vec::new());
     }
-    let dirty = dirty_w_files(repo, &cfg)?;
+    // 不用 `dirty_w_files`：它每次不干净都原样记一条日志，恢复框开着时每个 `repo-changed` 都会调这里
+    let (dirty, _) = dirty_w_entries(repo, &cfg)?;
+    let dirty: Vec<String> = dirty.into_iter().map(|e| e.path).collect();
     if dirty.is_empty() {
         return Ok(dirty);
     }
@@ -1606,6 +1620,20 @@ pub(crate) fn untracked_leftovers(
 /// 白名单为空时报错，不返回空清单（第 75 号 issue，M3）：调用方拿「空清单」当「全部干净」，
 /// 接着就是 `checkout -f`。`read_config` 本身拒绝空白名单，这里挡的是绕过它构造的配置。
 pub(crate) fn dirty_w_files(repo: &str, cfg: &SvnConfig) -> Result<Vec<String>> {
+    let (dirty, targets) = dirty_w_entries(repo, cfg)?;
+    if !dirty.is_empty() {
+        // 原样记下每一条的全部字段：2026-11-30 拦下用户的是什么状态，当时只能看截图猜
+        log::warn!(
+            target: "sync_in",
+            "{repo}：{} 个 W-file 在 SVN 看来不干净（targets {targets:?}）：{dirty:?}",
+            dirty.len()
+        );
+    }
+    Ok(dirty.into_iter().map(|e| e.path).collect())
+}
+
+/// [`dirty_w_files`] 的判定本身，不记日志。第二项是查过的 targets（日志用）。
+fn dirty_w_entries(repo: &str, cfg: &SvnConfig) -> Result<(Vec<StatusEntry>, Vec<String>)> {
     if normalize_roots(&cfg.whitelist).is_empty() {
         return Err(GitError::new(
             "sync_empty_whitelist",
@@ -1622,15 +1650,7 @@ pub(crate) fn dirty_w_files(repo: &str, cfg: &SvnConfig) -> Result<Vec<String>> 
         .filter(|e| w_files.contains(&e.path))
         .filter(s4_counts_as_modified)
         .collect();
-    if !dirty.is_empty() {
-        // 原样记下每一条的全部字段：2026-11-30 拦下用户的是什么状态，当时只能看截图猜
-        log::warn!(
-            target: "sync_in",
-            "{repo}：{} 个 W-file 在 SVN 看来不干净（targets {targets:?}）：{dirty:?}",
-            dirty.len()
-        );
-    }
-    Ok(dirty.into_iter().map(|e| e.path).collect())
+    Ok((dirty, targets))
 }
 
 /// S4 时（已切到基线）这一条在 SVN 看来算不算「基线记的内容与工作副本对不上」。
@@ -1814,8 +1834,48 @@ fn locked_wc_roots(repo: &str, cfg: &SvnConfig) -> Result<Vec<String>> {
     Ok(locked)
 }
 
+/// 恢复框自己发起、此刻还在跑的只读 svn 查询（读冲突、停住期间的改动）有几个。
+static RECOVERY_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// 恢复框的一次只读查询，活着期间计数。`refuse_live_svn` 等它们跑完再问 Restart Manager：它们起的
+/// `svn.exe` 是 jkk 自己的子进程，不是 jkk 的 PID，会被当成「别的 SVN 操作」拦下「继续」——窗口
+/// 获焦就重读冲突，用户从别的窗口切回来直接点「继续」时正好撞上（独立 review M1）。
+pub struct RecoveryRead(());
+
+impl RecoveryRead {
+    pub fn start() -> Self {
+        RECOVERY_READS.fetch_add(1, Ordering::SeqCst);
+        RecoveryRead(())
+    }
+}
+
+impl Drop for RecoveryRead {
+    fn drop(&mut self) {
+        RECOVERY_READS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 等恢复框的只读查询都跑完，最多等 `limit`。返回是否等到了。等不到也照常往下查：最坏是原来的
+/// 行为（报 `sync_in_svn_busy`、记录留着，再点一次即可），不能让「继续」无限挂着。
+fn wait_for_recovery_reads(limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while RECOVERY_READS.load(Ordering::SeqCst) > 0 {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// 读一遍全量 `svn status` 在大工作副本上要几秒；30 秒够它跑完，又不至于让人以为卡死。
+const RECOVERY_READ_WAIT: Duration = Duration::from_secs(30);
+
 /// 别的 svn 进程（命令行 svn、TortoiseSVN 的操作窗口）正开着这个工作副本的 wc.db 时停下。
 fn refuse_live_svn(repo: &str, root: &str, next: &str) -> Result<()> {
+    if !wait_for_recovery_reads(RECOVERY_READ_WAIT) {
+        log::warn!(target: "sync_in", "{repo}：恢复框的只读查询 {RECOVERY_READ_WAIT:?} 内没跑完");
+    }
     let me = std::process::id();
     let busy: Vec<String> = blocking_processes(&Path::new(root).join(".svn").join("wc.db"))
         .into_iter()
@@ -2769,6 +2829,37 @@ mod tests {
     /// 设计 2026-12-05 §5.5 的 12-06 修订：还在冲突中的 W-file 是停住的原因，不是「别的程序改的」。
     /// 冲突的 W-file 在 fixture 里造不出来（S4 保证 update 前全部干净，干净的文件 update 不冲突），
     /// 所以分组单独测。
+    /// 「继续」先等恢复框自己的只读查询跑完（独立 review M1）；查询卡住时等到上限就往下走，不无限挂着。
+    /// 计数是进程内全局的，两种情况放在一个用例里串行测，免得并行的用例互相看到对方的计数。
+    #[test]
+    fn continue_waits_for_the_recovery_dialogs_own_reads_but_not_forever() {
+        let reading = RecoveryRead::start();
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(reading);
+        });
+        let started = Instant::now();
+        assert!(
+            wait_for_recovery_reads(Duration::from_secs(10)),
+            "查询跑完就该等到"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "要真的等，不是直接放行"
+        );
+        done.join().unwrap();
+
+        let stuck = RecoveryRead::start();
+        let started = Instant::now();
+        assert!(
+            !wait_for_recovery_reads(Duration::from_millis(200)),
+            "等到上限就放弃"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(stuck);
+        assert!(wait_for_recovery_reads(Duration::ZERO), "计数随守卫归零");
+    }
+
     #[test]
     fn conflicted_paths_are_not_reported_as_edited_while_stranded() {
         let conflicted: HashSet<String> = ["Code/C.cs".to_string()].into();

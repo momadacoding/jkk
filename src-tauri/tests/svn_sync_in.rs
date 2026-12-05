@@ -11,7 +11,7 @@ use app_lib::engine::svn_basemap::read_base_map;
 use app_lib::engine::svn_config::read_config;
 use app_lib::engine::svn_init::record_server_tree_into;
 use app_lib::engine::svn_journal::{self, Phase};
-use app_lib::engine::svn_journal::{Flow, Journal};
+use app_lib::engine::svn_journal::{Flow, Journal, KeptFile};
 use app_lib::engine::svn_lock;
 use app_lib::engine::svn_preflight::run_preflight;
 use app_lib::engine::svn_sync::{check_sync, SyncVerdict};
@@ -2317,6 +2317,74 @@ fn after_revert_and_resolve_continue_finishes() {
 }
 
 #[test]
+fn continue_after_a_crash_before_s3_still_reports_a_stale_baseline() {
+    // 独立 review L1：压完 stash 就退出（HEAD 还在 work），「继续」时 S3 是本进程刚切的，
+    // 磁盘上被跟踪的内容全是 git 写的。S4 不干净只能是基线记错了，不是「停住期间别的程序改了」
+    let fx = hybrid_with_colleague();
+    let root = fx.wc_str();
+    let old = git(&fx, &["rev-parse", "svn/base"]);
+    let idx = TempIndex::from_head(&root).unwrap();
+    idx.replace_blob(&root, "Code/A.cs", b"lie\n").unwrap();
+    let tree = idx.write_tree(&root).unwrap();
+    let t = parse_trailer(&git(&fx, &["log", "-1", "--format=%B", "svn/base"])).unwrap();
+    let lie = create_baseline_commit(&root, &tree, Some(&old), &(&t).into()).unwrap();
+    git(&fx, &["update-ref", "refs/heads/svn/base", &lie, &old]);
+    write(&fx, "Code/B.cs", "b-wip\n");
+    s1(&fx, "op-crash-before-s3");
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+
+    let err = continue_sync(&root).unwrap_err();
+    assert_eq!(err.code, "sync_in_baseline_stale", "{}", err.message);
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n", "WIP 放回来了");
+    assert_eq!(phase(&fx), None);
+}
+
+#[test]
+fn nothing_is_reported_while_an_abort_is_half_done_or_a_sync_is_running() {
+    // 独立 review M2 / L3：「放弃」走了一半时磁盘上与 BASE 不同的是 jkk 自己写的；同步进行中
+    // （锁着）时 svn 正在改文件。两种都不能报成「别的程序改的」
+    let fx = hybrid_with_colleague();
+    stranded_on_a_tree_conflict(&fx);
+    write(&fx, "Code/A.cs", "written-by-git\n");
+    assert_eq!(
+        stranded_edits(&fx.wc_str()).unwrap(),
+        vec!["Code/A.cs"],
+        "前提：不拦时会报"
+    );
+
+    let mut j = svn_journal::read(&fx.wc_str()).unwrap().unwrap();
+    let original = j.clone();
+    j.kept_server = vec![KeptFile {
+        path: "Code/A.cs".into(),
+        blob: None,
+    }];
+    svn_journal::write(&fx.wc_str(), &j).unwrap();
+    assert_eq!(
+        stranded_edits(&fx.wc_str()).unwrap(),
+        Vec::<String>::new(),
+        "kept_server"
+    );
+
+    j = original.clone();
+    j.rolling_back = true;
+    svn_journal::write(&fx.wc_str(), &j).unwrap();
+    assert_eq!(
+        stranded_edits(&fx.wc_str()).unwrap(),
+        Vec::<String>::new(),
+        "rolling_back"
+    );
+
+    svn_journal::write(&fx.wc_str(), &original).unwrap();
+    let _held = svn_lock::acquire(&fx.wc_str(), "other").unwrap();
+    assert_eq!(
+        stranded_edits(&fx.wc_str()).unwrap(),
+        Vec::<String>::new(),
+        "同步锁被持有"
+    );
+}
+
+#[test]
 fn stranded_edits_reports_nothing_when_not_stranded() {
     // 没有记录、或记录在但 HEAD 不在基线上（还在用户分支上）：不是恢复框的现场
     let fx = hybrid_with_colleague();
@@ -2391,7 +2459,15 @@ fn a_tree_conflict_on_the_whitelist_root_itself_stops_the_update() {
 
     let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
     assert_eq!(err.code, "sync_in_update_conflict", "{}", err.message);
-    assert!(err.message.contains("Code"), "{}", err.message);
+    // 卡住更新的恰好是根本身，不是根下某个文件：否则「在根之下」那条规则就能让它通过，「等于根」没测到
+    // （独立 review L5）
+    let stopping: Vec<String> = app_lib::engine::svn_conflict::list_conflicts(&fx.wc_str())
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.stops_update)
+        .map(|c| c.path)
+        .collect();
+    assert_eq!(stopping, vec!["Code"]);
     assert_eq!(baseline_rev(&fx), 2, "基线不推进");
 }
 

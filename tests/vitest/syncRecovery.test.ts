@@ -196,9 +196,10 @@ describe('停住期间被改过的文件（设计 2026-12-05 §5.5）', () => {
     expect(nextStrandedEdits(null, ['Code/A.cs'], 3000)?.since).toBe(3000)
   })
 
-  it('文案：几点几分几秒起、哪些文件、先让那个程序停下', () => {
+  it('文案：几点几分几秒发现的、哪些文件、先让那个程序停下', () => {
     const text = describeStrandedEdits({ files: ['Code/A.cs'], since: new Date(2026, 11, 5, 10, 41, 35).getTime() })
-    expect(text).toContain('10:41:35 起')
+    // 说「发现」不说「起」：时刻是 jkk 看到的时刻，不是文件被改的时刻
+    expect(text).toContain('jkk 在 10:41:35 发现')
     expect(text).toContain('· Code/A.cs')
     expect(text).toContain('先让那个程序停下')
     expect(text).toContain('Claude')

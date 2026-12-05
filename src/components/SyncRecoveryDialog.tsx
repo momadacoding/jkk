@@ -93,7 +93,12 @@ export default function SyncRecoveryDialog({ unfinished, onChoose, loadConflicts
   // 真实窗口验证）。用户去 TortoiseSVN 解决、切回 jkk：窗口获焦时重读，列表随之变短
   useEffect(() => {
     void reload()
-    const onFocus = () => void reload()
+    // 切回来时上一次的错误（「还有 2 处冲突没处理」）可能已经不对了，与刚读到的清单打架：收起，
+    // 原文还在「详情」里（独立 review L4）
+    const onFocus = () => {
+      setError(null)
+      void reload()
+    }
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [reload])

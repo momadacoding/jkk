@@ -239,6 +239,25 @@ describe('SyncRecoveryDialog：停在冲突上（设计 2026-12-05 §5.4）', ()
     expect(screen.getByText(/1 处冲突也要先在 TortoiseSVN 里处理/)).toBeTruthy()
   })
 
+  it('「还有 N 处冲突没处理」之后去 TortoiseSVN 处理完、切回来：错误收起，不和「都处理好了」打架', async () => {
+    let left: SvnConflict[] = [tree('Code/Gone.cs')]
+    render(
+      <SyncRecoveryDialog
+        unfinished={stuck}
+        onChoose={() => Promise.reject({ code: 'sync_in_update_conflict', message: '原文' })}
+        loadConflicts={async () => left}
+      />,
+    )
+    await waitFor(() => expect(screen.getByText('Code/Gone.cs')).toBeTruthy())
+    fireEvent.click(button('继续'))
+    await waitFor(() => expect(screen.getByText('还有 1 处冲突没处理。')).toBeTruthy())
+
+    left = []
+    fireEvent(window, new Event('focus'))
+    await waitFor(() => expect(screen.getByText(/冲突都处理好了/)).toBeTruthy())
+    expect(screen.queryByText('还有 1 处冲突没处理。')).toBeNull()
+  })
+
   it('冲突读不到：详情展开给原文，按钮照样能点', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     render(

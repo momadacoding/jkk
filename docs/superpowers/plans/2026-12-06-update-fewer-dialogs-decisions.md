@@ -12,7 +12,7 @@
 | 3 A3 去掉确认清单 | 完成（真实窗口验证并到 Task 5） | `svn_sync_check.rs`（删 `outside_changes`）、`svn_sync_in.rs`（删 `confirmed_outside`、unseen 复核、`sync_in_needs_reconfirm`）、10 个 Rust 测试文件、`svnSyncIn.ts`、`svnSyncFlow.ts`（删重新预览循环）、vitest、layout harness | `--test svn_sync_in` 117、`svn_sync_check` 30、`svn_backend` 36、`svn_sync_out` 52、`svn_sync_out_check` 18、`svn_respect` 11、`svn_baseline_guard` 14、`file_history_svn` 34、`catch_up_network_budget` 1 全过；fmt、clippy 干净；`pnpm build` 过；`pnpm test` 2270 过 |
 | 4 B 恢复框 | 完成（真实窗口验证并到 Task 5） | `syncRecovery.ts`（`stoppedOnConflicts`、`continueFailure`、模型加 `conflicts` 与 `lastFailure.open`）、`SyncRecoveryDialog.tsx`（三层、`loadConflicts`、获焦重读）、`svnSyncFlow.ts`（停住不叠冲突列表）、`RepoTab.tsx`、`styles.css`、`svnConflicts.ts`（导出 `kindOf`）、layout 场景 | vitest `syncRecovery` 19、`SyncRecoveryDialog` 11、`svnSyncFlow` 130 过；`pnpm build` 过；`pnpm test` 2286 过；`pnpm test:layout` 266 过 |
 | 4b B2 改动提醒 | 完成（真实窗口验证并到 Task 5） | `svn_sync_in.rs`（`edited_while_stranded`、`stranded_edits`、`split_stranded`）、`commands/svn_sync.rs`、`lib.rs`、`repoStore.ts`、`useStrandedEdits.ts`、`syncRecovery.ts`（`StrandedEdits`、`nextStrandedEdits`、`describeStrandedEdits`）、`SyncRecoveryDialog.tsx`、`RepoTab.tsx`、layout 场景 | `--test svn_sync_in` 121、lib `conflicted_paths` 1 过；clippy 干净；vitest 相关 51 过，`pnpm test` 2297 过；`pnpm build` 过；`pnpm test:layout` 266 过 |
-| 5 验证与 review | 进行中（验证完成，待独立 review） | 真实窗口 E2E 修出的三处（见 Task 5 节）；`tests/layout/dialogs.layout.ts` 滚轮落点 | `cargo fmt --check`、`cargo clippy --all-targets` 干净；130 个集成测试二进制逐个跑共 2462 过，lib 257 过；`pnpm build` 过，`pnpm test` 2300 过，`pnpm test:layout` 266 过；`pnpm tauri dev` 真实窗口走通全流程 |
+| 5 验证与 review | 完成 | 真实窗口 E2E 修出的三处（见 Task 5 节）；`tests/layout/dialogs.layout.ts` 滚轮落点 | `cargo fmt --check`、`cargo clippy --all-targets` 干净；130 个集成测试二进制逐个跑共 2462 过，lib 257 过；`pnpm build` 过，`pnpm test` 2300 过，`pnpm test:layout` 266 过；`pnpm tauri dev` 真实窗口走通全流程 |
 
 ## Task 0
 
@@ -174,3 +174,21 @@
 ### 计划的错误
 
 - `pnpm test:layout` 的「滚轮滚得动」把鼠标固定放在框高 1/3 处。恢复框「继续」失败后详情折起，正文不再超长，长的是按钮条上方的错误（它本身有 `max-height: 30vh` 的滚动区），鼠标落在正文上滚不动。改成放在超出最多的滚动区上；「内容确实超长」那条断言（`scrollers > 0`）不变。
+
+### 独立 review（opus 子 agent，2026-12-06）
+
+没有高危问题。逐条处理：
+
+| 条目 | 级别 | 处理 |
+|---|---|---|
+| M1 恢复框自己的 `svn status` 让「继续」报 `sync_in_svn_busy` | 中 | 已修。`refuse_live_svn` 只排除 jkk 的 PID，jkk 起的 `svn.exe` 子进程会被当成「别的 SVN 操作」。恢复框的两个只读命令（`svn_update_conflicts`、`svn_sync_stranded_edits`）活着期间计数（`RecoveryRead`），`refuse_live_svn` 先等计数归零、最多 30 秒，等不到照常往下查（最坏是原来的行为）。单测 `continue_waits_for_the_recovery_dialogs_own_reads_but_not_forever`。没有改成按子进程 PID 排除：要改所有 svn 调用共用的进程封装，影响面大；jkk 其他的 svn 读（获焦体检等）撞上「继续」是本分支之前就有的风险，未改 |
+| M2 「放弃」走了一半时误报「别的程序改了」 | 中 | 已修。`stranded_edits` 在 `kept_server` 非空或 `rolling_back` 时返回空。集成测试 `nothing_is_reported_while_an_abort_is_half_done_or_a_sync_is_running` |
+| L1 压完 stash、S3 之前退出后「继续」被说成「停住期间被改」 | 低 | 已修，不只是改文案：记下进来时 HEAD 在不在基线上，不在（本进程刚做的 S3）就和一路走来一样按基线过期回退。集成测试 `continue_after_a_crash_before_s3_still_reports_a_stale_baseline` |
+| L2 spec §5.3 要求记录偏离 2026-09-12 §7.2 规则 5 | 低 | 补在下面 |
+| L3 同步锁被持有时返回空没有测试；每次 `repo-changed` 都记一条 warn | 低 | 锁的情况并进 M2 那条测试；svn 写锁那条没测（fixture 造不出不被 Clean up 清掉的写锁）。`dirty_w_files` 拆出不记日志的 `dirty_w_entries` 给 `stranded_edits` 用 |
+| L4 切回来后「还有 N 处冲突没处理」与「都处理好了」并存；「hh:mm:ss 起」其实是发现的时刻 | 低 | 已修：获焦时收起上一次的错误（组件测试）；文案改成「jkk 在 hh:mm:ss 发现……」。第三点（冲突清单引言没提「交付」）未核实交付对 W-file 冲突的行为，未改 |
+| L5 白名单根本身的树冲突只断言消息含 `Code` | 低 | 已修：断言卡住更新的冲突恰好是 `["Code"]` |
+
+### 偏离计划（补记，review L2）
+
+- Task 3 去掉确认清单，是有意偏离设计 2026-09-12 §7.2 第 5 条（「非空时必须由用户确认」）。理由见设计 2026-12-05 §5.3：`svn update` 不会丢本地改动（文本自动合并或冲突留 `.mine`，二进制冲突保留本地，本地改过、服务器删除或替换变成树冲突、本地文件留着），TortoiseSVN 更新也从不为此确认；清单唯一的作用是预告「可能要去 TortoiseSVN」，Task 1 之后白名单外的冲突不再卡住更新，预告就没必要了。依据是 Task 0 第 5 项的 fixture 实测。
