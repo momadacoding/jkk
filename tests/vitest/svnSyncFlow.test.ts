@@ -1870,7 +1870,7 @@ describe('收尾之后的刷新失败（3a 最终 review 第 3 条在「更新�
     expect(log.filter((l) => l.startsWith('confirm:'))).toHaveLength(1)
   })
 
-  it('停在服务器原版上、原因是冲突：收起确认框，照样弹冲突列表（独立 review M2）', async () => {
+  it('停在服务器原版上、原因是冲突：收起确认框，不叠冲突列表——恢复框自己列（设计 2026-12-05 §5.4）', async () => {
     const log: string[] = []
     vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
     vi.mocked(store.svnSyncIn).mockRejectedValue({ code: 'sync_in_update_conflict' })
@@ -1882,7 +1882,7 @@ describe('收尾之后的刷新失败（3a 最终 review 第 3 条在「更新�
     }).handleSvnUpdate()
 
     expect(log.some((l) => l.startsWith('dialogError'))).toBe(false)
-    expect(log.at(-1)).toBe('offerSvnConflicts')
+    expect(log).not.toContain('offerSvnConflicts')
   })
 
   it('读不到最新状态时照旧把错误留在框里', async () => {
@@ -1953,7 +1953,7 @@ describe('恢复框的两颗按钮', () => {
     expect(log).toContain('reportError:sync_in_state_changed')
   })
 
-  it('停在基线上又撞上冲突：照样弹冲突列表（独立 review M2）', async () => {
+  it('停在基线上又撞上冲突：错误抛回给恢复框，不叠冲突列表（设计 2026-12-05 §5.4）', async () => {
     const log: string[] = []
     vi.mocked(store.svnSyncContinue).mockRejectedValue({ code: 'sync_in_update_conflict' })
     vi.mocked(store.svnSyncState).mockResolvedValue(stranded)
@@ -1963,7 +1963,21 @@ describe('恢复框的两颗按钮', () => {
         'syncContinue',
       ),
     ).rejects.toEqual({ code: 'sync_in_update_conflict' })
-    expect(log).toContain('offerSvnConflicts')
+    expect(log).not.toContain('offerSvnConflicts')
+  })
+
+  it('撞上冲突、但已经回到分支上（恢复框会撤掉）：错误走顶部错误条，再弹冲突列表', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncContinue).mockRejectedValue({ code: 'sync_in_update_conflict' })
+    vi.mocked(store.svnSyncState).mockResolvedValue({ locked: false, holder: null, unfinished: null })
+
+    await createSvnSyncFlow({
+      ...deps(log),
+      offerSvnConflicts: () => log.push('offerSvnConflicts'),
+    }).handleRecovery('syncContinue')
+
+    expect(log).toContain('reportError:sync_in_update_conflict')
+    expect(log.at(-1)).toBe('offerSvnConflicts')
   })
 
   it('失败：错误抛回给框（框不关），状态照样刷新', async () => {

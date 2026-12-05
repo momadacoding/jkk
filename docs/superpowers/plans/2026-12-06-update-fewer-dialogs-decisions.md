@@ -10,7 +10,7 @@
 | 1 A1 放行规则 | 完成 | `svn_conflict.rs`（`stops_update`、`touches_whitelist`、`describe_groups`）、`svn_sync_in.rs`、`svn_sync_check.rs`、`tests/svn_sync_in.rs` | `cargo test --lib svn_conflict` 4 过；`--test svn_sync_in` 117 过；`--test svn_conflict` 12 过；`--test svn_sync_check` 35 过；fmt、clippy 干净 |
 | 2 A2 树冲突说明 | 完成 | `svn_xml.rs`（`TreeConflictDetail`、`parse_info_tree_conflicts`）、`svn_conflict.rs::list_conflicts`、`svnConflicts.ts`（`treeNote`、文案）、`SvnConflictsDialog.tsx`、layout harness | `--test svn_xml` 过；`--test svn_conflict` 13 过；vitest 冲突列表 33 过；`pnpm build` 过 |
 | 3 A3 去掉确认清单 | 完成（真实窗口验证并到 Task 5） | `svn_sync_check.rs`（删 `outside_changes`）、`svn_sync_in.rs`（删 `confirmed_outside`、unseen 复核、`sync_in_needs_reconfirm`）、10 个 Rust 测试文件、`svnSyncIn.ts`、`svnSyncFlow.ts`（删重新预览循环）、vitest、layout harness | `--test svn_sync_in` 117、`svn_sync_check` 30、`svn_backend` 36、`svn_sync_out` 52、`svn_sync_out_check` 18、`svn_respect` 11、`svn_baseline_guard` 14、`file_history_svn` 34、`catch_up_network_budget` 1 全过；fmt、clippy 干净；`pnpm build` 过；`pnpm test` 2270 过 |
-| 4 B 恢复框 | 未开始 | | |
+| 4 B 恢复框 | 完成（真实窗口验证并到 Task 5） | `syncRecovery.ts`（`stoppedOnConflicts`、`continueFailure`、模型加 `conflicts` 与 `lastFailure.open`）、`SyncRecoveryDialog.tsx`（三层、`loadConflicts`、获焦重读）、`svnSyncFlow.ts`（停住不叠冲突列表）、`RepoTab.tsx`、`styles.css`、`svnConflicts.ts`（导出 `kindOf`）、layout 场景 | vitest `syncRecovery` 19、`SyncRecoveryDialog` 11、`svnSyncFlow` 130 过；`pnpm build` 过；`pnpm test` 2286 过；`pnpm test:layout` 266 过 |
 | 4b B2 改动提醒 | 未开始 | | |
 | 5 验证与 review | 未开始 | | |
 
@@ -103,3 +103,23 @@
 
 - 删的是提示与一次确认，不是保护：svn update 本身不覆盖本地改动（Task 0 实测，冲突时留 `.mine`），白名单外的冲突 Task 1 起不再卡住更新，更新完弹冲突列表。
 - 锁内复核里分支名、HEAD、基线 OID 三项照旧比对（`verify_expect`），只去掉了清单那一项。
+
+## Task 4
+
+### 偏离计划
+
+- 读冲突的三种结果用一个类型表示（`RecoveryConflicts`：数组 / `'failed'` / `null`）。读失败时详情自动展开、下一步指向详情：清单这时只在原文里，折着就等于看不到。还没读到时详情也折叠：清单马上就到，先展开再收起会闪。
+- 「同一时间只跑一个」的做法：跑着的时候又来一次，不另起，等这一轮跑完再补跑一轮，两个调用拿到的都是补跑的结果。只丢掉重复请求的话，用户在第一轮开始之后才在 TortoiseSVN 里点完，切回来看到的会是旧清单。
+- 「继续」失败要不要重读冲突，按**这次的错误码**判断，不按框上记录的上次原因：上次是文件被占、这次撞上冲突时，`unfinished` 还没刷新。
+- 停住时不叠冲突列表的规则同样用在「继续」失败：还停着就只抛回给恢复框；已经回到分支上（恢复框会撤掉）才报顶部错误条并弹列表，顺序改成先报错再弹（原来先弹）。
+- `tests/layout` 的 `confirm-long-error` 原来用「更新」确认框，靠 Task 3 删掉的那 20 个文件撑长正文，删掉后「内容确实超长」那一条失败。改成「丢弃几百个文件、执行失败」，是现有的真实形态。没有另加一个短正文的「更新」失败场景：每个场景都要求内容超长，短正文的场景量不到新东西。
+
+### 计划没写的坑
+
+- `toErrorMessage` 会在原文前加 `[错误码]`，`continueFailure` 退回原文时沿用它，与原来框里显示的一样。
+- 详情的开合由 state 管、关着时正文不渲染，理由同 `FollowReportDialog`：`useFocusTrap` 会挑中关着的 `<details>` 里的东西，Tab 卡住。
+
+### 为什么这么改是安全的
+
+- 只改显示和弹哪个框：「继续」「放弃」调用的命令、记录、撤框条件（`needsRecovery`）都没变。
+- 冲突读不到时退回原来的样子（原文展开），按钮照样能点；jkk 里能解决的冲突在「继续」走完后照常弹列表（`offerAfterOutcome('done')`）。

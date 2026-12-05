@@ -1780,7 +1780,11 @@ export function RepoTab({
       {/* 更新停在服务器原版上（2026-11-30 事故）：阻塞式，取代那条横幅。排在其余弹框之前：冲突列表、
           「继续」「放弃」的结局提示与 merge driver 的确认都要盖在它上面（独立 review M2） */}
       {recovering && (
-        <SyncRecoveryDialog unfinished={recovering} onChoose={handleRecovery} />
+        <SyncRecoveryDialog
+          unfinished={recovering}
+          onChoose={handleRecovery}
+          loadConflicts={() => svnUpdateConflicts(repoPath)}
+        />
       )}
       {promptDialog}
       {deliverDialog}

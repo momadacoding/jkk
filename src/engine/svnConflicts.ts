@@ -98,7 +98,8 @@ export const ACTION_LABELS: Record<ConflictAction, string> = {
   merged: '标记已解决',
 }
 
-function kindOf(c: SvnConflict): string {
+/** 「内容冲突」「树冲突」「内容冲突（git 管的文件）」……列表与恢复框共用。 */
+export function kindOf(c: SvnConflict): string {
   if (c.tree) return '树冲突'
   if (c.dir) return c.props ? '目录属性冲突' : '目录冲突'
   const what = c.text && c.props ? '内容和属性都冲突' : c.props ? '属性冲突' : '内容冲突'

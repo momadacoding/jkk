@@ -1777,6 +1777,82 @@ body {
   margin-left: 0;
 }
 
+/* 恢复框（设计 2026-12-05 §5.4）。第 1 层的冲突清单紧跟着「下一步」那句，和它一样缩进到标题下面 */
+.recovery-conflicts {
+  margin: 0 0 0 54px;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.recovery-conflict-path {
+  color: #e6e6e6;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.recovery-conflict-note {
+  color: #9aa0a6;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* 第 2 层「你的改动没丢」：原来是 .dlg-warning 的红底，和真正要做的事抢注意力，改成普通说明色 */
+.recovery-wip {
+  margin-left: 54px;
+  color: #cfcfcf;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+/* 第 3 层：上次失败的原文 */
+.recovery-details {
+  margin-left: 54px;
+}
+
+.recovery-details > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  color: #bbb;
+}
+
+.recovery-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* 折叠三角：原生的那个在 WebView2 里是黑色的，深色底上看不见（同 .follow-section） */
+.recovery-details > summary::before {
+  content: '';
+  flex: none;
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 5px solid #8a8a8a;
+  transition: transform 0.12s;
+}
+
+.recovery-details[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.recovery-details > summary:focus-visible {
+  outline: 2px solid #4fc3f7;
+  outline-offset: 2px;
+}
+
+.recovery-details > .dialog-message {
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+
 .svn-conflict-confirm {
   display: flex;
   flex-direction: column;

@@ -320,8 +320,6 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
             }
             if (needsRecovery(now)) {
               box.stranded = true
-              // 不抛出去，`watchConflicts` 就看不到它：有冲突要解决时自己记下（独立 review M2）
-              if (opensConflictList(err)) box.conflicted = true
               return
             }
             throw err
@@ -329,12 +327,9 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
           await afterSync()
         }),
     })
-    // 恢复框接手，原因与下一步都在那里。冲突列表照样弹，它排在恢复框之上（RepoTab），
-    // 用户在 jkk 里解决完冲突再点恢复框的「继续」
-    if (box.stranded) {
-      if (box.conflicted) d.offerSvnConflicts()
-      return
-    }
+    // 恢复框接手，原因与下一步都在那里。停在冲突上时它自己列出要处理的冲突、切回窗口时重读，
+    // 不再叠一个冲突列表（设计 2026-12-05 §5.4）。jkk 里能解决的那些，「继续」走完后照常弹
+    if (box.stranded) return
     await showOutcome(box.outcome)
     if (offerAfterOutcome(box.outcome?.kind ?? null) || box.conflicted) d.offerSvnConflicts()
   }
@@ -719,7 +714,6 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
                 : await svnSyncAbort(d.repoPath)
           })
         } catch (err) {
-          if (opensConflictList(err)) d.offerSvnConflicts()
           // 失败之前可能已经回到了分支上（之后的 rebase、残留核对才出错）：刷新后恢复框会撤掉，
           // 抛回给它的错误就没人看得见了，改走顶部错误条（独立 review M3）
           let now: SyncState | null = null
@@ -731,8 +725,10 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
           }
           if (!needsRecovery(now)) {
             d.reportError(err)
+            if (opensConflictList(err)) d.offerSvnConflicts()
             return
           }
+          // 还停着：恢复框自己重读冲突、只说还有几处，不叠冲突列表（设计 2026-12-05 §5.4）
           throw err
         }
         await showOutcome(box.outcome)
