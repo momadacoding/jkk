@@ -108,7 +108,9 @@ pnpm tauri build
 
 产物是 MSI 安装包和绿色版 zip，从 0.7.4 起不再出 NSIS 的 `setup.exe`。
 
-发版走脚本，在 master 的主工作区里执行（需要 `gh` 已登录）：
+发版走脚本，在 master 的主工作区里执行（需要 `gh` 已登录）。不要手工打 tag 或手动触发 workflow：
+那样测试会跑在 tag 构建里，CI 分钟数翻倍。Claude Code 里这类命令会被 `scripts/ci-guard.mjs`
+这个 hook 直接拒绝（AGENTS.md §4.6）。
 
 ```powershell
 pwsh -NoProfile -File scripts/release.ps1 -Version 0.7.3            # 停在 draft，人去页面过目后点发布
