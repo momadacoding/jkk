@@ -253,6 +253,37 @@ fn a_revision_the_server_does_not_have_is_not_checked_either() {
 }
 
 #[test]
+fn a_server_listing_past_the_timeout_is_not_checked_rather_than_an_error() {
+    // GitHub 第 205 条：`svn ls -R` 跑了一个多小时没完。到点要落成「没验成」，
+    // 不能冒泡成 Err（会让打开仓库失败），也不能当作「没漏收」。到点结束进程的那一半
+    // 由 `svn_cli` 的 deadline 测试管，这里只看结论。
+    // 超时给 0：svn 刚起来、第一次 try_wait 还没退出，必然走超时那条路
+    let fx = svn_repo_for_health();
+    init(&fx);
+    // 对照：同一个仓库、正常超时下是 Matched，说明下面的 NotChecked 只来自超时
+    let normal = svn_server_set::audit_server_set(&fx.wc_str(), REV).unwrap();
+    assert!(matches!(normal, ServerAudit::Matched), "实际 {normal:?}");
+
+    let got = svn_server_set::audit_server_set_within(&fx.wc_str(), REV, std::time::Duration::ZERO)
+        .unwrap();
+    match got {
+        ServerAudit::NotChecked { reason } => {
+            assert!(reason.contains("秒还没跑完"), "{reason}")
+        }
+        other => panic!("超时应当是「没验成」，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn the_production_listing_timeout_is_ten_minutes() {
+    // 2026-12-06 对话定下的值。改它要同时改决策日志里的理由
+    assert_eq!(
+        svn_server_set::SERVER_LIST_TIMEOUT,
+        std::time::Duration::from_secs(600)
+    );
+}
+
+#[test]
 fn a_single_file_whitelist_entry_does_not_produce_a_doubled_path() {
     // **独立 review 的发现，2026-09-16 实测确认。**
     //

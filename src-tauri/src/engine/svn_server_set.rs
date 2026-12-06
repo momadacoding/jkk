@@ -23,7 +23,7 @@
 //! 只在界面上多挂一条说明。误报的代价止于噪音，漏报的代价与改动前相同。
 
 use crate::engine::svn_basemap::BaseMap;
-use crate::engine::svn_cli::run_svn_targets;
+use crate::engine::svn_cli::{run_svn_targets, run_svn_targets_deadline};
 use crate::engine::svn_config::{read_config, SvnConfig};
 use crate::engine::svn_dirty::{classify, read_dirty, Fix};
 use crate::engine::svn_include_check::{normalize_roots, server_expected_set};
@@ -111,7 +111,14 @@ pub fn audit_server_set_at_baseline(repo_root: &str) -> Result<ServerAudit> {
         Ok(map) => {
             let gone: BTreeSet<String> = map.gone.keys().cloned().collect();
             let pending = removed_since_baseline(repo_root);
-            audit_inner(repo_root, map.floor, &gone, &pending, Some(read))
+            audit_inner(
+                repo_root,
+                map.floor,
+                &gone,
+                &pending,
+                Some(read),
+                SERVER_LIST_TIMEOUT,
+            )
         }
         Err(e) => Ok(ServerAudit::NotChecked {
             reason: format!("读不到基线 revision，没法核对服务器内容：{}", e.message),
@@ -186,12 +193,19 @@ fn outside_excluded(pending: &BTreeSet<String>, trimmed: &BTreeSet<String>) -> B
 ///   「服务器上有代码文件不在本地」，指控方向完全反了（分析 §6.4 末条）
 pub fn audit_server_set_map(repo_root: &str, map: &BaseMap) -> Result<ServerAudit> {
     let gone: BTreeSet<String> = map.gone.keys().cloned().collect();
-    audit_inner(repo_root, map.floor, &gone, &BTreeSet::new(), None)
+    audit_inner(
+        repo_root,
+        map.floor,
+        &gone,
+        &BTreeSet::new(),
+        None,
+        SERVER_LIST_TIMEOUT,
+    )
 }
 
 /// 拿服务器在 `rev` 上的文件清单与磁盘上的 W-file 比一次。
 ///
-/// # ⚠️ 必须走 `run_svn`，退出码非零即 `Err`
+/// # ⚠️ 必须走退出码非零即 `Err` 的封装（现在是 `run_svn_targets_deadline`）
 ///
 /// 实测 P1：`svn ls` 对不存在的路径 **exit 1**，但 stdout 仍是一份结构完整的空
 /// `<lists><list></list></lists>`，错误只在 stderr。而空仓库 `@0` 是 **exit 0**
@@ -201,7 +215,30 @@ pub fn audit_server_set_map(repo_root: &str, map: &BaseMap) -> Result<ServerAudi
 /// 「服务器有、磁盘没有」的差集在空集上**恒为空** ⇒ 报告「没有漏收」。
 /// 那就是用修 NB-2 的代码重新造一个 NB-2。
 pub fn audit_server_set(repo_root: &str, rev: u64) -> Result<ServerAudit> {
-    audit_inner(repo_root, rev, &BTreeSet::new(), &BTreeSet::new(), None)
+    audit_server_set_within(repo_root, rev, SERVER_LIST_TIMEOUT)
+}
+
+/// 服务器清单（`svn ls -R`）最多等多久（GitHub 第 205 条）。
+///
+/// 那次报告里它跑了一个多小时还没完，jkk 开着就一直占着服务器和本机。大仓库正常要跑多久
+/// 没实测过（第 79 条）；10 分钟是往宽里拍的，宁可放过慢的也不误判。超时落成
+/// [`ServerAudit::NotChecked`]：这条检查是锦上添花，没验成不该报错。
+pub const SERVER_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// 同 [`audit_server_set`]，服务器清单最多等 `timeout`。测试用它验证超时的落点。
+pub fn audit_server_set_within(
+    repo_root: &str,
+    rev: u64,
+    timeout: std::time::Duration,
+) -> Result<ServerAudit> {
+    audit_inner(
+        repo_root,
+        rev,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        None,
+        timeout,
+    )
 }
 
 /// `gone`：墓碑路径，从「服务器有、本地没有」里剔除。`pending`：update 删掉、还没跟进的
@@ -213,6 +250,7 @@ fn audit_inner(
     pending: &BTreeSet<String>,
     // 后台核对的登记（见 [`audit_server_set_at_baseline`]）。`None`：调用方是持锁的流程，或测试
     read: Option<svn_lock::BackgroundRead>,
+    timeout: std::time::Duration,
 ) -> Result<ServerAudit> {
     let cfg = read_config(repo_root)?;
     let scope = WScope::for_repo(repo_root, &cfg)?;
@@ -239,7 +277,9 @@ fn audit_inner(
     // 登记着读代数：同步拿锁时先加代数再等登记做完，所以这里读到的值不会漏掉还没开始等的同步
     let generation = read.as_ref().map(|_| svn_lock::sync_generation(repo_root));
     drop(read);
-    let listed = run_svn_targets(repo_root, &["ls", "-R", "--xml", "--"], &targets);
+    // 带超时：卡住的 `svn ls -R` 不能一直跑下去（第 205 条）
+    let listed =
+        run_svn_targets_deadline(repo_root, &["ls", "-R", "--xml", "--"], &targets, timeout);
     // 之后的 `dirty_fixes`、`trimmed_roots` 又要读 wc.db。联网这段里开始、还在跑的同步，重新登记时
     // 被拒；开始又结束了的，代数对不上（第二轮独立 review 第 2 条）：前面读的 floor、枚举、待确认的
     // 消失文件都是同步之前的，拿去和同步之后的磁盘比会报出假的漏收，这次作废

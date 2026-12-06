@@ -390,8 +390,20 @@ pub struct ProcTimer {
 }
 
 impl ProcTimer {
+    /// 记录里带上 `caller`：起这个进程的源码位置。svn 的入口一路 `#[track_caller]`，落到的是
+    /// 业务代码里调 `run_svn*` 的那一行（GitHub 第 205 条：分清是哪条入口起的）；其余入口
+    /// 落在各自的封装里。
+    #[track_caller]
     pub fn start(cmd: &Command) -> Option<Self> {
-        enabled().then(|| Self::begin(cmd))
+        let caller = std::panic::Location::caller();
+        enabled().then(|| {
+            let mut timer = Self::begin(cmd);
+            timer
+                .rec
+                .meta
+                .insert("caller".into(), caller.to_string().into());
+            timer
+        })
     }
 
     /// 不看开关，测试用。
