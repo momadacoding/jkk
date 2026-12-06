@@ -33,6 +33,7 @@ pub fn svn_command(path: &str) -> Command {
 /// `svn info` 正是仓库识别、UUID 校验与记账单位判定的唯一入口——统一注入会让
 /// 这三处全部失败，仓库根本打不开。哪些调用该带由调用点决定，见 spec §4.4 的
 /// 子命令表。
+#[track_caller]
 pub fn run_svn(path: &str, args: &[&str]) -> Result<String> {
     if let Some(ahead) = take_ahead(path, args) {
         if perf::enabled() {
@@ -59,6 +60,7 @@ pub fn run_svn(path: &str, args: &[&str]) -> Result<String> {
 ///
 /// 给体检的本地 floor 用：它的 `svn status` 必须读 `git add` 之后的磁盘，而扫描缓存里的 status
 /// 是跟进准备阶段（`git add` 之前）读的（`svn_health` 的本地 floor）。
+#[track_caller]
 pub fn run_svn_fresh(path: &str, args: &[&str]) -> Result<String> {
     if let Some(ahead) = take_ahead(path, args) {
         if perf::enabled() {
@@ -69,13 +71,161 @@ pub fn run_svn_fresh(path: &str, args: &[&str]) -> Result<String> {
     spawn_svn(path, args)
 }
 
+#[track_caller]
 fn spawn_svn(path: &str, args: &[&str]) -> Result<String> {
-    let output = proc::output(svn_command(path).args(with_global(args)))?;
+    let output = svn_output(path, args)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         return Err(GitError::new("svn_cli", stderr));
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// 起一条 svn、等它结束。只读的子命令（[`ends_with_app`]）随 jkk 一起结束，并登记进
+/// [`Running`]；其余照旧（GitHub 第 205 条）。
+#[track_caller]
+fn svn_output(path: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut cmd = svn_command(path);
+    cmd.args(with_global(args));
+    if !ends_with_app(args) {
+        return proc::output(&mut cmd);
+    }
+    let _running = Running::start(path, args);
+    proc::output_ending_with_app(&mut cmd)
+}
+
+/// 这条 svn 命令能不能随 jkk 退出一起结束（[`proc::end_with_app`]）：只认只读的子命令。
+///
+/// 写操作（update / commit / cleanup / revert / add …）被半路结束会把工作副本锁住，
+/// 一律不进；不认识的子命令也不进。`args` 是调用方给的参数，不含 [`with_global`] 注入的。
+pub fn ends_with_app(args: &[&str]) -> bool {
+    matches!(
+        args.first().copied(),
+        Some(
+            "info"
+                | "status"
+                | "st"
+                | "stat"
+                | "list"
+                | "ls"
+                | "log"
+                | "cat"
+                | "diff"
+                | "di"
+                | "blame"
+                | "praise"
+                | "annotate"
+                | "ann"
+                | "propget"
+                | "pget"
+                | "pg"
+                | "proplist"
+                | "plist"
+                | "pl"
+                | "mergeinfo"
+        )
+    )
+}
+
+/// 正在跑的只读 svn 命令的登记：同一条命令（工作目录 + 参数）还没跑完又起一次时，记一条
+/// warn，写出两边的调用点与线程。
+///
+/// # 为什么
+///
+/// GitHub 第 205 条：7 秒内两个参数相同的 `svn status` 同时在跑，当时只有进程列表作证据，
+/// 分不出是哪两条刷新入口叠在一起。性能记录（`--perf`）平时不开，所以这条走常规日志，
+/// 一直开着；代价是每条只读 svn 一次加锁、一次哈希表增删。
+///
+/// 只记、不拦：后到的那条可能就是要读此刻的状态（跟进的 R3c），拿前一条的结果顶替会被骗过。
+struct Running {
+    key: String,
+    id: u64,
+}
+
+struct RunningEntry {
+    id: u64,
+    caller: &'static std::panic::Location<'static>,
+    thread: String,
+    started: Instant,
+}
+
+static RUNNING: std::sync::Mutex<Option<HashMap<String, Vec<RunningEntry>>>> =
+    std::sync::Mutex::new(None);
+static RUNNING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// 当前线程撞上过几次「同一条命令已经在跑」，给测试读。不加 `#[cfg(test)]`：
+    /// `tests/no_console_window.rs` 扫源码时遇到第一个 `#[cfg(test)]` 就停，放在这里会让后面的
+    /// spawn 逃过检查；多一个线程局部计数的代价可以忽略
+    static OVERLAPS_SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Running {
+    #[track_caller]
+    fn start(path: &str, args: &[&str]) -> Self {
+        let caller = std::panic::Location::caller();
+        let key = command_key(path, args);
+        let id = RUNNING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let current = std::thread::current();
+        let thread = format!("{}{:?}", current.name().unwrap_or(""), current.id());
+        let mut guard = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        let entries = map.entry(key.clone()).or_default();
+        if let Some(first) = entries.first() {
+            log::warn!(
+                "同一条只读 svn 命令已经在跑（第 205 条）：svn {}（{path}）。先起的在 {}，线程 {}，已跑 {} ms；这次在 {}，线程 {}",
+                brief_args(args),
+                first.caller,
+                first.thread,
+                first.started.elapsed().as_millis(),
+                caller,
+                thread,
+            );
+            OVERLAPS_SEEN.with(|c| c.set(c.get() + 1));
+        }
+        entries.push(RunningEntry {
+            id,
+            caller,
+            thread,
+            started: Instant::now(),
+        });
+        Self { key, id }
+    }
+}
+
+/// 写进日志的参数：最多 [`BRIEF_ARGS_CHARS`] 个字符，超出的部分只报还有几个参数。
+///
+/// 多 target 的命令一行能有两万多字符（[`MAX_TARGETS_CMDLINE`]），打开一次标签就会记好几条
+/// （独立 review 第 3 条）；认出是哪条命令，前面一截就够了。
+fn brief_args(args: &[&str]) -> String {
+    let mut out = String::new();
+    for (i, a) in args.iter().enumerate() {
+        if out.chars().count() + a.chars().count() > BRIEF_ARGS_CHARS {
+            out.push_str(&format!("…（另有 {} 个参数）", args.len() - i));
+            break;
+        }
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(a);
+    }
+    out
+}
+
+const BRIEF_ARGS_CHARS: usize = 200;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut guard = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_mut() {
+            if let Some(entries) = map.get_mut(&self.key) {
+                entries.retain(|e| e.id != self.id);
+                if entries.is_empty() {
+                    map.remove(&self.key);
+                }
+            }
+        }
+    }
 }
 
 /// 混合仓库的文件历史 / Blame 去服务器查一次的超时（2026-11-27 设计 §7）。
@@ -89,9 +239,11 @@ pub const SVN_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 ///
 /// 不读写扫描缓存、不取预跑结果：它只给只读的服务器查询用，那两样缓存的都是工作副本状态。
 ///
-/// 只结束 svn 本身，不结束它起的子进程（svn+ssh 的 ssh）：结束进程树要给 `windows` crate
-/// 加 JobObjects feature。ssh 在管道关闭后自己退出，未实测（决策日志 Task 0）。读管道的线程
+/// 超时只结束 svn 本身，不结束它起的子进程（svn+ssh 的 ssh）：只读命令所在的 Job
+/// （[`proc::end_with_app`]）是 jkk 退出时才整体结束，超时这里不动它。ssh 在管道关闭后自己退出，
+/// 未实测（决策日志 Task 0）。读管道的线程
 /// 在超时后不再等待，免得被这样的孙进程攥着管道拖住。
+#[track_caller]
 pub fn run_svn_deadline(path: &str, args: &[&str], timeout: Duration) -> Result<String> {
     let out = run_svn_deadline_bytes(path, args, timeout)?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -99,7 +251,66 @@ pub fn run_svn_deadline(path: &str, args: &[&str], timeout: Duration) -> Result<
 
 /// 同 [`run_svn_deadline`]，stdout 原样给字节：`svn cat` 读的是文件内容，可能是 GBK 或二进制，
 /// 先转成 UTF-8 字符串就改了内容。
+#[track_caller]
 pub fn run_svn_deadline_bytes(path: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
+    let (status, stdout, stderr) = wait_svn_deadline(path, args, timeout)?;
+    if !status.success() {
+        let line = stderr
+            .lines()
+            .find(|l| l.contains(": E"))
+            .unwrap_or(stderr.trim())
+            .to_string();
+        return Err(GitError::new(classify_svn_error(&stderr), line));
+    }
+    Ok(stdout)
+}
+
+/// 同 [`run_svn_targets`]，但整条命令（所有批加起来）最多等 `timeout`，到点结束正在跑的 svn
+/// 并报 `svn_timeout`。按批各给一份 `timeout` 的话，N 批要等 N 倍（独立 review 第 5 条）。
+/// 超时的说法是「没跑完」而不是「服务器没响应」：慢但一直在吐清单的服务器也会到点。
+///
+/// 非 0 退出时 message 是**完整的 stderr**，与 [`run_svn`] 相同、不像 [`run_svn_deadline`] 那样
+/// 只留一句：一次列多个 target 时，哪个 target 列不出来只写在 `W160013` 那行警告里，调用方要
+/// 靠它点名（`svn_server_set::failing_units`）。错误码按 [`classify_svn_error`] 给。
+///
+/// 不读写扫描缓存、不取预跑结果，理由同 [`run_svn_deadline`]。
+#[track_caller]
+pub fn run_svn_targets_deadline(
+    path: &str,
+    head: &[&str],
+    targets: &[String],
+    timeout: Duration,
+) -> Result<Vec<String>> {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    for batch in chunk_targets(head, targets, MAX_TARGETS_CMDLINE) {
+        let mut args: Vec<&str> = head.to_vec();
+        args.extend(batch.iter().map(String::as_str));
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (status, stdout, stderr) =
+            wait_svn_deadline(path, &args, left).map_err(|e| match e.code.as_str() {
+                "svn_timeout" => GitError::new(
+                    "svn_timeout",
+                    format!("超过 {} 秒还没跑完", timeout.as_secs()),
+                ),
+                _ => e,
+            })?;
+        if !status.success() {
+            return Err(GitError::new(classify_svn_error(&stderr), stderr));
+        }
+        out.push(String::from_utf8_lossy(&stdout).to_string());
+    }
+    Ok(out)
+}
+
+/// 起 svn、最多等 `timeout`：到点结束它并报 `svn_timeout`；否则把退出状态、stdout、stderr
+/// 原样交回，非 0 退出怎么报由调用方定。只读的子命令随 jkk 一起结束（[`ends_with_app`]）。
+#[track_caller]
+fn wait_svn_deadline(
+    path: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>, String)> {
     use std::io::Read;
     use std::process::Stdio;
     let mut cmd = svn_command(path);
@@ -107,8 +318,13 @@ pub fn run_svn_deadline_bytes(path: &str, args: &[&str], timeout: Duration) -> R
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let read_only = ends_with_app(args);
+    let _running = read_only.then(|| Running::start(path, args));
     let timer = perf::ProcTimer::start(&cmd);
     let mut child = cmd.spawn()?;
+    if read_only {
+        proc::end_with_app(&child);
+    }
     let pipe = |r: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -156,15 +372,7 @@ pub fn run_svn_deadline_bytes(path: &str, args: &[&str], timeout: Duration) -> R
     }
     let stdout = out.join().unwrap_or_default();
     let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).to_string();
-    if !status.success() {
-        let line = stderr
-            .lines()
-            .find(|l| l.contains(": E"))
-            .unwrap_or(stderr.trim())
-            .to_string();
-        return Err(GitError::new(classify_svn_error(&stderr), line));
-    }
-    Ok(stdout)
+    Ok((status, stdout, stderr))
 }
 
 /// 把 svn 的错误输出归成四类：`svn_unreachable` / `svn_auth` / `svn_path_missing` / `svn_cli`。
@@ -246,6 +454,7 @@ pub fn chunk_targets<'a>(head: &[&str], targets: &'a [String], max: usize) -> Ve
 ///   拿当前目录当 target）。
 ///
 /// `head` 必须以 `--` 结尾；target 要不要过 `svn_wc::peg_safe` 由调用方决定。
+#[track_caller]
 pub fn run_svn_targets(path: &str, head: &[&str], targets: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for batch in chunk_targets(head, targets, MAX_TARGETS_CMDLINE) {
@@ -699,8 +908,9 @@ fn scan_is_cached(key: &str) -> bool {
 /// 返回 `SvnBytes` 而不是 `Result<Vec<u8>>`：`svn cat` 的失败里有一种
 /// （`E195002`，本地 add 了没提交）是**正常分类结果**而非错误，调用方必须看得到
 /// stderr 才能分辨，见 [`crate::engine::svn_pristine`]。
+#[track_caller]
 pub fn run_svn_bytes(path: &str, args: &[&str]) -> Result<SvnBytes> {
-    let output = proc::output(svn_command(path).args(with_global(args)))?;
+    let output = svn_output(path, args)?;
     Ok(SvnBytes {
         code: output.status.code().unwrap_or(-1),
         stdout: output.stdout,
@@ -726,8 +936,9 @@ pub struct SvnBytes {
 /// [`run_svn`]（后者至少把 stderr 包进了 GitError）。
 ///
 /// 进程本身起不来仍然返回 `Err`。
+#[track_caller]
 pub fn run_svn_code(path: &str, args: &[&str]) -> Result<SvnOutput> {
-    let output = proc::output(svn_command(path).args(with_global(args)))?;
+    let output = svn_output(path, args)?;
     // 正常退出时 code() 必有值；拿不到只可能是被信号杀掉（Windows 上不存在），
     // 那种情况用 -1 表示「未知」，调用方不会把它误当成某个有意义的退出码。
     Ok(SvnOutput {
@@ -962,6 +1173,124 @@ mod deadline_tests {
         )
         .unwrap();
         assert!(out.trim().starts_with('1'), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod app_lifetime_tests {
+    //! GitHub 第 205 条：只读的 svn 随 jkk 退出结束、同一条只读命令并发时留下证据。
+    //! 「放进 Job 之后真的会被结束」在 `tests/proc_app_job.rs` 里用真进程验。
+    use super::*;
+
+    fn overlaps() -> usize {
+        OVERLAPS_SEEN.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn only_read_only_subcommands_end_with_the_app() {
+        for args in [
+            &["status", "-v", "--xml", "--"][..],
+            &["info", "--xml"],
+            &["ls", "-R", "--xml", "--"],
+            &["list"],
+            &["log", "--xml"],
+            &["cat", "-r", "3", "a.cs"],
+            &["diff"],
+            &["blame", "a.cs"],
+            &["propget", "svn:externals"],
+            &["proplist"],
+        ] {
+            assert!(ends_with_app(args), "{args:?} 是只读的");
+        }
+        // 写操作被半路结束会锁住工作副本，一条都不能进
+        for args in [
+            &["update", "--"][..],
+            &["commit", "-m", "x"],
+            &["cleanup"],
+            &["revert", "-R", "."],
+            &["add", "a.cs"],
+            &["delete", "a.cs"],
+            &["propset", "svn:ignore", "x", "."],
+            &["switch", "^/trunk"],
+            &["resolve", "--accept", "working"],
+            &["--version", "--quiet"],
+            &[],
+        ] {
+            assert!(!ends_with_app(args), "{args:?} 不该随 jkk 结束");
+        }
+    }
+
+    #[test]
+    fn logged_arguments_are_cut_short() {
+        assert_eq!(brief_args(&["status", "--xml"]), "status --xml");
+        let long: Vec<String> = (0..500).map(|i| format!("Assets/Dir{i}@")).collect();
+        let mut args = vec!["status", "--xml", "--"];
+        args.extend(long.iter().map(String::as_str));
+        let got = brief_args(&args);
+        assert!(got.starts_with("status --xml -- Assets/Dir0@"), "{got}");
+        assert!(got.chars().count() < BRIEF_ARGS_CHARS + 30, "{got}");
+        assert!(got.ends_with("个参数）"), "{got}");
+    }
+
+    #[test]
+    fn the_same_read_only_command_running_twice_is_reported() {
+        let before = overlaps();
+        let first = Running::start("C:/wc-205", &["status", "--xml"]);
+        assert_eq!(overlaps(), before, "第一条不算重复");
+        // 参数不同、目录不同都不是同一条
+        let other_args = Running::start("C:/wc-205", &["info", "--xml"]);
+        let other_dir = Running::start("C:/wc-205-b", &["status", "--xml"]);
+        assert_eq!(overlaps(), before);
+        let second = Running::start("C:/wc-205", &["status", "--xml"]);
+        assert_eq!(overlaps(), before + 1, "同一条还在跑时又起一次要记下来");
+        drop((first, second, other_args, other_dir));
+        // 都跑完之后再起，不算重复：登记要随进程结束清掉，否则会误报
+        let again = Running::start("C:/wc-205", &["status", "--xml"]);
+        assert_eq!(overlaps(), before + 1);
+        drop(again);
+    }
+
+    #[test]
+    fn a_deadline_query_overlapping_a_running_one_is_reported() {
+        // 走真 svn：服务器接下连接不回话，第一条一直挂着；同一条在这个线程上再起一次
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let _keep = std::thread::spawn(move || {
+            let _a = l.accept();
+            let _b = l.accept();
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let url = format!("svn://127.0.0.1:{port}/x");
+        let (p, u) = (path.clone(), url.clone());
+        let first = std::thread::spawn(move || {
+            run_svn_deadline(&p, &["log", "--xml", "-l", "1", &u], Duration::from_secs(3))
+        });
+        // 等第一条登记上
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            let key = command_key(&path, &["log", "--xml", "-l", "1", &url]);
+            let running = RUNNING
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&key));
+            if running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let before = overlaps();
+        let e = run_svn_deadline(
+            &path,
+            &["log", "--xml", "-l", "1", &url],
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "svn_timeout", "{}", e.message);
+        assert_eq!(overlaps(), before + 1);
+        assert_eq!(first.join().unwrap().unwrap_err().code, "svn_timeout");
     }
 }
 

@@ -73,6 +73,10 @@ windows = { version = "0.62", features = [
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Diagnostics_ToolHelp",
   "Wdk_System_Threading",
+  # 只读的 svn 子进程放进 kill-on-close 的 Job，jkk 退出（含崩溃）时跟着结束（engine/proc.rs，
+  # GitHub 第 205 条）。CreateJobObjectW 的参数类型在 Win32_Security 下
+  "Win32_System_JobObjects",
+  "Win32_Security",
 ] }
 
 [dev-dependencies]
