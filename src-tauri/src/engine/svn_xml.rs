@@ -824,6 +824,46 @@ pub fn parse_info_conflicts(xml: &str) -> Result<Vec<(String, Vec<InfoConflict>)
     Ok(out)
 }
 
+/// `svn info --xml` 里一个 `<tree-conflict>`（设计 2026-12-05-update-fewer-dialogs §5.2）。
+///
+/// 树冲突不在 `<conflict>` 里，是 `<entry>` 下单独的 `<tree-conflict>` 元素（2026-12-05 实测，svn 1.14），
+/// [`parse_info_conflicts`] 读不到它。属性原样保留，由前端按「本地 × 服务器」配说明。
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeConflictDetail {
+    /// 哪个操作撞上的：`update`、`switch`、`merge`。
+    pub operation: String,
+    /// 服务器那边做了什么：`edit`、`add`、`delete`、`replace`。
+    pub action: String,
+    /// 本地这边是什么状态：`edit`、`delete`、`missing`、`unversioned`、`add`、`replace`、`obstruction`、
+    /// `moved-away`、`moved-here`。
+    pub reason: String,
+    /// 冲突对象：`file`、`dir`。
+    pub kind: String,
+}
+
+/// 从 `svn info --xml` 里取每个带树冲突的 entry，返回 `(path, detail)`，path 归一成正斜杠。
+pub fn parse_info_tree_conflicts(xml: &str) -> Result<Vec<(String, TreeConflictDetail)>> {
+    let doc = parse_doc(xml)?;
+    let mut out = Vec::new();
+    for entry in doc.descendants().filter(|n| n.has_tag_name("entry")) {
+        let Some(tc) = entry.children().find(|n| n.has_tag_name("tree-conflict")) else {
+            continue;
+        };
+        let a = |name: &str| tc.attribute(name).unwrap_or_default().to_string();
+        out.push((
+            norm_sep(&attr(&entry, "path")?),
+            TreeConflictDetail {
+                operation: a("operation"),
+                action: a("action"),
+                reason: a("reason"),
+                kind: a("kind"),
+            },
+        ));
+    }
+    Ok(out)
+}
+
 /// `svn status [-u] --xml` 里 `sync_in` 关心的字段（spec §7.2 第 4、5 条，§7.3 S5）。
 ///
 /// 与 [`StatusEntry`] 分开：那个结构被初始化、重建、体检、失同步判定共用，

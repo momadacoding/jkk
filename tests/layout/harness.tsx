@@ -26,7 +26,6 @@ import { ALL_CAPABILITIES } from '@/engine/capabilities'
 import { describeDiscard } from '@/engine/discardConfirm'
 import { describeFollowConflictModel, type FollowReport } from '@/engine/svnFollow'
 import { describeHealth } from '@/engine/svnInit'
-import { describeSyncInPreview } from '@/engine/svnSyncIn'
 import { describeDeliverPreview } from '@/engine/svnSyncOut'
 import type { HookEntry } from '@/engine/tsvnHooks'
 import type { WorktreeHolder } from '@/engine/worktreeHolders'
@@ -225,7 +224,9 @@ function SvnConflicts() {
       dir: false,
       gitManaged: false,
       resolvable: true,
+      stopsUpdate: false,
       mergeable: i % 3 !== 2,
+      treeDetail: null,
     })),
     ...paths(20).map((path, i) => ({
       path,
@@ -235,7 +236,10 @@ function SvnConflicts() {
       dir: false,
       gitManaged: i % 2 === 1,
       resolvable: false,
+      stopsUpdate: i % 2 === 1,
       mergeable: false,
+      // 树冲突那一行下面带一段说明（设计 2026-12-05 §5.2），最长的是「改过 × 删除」
+      treeDetail: i % 2 === 0 ? { operation: 'update', action: 'delete', reason: 'edit', kind: 'file' } : null,
     })),
   ]
   return (
@@ -360,18 +364,12 @@ const SCENES: Record<string, () => ReactNode> = {
       request={{ title: '长正文', message: LONG_ERROR, confirmLabel: '知道了', notice: 'attention' }}
     />
   ),
+  // 正文长、执行又失败：原来用「更新」确认框，靠它列的 20 个文件撑长正文。设计 2026-12-05 §5.3
+  // 去掉那份清单后它只剩几行，量不到「正文超长 + 长错误」，换成丢弃几百个文件失败
   'confirm-long-error': () => (
     <Confirm
       request={{
-        ...describeSyncInPreview({
-          origBranch: 'work',
-          origHead: 'a'.repeat(40),
-          baselineOid: 'b'.repeat(40),
-          baselineRev: 100,
-          targetRev: 120,
-          catchUpRev: 110,
-          outsideChanges: paths(20),
-        }),
+        ...describeDiscard(paths(300), paths(100), false),
         action: async () => {
           throw new Error(LONG_ERROR)
         },
@@ -540,6 +538,43 @@ const SCENES: Record<string, () => ReactNode> = {
       }}
       onChoose={async () => {
         throw new Error(LONG_ERROR)
+      }}
+    />
+  ),
+  // 停在冲突上（设计 2026-12-05 §5.4）：几十处卡住更新的树冲突各带一段说明，详情里又是长原文；
+  // 最上面还有「停住期间被别的程序改过」的红字清单（§5.5）
+  'sync-recovery-conflicts-long': () => (
+    <SyncRecoveryDialog
+      strandedEdits={{ files: paths(30), since: 1_764_000_000_000 }}
+      unfinished={{
+        flow: 'sync_in',
+        phase: 'stashed',
+        opid: 'op',
+        startedAt: 1,
+        origBranch: LONG_NAME,
+        lastError: {
+          code: 'sync_in_update_conflict',
+          message: `svn update 产生了本应用不能放行的冲突，这次没有更新完。\n${LONG_ERROR}`,
+          at: 1_764_000_000,
+        },
+        wip: { onBaseline: true, commits: 25, stashFiles: 8 },
+      }}
+      loadConflicts={async () =>
+        paths(40).map((path, i) => ({
+          path,
+          text: false,
+          props: false,
+          tree: i % 4 !== 3,
+          dir: false,
+          gitManaged: i % 4 === 3,
+          resolvable: false,
+          stopsUpdate: true,
+          mergeable: false,
+          treeDetail: i % 4 !== 3 ? { operation: 'update', action: 'delete', reason: 'edit', kind: 'file' } : null,
+        }))
+      }
+      onChoose={async () => {
+        throw { code: 'sync_in_update_conflict', message: LONG_ERROR }
       }}
     />
   ),

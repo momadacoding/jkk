@@ -1426,7 +1426,6 @@ fn sync_in_types_cross_ipc_in_camel_case() {
         baseline_rev: 1,
         target_rev: 2,
         catch_up_rev: Some(2),
-        outside_changes: vec!["Art/x.psd".into()],
     })
     .unwrap();
     for k in [
@@ -1436,7 +1435,6 @@ fn sync_in_types_cross_ipc_in_camel_case() {
         "baselineRev",
         "targetRev",
         "catchUpRev",
-        "outsideChanges",
     ] {
         assert!(p.get(k).is_some(), "SyncInPreview 缺 `{k}`：{p}");
     }
@@ -1448,7 +1446,6 @@ fn sync_in_types_cross_ipc_in_camel_case() {
         baseline_rev: 1,
         target_rev: 1,
         catch_up_rev: None,
-        outside_changes: vec![],
     })
     .unwrap();
     assert_eq!(
@@ -1522,6 +1519,6 @@ fn sync_in_types_cross_ipc_in_camel_case() {
         r#"{"origBranch":"work","origHead":"h","baselineOid":"b","confirmedOutside":["Art/x.psd"]}"#,
     )
     .unwrap();
-    assert_eq!(e.confirmed_outside, vec!["Art/x.psd".to_string()]);
+    // 设计 2026-12-05 §5.3 去掉了 `confirmedOutside`；旧前端多传它也照常反序列化
     assert_eq!(e.orig_branch, "work");
 }

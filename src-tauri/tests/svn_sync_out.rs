@@ -823,7 +823,6 @@ fn a_file_git_does_not_manage_changed_after_the_preview_needs_reconfirmation() {
             orig_branch: p.orig_branch,
             orig_head: p.orig_head,
             baseline_oid: p.baseline_oid,
-            confirmed_outside: p.outside_changes,
         },
     )
     .unwrap();
@@ -1145,7 +1144,6 @@ fn abandoning_after_the_commit_leaves_a_state_that_update_takes_over() {
             orig_branch: p.orig_branch,
             orig_head: p.orig_head,
             baseline_oid: p.baseline_oid,
-            confirmed_outside: p.outside_changes,
         },
     )
     .unwrap();
@@ -1336,7 +1334,6 @@ fn update_from_server(fx: &SvnFixture) {
             orig_branch: p.orig_branch,
             orig_head: p.orig_head,
             baseline_oid: p.baseline_oid,
-            confirmed_outside: p.outside_changes,
         },
     )
     .unwrap();

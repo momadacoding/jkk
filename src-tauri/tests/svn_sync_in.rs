@@ -11,12 +11,12 @@ use app_lib::engine::svn_basemap::read_base_map;
 use app_lib::engine::svn_config::read_config;
 use app_lib::engine::svn_init::record_server_tree_into;
 use app_lib::engine::svn_journal::{self, Phase};
-use app_lib::engine::svn_journal::{Flow, Journal};
+use app_lib::engine::svn_journal::{Flow, Journal, KeptFile};
 use app_lib::engine::svn_lock;
 use app_lib::engine::svn_preflight::run_preflight;
 use app_lib::engine::svn_sync::{check_sync, SyncVerdict};
 use app_lib::engine::svn_sync_check::preview_sync_in;
-use app_lib::engine::svn_sync_in::{abort_sync, continue_sync};
+use app_lib::engine::svn_sync_in::{abort_sync, continue_sync, stranded_edits};
 use app_lib::engine::svn_sync_in::{run_sync_in, SyncInExpect, SyncInOutcome};
 use app_lib::engine::svn_sync_stash::{drop_wip, stash_wip};
 use svn_fixtures::{hybrid_with_colleague, SvnFixture};
@@ -44,7 +44,6 @@ fn expect(fx: &SvnFixture) -> SyncInExpect {
         orig_branch: p.orig_branch,
         orig_head: p.orig_head,
         baseline_oid: p.baseline_oid,
-        confirmed_outside: p.outside_changes,
     }
 }
 fn sync(fx: &SvnFixture) -> SyncInOutcome {
@@ -275,15 +274,17 @@ fn a_second_sync_while_one_is_running_is_refused() {
 }
 
 #[test]
-fn new_outside_changes_since_the_preview_require_reconfirmation() {
-    // §7.2 第 7 条：确认之后出现了用户没看过的「会被碰到的美术文件」
+fn a_file_git_does_not_manage_touched_after_the_preview_needs_no_reconfirmation() {
+    // 设计 2026-12-05 §5.3：确认之后才出现的「会被碰到的美术文件」原来要重新确认
+    // （`sync_in_needs_reconfirm`）。清单去掉之后照常更新，冲突留给冲突列表
     let fx = hybrid_with_colleague();
     let e = expect(&fx);
     write(&fx, "Art/x.psd", "psd-local\n");
     fx.colleague_commits("Art/x.psd", "psd-server\n");
-    let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
-    assert_eq!(err.code, "sync_in_needs_reconfirm");
-    assert!(err.message.contains("Art/x.psd"));
+    assert_eq!(
+        run_sync_in(&fx.wc_str(), &e).unwrap(),
+        SyncInOutcome::Done { new_rev: 2 }
+    );
     assert_eq!(phase(&fx), None);
     assert_eq!(our_stashes(&fx), 0);
 }
@@ -1383,12 +1384,11 @@ fn abort_while_applying_the_stash_keeps_the_stash_for_the_user() {
 /// S5 冲突 → 回退；服务器这次新增的 `Code/N.cs`（svn 的文件，不在旧基线里，
 /// `checkout -f` 不碰它）挡住了放回你那份同名未跟踪文件。回退停在 `applying-stash`。
 ///
-/// 冲突用目录 `Art` 上的属性冲突：git 不管的文件上的内容冲突从设计 2026-11-28 起不再回退。
+/// 冲突用工作副本根（白名单的上级目录）上的属性冲突：git 不管的文件上的内容冲突从设计 2026-11-28 起
+/// 不再回退，白名单外目录上的冲突从 2026-12-05 起也不再回退。不用白名单目录本身：本地改它的属性
+/// 会先被 S4 当成「基线记的内容不对」拦下，走不到 update。
 fn a_rollback_blocked_by_a_server_added_file(fx: &SvnFixture) -> String {
-    svn_fixtures::svn_cmd(&fx.wc(), &["propset", "p", "v-local", "Art"]);
-    svn_fixtures::svn_cmd(&fx.wc2(), &["update", "--non-interactive"]);
-    svn_fixtures::svn_cmd(&fx.wc2(), &["propset", "p", "v-server", "Art"]);
-    svn_fixtures::svn_cmd(&fx.wc2(), &["commit", "-m", "prop", "--non-interactive"]);
+    property_conflict_on(fx, ".");
     fx.colleague_commits("Code/N.cs", "server\n");
     write(fx, "Code/B.cs", "b-wip\n");
     write(fx, "Code/N.cs", "mine\n");
@@ -1628,7 +1628,6 @@ fn a_held_file_the_update_would_replace_is_refused_before_anything_moves() {
         orig_branch: "work".into(),
         orig_head: head.clone(),
         baseline_oid: git(&fx, &["rev-parse", "svn/base"]),
-        confirmed_outside: Vec::new(),
     };
     let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
     drop(held);
@@ -1977,7 +1976,6 @@ fn a_content_conflict_outside_git_no_longer_rolls_back() {
     fx.colleague_commits("Code/A.cs", "a2\n");
     write(&fx, "Code/B.cs", "b-wip\n");
     let e = expect(&fx);
-    assert_eq!(e.confirmed_outside, vec!["Art/x.psd".to_string()]);
 
     let out = run_sync_in(&fx.wc_str(), &e).unwrap();
 
@@ -1997,7 +1995,6 @@ fn a_property_conflict_outside_git_no_longer_rolls_back() {
     fx.colleague_commits("Code/A.cs", "a2\n");
     write(&fx, "Code/B.cs", "b-wip\n");
     let e = expect(&fx);
-    assert_eq!(e.confirmed_outside, vec!["Art/x.psd".to_string()]);
 
     let out = run_sync_in(&fx.wc_str(), &e).unwrap();
 
@@ -2017,7 +2014,6 @@ fn a_conflict_on_a_non_code_file_inside_the_whitelist_is_let_through() {
     fx.colleague_commits("Code/A.cs", "a2\n");
     write(&fx, "Code/B.cs", "b-wip\n");
     let e = expect(&fx);
-    assert_eq!(e.confirmed_outside, vec!["Code/ui.png".to_string()]);
 
     let out = run_sync_in(&fx.wc_str(), &e).unwrap();
 
@@ -2033,17 +2029,23 @@ fn a_conflict_on_a_non_code_file_inside_the_whitelist_is_let_through() {
     );
 }
 
-#[test]
-fn a_property_conflict_on_a_directory_still_rolls_back() {
-    // 设计 §1：目录上的属性可能改变哪些文件受 SVN 管理（svn:externals、svn:ignore），不放过。
-    // 同时有一个可放行的文件冲突时，文案把两类分开列
-    let fx = hybrid_with_colleague();
-    svn_fixtures::svn_cmd(&fx.wc(), &["propset", "p", "v-local", "Art"]);
-    write(&fx, "Art/x.psd", "psd-local\n");
+/// 本地与同事在同一个目录上改同一个属性：update 之后是目录属性冲突。
+fn property_conflict_on(fx: &SvnFixture, dir: &str) {
+    svn_fixtures::svn_cmd(&fx.wc(), &["propset", "p", "v-local", dir]);
     svn_fixtures::svn_cmd(&fx.wc2(), &["update", "--non-interactive"]);
-    svn_fixtures::svn_cmd(&fx.wc2(), &["propset", "p", "v-server", "Art"]);
-    std::fs::write(fx.wc2().join("Art/x.psd"), "psd-server\n").unwrap();
+    svn_fixtures::svn_cmd(&fx.wc2(), &["propset", "p", "v-server", dir]);
     svn_fixtures::svn_cmd(&fx.wc2(), &["commit", "-m", "prop", "--non-interactive"]);
+}
+
+#[test]
+fn a_property_conflict_above_the_whitelist_still_rolls_back() {
+    // 设计 2026-11-28 §1：目录上的属性可能改变哪些文件受 SVN 管理（svn:externals、svn:ignore），
+    // 碰到白名单的（这里是白名单的上级、工作副本根）不放过（2026-12-05 §5.1）。同时有一个可放行的
+    // 文件冲突时，文案把两类分开列
+    let fx = hybrid_with_colleague();
+    write(&fx, "Art/x.psd", "psd-local\n");
+    fx.colleague_commits("Art/x.psd", "psd-server\n");
+    property_conflict_on(&fx, ".");
     write(&fx, "Code/B.cs", "b-wip\n");
     let e = expect(&fx);
 
@@ -2054,9 +2056,10 @@ fn a_property_conflict_on_a_directory_still_rolls_back() {
         .message
         .split_once("一起留下")
         .unwrap_or_else(|| panic!("文案要分两组：{}", err.message));
+    assert!(refused.contains("TortoiseSVN"), "{}", err.message);
     assert!(
-        refused.contains("Art") && refused.contains("TortoiseSVN"),
-        "{}",
+        refused.contains("目录冲突"),
+        "按实际种类说：{}",
         err.message
     );
     assert!(!refused.contains("Art/x.psd"), "{}", err.message);
@@ -2064,6 +2067,21 @@ fn a_property_conflict_on_a_directory_still_rolls_back() {
     assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
     assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
     assert_eq!(baseline_rev(&fx), 1, "基线不推进");
+    assert_eq!(phase(&fx), None);
+}
+
+#[test]
+fn a_property_conflict_on_a_directory_outside_the_whitelist_lets_the_update_finish() {
+    // 设计 §5.1：`svn:externals` 的目标只能在本目录之下，白名单外的目录影响不到白名单
+    let fx = hybrid_with_colleague();
+    property_conflict_on(&fx, "Art");
+    fx.colleague_commits("Code/A.cs", "a2\n");
+    write(&fx, "Code/B.cs", "b-wip\n");
+
+    assert_eq!(sync(&fx), SyncInOutcome::Done { new_rev: 3 });
+
+    assert_eq!(read(&fx, "Code/A.cs"), "a2\n");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
     assert_eq!(phase(&fx), None);
 }
 
@@ -2139,50 +2157,337 @@ fn a_file_held_open_during_checkout_is_named_and_rolled_back() {
     assert_eq!(phase(&fx), None);
 }
 
-#[test]
-fn a_tree_conflict_rolls_back() {
-    // 必测 #9 / 计划 A4：树冲突节点的 `item` 不是 `conflicted`，只看 item 会漏掉，
-    // 把一个带树冲突的工作副本当成更新成功继续录基线
-    let fx = hybrid_with_colleague();
-    write(&fx, "Art/x.psd", "psd-local\n");
+/// 同事在 wc2 里删掉一个路径并提交。
+fn colleague_deletes(fx: &SvnFixture, rel: &str) {
     svn_fixtures::svn_cmd(&fx.wc2(), &["update", "--non-interactive"]);
-    svn_fixtures::svn_cmd(&fx.wc2(), &["delete", "Art", "--non-interactive"]);
-    svn_fixtures::svn_cmd(&fx.wc2(), &["commit", "-m", "del Art", "--non-interactive"]);
-    write(&fx, "Code/B.cs", "b-wip\n");
-    let e = expect(&fx);
+    svn_fixtures::svn_cmd(&fx.wc2(), &["delete", rel, "--non-interactive"]);
+    svn_fixtures::svn_cmd(
+        &fx.wc2(),
+        &["commit", "-m", &format!("del {rel}"), "--non-interactive"],
+    );
+}
 
-    let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
-    assert_eq!(err.code, "sync_in_update_conflict", "{}", err.message);
-    assert!(err.message.contains("Art"), "{}", err.message);
-    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
-    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
-    assert_eq!(baseline_rev(&fx), 1, "基线不推进");
-    assert_eq!(phase(&fx), None);
+/// 这条路径在 SVN 看来是树冲突。
+fn tree_conflicted(fx: &SvnFixture, rel: &str) -> bool {
+    let xml =
+        app_lib::engine::svn_cli::run_svn(&fx.wc_str(), &["status", "--xml", "--", rel]).unwrap();
+    xml.contains("tree-conflicted=\"true\"")
 }
 
 #[test]
-fn a_tree_conflict_keeps_the_record_when_git_files_were_updated() {
-    // 放行不了的树冲突，同一次 update 还把 A.cs 换成了 r2：回原分支会把它写回 a1
-    // （2026-11-27 现场第 ③ 条的同一形状），所以不回退，冲突交给 TortoiseSVN，解决后「继续」
+fn a_tree_conflict_outside_the_whitelist_lets_the_update_finish() {
+    // 设计 2026-12-05 §5.1（2026-12-05 现场）：白名单外的文件本地改过、服务器删了。它不进基线，
+    // S6–S11 碰不到它，更新照常做完，冲突留给 TortoiseSVN。必测 #9 的初衷（树冲突的 `item` 不是
+    // `conflicted`，只看 item 会漏）不变：它仍被读成冲突，只是不卡更新
     let fx = hybrid_with_colleague();
     write(&fx, "Art/x.psd", "psd-local\n");
     fx.colleague_commits("Code/A.cs", "a2\n");
-    svn_fixtures::svn_cmd(&fx.wc2(), &["update", "--non-interactive"]);
-    svn_fixtures::svn_cmd(&fx.wc2(), &["delete", "Art", "--non-interactive"]);
-    svn_fixtures::svn_cmd(&fx.wc2(), &["commit", "-m", "del Art", "--non-interactive"]);
+    colleague_deletes(&fx, "Art/x.psd");
+    write(&fx, "Code/B.cs", "b-wip\n");
+
+    assert_eq!(sync(&fx), SyncInOutcome::Done { new_rev: 3 });
+
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(read(&fx, "Code/A.cs"), "a2\n");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
+    assert_eq!(baseline_rev(&fx), 3, "基线推进");
+    assert_eq!(phase(&fx), None);
+    assert_eq!(read(&fx, "Art/x.psd"), "psd-local\n", "本地改动还在");
+    assert!(tree_conflicted(&fx, "Art/x.psd"), "冲突留在工作副本里");
+}
+
+#[test]
+fn a_tree_conflict_on_a_directory_outside_the_whitelist_lets_the_update_finish() {
+    // 服务器删了整个旧模块，你改过里面的文件：目录上的树冲突，同样不卡更新
+    let fx = hybrid_with_colleague();
+    write(&fx, "Art/x.psd", "psd-local\n");
+    fx.colleague_commits("Code/A.cs", "a2\n");
+    colleague_deletes(&fx, "Art");
+    write(&fx, "Code/B.cs", "b-wip\n");
+
+    assert_eq!(sync(&fx), SyncInOutcome::Done { new_rev: 3 });
+
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
+    assert_eq!(baseline_rev(&fx), 3);
+    assert_eq!(phase(&fx), None);
+    assert!(tree_conflicted(&fx, "Art"));
+}
+
+/// 先让 `Code/x.psd`（白名单内、不是 W-file）进到服务器和 wc1 里，基线停在 r2。
+fn with_non_w_file_in_whitelist(fx: &SvnFixture) {
+    fx.colleague_commits("Code/x.psd", "psd1\n");
+    assert_eq!(sync(fx), SyncInOutcome::Done { new_rev: 2 });
+}
+
+#[test]
+fn a_tree_conflict_in_the_whitelist_keeps_the_record_when_git_files_were_updated() {
+    // 白名单内的树冲突仍然停下（设计 §5.1，未决 1）；同一次 update 还把 A.cs 换成了新版：回原分支
+    // 会把它写回旧内容（2026-11-27 现场第 ③ 条的同一形状），所以不回退，解决后「继续」
+    let fx = hybrid_with_colleague();
+    with_non_w_file_in_whitelist(&fx);
+    write(&fx, "Code/x.psd", "psd-local\n");
+    fx.colleague_commits("Code/A.cs", "a2\n");
+    colleague_deletes(&fx, "Code/x.psd");
     write(&fx, "Code/B.cs", "b-wip\n");
     let e = expect(&fx);
 
     let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
     assert_eq!(err.code, "sync_in_update_conflict", "{}", err.message);
-    assert!(err.message.contains("Art"), "{}", err.message);
+    assert!(err.message.contains("Code/x.psd"), "{}", err.message);
     assert!(err.message.contains("Code/A.cs"), "{}", err.message);
     assert!(err.message.contains("「继续」"), "{}", err.message);
     assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "svn/base");
     assert_eq!(read(&fx, "Code/A.cs"), "a2\n", "服务器内容没被写回旧版");
     assert_svn_clean(&fx, "Code/A.cs");
-    assert_eq!(baseline_rev(&fx), 1, "基线不推进");
+    assert_eq!(baseline_rev(&fx), 2, "基线不推进");
     assert_eq!(phase(&fx), Some(Phase::Stashed), "记录留给「继续」");
+}
+
+/// 停在白名单内的树冲突上（上一条测试的现场），A.cs 已经是服务器新版。
+fn stranded_on_a_tree_conflict(fx: &SvnFixture) {
+    with_non_w_file_in_whitelist(fx);
+    write(fx, "Code/x.psd", "psd-local\n");
+    fx.colleague_commits("Code/A.cs", "a2\n");
+    colleague_deletes(fx, "Code/x.psd");
+    write(fx, "Code/B.cs", "b-wip\n");
+    let err = run_sync_in(&fx.wc_str(), &expect(fx)).unwrap_err();
+    assert_eq!(err.code, "sync_in_update_conflict", "{}", err.message);
+    assert_eq!(git(fx, &["symbolic-ref", "--short", "HEAD"]), "svn/base");
+}
+
+#[test]
+fn nothing_is_reported_while_stranded_if_nobody_touched_a_git_file() {
+    let fx = hybrid_with_colleague();
+    stranded_on_a_tree_conflict(&fx);
+    assert_eq!(stranded_edits(&fx.wc_str()).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn a_git_file_edited_while_stranded_is_named_and_continue_says_why() {
+    // 设计 2026-12-05 §5.5（2026-12-05 第二次停住）：恢复框开着时另一个程序改了 git 管的文件。
+    // 原来「继续」走 S4 → 回退，而回退第一步是同一个判定，必然失败，报的却是「体检基线」「重建基线」
+    let fx = hybrid_with_colleague();
+    stranded_on_a_tree_conflict(&fx);
+    write(&fx, "Code/A.cs", "edited-by-agent\n");
+
+    assert_eq!(stranded_edits(&fx.wc_str()).unwrap(), vec!["Code/A.cs"]);
+
+    let err = continue_sync(&fx.wc_str()).unwrap_err();
+    assert_eq!(err.code, "sync_in_edited_while_stranded", "{}", err.message);
+    assert!(err.message.contains("Code/A.cs"), "{}", err.message);
+    assert!(err.message.contains("Revert"), "{}", err.message);
+    assert!(err.message.contains("「继续」"), "{}", err.message);
+    assert!(!err.message.contains("体检基线"), "{}", err.message);
+    assert!(
+        !err.message.contains("回到原分支也没成功"),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        read(&fx, "Code/A.cs"),
+        "edited-by-agent\n",
+        "一个字节都没覆盖"
+    );
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "svn/base");
+    assert_eq!(phase(&fx), Some(Phase::Stashed), "记录留着");
+    assert_eq!(our_stashes(&fx), 1, "WIP 还在");
+}
+
+#[test]
+fn after_revert_and_resolve_continue_finishes() {
+    let fx = hybrid_with_colleague();
+    stranded_on_a_tree_conflict(&fx);
+    write(&fx, "Code/A.cs", "edited-by-agent\n");
+    assert!(continue_sync(&fx.wc_str()).is_err());
+
+    // 用户照着做：Revert 被改的文件；树冲突在 TortoiseSVN 里保留本地
+    svn_fixtures::svn_cmd(&fx.wc(), &["revert", "Code/A.cs"]);
+    svn_fixtures::svn_cmd(&fx.wc(), &["resolve", "--accept", "working", "Code/x.psd"]);
+    assert_eq!(stranded_edits(&fx.wc_str()).unwrap(), Vec::<String>::new());
+
+    assert_eq!(
+        continue_sync(&fx.wc_str()).unwrap(),
+        SyncInOutcome::Done { new_rev: 4 }
+    );
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(read(&fx, "Code/A.cs"), "a2\n");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
+    assert_eq!(phase(&fx), None);
+}
+
+#[test]
+fn continue_after_a_crash_before_s3_still_reports_a_stale_baseline() {
+    // 独立 review L1：压完 stash 就退出（HEAD 还在 work），「继续」时 S3 是本进程刚切的，
+    // 磁盘上被跟踪的内容全是 git 写的。S4 不干净只能是基线记错了，不是「停住期间别的程序改了」
+    let fx = hybrid_with_colleague();
+    let root = fx.wc_str();
+    let old = git(&fx, &["rev-parse", "svn/base"]);
+    let idx = TempIndex::from_head(&root).unwrap();
+    idx.replace_blob(&root, "Code/A.cs", b"lie\n").unwrap();
+    let tree = idx.write_tree(&root).unwrap();
+    let t = parse_trailer(&git(&fx, &["log", "-1", "--format=%B", "svn/base"])).unwrap();
+    let lie = create_baseline_commit(&root, &tree, Some(&old), &(&t).into()).unwrap();
+    git(&fx, &["update-ref", "refs/heads/svn/base", &lie, &old]);
+    write(&fx, "Code/B.cs", "b-wip\n");
+    s1(&fx, "op-crash-before-s3");
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+
+    let err = continue_sync(&root).unwrap_err();
+    assert_eq!(err.code, "sync_in_baseline_stale", "{}", err.message);
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n", "WIP 放回来了");
+    assert_eq!(phase(&fx), None);
+}
+
+#[test]
+fn nothing_is_reported_while_an_abort_is_half_done_or_a_sync_is_running() {
+    // 独立 review M2 / L3：「放弃」走了一半时磁盘上与 BASE 不同的是 jkk 自己写的；同步进行中
+    // （锁着）时 svn 正在改文件。两种都不能报成「别的程序改的」
+    let fx = hybrid_with_colleague();
+    stranded_on_a_tree_conflict(&fx);
+    write(&fx, "Code/A.cs", "written-by-git\n");
+    assert_eq!(
+        stranded_edits(&fx.wc_str()).unwrap(),
+        vec!["Code/A.cs"],
+        "前提：不拦时会报"
+    );
+
+    let mut j = svn_journal::read(&fx.wc_str()).unwrap().unwrap();
+    let original = j.clone();
+    j.kept_server = vec![KeptFile {
+        path: "Code/A.cs".into(),
+        blob: None,
+    }];
+    svn_journal::write(&fx.wc_str(), &j).unwrap();
+    assert_eq!(
+        stranded_edits(&fx.wc_str()).unwrap(),
+        Vec::<String>::new(),
+        "kept_server"
+    );
+
+    j = original.clone();
+    j.rolling_back = true;
+    svn_journal::write(&fx.wc_str(), &j).unwrap();
+    assert_eq!(
+        stranded_edits(&fx.wc_str()).unwrap(),
+        Vec::<String>::new(),
+        "rolling_back"
+    );
+
+    svn_journal::write(&fx.wc_str(), &original).unwrap();
+    let _held = svn_lock::acquire(&fx.wc_str(), "other").unwrap();
+    assert_eq!(
+        stranded_edits(&fx.wc_str()).unwrap(),
+        Vec::<String>::new(),
+        "同步锁被持有"
+    );
+}
+
+#[test]
+fn stranded_edits_reports_nothing_when_not_stranded() {
+    // 没有记录、或记录在但 HEAD 不在基线上（还在用户分支上）：不是恢复框的现场
+    let fx = hybrid_with_colleague();
+    write(&fx, "Code/A.cs", "wip\n");
+    assert_eq!(stranded_edits(&fx.wc_str()).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn a_replaced_file_outside_the_whitelist_lets_the_update_finish() {
+    // 本地改过、服务器删了又新加（`R +`）。同一形状放在白名单内时 S6–S7 报
+    // `svn_dirty_replaced_with_history`、记录卡住（Task 0 第 3 项实测），白名单外必须碰不到它
+    let fx = hybrid_with_colleague();
+    write(&fx, "Art/x.psd", "psd-local\n");
+    colleague_deletes(&fx, "Art/x.psd");
+    fx.colleague_commits("Art/x.psd", "psd-new\n");
+    fx.colleague_commits("Code/A.cs", "a2\n");
+
+    assert_eq!(sync(&fx), SyncInOutcome::Done { new_rev: 4 });
+
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(read(&fx, "Code/A.cs"), "a2\n");
+    assert_eq!(read(&fx, "Art/x.psd"), "psd-local\n");
+    assert!(tree_conflicted(&fx, "Art/x.psd"));
+    assert_eq!(
+        check_sync(&fx.wc_str()).unwrap().verdict,
+        SyncVerdict::InSync
+    );
+}
+
+#[test]
+fn an_unversioned_file_hit_by_an_incoming_add_outside_the_whitelist_lets_the_update_finish() {
+    let fx = hybrid_with_colleague();
+    write(&fx, "Art/y.psd", "y-local\n");
+    fx.colleague_commits("Art/y.psd", "y-srv\n");
+    fx.colleague_commits("Code/A.cs", "a2\n");
+
+    assert_eq!(sync(&fx), SyncInOutcome::Done { new_rev: 3 });
+
+    assert_eq!(read(&fx, "Art/y.psd"), "y-local\n", "本地那份还在");
+    assert!(tree_conflicted(&fx, "Art/y.psd"));
+    assert_eq!(phase(&fx), None);
+}
+
+#[test]
+fn a_tree_conflict_in_the_whitelist_rolls_back_when_no_git_file_changed() {
+    // 白名单内的树冲突、这次 update 没换任何 git 管的文件：照旧整次回退
+    let fx = hybrid_with_colleague();
+    with_non_w_file_in_whitelist(&fx);
+    write(&fx, "Code/x.psd", "psd-local\n");
+    colleague_deletes(&fx, "Code/x.psd");
+    write(&fx, "Code/B.cs", "b-wip\n");
+    let e = expect(&fx);
+
+    let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
+    assert_eq!(err.code, "sync_in_update_conflict", "{}", err.message);
+    assert!(err.message.contains("Code/x.psd"), "{}", err.message);
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
+    assert_eq!(baseline_rev(&fx), 2, "基线不推进");
+    assert_eq!(phase(&fx), None);
+}
+
+#[test]
+fn a_tree_conflict_on_the_whitelist_root_itself_stops_the_update() {
+    // 设计 §5.1（2026-12-06 修订）：白名单目录本身被服务器删掉，你改过里面的非 W 文件。
+    // 路径「等于」白名单根，不在根之下也不是上级，漏判就会放行
+    let fx = hybrid_with_colleague();
+    with_non_w_file_in_whitelist(&fx);
+    write(&fx, "Code/x.psd", "psd-local\n");
+    colleague_deletes(&fx, "Code");
+    let e = expect(&fx);
+
+    let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
+    assert_eq!(err.code, "sync_in_update_conflict", "{}", err.message);
+    // 卡住更新的恰好是根本身，不是根下某个文件：否则「在根之下」那条规则就能让它通过，「等于根」没测到
+    // （独立 review L5）
+    let stopping: Vec<String> = app_lib::engine::svn_conflict::list_conflicts(&fx.wc_str())
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.stops_update)
+        .map(|c| c.path)
+        .collect();
+    assert_eq!(stopping, vec!["Code"]);
+    assert_eq!(baseline_rev(&fx), 2, "基线不推进");
+}
+
+#[test]
+fn only_the_conflicts_that_stop_the_update_are_named_as_refused() {
+    // 白名单内外各一处树冲突：报错里要去 TortoiseSVN 的只有白名单内那一处，白名单外的不算卡住更新的原因
+    let fx = hybrid_with_colleague();
+    with_non_w_file_in_whitelist(&fx);
+    write(&fx, "Code/x.psd", "psd-local\n");
+    write(&fx, "Art/x.psd", "art-local\n");
+    fx.colleague_commits("Code/A.cs", "a2\n");
+    colleague_deletes(&fx, "Code/x.psd");
+    colleague_deletes(&fx, "Art/x.psd");
+    let e = expect(&fx);
+
+    let err = run_sync_in(&fx.wc_str(), &e).unwrap_err();
+    assert_eq!(err.code, "sync_in_update_conflict", "{}", err.message);
+    let refused = err.message.split("另有").next().unwrap();
+    assert!(refused.contains("Code/x.psd"), "{}", err.message);
+    assert!(!refused.contains("Art/x.psd"), "{}", err.message);
 }
 
 /// 10 行的文件内容，`edits` 里的行（从 1 数）换成给定文本。

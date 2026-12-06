@@ -86,4 +86,12 @@ export const SCENARIOS: LayoutScenario[] = [
   { id: 'settings-load-failed', component: 'SettingsDialog' },
   // 「更新」停在服务器原版上的恢复框：上次失败的原话很长，点「继续」又失败（主按钮是「继续」）
   { id: 'sync-recovery-long', component: 'SyncRecoveryDialog', clickPrimary: true },
+  // 停在冲突上：几十处冲突列在最上面，展开折叠着的长原文，再点「继续」又失败（设计 2026-12-05 §5.4）
+  {
+    id: 'sync-recovery-conflicts-long',
+    component: 'SyncRecoveryDialog',
+    clickFirst: { selector: '.recovery-details > summary', thenShows: '这次没有更新完' },
+    clickPrimary: true,
+    afterPrimaryShows: '处冲突没处理',
+  },
 ]

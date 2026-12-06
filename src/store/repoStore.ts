@@ -472,6 +472,14 @@ export function svnUpdateConflicts(path: string): Promise<SvnConflict[]> {
   return invoke<SvnConflict[]>('svn_update_conflicts', { path })
 }
 
+/**
+ * 更新停住、恢复框开着期间被别的程序改过的 git 管的文件（设计 2026-12-05 §5.5）。只读；
+ * 不是恢复框的现场、同步正在进行、工作副本留着 svn 写锁时后端返回空。
+ */
+export function svnSyncStrandedEdits(path: string): Promise<string[]> {
+  return invoke<string[]>('svn_sync_stranded_edits', { path })
+}
+
 /** 解决一个 git 不管的文件上的 SVN 冲突。后端执行前会现读一次它的冲突状态。 */
 export function svnResolveConflict(path: string, file: string, choice: ResolveChoice): Promise<void> {
   return invoke<void>('svn_resolve_conflict', { path, file, choice })

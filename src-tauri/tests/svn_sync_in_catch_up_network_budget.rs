@@ -54,7 +54,6 @@ fn a_catch_up_asks_the_server_once_inside_the_lock() {
             orig_branch: p.orig_branch,
             orig_head: p.orig_head,
             baseline_oid: p.baseline_oid,
-            confirmed_outside: p.outside_changes,
         },
     )
     .unwrap();

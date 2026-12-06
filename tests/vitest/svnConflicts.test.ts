@@ -16,8 +16,63 @@ const base: SvnConflict = {
   dir: false,
   gitManaged: false,
   resolvable: true,
+  stopsUpdate: false,
   mergeable: true,
+  treeDetail: null,
 }
+
+const tree = (reason: string, action: string, kind = 'file'): SvnConflict => ({
+  ...base,
+  path: 'Assets/UI/Old.prefab',
+  text: false,
+  tree: true,
+  resolvable: false,
+  mergeable: false,
+  treeDetail: { operation: 'update', action, reason, kind },
+})
+
+describe('树冲突那一行的说明（设计 2026-12-05 §5.2）', () => {
+  const note = (c: SvnConflict) => describeConflictList([c]).refused[0].note
+
+  it('本地改过、服务器删了：说清两边，给接受删除 / 保留本地两条路', () => {
+    const n = note(tree('edit', 'delete'))!
+    expect(n).toContain('服务器删了（或移走了）这个文件，你本地改过')
+    expect(n).toContain('接受删除')
+    expect(n).toContain('保留本地')
+  })
+
+  it('目录说成目录', () => {
+    expect(note(tree('edit', 'delete', 'dir'))).toContain('服务器删了（或移走了）这个目录，你本地改过里面的文件')
+  })
+
+  it('本地删了（或丢失）、服务器改过', () => {
+    expect(note(tree('delete', 'edit'))).toContain('你本地删了这个文件，服务器改过它')
+    expect(note(tree('missing', 'edit'))).toContain('你本地删了这个文件，服务器改过它')
+  })
+
+  it('没加入 SVN 的同名文件撞上服务器新增', () => {
+    expect(note(tree('unversioned', 'add'))).toContain('先把本地那份挪走')
+    expect(note(tree('obstruction', 'add'))).toContain('先把本地那份挪走')
+  })
+
+  it('服务器替换、本地改过', () => {
+    expect(note(tree('edit', 'replace'))).toContain('服务器把这个文件删了又新加了一份，你本地改过')
+  })
+
+  it('其他组合给 svn 原话的形状，仍指向 TortoiseSVN', () => {
+    const n = note(tree('moved-away', 'edit'))!
+    expect(n).toContain('local file moved-away, incoming file edit upon update')
+    expect(n).toContain('TortoiseSVN')
+  })
+
+  it('读不到说明时这一行不写说明', () => {
+    expect(note({ ...tree('edit', 'delete'), treeDetail: null })).toBeNull()
+  })
+
+  it('不是树冲突的行没有说明', () => {
+    expect(describeConflictList([base]).rows[0].note).toBeNull()
+  })
+})
 
 describe('describeConflictList', () => {
   it('可合并的文本冲突给四个按钮，二进制和只有属性的给两个', () => {
@@ -49,16 +104,33 @@ describe('describeConflictList', () => {
       ['Code/A.cs', '内容冲突（git 管的文件）', []],
     ])
     expect(m.refusedNote).toContain('TortoiseSVN')
+    expect(m.refusedNote).toContain('树冲突、目录上的冲突、git 管的文件上的冲突')
+  })
+
+  it('要去 TortoiseSVN 的只有树冲突时，只说树冲突（设计 §5.2：不再三类并列）', () => {
+    const m = describeConflictList([tree('edit', 'delete'), { ...tree('edit', 'delete'), path: 'Assets/UI/B.prefab' }])
+    expect(m.refusedNote).toBe('下面这些是树冲突，本应用不处理，请用 TortoiseSVN 解决（Resolve）。')
   })
 
   it('内容和属性都冲突时说清楚', () => {
     expect(describeConflictList([{ ...base, props: true }]).rows[0].kind).toBe('内容和属性都冲突')
   })
 
-  it('只剩要去 TortoiseSVN 的：开头不说「git 不管」', () => {
+  it('只剩要去 TortoiseSVN 的：开头不说「git 不管」，说出几处、处理前不能再更新', () => {
     const m = describeConflictList([{ ...base, path: 'Code/A.cs', gitManaged: true, resolvable: false, mergeable: false }])
     expect(m.intro).not.toContain('git 不管')
-    expect(m.intro).toContain('TortoiseSVN')
+    expect(m.intro).toBe('下面 1 处冲突要在 TortoiseSVN 里处理，处理之前不能再「更新」。')
+  })
+
+  it('开头不再说「或交付」：交付只扫白名单，白名单外的冲突不拦它', () => {
+    expect(describeConflictList([base]).intro).not.toContain('交付')
+    expect(describeConflictList([tree('edit', 'delete')]).intro).not.toContain('交付')
+  })
+
+  it('Unity 冲突标记那句只在有内容冲突时说', () => {
+    expect(describeConflictList([tree('edit', 'delete')]).notes).toEqual([])
+    expect(describeConflictList([{ ...base, text: false, props: true }]).notes).toEqual([])
+    expect(describeConflictList([base]).notes[0]).toContain('Unity')
   })
 
   it('空清单就是都解决了，不再提 Unity', () => {

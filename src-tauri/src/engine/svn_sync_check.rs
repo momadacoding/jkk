@@ -43,9 +43,6 @@ pub struct SyncInPreview {
     /// 等于 `baseline_rev`（floor 没动，有文件在更新的 revision 上）。
     /// `Some` 时执行会先把基线跟上（`rebuild_baseline`），再走 S0–S11；确认框必须说出这件事。
     pub catch_up_rev: Option<u64>,
-    /// §7.2 第 5 条：git 不管、本地改过、这次 update 又会碰到的文件。
-    /// **非空时必须由用户确认**，确认只授权 update，不授权任何 revert。
-    pub outside_changes: Vec<String>,
 }
 
 /// 给界面用的入口：锁被拿着、或有未收尾的 journal 时直接拒绝。
@@ -205,7 +202,6 @@ fn check_sync_in_uncached(repo_root: &str, asked: Option<&SyncInPreview>) -> Res
             baseline_rev: status.baseline_rev,
             target_rev: asked.target_rev,
             catch_up_rev,
-            outside_changes: asked.outside_changes.clone(),
         });
     }
 
@@ -222,26 +218,10 @@ fn check_sync_in_uncached(repo_root: &str, asked: Option<&SyncInPreview>) -> Res
     let st = parse_update_status(&xml)?;
     // 整批判一次：「尊重 .gitignore」时每次判定都是一次 git 子进程
     let w_files = scope.filter(st.entries.iter().map(|e| e.path.as_str()))?;
-    // 被 git 删掉的目录不是「你改过、更新会覆盖的文件」：`git rm` 删掉目录里最后一个文件时 git
-    // 顺手删掉空目录，svn 把目录报成 missing；同事往里加文件时目录本身带 incoming，没有扩展名就被
-    // 当成被排除的文件列进确认框（2026-10-16 fixture 实测）。跳过的条件比交付侧
-    // `svn_sync_out_check::outside_changes` 多一条：目录底下**没有丢掉任何非 W-file**。交付侧会把
-    // 丢掉的非 W-file 逐个列出来；这里只列带 incoming 的，服务器上没动的 `x.psd` 不会单独出现，
-    // 用户在资源管理器里删掉整个目录时，目录条目是唯一的提醒（review 第 1 条，fixture 场景 D）。
-    // 目录自己的属性改动照样要确认
-    let parents: std::collections::HashSet<&str> = st
-        .entries
-        .iter()
-        .flat_map(|e| ancestor_dirs(&e.path))
-        .collect();
-    let mut lost_non_w = std::collections::HashSet::new();
-    for e in &st.entries {
-        // 只从叶子往上标：被删的子目录自己也是「丢掉的非 W 条目」，从它标会把嵌套目录全拦下
-        let leaf = !parents.contains(e.path.as_str());
-        if leaf && e.item == "missing" && !w_files.contains(&e.path) {
-            lost_non_w.extend(ancestor_dirs(&e.path));
-        }
-    }
+    // 原来这里还收集「git 不管、本地改过、这次 update 又会碰到的文件」，非空就要用户在确认框里对着红色
+    // 清单确认（2026-09-12 §7.2 第 5 条）。设计 2026-12-05 §5.3 有意去掉了它：svn update 不丢本地改动
+    // （自动合并、冲突留 `.mine`、树冲突留本地文件，Task 0 实测），白名单外的冲突也不再卡住更新，
+    // 那份清单只剩「可能要去 TortoiseSVN」的预告。冲突、撞名、文件被占用三项照旧在动手前拦
     // 这次 update 会在这些路径上新增、删除或替换节点（不只是改内容）
     let structural: std::collections::HashSet<&str> = st
         .entries
@@ -255,12 +235,11 @@ fn check_sync_in_uncached(repo_root: &str, asked: Option<&SyncInPreview>) -> Res
         .map(|e| e.path.as_str())
         .collect();
     let mut conflicted = Vec::new();
-    let mut outside = Vec::new();
     let mut add_collisions = Vec::new();
     for e in &st.entries {
         if e.is_conflicted() {
             // 分组只为文案（设计 2026-11-28 §2.2）：哪一种都照旧拒绝
-            conflicted.push(SvnConflict::classify(repo_root, e, &w_files));
+            conflicted.push(SvnConflict::classify(repo_root, e, &w_files, scope.roots()));
             continue;
         }
         if w_files.contains(&e.path) {
@@ -280,18 +259,7 @@ fn check_sync_in_uncached(repo_root: &str, asked: Option<&SyncInPreview>) -> Res
             {
                 add_collisions.push(e.path.clone());
             }
-            continue; // git 管着，S1 会压进 stash
-        }
-        let path = e.path.as_str();
-        let removed_dir =
-            e.is_only_missing() && parents.contains(path) && !lost_non_w.contains(path);
-        // 两边都删了：update 只是把删除落到 SVN 里（事故报告第 ⑧ 条，Unity 删掉的孤儿 .meta）。
-        // 目录也一样，底下丢掉的非 W-file 服务器跟着一起删了，没有会被拉回来的东西
-        if e.is_deleted_on_both_sides() {
-            continue;
-        }
-        if e.is_local_change() && !removed_dir && e.is_incoming() {
-            outside.push(e.path.clone());
+            // git 管着，S1 会压进 stash
         }
     }
     if !conflicted.is_empty() {
@@ -333,7 +301,6 @@ fn check_sync_in_uncached(repo_root: &str, asked: Option<&SyncInPreview>) -> Res
         baseline_rev: status.baseline_rev,
         target_rev,
         catch_up_rev,
-        outside_changes: outside,
     })
 }
 

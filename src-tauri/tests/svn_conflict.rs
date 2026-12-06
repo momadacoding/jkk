@@ -128,10 +128,76 @@ fn the_list_classifies_every_kind() {
 
     let a = find(&all, "Code/A.cs");
     assert!(a.git_managed && !a.resolvable && !a.mergeable, "{a:?}");
+    assert!(a.stops_update, "git 管的文件卡住更新：{a:?}");
 
     let dir = find(&all, "Art");
     assert!(dir.dir && dir.props && !dir.resolvable, "{dir:?}");
+    assert!(!dir.stops_update, "白名单外的目录不卡更新：{dir:?}");
+    assert!(
+        !x.stops_update && !p.stops_update && !t.stops_update,
+        "{all:?}"
+    );
+    assert!(all.iter().all(|c| c.tree_detail.is_none()), "{all:?}");
     assert_eq!(all.len(), 5, "{all:?}");
+}
+
+/// 同事删掉 / 替换 / 新增一个文件，wc1 对应地改过 / 没加入 SVN，然后 update：树冲突。
+fn tree_conflicted() -> SvnFixture {
+    let fx = hybrid_with_colleague();
+    let (wc, wc2) = (fx.wc(), fx.wc2());
+    write_in(&wc, "Art/r.psd", b"r\n");
+    svn_cmd(&wc, &["add", "--non-interactive", "--", "Art/r.psd"]);
+    svn_cmd(&wc, &["commit", "-m", "r2", "--non-interactive"]);
+    svn_cmd(&wc2, &["update", "--non-interactive"]);
+    svn_cmd(
+        &wc2,
+        &[
+            "delete",
+            "--non-interactive",
+            "--",
+            "Art/x.psd",
+            "Art/r.psd",
+        ],
+    );
+    svn_cmd(&wc2, &["commit", "-m", "r3", "--non-interactive"]);
+    write_in(&wc2, "Art/r.psd", b"r-new\n");
+    write_in(&wc2, "Art/u.psd", b"u-srv\n");
+    svn_cmd(
+        &wc2,
+        &["add", "--non-interactive", "--", "Art/r.psd", "Art/u.psd"],
+    );
+    svn_cmd(&wc2, &["commit", "-m", "r4", "--non-interactive"]);
+    write_in(&wc, "Art/x.psd", b"x-mine\n");
+    write_in(&wc, "Art/r.psd", b"r-mine\n");
+    write_in(&wc, "Art/u.psd", b"u-mine\n");
+    svn_cmd(
+        &wc,
+        &["update", "--accept", "postpone", "--non-interactive"],
+    );
+    fx
+}
+
+#[test]
+fn tree_conflicts_say_what_each_side_did() {
+    // 设计 2026-12-05 §5.2：`svn info --xml` 的 `<tree-conflict>`（Task 0 实测形状），本地是 reason、
+    // 服务器是 action
+    let fx = tree_conflicted();
+    let all = list_conflicts(&fx.wc_str()).unwrap();
+    let detail = |p: &str| {
+        let c = find(&all, p);
+        assert!(c.tree && !c.resolvable && !c.stops_update, "{c:?}");
+        let d = c.tree_detail.clone().unwrap_or_else(|| panic!("{c:?}"));
+        (d.reason, d.action, d.operation, d.kind)
+    };
+    let s = |a: &str, b: &str, c: &str, d: &str| {
+        (a.to_string(), b.to_string(), c.to_string(), d.to_string())
+    };
+    assert_eq!(detail("Art/x.psd"), s("edit", "delete", "update", "file"));
+    assert_eq!(detail("Art/r.psd"), s("edit", "replace", "update", "file"));
+    assert_eq!(
+        detail("Art/u.psd"),
+        s("unversioned", "add", "update", "file")
+    );
 }
 
 #[test]

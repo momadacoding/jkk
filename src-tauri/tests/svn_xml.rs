@@ -14,6 +14,53 @@ use app_lib::engine::svn_xml::{
     parse_info_base_keys, parse_list, parse_lists, parse_log, parse_node_rev_entries,
     parse_node_revs, parse_node_status, parse_status_entries, BaseKey,
 };
+use app_lib::engine::svn_xml::{parse_info_tree_conflicts, TreeConflictDetail};
+
+/// 真实 `svn info --xml`（svn 1.14.2，2026-12-05 实测）：本地没加入 SVN 的文件撞上服务器新增，
+/// 以及一个本地改过、服务器删掉的目录。属性顺序是 svn 给的原样（每次不一样），CRLF 行尾。
+const TREE_CONFLICT_INFO_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+<info>\r\n\
+<entry\r\n   path=\"Art\\u.prefab\"\r\n   revision=\"4\"\r\n   kind=\"file\">\r\n\
+<url>file:///C:/r/repo/Art/u.prefab</url>\r\n\
+<wc-info>\r\n<schedule>delete</schedule>\r\n<depth>infinity</depth>\r\n</wc-info>\r\n\
+<commit\r\n   revision=\"3\">\r\n<author>a</author>\r\n<date>2026-12-05T16:19:49.231833Z</date>\r\n</commit>\r\n\
+<tree-conflict\r\n   reason=\"unversioned\"\r\n   victim=\"u.prefab\"\r\n   action=\"add\"\r\n   operation=\"update\"\r\n   kind=\"file\">\r\n\
+<version\r\n   side=\"source-right\"\r\n   kind=\"file\"\r\n   path-in-repos=\"Art/u.prefab\"\r\n   revision=\"3\"/>\r\n\
+</tree-conflict>\r\n\
+</entry>\r\n\
+<entry\r\n   path=\"Art\\Mod\"\r\n   revision=\"1\"\r\n   kind=\"dir\">\r\n\
+<wc-info>\r\n<schedule>add</schedule>\r\n<copy-from-rev>1</copy-from-rev>\r\n</wc-info>\r\n\
+<tree-conflict\r\n   kind=\"dir\"\r\n   reason=\"edit\"\r\n   victim=\"Mod\"\r\n   action=\"delete\"\r\n   operation=\"update\">\r\n\
+<version\r\n   kind=\"dir\"\r\n   path-in-repos=\"Art/Mod\"\r\n   revision=\"1\"\r\n   side=\"source-left\"/>\r\n\
+<version\r\n   revision=\"3\"\r\n   side=\"source-right\"\r\n   kind=\"none\"\r\n   path-in-repos=\"Art/Mod\"/>\r\n\
+</tree-conflict>\r\n\
+</entry>\r\n\
+<entry\r\n   path=\"Art\\plain.prefab\"\r\n   revision=\"4\"\r\n   kind=\"file\">\r\n\
+<wc-info>\r\n<schedule>normal</schedule>\r\n</wc-info>\r\n\
+</entry>\r\n\
+</info>\r\n";
+
+#[test]
+fn tree_conflicts_are_read_from_their_own_element() {
+    let got = parse_info_tree_conflicts(TREE_CONFLICT_INFO_XML).unwrap();
+    let d = |operation: &str, action: &str, reason: &str, kind: &str| TreeConflictDetail {
+        operation: operation.into(),
+        action: action.into(),
+        reason: reason.into(),
+        kind: kind.into(),
+    };
+    assert_eq!(
+        got,
+        vec![
+            (
+                "Art/u.prefab".to_string(),
+                d("update", "add", "unversioned", "file")
+            ),
+            ("Art/Mod".to_string(), d("update", "delete", "edit", "dir")),
+        ],
+        "没有树冲突的 entry 不出现"
+    );
+}
 use svn_fixtures::{svn_repo_dirty, svn_repo_with_cross_repo_nested_external, DirtyKind};
 
 /// 真实 `svn status -v --xml` 的形态：属性跨行 + CRLF + 内层 <commit>。

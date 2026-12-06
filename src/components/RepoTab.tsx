@@ -109,6 +109,7 @@ import { describeHealth, describePinned, healthNeedsRebuild } from '../engine/sv
 import { MIGRATE_EOL_WARNING } from '../engine/svnSync'
 import { svnSyncBlockedReason } from '@/engine/svnJournal'
 import { needsRecovery } from '../engine/syncRecovery'
+import { useStrandedEdits } from './useStrandedEdits'
 import SyncRecoveryDialog from './SyncRecoveryDialog'
 import {
   manualCheckBlockedReason,
@@ -489,6 +490,11 @@ export function RepoTab({
       .then((fn) => { unlisten = fn })
     return () => { unlisten?.() }
   }, [state.path])
+
+  // 更新停在恢复框上时，有没有别的程序在改 git 管的文件（设计 2026-12-05 §5.5）
+  const strandedEdits = useStrandedEdits(
+    state.capabilities.vcs === 'svn' && needsRecovery(state.svnSyncState) ? state.path : null,
+  )
 
   /**
    * 写操作之后刷新「本地改动」，按刷新后的状态与最新的选中算读哪个区（store 的 `refreshChanges`）。
@@ -1780,7 +1786,12 @@ export function RepoTab({
       {/* 更新停在服务器原版上（2026-11-30 事故）：阻塞式，取代那条横幅。排在其余弹框之前：冲突列表、
           「继续」「放弃」的结局提示与 merge driver 的确认都要盖在它上面（独立 review M2） */}
       {recovering && (
-        <SyncRecoveryDialog unfinished={recovering} onChoose={handleRecovery} />
+        <SyncRecoveryDialog
+          unfinished={recovering}
+          onChoose={handleRecovery}
+          loadConflicts={() => svnUpdateConflicts(repoPath)}
+          strandedEdits={strandedEdits}
+        />
       )}
       {promptDialog}
       {deliverDialog}

@@ -35,7 +35,6 @@ fn a_clean_hybrid_previews_ok() {
         p.target_rev, 2,
         "against revision 就是这次要更新到的 revision"
     );
-    assert!(p.outside_changes.is_empty());
 }
 
 #[test]
@@ -95,22 +94,19 @@ fn a_failing_merge_query_is_not_treated_as_empty() {
 }
 
 #[test]
-fn outside_changes_that_update_will_touch_are_listed() {
-    // §7.2 第 5 条的两个方向都要测：只列「本地改过且服务器也改过」的
+fn a_local_change_git_does_not_manage_needs_no_confirmation_and_is_not_lost() {
+    // 设计 2026-12-05 §5.3：原来「git 不管、本地改过、这次 update 又会碰到」的文件要在确认框里对着红色
+    // 清单确认。去掉清单的依据是 svn update 不丢本地改动：这里两边都改了同一行，变成内容冲突，
+    // 本地那份留在 `.mine` 里
     let fx = hybrid_with_colleague();
     std::fs::write(fx.wc().join("Art/x.psd"), "psd-local\n").unwrap();
     fx.colleague_commits("Art/x.psd", "psd-server\n");
-    let p = preview_sync_in(&fx.wc_str()).unwrap();
-    assert_eq!(p.outside_changes, vec!["Art/x.psd".to_string()]);
-}
+    preview_sync_in(&fx.wc_str()).unwrap();
 
-#[test]
-fn outside_changes_the_update_will_not_touch_are_not_listed() {
-    let fx = hybrid_with_colleague();
-    std::fs::write(fx.wc().join("Art/x.psd"), "psd-local\n").unwrap();
-    fx.colleague_commits("Code/A.cs", "a2\n");
-    let p = preview_sync_in(&fx.wc_str()).unwrap();
-    assert!(p.outside_changes.is_empty(), "{:?}", p.outside_changes);
+    update_to_head(&fx);
+
+    let mine = std::fs::read_to_string(fx.wc().join("Art/x.psd.mine")).unwrap();
+    assert_eq!(mine, "psd-local\n");
 }
 
 #[test]
@@ -131,43 +127,11 @@ fn a_directory_git_removed_is_not_an_outside_change_when_the_colleague_adds_to_i
     );
     fx.colleague_commits("Code/Solo/T.cs", "t\n");
 
-    let p = preview_sync_in(&fx.wc_str()).unwrap();
-    assert!(p.outside_changes.is_empty(), "{:?}", p.outside_changes);
-
-    // 不报是对的：真跑一次更新，同事的新文件到位，本地的删除照样重放在上面
+    // 真跑一次更新，同事的新文件到位，本地的删除照样重放在上面
     update_to_head(&fx);
     assert!(fx.wc().join("Code/Solo/T.cs").exists());
     assert!(!fx.wc().join("Code/Solo/S.cs").exists());
     assert_eq!(git(&fx, &["log", "-1", "--format=%s"]), "drop solo");
-}
-
-#[test]
-fn a_removed_directory_still_lists_the_changed_file_inside_it() {
-    // 护栏：跳过目录条目之后，目录里真正会被 update 覆盖的非 W-file 仍要报出来
-    let fx = hybrid_with_colleague();
-    fx.colleague_commits("Code/Art/x.psd", "psd1\n");
-    update_to_head(&fx);
-    std::fs::remove_dir_all(fx.wc().join("Code/Art")).unwrap();
-    fx.colleague_commits("Code/Art/x.psd", "psd2\n");
-
-    let p = preview_sync_in(&fx.wc_str()).unwrap();
-    assert_eq!(p.outside_changes, vec!["Code/Art/x.psd".to_string()]);
-}
-
-#[test]
-fn a_directory_deleted_with_files_git_does_not_manage_is_still_listed() {
-    // review 第 1 条（2026-10-16 fixture 场景 D）：目录里有 git 管不到的 `x.psd`，用户在资源管理器里
-    // 删了整个目录，同事往里加了 `T.cs`。`x.psd` 服务器上没动、不带 incoming，不会单独列出；
-    // 这时目录条目是唯一的提醒——update 会把用户删掉的 `x.psd` 一起拉回来
-    let fx = hybrid_with_colleague();
-    fx.colleague_commits("Code/Solo/S.cs", "solo\n");
-    fx.colleague_commits("Code/Solo/x.psd", "psd\n");
-    update_to_head(&fx);
-    std::fs::remove_dir_all(fx.wc().join("Code/Solo")).unwrap();
-    fx.colleague_commits("Code/Solo/T.cs", "t\n");
-
-    let p = preview_sync_in(&fx.wc_str()).unwrap();
-    assert_eq!(p.outside_changes, vec!["Code/Solo".to_string()]);
 }
 
 /// 同事在 wc2 里 `svn rm` 掉 `rel` 并提交——「服务器这次删了它」。
@@ -193,10 +157,7 @@ fn a_file_deleted_on_both_sides_is_not_listed() {
     std::fs::remove_file(fx.wc().join("Art/x.psd")).unwrap();
     colleague_deletes(&fx, "Art/x.psd");
 
-    let p = preview_sync_in(&fx.wc_str()).unwrap();
-    assert!(p.outside_changes.is_empty(), "{:?}", p.outside_changes);
-
-    // 不报是对的：锁内复核也放行，真跑一次更新，文件在两边都没了，SVN 里没有冲突
+    // 真跑一次更新，文件在两边都没了，SVN 里没有冲突
     update_to_head(&fx);
     assert!(!fx.wc().join("Art/x.psd").exists());
     let st =
@@ -213,23 +174,8 @@ fn a_directory_deleted_on_both_sides_is_not_listed() {
     std::fs::remove_dir_all(fx.wc().join("Art")).unwrap();
     colleague_deletes(&fx, "Art");
 
-    let p = preview_sync_in(&fx.wc_str()).unwrap();
-    assert!(p.outside_changes.is_empty(), "{:?}", p.outside_changes);
-
     update_to_head(&fx);
     assert!(!fx.wc().join("Art").exists());
-}
-
-#[test]
-fn a_file_changed_locally_and_deleted_on_the_server_is_still_listed() {
-    // 护栏：本地改过、服务器删了，update 会留下树冲突（local file edit, incoming file delete，
-    // 实测），这才是要用户确认的
-    let fx = hybrid_with_colleague();
-    std::fs::write(fx.wc().join("Art/x.psd"), "psd-local\n").unwrap();
-    colleague_deletes(&fx, "Art/x.psd");
-
-    let p = preview_sync_in(&fx.wc_str()).unwrap();
-    assert_eq!(p.outside_changes, vec!["Art/x.psd".to_string()]);
 }
 
 /// 用「更新」本身把 wc1 和基线一起带到服务器最新（直接 `svn update` 会让基线失同步）。
@@ -241,7 +187,6 @@ fn update_to_head(fx: &svn_fixtures::SvnFixture) {
             orig_branch: p.orig_branch,
             orig_head: p.orig_head,
             baseline_oid: p.baseline_oid,
-            confirmed_outside: p.outside_changes,
         },
     )
     .unwrap();
@@ -253,16 +198,6 @@ fn both_sides_set_a_property(fx: &svn_fixtures::SvnFixture) {
     svn_cmd(&fx.wc2(), &["update", "--non-interactive"]);
     svn_cmd(&fx.wc2(), &["propset", "p", "v-server", "Art/x.psd"]);
     svn_cmd(&fx.wc2(), &["commit", "-m", "prop", "--non-interactive"]);
-}
-
-#[test]
-fn a_props_only_change_on_both_sides_is_listed() {
-    // PR #49 review 第三轮 #5（实测）：远端 `item="none" props="modified"`。§7.2 第 5 条
-    // 要用户确认的正是这种「git 管不到、update 会碰到」的文件——它会变成属性冲突
-    let fx = hybrid_with_colleague();
-    both_sides_set_a_property(&fx);
-    let p = preview_sync_in(&fx.wc_str()).unwrap();
-    assert_eq!(p.outside_changes, vec!["Art/x.psd".to_string()]);
 }
 
 #[test]
@@ -373,7 +308,6 @@ fn sync_in(fx: &svn_fixtures::SvnFixture) {
             orig_branch: p.orig_branch,
             orig_head: p.orig_head,
             baseline_oid: p.baseline_oid,
-            confirmed_outside: p.outside_changes,
         },
     )
     .unwrap();
@@ -399,7 +333,6 @@ fn preview_passes_with_gitignored_build_output(svn_ignore: bool) {
             orig_branch: p.orig_branch,
             orig_head: p.orig_head,
             baseline_oid: p.baseline_oid,
-            confirmed_outside: p.outside_changes,
         },
     )
     .expect("预检放行后最终核对也该放行");
@@ -584,7 +517,6 @@ fn an_incomplete_working_copy_is_refused_before_anything_moves() {
             orig_branch: git(&fx, &["rev-parse", "--abbrev-ref", "HEAD"]),
             orig_head: before.clone(),
             baseline_oid: base.clone(),
-            confirmed_outside: Vec::new(),
         },
     )
     .expect_err("incomplete 的工作副本不能接着跑");
