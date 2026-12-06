@@ -166,7 +166,7 @@
 - MUST：创建 PR 默认为 Draft（`gh pr create --draft`）；仅当用户明确要求创建正式（ready）PR 时才省略 `--draft`。
 - MUST：**独立 review 门槛**：走 PR 流程的改动合并前，必须由**独立于本 PR 实现者的人或 agent** 完成一次 review（实现者的自查不满足该门槛，self-merge 不被接受）。可用 `/code-review`、独立 review subagent 或 Codex 二次意见满足。review 按 §13 rubric 执行，发现的高危问题合并前必须修复。下面的纯文档例外与发版提交例外不受此门槛约束。
 - MUST：**纯文档提交例外**：仅新增或修改文档（改动完全落在 `docs/**`、`*.md`），允许直接在 `master` 分支提交并 push，无需 worktree、无需 PR。此例外**只适用于文档，不适用于任何代码改动**；一旦同一提交夹带任何代码变更，例外立即失效，必须回到 worktree + 分支 + PR 流程。
-- MUST：**发版提交例外**：只改版本号的发版提交，允许直接在 `master` 提交并 push，随后打 `v*` tag，无需 worktree、无需 PR。改动范围严格限于：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 的 `version` 字段，`src-tauri/Cargo.lock` 中本 crate（`app`）那一条的版本号，以及用 `node scripts/gen-notices.mjs` 重新生成的 `THIRD_PARTY_NOTICES.md`。同一提交夹带任何其他改动，例外立即失效。
+- MUST：**发版提交例外**：只改版本号的发版提交，允许直接在 `master` 提交并 push，随后打 `v*` tag，无需 worktree、无需 PR。**这三步一律由 `scripts/release.ps1` 完成，不得手工执行**（§4.6）。改动范围严格限于：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 的 `version` 字段，`src-tauri/Cargo.lock` 中本 crate（`app`）那一条的版本号，以及用 `node scripts/gen-notices.mjs` 重新生成的 `THIRD_PARTY_NOTICES.md`。同一提交夹带任何其他改动，例外立即失效。
   - 理由：版本号不改变行为，它可能出的错（清单与 tag 不一致、许可清单过期、tag 不在 master、编不过或测试挂）都由 release workflow 在构建前拦住，走 PR 只多一道形式。
   - 提交前本地至少跑 `node scripts/gen-notices.mjs --check`；§5.2 的两侧门槛由 release workflow 在 CI 上执行，并以那次 run 的实际结论为准（tag 构建在同一提交已有成功预检时跳过测试，这时以那次预检 run 为准）。
   - commit、push、打 tag 仍需用户在当前对话中明确要求（§1.1）。CI 失败时修复走正常的 worktree + PR 流程；删除已推送的 tag 重打属破坏性操作，需单独授权，优先改发下一个补丁版本号。
@@ -232,6 +232,17 @@ Commit message 格式：
 - SHOULD：磁盘吃紧（编译报 `LNK1318`、空间不足）时，用 `node scripts/worktree-targets.mjs` 盘点各 worktree 的 `src-tauri/target`（只读，用法见 README「清理 worktree 的编译产物」）。`--clean` 只删构建产物、不碰 git，被 lock 的 worktree 一律不删；但它会让别的 worktree 下次全量重编，执行前先在当前对话里征得用户同意。
 - MUST：worktree 只用于建它的那个分支。验证、模拟合并这类实验放到 scratch 目录的临时 fixture 里做，不要在已有 worktree 里 `checkout` 别的分支——目录名和分支对不上之后，没人能判断里面的东西还要不要。
 - SHOULD：尽量不用叠加 PR。必须用时先合下层、再合上层；先把上层合进下层分支，上层的内容就只能跟着下层的 squash 间接进 `master`，事后很难核对。
+
+### 4.6 CI 按分钟收费
+
+本仓库是私有仓库，GitHub Actions 按分钟计费，`windows-latest` runner 按 **2 倍**计（README「发布」）。CI 时间就是钱，能在本地验证的不上 CI。
+
+- MUST：**发版只走 `pwsh -NoProfile -File scripts/release.ps1 -Version X.Y.Z -Publish`**。它先对发版提交跑一次预检，绿了才打 tag，tag 构建查到同一提交的成功预检就跳过测试，全程约 45 分钟。手工 commit 版本号、手工 `git tag` + `git push` 会让全量测试跑在 tag 构建里：2026-12-07 的 v0.10.7 就这样跑了约 100 分钟（约 200 计费分钟），正常约 45 分钟。
+- MUST：agent 不得自己执行会额外触发或重跑 workflow 的命令：建 `v*` tag（`git tag v…`）、推 tag（`git push` 带 `--tags` / `--follow-tags` / `--mirror`，或 refspec 里有 `v…` / `refs/tags/`）、`gh workflow run`、`gh run rerun`、`gh release create`、`gh api` 打 `/dispatches` 或 `/rerun*`。`release.ps1` 内部发出的这些命令不受此限。
+- MUST：确实要绕开脚本（脚本本身坏了、要补跑某一步）时，说明原因，交给用户自己在输入框用 `!` 运行，不由 agent 执行。
+- MUST：CI 失败时先看日志、在本地复现并修复，**不要为「再试一次」re-run**；同一提交、同一 workflow 再跑一遍结论不会变（README「发布」）。例外只有 GitHub 侧的偶发网络 / API 错误（`Check preflight` 查预检、下载打包工具时的 5xx，打包那一步 workflow 已自带一次重试）：这时由**用户**在 Actions 页面点 re-run（README「发布」），agent 只负责指出是哪一种、为什么不是真失败。
+- MUST：报告 CI 耗时时同时给出计费分钟数（Windows 按实际分钟 × 2）。
+- 强制方式：受版本控制的 `.claude/settings.json` 挂了 PreToolUse hook `scripts/ci-guard.mjs`，Claude Code 在 Bash / PowerShell 工具里执行上述命令会被直接拒绝；规则与用例见 `tests/vitest/ciGuard.test.ts`。其他 agent 没有这层 hook，按本节自觉执行。改动这份拦截清单时同步改本节。hook 用的是**会话启动目录**（`$CLAUDE_PROJECT_DIR`）里的脚本与配置：从主工作区启动、再 `EnterWorktree` 的会话跑的是主工作区那份，所以主工作区要保持在最新的 `master`；脚本缺失时 hook 报错但**不拦**（Claude Code 把非 0 退出当非阻断错误）。
 
 ## 5. 验证规则
 
