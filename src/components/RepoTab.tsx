@@ -17,6 +17,7 @@ import { LocalChangesView } from './LocalChangesView'
 import { FileHistoryView } from './FileHistoryView'
 import { graphSelectionFor, type FileHistoryTarget } from '@/engine/fileHistory'
 import { Toolbar } from './Toolbar'
+import { runGitOp } from './gitOpRunner'
 import { StashView } from './StashView'
 import {
   useRepoStore,
@@ -564,13 +565,8 @@ export function RepoTab({
     if (!state.path) return
     // stash apply / pop 也会调用 merge driver（Task 10 实测）
     if (triggersMerge(cmd) && !(await guardMerge())) return
-    try {
-      await invoke(cmd, { path: state.path, ...args })
-      await refresh()
-    } catch (err) {
-      reportError(err)
-    }
-  }, [state.path, reportError, guardMerge])
+    await runGitOp({ invoke, clearError, reportError }, cmd, { path: state.path, ...args }, refresh)
+  }, [state.path, clearError, reportError, guardMerge])
 
   /**
    * Stage / Unstage。不走 `runAndRefresh`：它在命令失败时不刷新，原来有文件监听兜底，而本应用自己写的
@@ -601,8 +597,7 @@ export function RepoTab({
     if (!path) return
     const before = state.headHash
     if (triggersMerge(command) && !(await guardMerge())) return
-    try {
-      await invoke(command, { path, ...args })
+    await runGitOp({ invoke, clearError, reportError }, command, { path, ...args }, async () => {
       // fetch/pull/push/stash 会同时影响图、状态、上游计数和 stash 列表
       const after = await refreshHead(path)
       // HEAD 动了才把选中挪过去：pull 会动，fetch/push/stash 不会，
@@ -618,10 +613,8 @@ export function RepoTab({
       if (command === 'fetch' || command === 'pull' || command === 'push') {
         void refreshPullRequests(path)
       }
-    } catch (err) {
-      reportError(err)
-    }
-  }, [state.path, state.headHash, refreshHead, refreshGraph, refreshStatus, refreshUpstream, refreshStashes, refreshPullRequests, reportError, guardMerge])
+    })
+  }, [state.path, state.headHash, refreshHead, refreshGraph, refreshStatus, refreshUpstream, refreshStashes, refreshPullRequests, clearError, reportError, guardMerge])
 
   /**
    * 二进制冲突整个取一边（第 51 条）。不走 `runAndRefresh`：失败也要刷新——`checkout` 成功、紧接着的

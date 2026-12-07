@@ -1,0 +1,40 @@
+/**
+ * 工具栏和分支 / stash / worktree 面板共用的「跑一条 git 写命令、再刷新」。
+ *
+ * 抽出来是为了能单测：两处原来都写在 `RepoTab` 的 `useCallback` 里，组件太大没法直接测。
+ */
+
+export interface GitOpDeps {
+  invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown>
+  clearError: () => void
+  reportError: (err: unknown) => void
+}
+
+/**
+ * 命令成功就清掉顶部的错误条：它不会自己消失，上一次断网时 push 留下的错误会一直挂着，
+ * 网络好了、下一次操作也成功了，它还在，看着像这次也失败了。
+ *
+ * 清在命令返回之后、刷新之前：刷新失败报的错是最后一个，要留在横幅上；
+ * 清在命令开始前的话，长时间的 push 跑着的时候旧错误先没了，失败了又冒回来，横幅会闪一下。
+ *
+ * **自己不抛**：失败都交给 `reportError`，与原来两处的 `try/catch` 一致。
+ */
+export async function runGitOp(
+  d: GitOpDeps,
+  cmd: string,
+  args: Record<string, unknown>,
+  refresh: () => Promise<void>,
+): Promise<void> {
+  try {
+    await d.invoke(cmd, args)
+  } catch (err) {
+    d.reportError(err)
+    return
+  }
+  d.clearError()
+  try {
+    await refresh()
+  } catch (err) {
+    d.reportError(err)
+  }
+}
