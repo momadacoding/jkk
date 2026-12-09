@@ -17,7 +17,7 @@ export function visibleToolbarActions(caps: Capabilities): ToolbarAction[] {
 }
 
 export interface ToolbarPlan {
-  /** 按钮上显示的文字。按住 Ctrl 时必须变化，否则变体功能无从发现。 */
+  /** 动作的名字（`Fetch` / `Fetch all`）。按钮上始终显示普通动作的；变体的写进悬停说明。 */
   label: string
   /** 要 invoke 的 Tauri 命令名。 */
   command: string
@@ -25,9 +25,16 @@ export interface ToolbarPlan {
   args: Record<string, unknown>
   /** 非空时先弹确认框，文案即此字符串。 */
   confirm: string | null
-  /** 按钮的悬停说明；`null` 不显示。 */
-  title: string | null
+  /**
+   * 按钮的悬停说明，按不按 Ctrl 都一样。按住 Ctrl 时按钮外观不变——文字一变按钮就变宽，
+   * 鼠标下面就换成了别的按钮——所以变体只能靠这里写出「Ctrl+点击」做什么来发现。
+   */
+  title: string
 }
+
+/** 悬停说明：第一行普通点击做什么，第二行 Ctrl+点击 做哪个变体。 */
+const tip = (plain: string, variant: string, variantDoes: string) =>
+  `${plain}\nCtrl+点击：${variant}，${variantDoes}`
 
 /**
  * 把「哪个按钮 + 有没有按 Ctrl」翻译成一次具体的后端调用。
@@ -47,7 +54,7 @@ export function planToolbarAction(
         command: 'fetch',
         args: { all: ctrl },
         confirm: null,
-        title: null,
+        title: tip('从远程取回新提交，不动本地分支', 'Fetch all', '取回所有远程和 tag'),
       }
     case 'pull':
       return {
@@ -55,7 +62,7 @@ export function planToolbarAction(
         command: 'pull',
         args: { rebase: ctrl },
         confirm: null,
-        title: null,
+        title: tip('拉取上游的新提交到当前分支', 'Pull (rebase)', '用 rebase 接上上游'),
       }
     case 'push':
       return {
@@ -66,7 +73,7 @@ export function planToolbarAction(
         confirm: ctrl
           ? `Force-push ${branch}? This can overwrite commits on the remote.`
           : null,
-        title: null,
+        title: tip('推送当前分支到上游', 'Force push', '强制推送，推之前先确认'),
       }
     case 'stash':
       // 默认连新增文件一起收（第 99 号 issue）：「收起改动」就该是全部改动，落下的新增文件
@@ -76,9 +83,11 @@ export function planToolbarAction(
         command: 'stash_push',
         args: { message: null, includeUntracked: !ctrl },
         confirm: null,
-        title: ctrl
-          ? '只收已跟踪文件的改动，新增文件留在磁盘上'
-          : '收起所有改动，包括新增文件；被 .gitignore 忽略的不收。按住 Ctrl：只收已跟踪文件',
+        title: tip(
+          '收起所有改动，包括新增文件；被 .gitignore 忽略的不收',
+          'Stash tracked',
+          '只收已跟踪文件，新增文件留在磁盘上',
+        ),
       }
   }
 }

@@ -50,12 +50,24 @@ describe('planToolbarAction', () => {
   })
 
   it('stash 的悬停说明写明收不收新增文件、被忽略的文件不收', () => {
-    expect(planToolbarAction('stash', false, 'master').title).toContain('新增文件')
-    expect(planToolbarAction('stash', false, 'master').title).toContain('.gitignore')
-    expect(planToolbarAction('stash', true, 'master').title).toContain('只收已跟踪')
+    const title = planToolbarAction('stash', false, 'master').title
+    expect(title).toContain('新增文件')
+    expect(title).toContain('.gitignore')
+    expect(title).toContain('只收已跟踪')
   })
 
-  it('按住 Ctrl 时按钮文字要跟着变，否则这功能没人发现得了', () => {
+  // 按住 Ctrl 时按钮外观不变（文字一变按钮就变宽、鼠标下面换成别的按钮），
+  // 变体只能靠悬停说明发现：每个按钮的说明都要写出 Ctrl+点击 做的是哪个变体
+  it('每个按钮的悬停说明都写出 Ctrl+点击的变体，按不按 Ctrl 说明都一样', () => {
+    for (const action of ['fetch', 'pull', 'push', 'stash'] as const) {
+      const title = planToolbarAction(action, false, 'master').title
+      expect(title, action).toContain('Ctrl+点击')
+      expect(title, action).toContain(planToolbarAction(action, true, 'master').label)
+      expect(planToolbarAction(action, true, 'master').title, action).toBe(title)
+    }
+  })
+
+  it('变体的名字与普通动作不同（悬停说明里靠它区分两种点法）', () => {
     for (const action of ['fetch', 'pull', 'push', 'stash'] as const) {
       const plain = planToolbarAction(action, false, 'master').label
       const ctrl = planToolbarAction(action, true, 'master').label

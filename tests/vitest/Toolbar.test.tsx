@@ -108,6 +108,72 @@ describe('Toolbar 的「SVN ▾」菜单（设计 2026-11-25 §7）', () => {
   })
 })
 
+describe('Toolbar 的 Fetch / Pull / Push / Stash 按住 Ctrl 不变宽', () => {
+  function gitButton(action: string): HTMLButtonElement {
+    const el = document.querySelector(`[data-action="${action}"]`)
+    if (!el) throw new Error(`没有 ${action} 按钮`)
+    return el as HTMLButtonElement
+  }
+
+  /** 按钮里排版的全部文字（含隐藏占位的那份）：宽度由它们中最长的决定。 */
+  function laidOutTexts(button: HTMLButtonElement): string[] {
+    return Array.from(button.querySelectorAll('.toolbar-label > span'))
+      .map((s) => s.textContent ?? '')
+      .sort()
+  }
+
+  function mountGit() {
+    const onRun = vi.fn(async (_command: string, _args: Record<string, unknown>) => {})
+    render(
+      <Toolbar
+        branch="main"
+        upstream={null}
+        onRun={onRun}
+        commandContext={{ worktree: 'C:/repo', branch: 'main', headHash: null }}
+        capabilities={ALL_CAPABILITIES}
+      />,
+    )
+    return onRun
+  }
+
+  // 用户报的问题：鼠标停在 Fetch 上，按下 Ctrl 后文字变长、按钮变宽、后面的按钮往右挪，
+  // 一点就点到了旁边那个。按 Ctrl 前后按钮的一切（排版文字、类名、悬停说明）必须完全一样
+  it('按下 Ctrl 前后，每个按钮的文字、类名、悬停说明完全一样', () => {
+    mountGit()
+    const actions = ['fetch', 'pull', 'push', 'stash']
+    const look = () =>
+      actions.map((a) => [laidOutTexts(gitButton(a)), gitButton(a).className, gitButton(a).title])
+    const before = look()
+    // 每个按钮都排着名字，否则下面的「前后一样」是空集比空集
+    expect(before.map(([t]) => t.length)).toEqual([2, 2, 2, 2])
+    expect(gitButton('fetch').title).toContain('Ctrl+点击')
+
+    fireEvent.keyDown(window, { key: 'Control' })
+    expect(look()).toEqual(before)
+  })
+
+  it('Ctrl+点击跑变体，普通点击跑普通动作', async () => {
+    const onRun = mountGit()
+    fireEvent.click(gitButton('stash'), { ctrlKey: true })
+    await waitFor(() => expect(onRun).toHaveBeenCalledTimes(1))
+    expect(onRun).toHaveBeenLastCalledWith('stash_push', { message: null, includeUntracked: false })
+
+    fireEvent.click(gitButton('stash'))
+    await waitFor(() => expect(onRun).toHaveBeenCalledTimes(2))
+    expect(onRun).toHaveBeenLastCalledWith('stash_push', { message: null, includeUntracked: true })
+  })
+
+  // 变体只看点击那一下有没有按着 Ctrl，不记「Ctrl 按下了」的状态：按钮上已经看不出 Ctrl 状态，
+  // 一旦 keyup 丢了（按着 Ctrl 切走窗口、被原生确认框吃掉），记下的状态会让普通点击悄悄跑成变体
+  it('keyup 丢了也不会卡在变体：点击时没按 Ctrl 就是普通动作', async () => {
+    const onRun = mountGit()
+    fireEvent.keyDown(window, { key: 'Control' })
+    fireEvent.click(gitButton('pull'))
+    await waitFor(() => expect(onRun).toHaveBeenCalledTimes(1))
+    expect(onRun).toHaveBeenLastCalledWith('pull', { rebase: false })
+  })
+})
+
 describe('Toolbar 的「更新」「交付」', () => {
   it('同步被拦住时两个按钮都禁用，悬停说明原因', () => {
     mount('上次交付没有收尾')

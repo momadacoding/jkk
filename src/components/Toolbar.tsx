@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { askConfirm } from '../engine/confirm'
 import type { CommandContext } from '../engine/customCommands'
 import type { UpstreamInfo } from '../engine/types'
@@ -12,30 +12,6 @@ import {
 import type { Capabilities } from '../engine/capabilities'
 import { ContextMenu, useContextMenu, type MenuItem } from './ContextMenu'
 import { CustomCommandBar } from './CustomCommandBar'
-
-/**
- * 跟踪 Ctrl 是否按下。
- *
- * 必须在 blur 时强制复位：按着 Ctrl 切走窗口再切回来，keyup 事件不会送到
- * 本窗口，按钮会永久卡在变体状态上——用户会在毫不知情的情况下强推。
- */
-export function useCtrlHeld(): boolean {
-  const [held, setHeld] = useState(false)
-  useEffect(() => {
-    const down = (e: KeyboardEvent) => { if (e.key === 'Control') setHeld(true) }
-    const up = (e: KeyboardEvent) => { if (e.key === 'Control') setHeld(false) }
-    const reset = () => setHeld(false)
-    window.addEventListener('keydown', down)
-    window.addEventListener('keyup', up)
-    window.addEventListener('blur', reset)
-    return () => {
-      window.removeEventListener('keydown', down)
-      window.removeEventListener('keyup', up)
-      window.removeEventListener('blur', reset)
-    }
-  }, [])
-  return held
-}
 
 interface ToolbarProps {
   /** 当前分支名，来自 state.head。 */
@@ -83,7 +59,6 @@ export function Toolbar({
   onOpenHooks,
   onOpenExtensions,
 }: ToolbarProps) {
-  const ctrl = useCtrlHeld()
   const { menu: svnMenu, openAt: openSvnMenu, close: closeSvnMenu } = useContextMenu()
   const svnMenuItems: MenuItem[] = [
     ...(onCheckBaseline
@@ -110,7 +85,12 @@ export function Toolbar({
   // 更新与交付同一时间只走一个（流程层的 running 也拦着，这里让按钮看得出来）
   const svnBusy = updating || delivering
 
-  const run = useCallback(async (action: ToolbarAction) => {
+  /**
+   * 变体只看点击那一下有没有按着 Ctrl（`e.ctrlKey`），不另记「Ctrl 按下了」的状态：
+   * 按钮上看不出 Ctrl 状态，记下的状态一旦因为 keyup 丢失而卡住（按着 Ctrl 切走窗口、
+   * keyup 被原生确认框吃掉），普通点击就会在毫不知情的情况下跑成变体。
+   */
+  const run = useCallback(async (action: ToolbarAction, ctrl: boolean) => {
     const plan = planToolbarAction(action, ctrl, branch)
     if (plan.confirm && !(await askConfirm(plan.confirm, 'Force push'))) return
     setBusy(action)
@@ -119,7 +99,7 @@ export function Toolbar({
     } finally {
       setBusy(null)
     }
-  }, [ctrl, branch, onRun])
+  }, [branch, onRun])
 
   /** Pull 显示落后数、Push 显示领先数；没有上游就不显示。 */
   const badge = (action: ToolbarAction): number => {
@@ -178,18 +158,33 @@ export function Toolbar({
       )}
       <ContextMenu menu={svnMenu} onClose={closeSvnMenu} />
       {visibleToolbarActions(capabilities).map((action) => {
-        const plan = planToolbarAction(action, ctrl, branch)
+        const plan = planToolbarAction(action, false, branch)
         const count = badge(action)
+        // 按住 Ctrl 时按钮外观完全不变：文字一变按钮就变宽、后面的按钮挪位，鼠标停着不动
+        // 按住 Ctrl 再点会点到旁边那个。Ctrl+点击做什么写在悬停说明里（plan.title）。
+        // 执行中的「…」和名字叠在同一格里排版，转圈时按钮也不缩
+        const shown = busy === action ? '…' : plan.label
+        const texts = [plan.label, '…']
         return (
           <button
             key={action}
-            className={`toolbar-button${ctrl ? ' variant' : ''}`}
+            className="toolbar-button"
             disabled={busy !== null}
-            title={plan.title ?? undefined}
-            onClick={() => void run(action)}
+            title={plan.title}
+            onClick={(e) => void run(action, e.ctrlKey)}
             data-action={action}
           >
-            {busy === action ? '…' : plan.label}
+            <span className="toolbar-label">
+              {texts.map((t) => (
+                <span
+                  key={t}
+                  className={t === shown ? undefined : 'toolbar-label-ghost'}
+                  aria-hidden={t === shown ? undefined : true}
+                >
+                  {t}
+                </span>
+              ))}
+            </span>
             {count > 0 && (
               <span className="toolbar-badge">
                 {action === 'pull' ? '↓' : '↑'}&thinsp;{count}

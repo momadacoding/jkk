@@ -2923,11 +2923,18 @@ body {
   cursor: default;
 }
 
-/* 按住 Ctrl 时整排按钮换色，让「现在按下去是变体动作」显而易见 */
-.toolbar-button.variant {
-  background: #4a3a2a;
-  border-color: #ffb74d;
-  color: #ffcc80;
+/* 名字和执行中的「…」叠在同一个格子里：宽度取长的那个，转圈时按钮不缩 */
+.toolbar-label {
+  display: inline-grid;
+}
+
+.toolbar-label > span {
+  grid-area: 1 / 1;
+  text-align: center;
+}
+
+.toolbar-label-ghost {
+  visibility: hidden;
 }
 
 /* 把自定义命令组推到工具栏右端 */
