@@ -134,8 +134,6 @@ describe('Toolbar 的 Fetch / Pull / Push / Stash 按住 Ctrl 不变宽', () => 
     )
   }
 
-  const tagOf = (a: string) => gitButton(a).querySelector('.toolbar-keytip')?.textContent ?? null
-
   // 用户报的问题：鼠标停在 Fetch 上，按下 Ctrl 后文字变长、按钮变宽、后面的按钮往右挪，
   // 一点就点到了旁边那个。按钮里排版的文字（决定宽度）按 Ctrl 前后必须完全一样
   it('按下 Ctrl 前后，每个按钮排版的文字完全一样', () => {
@@ -149,19 +147,21 @@ describe('Toolbar 的 Fetch / Pull / Push / Stash 按住 Ctrl 不变宽', () => 
     expect(actions.map((a) => laidOutTexts(gitButton(a)))).toEqual(before)
   })
 
-  it('按住 Ctrl：可访问名称换成变体全名，按钮下挂出小标签；松开后都恢复', () => {
+  it('按住 Ctrl：外观不变（类名、悬停说明都一样），只有可访问名称换成变体全名；松开后恢复', () => {
     mountGit()
+    const look = () =>
+      ['fetch', 'pull', 'push', 'stash'].map((a) => [gitButton(a).className, gitButton(a).title])
+    const before = look()
+    expect(gitButton('fetch').title).toContain('Ctrl+点击')
     expect(screen.getByRole('button', { name: 'Fetch' })).toBe(gitButton('fetch'))
-    expect(tagOf('fetch')).toBeNull()
 
     fireEvent.keyDown(window, { key: 'Control' })
+    expect(look()).toEqual(before)
     expect(screen.getByRole('button', { name: 'Fetch all' })).toBe(gitButton('fetch'))
     expect(screen.getByRole('button', { name: 'Force push' })).toBe(gitButton('push'))
-    expect(['fetch', 'pull', 'push', 'stash'].map(tagOf)).toEqual(['all', 'rebase', 'force', 'tracked'])
 
     fireEvent.keyUp(window, { key: 'Control' })
     expect(screen.getByRole('button', { name: 'Fetch' })).toBe(gitButton('fetch'))
-    expect(tagOf('fetch')).toBeNull()
   })
 })
 

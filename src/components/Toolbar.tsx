@@ -180,8 +180,8 @@ export function Toolbar({
       {visibleToolbarActions(capabilities).map((action) => {
         const plan = planToolbarAction(action, ctrl, branch)
         const count = badge(action)
-        // 按钮上始终是普通动作的名字，按 Ctrl 只换色、在下方挂一个小标签（plan.tag）：
-        // 文字不变按钮就不变宽，鼠标停着不动按住 Ctrl 再点，点到的还是原来那个按钮。
+        // 按住 Ctrl 时按钮外观完全不变：文字一变按钮就变宽、后面的按钮挪位，鼠标停着不动
+        // 按住 Ctrl 再点会点到旁边那个。Ctrl+点击做什么写在悬停说明里（plan.title）。
         // 执行中的「…」和名字叠在同一格里排版，转圈时按钮也不缩
         const name = planToolbarAction(action, false, branch).label
         const shown = busy === action ? '…' : name
@@ -189,9 +189,9 @@ export function Toolbar({
         return (
           <button
             key={action}
-            className={`toolbar-button${ctrl ? ' variant' : ''}`}
+            className="toolbar-button"
             disabled={busy !== null}
-            title={plan.title ?? undefined}
+            title={plan.title}
             aria-label={plan.label}
             onClick={() => void run(action)}
             data-action={action}
@@ -210,11 +210,6 @@ export function Toolbar({
             {count > 0 && (
               <span className="toolbar-badge">
                 {action === 'pull' ? '↓' : '↑'}&thinsp;{count}
-              </span>
-            )}
-            {plan.tag && (
-              <span className="toolbar-keytip" aria-hidden>
-                {plan.tag}
               </span>
             )}
           </button>

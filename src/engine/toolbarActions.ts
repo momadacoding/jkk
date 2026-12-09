@@ -19,20 +19,22 @@ export function visibleToolbarActions(caps: Capabilities): ToolbarAction[] {
 export interface ToolbarPlan {
   /** 这次要做的动作的全名（`Fetch all`），作按钮的可访问名称；按钮上显示的始终是普通动作的名字。 */
   label: string
-  /**
-   * 按住 Ctrl 时挂在按钮下方的小标签（`all`），说明这一下会做成变体，否则变体功能无从发现；
-   * 不按 Ctrl 时为 `null`。不写进按钮文字：文字一变按钮就变宽，鼠标下面就换成了别的按钮。
-   */
-  tag: string | null
   /** 要 invoke 的 Tauri 命令名。 */
   command: string
   /** 除 path 之外的参数。 */
   args: Record<string, unknown>
   /** 非空时先弹确认框，文案即此字符串。 */
   confirm: string | null
-  /** 按钮的悬停说明；`null` 不显示。 */
-  title: string | null
+  /**
+   * 按钮的悬停说明，按不按 Ctrl 都一样。按住 Ctrl 时按钮外观不变——文字一变按钮就变宽，
+   * 鼠标下面就换成了别的按钮——所以变体只能靠这里写出「Ctrl+点击」做什么来发现。
+   */
+  title: string
 }
+
+/** 悬停说明：第一行普通点击做什么，第二行 Ctrl+点击 做哪个变体。 */
+const tip = (plain: string, variant: string, variantDoes: string) =>
+  `${plain}\nCtrl+点击：${variant}，${variantDoes}`
 
 /**
  * 把「哪个按钮 + 有没有按 Ctrl」翻译成一次具体的后端调用。
@@ -49,45 +51,43 @@ export function planToolbarAction(
     case 'fetch':
       return {
         label: ctrl ? 'Fetch all' : 'Fetch',
-        tag: ctrl ? 'all' : null,
         command: 'fetch',
         args: { all: ctrl },
         confirm: null,
-        title: null,
+        title: tip('从远程取回新提交，不动本地分支', 'Fetch all', '取回所有远程和 tag'),
       }
     case 'pull':
       return {
         label: ctrl ? 'Pull (rebase)' : 'Pull',
-        tag: ctrl ? 'rebase' : null,
         command: 'pull',
         args: { rebase: ctrl },
         confirm: null,
-        title: null,
+        title: tip('拉取上游的新提交到当前分支', 'Pull (rebase)', '用 rebase 接上上游'),
       }
     case 'push':
       return {
         label: ctrl ? 'Force push' : 'Push',
-        tag: ctrl ? 'force' : null,
         command: 'push',
         args: { force: ctrl },
         // 工具栏上唯一可能覆盖远程历史的动作，值得拦一道
         confirm: ctrl
           ? `Force-push ${branch}? This can overwrite commits on the remote.`
           : null,
-        title: null,
+        title: tip('推送当前分支到上游', 'Force push', '强制推送，推之前先确认'),
       }
     case 'stash':
       // 默认连新增文件一起收（第 99 号 issue）：「收起改动」就该是全部改动，落下的新增文件
       // 切分支、修 bug 时很容易混进别的提交。Ctrl 留给少数只想收已跟踪文件的时候
       return {
         label: ctrl ? 'Stash tracked' : 'Stash',
-        tag: ctrl ? 'tracked' : null,
         command: 'stash_push',
         args: { message: null, includeUntracked: !ctrl },
         confirm: null,
-        title: ctrl
-          ? '只收已跟踪文件的改动，新增文件留在磁盘上'
-          : '收起所有改动，包括新增文件；被 .gitignore 忽略的不收。按住 Ctrl：只收已跟踪文件',
+        title: tip(
+          '收起所有改动，包括新增文件；被 .gitignore 忽略的不收',
+          'Stash tracked',
+          '只收已跟踪文件，新增文件留在磁盘上',
+        ),
       }
   }
 }

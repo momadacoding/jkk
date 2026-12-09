@@ -22,9 +22,8 @@ test('按住 Ctrl 前后，Fetch / Pull / Push / Stash 位置和宽度都不变'
   const pull = page.locator('[data-action="pull"]')
   await pull.hover()
   await page.keyboard.down('Control')
-  // 等 Ctrl 状态真的渲染出来。不能用 toHaveText：两种文字一直都在 DOM 里（隐藏的那份占位），
-  // 它在按下 Ctrl 之前就成立，量到的会是按下之前的位置
-  await expect(pull).toHaveClass(/\bvariant\b/)
+  // 等 Ctrl 状态真的渲染出来再量：按钮外观不变，能看出来的只有可访问名称换成了变体全名。
+  // 不能用 toHaveText 之类看文字的等法，否则量到的可能是按下之前的位置
   await expect(page.getByRole('button', { name: /^Pull \(rebase\)/ })).toBeVisible()
   const after = await rects(page)
   const box = (await pull.boundingBox())!

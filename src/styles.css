@@ -2882,9 +2882,6 @@ body {
   background: #252525;
   border-bottom: 1px solid #333;
   flex-shrink: 0;
-  /* Ctrl 小标签伸到工具栏下面，要盖在后面的内容之上 */
-  position: relative;
-  z-index: 5;
 }
 
 .toolbar-branch {
@@ -2904,8 +2901,6 @@ body {
 }
 
 .toolbar-button {
-  /* 给 Ctrl 小标签（.toolbar-keytip）定位 */
-  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -2926,35 +2921,6 @@ body {
 .toolbar-button:disabled {
   color: #666;
   cursor: default;
-}
-
-/* 按住 Ctrl 时整排按钮换色，让「现在按下去是变体动作」显而易见 */
-.toolbar-button.variant {
-  background: #4a3a2a;
-  border-color: #ffb74d;
-  color: #ffcc80;
-}
-
-/*
- * 按住 Ctrl 时挂在按钮正下方的小标签，照 Office 按 Alt 出现的 KeyTip：浮在下面的内容上，
- * 不占工具栏的位置，按钮不变宽、不挪动。pointer-events 关掉，免得挡住下面的点击
- */
-.toolbar-keytip {
-  position: absolute;
-  top: calc(100% + 3px);
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 0 6px;
-  border-radius: 3px;
-  background: #ffb74d;
-  color: #1e1e1e;
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 15px;
-  white-space: nowrap;
-  pointer-events: none;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
-  z-index: 30;
 }
 
 /* 名字和执行中的「…」叠在同一个格子里：宽度取长的那个，转圈时按钮不缩 */
