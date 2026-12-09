@@ -2930,6 +2930,20 @@ body {
   color: #ffcc80;
 }
 
+/* 按钮的几种文字叠在同一个格子里：宽度取最长的那个，按住 Ctrl 换文字时按钮不变宽 */
+.toolbar-label {
+  display: inline-grid;
+}
+
+.toolbar-label > span {
+  grid-area: 1 / 1;
+  text-align: center;
+}
+
+.toolbar-label-ghost {
+  visibility: hidden;
+}
+
 /* 把自定义命令组推到工具栏右端 */
 .toolbar-spacer {
   flex: 1;

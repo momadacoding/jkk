@@ -180,6 +180,15 @@ export function Toolbar({
       {visibleToolbarActions(capabilities).map((action) => {
         const plan = planToolbarAction(action, ctrl, branch)
         const count = badge(action)
+        const shown = busy === action ? '…' : plan.label
+        // 普通、变体两种文字（和执行中的「…」）叠在同一格里全部排版，只显示当前那个：
+        // 按钮宽度由最长的那个决定，按下 Ctrl 不会变宽、把后面的按钮挤走，
+        // 鼠标停着不动时按住 Ctrl 再点，点到的还是原来那个按钮
+        const texts = [
+          planToolbarAction(action, false, branch).label,
+          planToolbarAction(action, true, branch).label,
+          '…',
+        ]
         return (
           <button
             key={action}
@@ -189,7 +198,17 @@ export function Toolbar({
             onClick={() => void run(action)}
             data-action={action}
           >
-            {busy === action ? '…' : plan.label}
+            <span className="toolbar-label">
+              {texts.map((t) => (
+                <span
+                  key={t}
+                  className={t === shown ? undefined : 'toolbar-label-ghost'}
+                  aria-hidden={t === shown ? undefined : true}
+                >
+                  {t}
+                </span>
+              ))}
+            </span>
             {count > 0 && (
               <span className="toolbar-badge">
                 {action === 'pull' ? '↓' : '↑'}&thinsp;{count}

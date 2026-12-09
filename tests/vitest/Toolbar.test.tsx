@@ -108,6 +108,58 @@ describe('Toolbar 的「SVN ▾」菜单（设计 2026-11-25 §7）', () => {
   })
 })
 
+describe('Toolbar 的 Fetch / Pull / Push / Stash 按住 Ctrl 不变宽', () => {
+  function gitButton(action: string): HTMLButtonElement {
+    const el = document.querySelector(`[data-action="${action}"]`)
+    if (!el) throw new Error(`没有 ${action} 按钮`)
+    return el as HTMLButtonElement
+  }
+
+  /** 按钮里排版的全部文字（含隐藏占位的那份）：宽度由它们中最长的决定。 */
+  function laidOutTexts(button: HTMLButtonElement): string[] {
+    return Array.from(button.querySelectorAll('.toolbar-label > span'))
+      .map((s) => s.textContent ?? '')
+      .sort()
+  }
+
+  function mountGit() {
+    render(
+      <Toolbar
+        branch="main"
+        upstream={null}
+        onRun={async () => {}}
+        commandContext={{ worktree: 'C:/repo', branch: 'main', headHash: null }}
+        capabilities={ALL_CAPABILITIES}
+      />,
+    )
+  }
+
+  // 用户报的问题：鼠标停在 Fetch 上，按下 Ctrl 后文字变长、按钮变宽、后面的按钮往右挪，
+  // 一点就点到了旁边那个。宽度只能取决于「两种文字都放得下」，不能取决于当前显示哪个
+  it('按下 Ctrl 前后，每个按钮排版的文字完全一样，只是显示的那个换了', () => {
+    mountGit()
+    const actions = ['fetch', 'pull', 'push', 'stash']
+    const before = actions.map((a) => laidOutTexts(gitButton(a)))
+    // 每个按钮至少排着普通、变体两份文字，否则下面的「前后一样」是空集比空集
+    for (const texts of before) expect(texts.length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByRole('button', { name: 'Fetch' })).toBe(gitButton('fetch'))
+
+    fireEvent.keyDown(window, { key: 'Control' })
+    expect(screen.getByRole('button', { name: 'Fetch all' })).toBe(gitButton('fetch'))
+    expect(screen.getByRole('button', { name: 'Force push' })).toBe(gitButton('push'))
+    expect(actions.map((a) => laidOutTexts(gitButton(a)))).toEqual(before)
+
+    fireEvent.keyUp(window, { key: 'Control' })
+    expect(screen.getByRole('button', { name: 'Fetch' })).toBe(gitButton('fetch'))
+  })
+
+  it('两种文字都排进去，例如 Fetch 按钮里同时有 Fetch 和 Fetch all', () => {
+    mountGit()
+    expect(laidOutTexts(gitButton('fetch'))).toEqual(expect.arrayContaining(['Fetch', 'Fetch all']))
+    expect(laidOutTexts(gitButton('stash'))).toEqual(expect.arrayContaining(['Stash', 'Stash tracked']))
+  })
+})
+
 describe('Toolbar 的「更新」「交付」', () => {
   it('同步被拦住时两个按钮都禁用，悬停说明原因', () => {
     mount('上次交付没有收尾')
