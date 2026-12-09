@@ -1359,3 +1359,27 @@ fn a_commit_shared_with_another_branch_is_not_superseded_by_this_tip() {
     let side = show(&fx, "side:Code/A.cs");
     assert!(side.starts_with("dbg\n"), "side 上的调试行不能丢：{side}");
 }
+
+#[test]
+fn a_commit_reached_only_through_the_mark_is_still_checked() {
+    // 独立 review：失焦快照落在另一条分支 side 的 s1 上（s1 给 A 加了调试行），s1 不在当前分支上。
+    // 整条换只对当前分支成立，s1 要照旧逐个核对；跳过核对的话 side 跟着重放，调试行静默丢掉
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    git(&fx, &["switch", "-q", "-c", "side"]);
+    write(&fx, A, "dbg\n2\n3\n4\n5\n6\n7\n8\n");
+    commit_all(&fx, "side 上的调试行");
+    mark_at(&fx, 1_000);
+    git(&fx, &["switch", "-q", "-"]);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nfinal\n");
+    commit_all(&fx, "最终版");
+    write(&fx, B, "b-local\n");
+    commit_all(&fx, "别的本地工作");
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+
+    let _ = follow(&fx.wc_str(), "op1").unwrap();
+
+    let side = show(&fx, "side:Code/A.cs");
+    assert!(side.starts_with("dbg\n"), "side 上的调试行不能丢：{side}");
+}

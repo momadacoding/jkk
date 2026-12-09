@@ -2107,8 +2107,12 @@ fn supersede_plan(
     // 整条换的路径：分支到 `tip` 的每个 commit 都进 `chain`，`tip` 晚于线索的那段也算
     let named: BTreeSet<String> = eligible.values().flatten().cloned().collect();
     let (whole, tip_commits) = whole_paths(repo, branch, &named, new_base, tip);
+    // 整条换只对当前分支上的 commit 成立。快照那一路可能落在别的分支上（快照写在别的分支上时），那些
+    // commit 照旧逐个核对，否则那条分支跟着重放会丢改动（独立 review）
+    let mut on_tip: BTreeSet<String> = BTreeSet::new();
     if !whole.is_empty() {
         for c in tip_commits.into_iter().filter(|c| !c.local_only) {
+            on_tip.insert(c.oid.clone());
             match eligible.get_mut(&c.oid) {
                 Some(p) => p.extend(whole.iter().cloned()),
                 None => {
@@ -2118,11 +2122,18 @@ fn supersede_plan(
             }
         }
     }
+    let forced = |oid: &str| -> BTreeSet<String> {
+        if on_tip.contains(oid) {
+            eligible[oid].intersection(&whole).cloned().collect()
+        } else {
+            BTreeSet::new()
+        }
+    };
     let everything: BTreeSet<String> = eligible.values().flatten().cloned().collect();
-    // 每个 commit 要逐个核对的路径（整条换的不用核对）
+    // 每个 commit 要逐个核对的路径（当前分支上整条换的不用核对）
     let to_check: BTreeMap<String, BTreeSet<String>> = eligible
         .iter()
-        .map(|(oid, p)| (oid.clone(), p.difference(&whole).cloned().collect()))
+        .map(|(oid, p)| (oid.clone(), p.difference(&forced(oid)).cloned().collect()))
         .collect();
     // 要核对的 commit 的树条目先读齐，blob 一次预读（计划 2026-12-02-follow-speedup-2.md §3.2：现场 7 个
     // 文件起了 28 个 cat-file）。条目与下面循环里用的是同一份，不多读
@@ -2181,9 +2192,7 @@ fn supersede_plan(
                 }
             }
         };
-        check
-            .safe
-            .extend(eligible[&c.oid].intersection(&whole).cloned());
+        check.safe.extend(forced(&c.oid));
         open_after.insert(c.oid.clone(), check.safe.clone());
         plan.insert(c.oid.clone(), check);
     }
