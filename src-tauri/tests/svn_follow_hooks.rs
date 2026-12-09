@@ -489,6 +489,8 @@ fn a_later_commit_is_not_superseded_on_a_path_an_earlier_commit_kept() {
     // 独立 review 第 1 条：C1 加了调试行 B，C2 删掉 B、加了 D，TortoiseSVN 提交的是只有 D 的最终版。
     // C1 单独看不通过（B 不在 SVN 上），照常重放；C2 单独看等于 SVN 版本，换掉的话它删 B 的改动就没了，
     // 分支上又出现 B。前面的 commit 没通过的路径，后面的也不换
+    //
+    // 之后还有 C3 接着改了它：分支顶端与 SVN 不同，不走整条换（2026-12-09 决策日志 T3），仍逐个核对
     let fx = hybrid_with_colleague();
     seed_lines(&fx, A);
     write(&fx, A, "1\n2\nB\n3\n4\n5\n6\n7\n8\n");
@@ -497,6 +499,8 @@ fn a_later_commit_is_not_superseded_on_a_path_an_earlier_commit_kept() {
     let c2 = commit_all(&fx, "删调试行、加 D");
     mark_at(&fx, 1_000);
     hook_commit(&fx, A, 2_000, 2_100);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nD\nE\n");
+    commit_all(&fx, "提交之后接着改");
     let _h = healthy();
 
     let rep = done(&fx);
@@ -506,7 +510,30 @@ fn a_later_commit_is_not_superseded_on_a_path_an_earlier_commit_kept() {
         rep.not_rewritten,
         vec![(c1, vec![A.to_string()]), (c2, vec![A.to_string()])]
     );
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), "1\n2\n3\n4\n5\n6\n7\nD\nE");
+}
+
+#[test]
+fn a_debug_line_does_not_come_back_when_the_tip_equals_svn() {
+    // 同上，没有 C3：分支顶端就是 SVN 版本，C1、C2 整条换掉，B 不会回来，两个提交变空丢掉
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "1\n2\nB\n3\n4\n5\n6\n7\n8\n");
+    commit_all(&fx, "加调试行");
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nD\n");
+    commit_all(&fx, "删调试行、加 D");
+    write(&fx, B, "b-local\n");
+    commit_all(&fx, "别的本地工作");
+    mark_at(&fx, 1_000);
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+
+    let rep = done(&fx);
+
+    assert!(rep.not_rewritten.is_empty(), "{:?}", rep.not_rewritten);
+    assert_eq!(rep.dropped.len(), 2, "{:?}", rep.dropped);
     assert_eq!(show(&fx, "HEAD:Code/A.cs"), "1\n2\n3\n4\n5\n6\n7\nD");
+    assert_eq!(show(&fx, "HEAD:Code/B.cs"), "b-local");
 }
 
 #[test]
@@ -1186,5 +1213,199 @@ fn a_conflict_reports_acknowledged_leaks_apart() {
             assert_eq!(leak_paths(&acknowledged_leaks), vec![A.to_string()]);
         }
         other => panic!("应当转手动跟进：{other:?}"),
+    }
+}
+
+// —— 2026-12-09 现场：跟进进行中用 TortoiseSVN 提交（计划 2026-12-09-follow-commit-during-follow.md）——
+
+/// 第一次走到 `p` 时跑一次 `f`：重试时注入点会再走到，提交只做一次。
+fn once_at(p: fault::Point, f: impl FnOnce() + 'static) -> fault::Armed {
+    let mut f = Some(f);
+    fault::call_at(p, move || {
+        if let Some(f) = f.take() {
+            f();
+        }
+    })
+}
+
+#[test]
+fn a_file_committed_in_tortoise_after_the_recording_is_in_the_new_baseline() {
+    // T1：r74165 在录制之后新增了文件，发布前复核只按录好的文件清单重算、没看到它，基线发布时缺这个
+    // 文件，下一次跟进与分支上的同一个文件撞成 add/add
+    let fx = hybrid_with_colleague();
+    const N: &str = "Code/N.cs";
+    write(&fx, N, "n1\n");
+    commit_all(&fx, "新文件");
+    fx.colleague_commits(B, "b2\n");
+    svn_update(&fx, B);
+    let _h = healthy();
+    let wc = fx.wc();
+    let _c = once_at(fault::Point::Prepared, move || {
+        svn_cmd(&wc, &["add", "--non-interactive", "--", N]);
+        svn_cmd(
+            &wc,
+            &["commit", "-m", "tortoise", "--non-interactive", "--", N],
+        );
+    });
+
+    done(&fx);
+
+    assert_eq!(show(&fx, "svn/base:Code/N.cs"), "n1");
+    assert_eq!(show(&fx, "svn/base:Code/B.cs"), "b2");
+}
+
+#[test]
+fn an_event_that_arrives_after_the_recording_started_is_kept() {
+    // T2：截点原来取在读收件箱那一刻，晚于录制。录制开始之后才到的事件，这次的基线不一定含它，
+    // 要留给下一次跟进
+    let fx = hybrid_with_colleague();
+    fx.colleague_commits(B, "b2\n");
+    svn_update(&fx, B);
+    let _h = healthy();
+    let repo = fx.wc_str();
+    let _c = once_at(fault::Point::Recorded, move || {
+        write_event(
+            &repo,
+            &TsvnEvent {
+                version: 1,
+                kind: "post_commit".to_string(),
+                at_ms: now_ms(),
+                paths: vec![A.to_string()],
+                revision: Some(99),
+                error: None,
+                warned: None,
+            },
+        )
+        .unwrap();
+    });
+
+    done(&fx);
+
+    assert_eq!(inbox_count(&fx), 1, "录制之后到的事件不能当成已处理");
+}
+
+#[test]
+fn a_tortoise_commit_left_on_the_old_baseline_keeps_its_events() {
+    // T2：现场 step.py 被部分跟进留在 r74070，r74164 的事件却按时刻清掉了，下一次跟进认不出是自己的提交
+    let fx = hybrid_with_colleague();
+    write(&fx, A, "a3\n");
+    let t = now_ms();
+    hook_commit(&fx, A, t, t + 100);
+    write(&fx, A, "a4\n");
+    commit_all(&fx, "提交之后的新工作");
+    fx.colleague_commits(B, "b2\n");
+    svn_update(&fx, B);
+    let _h = healthy();
+
+    match follow_auto(&fx.wc_str(), "auto1").unwrap() {
+        AutoFollowOutcome::Done { report } => {
+            let held: Vec<&str> = report.held_back.iter().map(|h| h.path.as_str()).collect();
+            assert_eq!(held, vec![A]);
+        }
+        other => panic!("应当部分跟进：{other:?}"),
+    }
+
+    assert_eq!(
+        inbox_count(&fx),
+        2,
+        "A 留在旧基线上，它的 Pre / Post 都要留着"
+    );
+}
+
+#[test]
+fn every_commit_on_a_file_whose_tip_equals_svn_is_superseded() {
+    // T3：现场 step.py。前一个提交带着 SVN 上没有的调试行，单独核对不通过；后一个提交删掉调试行、改到
+    // 与 SVN 相同。原来前一个照常重放、后一个被挡住，冲突。分支顶端与 SVN 版本一样，两个都换，变空丢掉
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "dbg\n2\n3\n4\n5\n6\n7\nmid\n");
+    commit_all(&fx, "中间版本，带调试行");
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nfinal\n");
+    commit_all(&fx, "最终版");
+    // 分支上还有别的本地工作：顶端与 SVN 不一样，不会整条直接落到基线上
+    write(&fx, B, "b-local\n");
+    commit_all(&fx, "别的本地工作");
+    mark_at(&fx, 1_000);
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+
+    let rep = done(&fx);
+
+    assert_eq!(rep.dropped.len(), 2, "{:?}", rep.dropped);
+    assert!(rep.not_rewritten.is_empty(), "{:?}", rep.not_rewritten);
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), "1\n2\n3\n4\n5\n6\n7\nfinal");
+    assert_eq!(show(&fx, "HEAD:Code/B.cs"), "b-local");
+}
+
+#[test]
+fn a_commit_shared_with_another_branch_is_not_superseded_by_this_tip() {
+    // T3 自查：重放结果按 commit 跨分支共享（memo）。side 从带调试行的 C1 分出去，调试行在 side 上一直
+    // 留着；按 work 的顶端整条换掉 C1，side 跟着重放就静默丢了调试行
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "dbg\n2\n3\n4\n5\n6\n7\nmid\n");
+    commit_all(&fx, "中间版本，带调试行");
+    git(&fx, &["branch", "side"]);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nfinal\n");
+    commit_all(&fx, "最终版");
+    write(&fx, B, "b-local\n");
+    commit_all(&fx, "别的本地工作");
+    mark_at(&fx, 1_000);
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+
+    let _ = follow(&fx.wc_str(), "op1").unwrap();
+
+    let side = show(&fx, "side:Code/A.cs");
+    assert!(side.starts_with("dbg\n"), "side 上的调试行不能丢：{side}");
+}
+
+#[test]
+fn a_commit_reached_only_through_the_mark_is_still_checked() {
+    // 独立 review：失焦快照落在另一条分支 side 的 s1 上（s1 给 A 加了调试行），s1 不在当前分支上。
+    // 整条换只对当前分支成立，s1 要照旧逐个核对；跳过核对的话 side 跟着重放，调试行静默丢掉
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    git(&fx, &["switch", "-q", "-c", "side"]);
+    write(&fx, A, "dbg\n2\n3\n4\n5\n6\n7\n8\n");
+    commit_all(&fx, "side 上的调试行");
+    mark_at(&fx, 1_000);
+    git(&fx, &["switch", "-q", "-"]);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nfinal\n");
+    commit_all(&fx, "最终版");
+    write(&fx, B, "b-local\n");
+    commit_all(&fx, "别的本地工作");
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+
+    let _ = follow(&fx.wc_str(), "op1").unwrap();
+
+    let side = show(&fx, "side:Code/A.cs");
+    assert!(side.starts_with("dbg\n"), "side 上的调试行不能丢：{side}");
+}
+
+#[test]
+fn a_whole_path_that_was_a_directory_earlier_does_not_break_the_follow() {
+    // 第二轮独立 review：整条换原来给分支上每个 commit 都换这条路径，没碰过它的也算。前面的 commit 里它
+    // 还是目录时，重放取条目报「不是文件」，整次跟进失败。目录那个 commit 在快照之后、不在线索里：
+    // 改动之前它不换任何路径，照常重放（这里会是目录 / 文件冲突，交给冲突框），不能变成内部错误
+    let fx = hybrid_with_colleague();
+    const F: &str = "Code/F.cs";
+    write(&fx, B, "b-early\n");
+    commit_all(&fx, "快照之前的工作");
+    mark_at(&fx, 1_000);
+    std::fs::create_dir_all(fx.wc().join(F)).unwrap();
+    write(&fx, "Code/F.cs/inner.cs", "inner\n");
+    commit_all(&fx, "先是目录");
+    std::fs::remove_dir_all(fx.wc().join(F)).unwrap();
+    write(&fx, F, "f-final\n");
+    commit_all(&fx, "目录换成文件");
+    svn_cmd(&fx.wc(), &["add", "--non-interactive", "--", F]);
+    hook_commit(&fx, F, 2_000, 2_100);
+    let _h = healthy();
+
+    match follow(&fx.wc_str(), "op1").unwrap() {
+        FollowOutcome::Done { .. } | FollowOutcome::NeedsManual { .. } => {}
+        other => panic!("不能是内部错误：{other:?}"),
     }
 }

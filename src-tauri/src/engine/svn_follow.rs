@@ -86,8 +86,8 @@ use crate::engine::svn_lock;
 use crate::engine::svn_nodes::{compute_map, read_node_status, NodeStatus};
 use crate::engine::svn_preflight::run_preflight_with;
 use crate::engine::svn_replay::{
-    all_committed, commit_without, commits_between, no_resolved, replay_onto, ConflictStage,
-    ReplayCodes, ReplayCommit, ReplayOpts, ReplayOutcome, Resolution,
+    all_committed, commit_without, commits_between, entries_at, no_resolved, replay_onto,
+    ConflictStage, ReplayCodes, ReplayCommit, ReplayOpts, ReplayOutcome, Resolution,
 };
 use crate::engine::svn_restore_local_only::{
     local_only_commits, record_pending, restorable_paths, restore_locked, RestoreOutcome,
@@ -284,7 +284,8 @@ pub struct FollowReport {
     /// 判定依据（C1h）：钩子健康时按本机事件，否则按作者 + 失焦快照。
     #[serde(default)]
     pub evidence: Evidence,
-    /// 读收件箱的时刻（unix 毫秒）。跟进完成后，早于它的事件都已反映在新基线里，可以清掉。
+    /// 收件箱清理的截点（unix 毫秒）：读收件箱与准备开始两个时刻里早的那个（部分跟进取第一遍开始的
+    /// 时刻）。跟进完成后，不晚于它的事件都已反映在新基线里，可以清掉；碰到 `held_back` 的除外。
     /// 不按钩子判定时为 `None`，收件箱不动。
     #[serde(default)]
     pub evidence_cutoff_ms: Option<i64>,
@@ -638,7 +639,12 @@ fn prepare_auto(repo: &str) -> std::result::Result<Plan, AutoSkip> {
             conflict: None,
         });
     }
-    match prepare(repo, true, Some(&Partial { rec, held }), DiskUse::Off) {
+    let partial = Partial {
+        rec,
+        held,
+        started_ms: plan.started_ms,
+    };
+    match prepare(repo, true, Some(&partial), DiskUse::Off) {
         Ok(p) if auto_blocker(&p).is_none() => Ok(p),
         Ok(_) => Err(first),
         Err(e) => {
@@ -711,6 +717,14 @@ fn staging_blocks_partial(
 struct Partial {
     rec: Recorded,
     held: BTreeMap<String, String>,
+    /// 第一遍准备开始的时刻（[`Plan::started_ms`]）。
+    started_ms: i64,
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 const HELD_OVERLAP: &str =
@@ -1742,6 +1756,8 @@ struct Plan {
     overlap_err: Option<GitError>,
     /// 用磁盘内容替换的文件 → 准备时算的 blob。锁内复核磁盘还是这个（[`still_valid`]）。
     disk_used: BTreeMap<String, String>,
+    /// 准备开始的时刻（unix 毫秒），收件箱清理的截点不晚于它。部分跟进的第二遍沿用第一遍的。
+    started_ms: i64,
 }
 
 /// 判定「是不是我提交的」「早于外部提交吗」的线索（计划 Task 9）。全部拿不准时走保守分支。
@@ -2048,10 +2064,18 @@ impl External {
 /// 一个 commit 能换的路径是它所在的各路线索的并集。线索只覆盖分支的一段前缀（`head` 的祖先），越往新
 /// 能换的路径越少，所以前面 commit 上「不在线索里」的路径到后面也不会重新变成能换，按「没通过」一并
 /// 挡住即可，与只有快照一路时的判法相同。
+///
+/// # 整条路径（[`whole_paths`]）
+///
+/// 线索里的路径在分支顶端 `tip` 与新基线上完全相同时，分支上（到 `tip` 为止）每个碰过它的 commit 都换，
+/// 不逐个核对、不受前面没通过的挡（2026-12-09 现场 step.py：前一个提交带着 SVN 上没有的调试行、核对
+/// 不通过，后一个把文件改到与 SVN 相同，结果前一个照常重放、后一个被挡，冲突）。
 fn supersede_plan(
     repo: &str,
     sources: &[SupersedeSource],
     new_base: &str,
+    branch: &str,
+    tip: &str,
 ) -> BTreeMap<String, SupersedeCheck> {
     let mut plan = BTreeMap::new();
     // 每个 commit 能换的路径；`chain` 从旧到新：每路线索的 commit 本身从旧到新，父提交要么在新基线的
@@ -2080,18 +2104,43 @@ fn supersede_plan(
             }
         }
     }
+    // 整条换的路径：分支到 `tip` 为止碰过它的 commit 都进 `chain`，`tip` 晚于线索的那段也算。
+    // 只对当前分支上碰过它的 commit 强制换。快照那一路可能落在别的分支上（快照写在别的分支上时），那些
+    // commit 照旧逐个核对，否则那条分支跟着重放会丢改动（独立 review）；没碰过它的 commit 不换（第二轮）
+    let named: BTreeSet<String> = eligible.values().flatten().cloned().collect();
+    let touching = whole_paths(repo, branch, &named, new_base, tip);
+    let mut forced_on: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (c, t) in touching {
+        forced_on.insert(c.oid.clone(), t.clone());
+        match eligible.get_mut(&c.oid) {
+            Some(p) => p.extend(t),
+            None => {
+                eligible.insert(c.oid.clone(), t);
+                chain.push(c);
+            }
+        }
+    }
+    let forced = |oid: &str| forced_on.get(oid).cloned().unwrap_or_default();
     let everything: BTreeSet<String> = eligible.values().flatten().cloned().collect();
+    // 每个 commit 要逐个核对的路径（当前分支上整条换的不用核对）
+    let to_check: BTreeMap<String, BTreeSet<String>> = eligible
+        .iter()
+        .map(|(oid, p)| (oid.clone(), p.difference(&forced(oid)).cloned().collect()))
+        .collect();
     // 要核对的 commit 的树条目先读齐，blob 一次预读（计划 2026-12-02-follow-speedup-2.md §3.2：现场 7 个
     // 文件起了 28 个 cat-file）。条目与下面循环里用的是同一份，不多读
     let mut entries: BTreeMap<String, Result<SupersedeEntries>> = BTreeMap::new();
     for c in chain.iter().filter(|c| !c.local_only) {
         if let [parent] = c.parents.as_slice() {
+            if to_check[&c.oid].is_empty() {
+                continue;
+            }
             let read = SupersedeEntries::read(
                 repo,
                 &c.oid,
                 parent,
                 new_base,
-                &eligible[&c.oid],
+                &to_check[&c.oid],
                 &FOLLOW_CODES,
             );
             entries.insert(c.oid.clone(), read);
@@ -2099,7 +2148,7 @@ fn supersede_plan(
     }
     let items: Vec<(&SupersedeEntries, &BTreeSet<String>)> = entries
         .iter()
-        .filter_map(|(oid, e)| e.as_ref().ok().map(|e| (e, &eligible[oid])))
+        .filter_map(|(oid, e)| e.as_ref().ok().map(|e| (e, &to_check[oid])))
         .collect();
     let mut blobs = SupersedeBlobs::preload(repo, &items);
     // 每个 commit 之后还能换的路径
@@ -2118,9 +2167,10 @@ fn supersede_plan(
             open_after.insert(c.oid.clone(), open);
             continue;
         }
-        let paths = &eligible[&c.oid];
+        let paths = &to_check[&c.oid];
         let blocked: BTreeSet<String> = paths.difference(&open).cloned().collect();
-        let check = match entries.get(&c.oid) {
+        let mut check = match entries.get(&c.oid) {
+            _ if paths.is_empty() => SupersedeCheck::default(),
             Some(Ok(e)) => supersede_safe(repo, &c.oid, e, paths, &blocked, &mut blobs),
             other => {
                 let why = match other {
@@ -2134,10 +2184,156 @@ fn supersede_plan(
                 }
             }
         };
+        check.safe.extend(forced(&c.oid));
         open_after.insert(c.oid.clone(), check.safe.clone());
         plan.insert(c.oid.clone(), check);
     }
     plan
+}
+
+/// 分支上碰过整条换路径的一个 commit，和它碰过的那几条（[`whole_paths`]）。
+type Touching = (ReplayCommit, BTreeSet<String>);
+
+/// [`supersede_plan`] 里整条换的：分支到 `tip` 为止碰过整条换路径的 commit 与各自碰过的那几条（从旧到新）。
+///
+/// 一条线索里的路径（有本机提交事件或快照为证），在 `tip` 与新基线里是同一个普通文件、同一个 blob：
+/// 分支上的改动合起来就是 SVN 版本，每个 commit 在它上面的改动都换掉，重放到 `tip` 时内容不变，只是
+/// 中间版本不再单独重放。换不换只影响历史，不影响结果，所以不需要逐个核对（2026-12-09 现场 step.py）。
+///
+/// 不整条换：
+/// - 有 Local-Only commit 碰过它：补丁重放回来时，与「SVN 版本已经含补丁」叠在一起，交给 F3 与泄漏检查；
+/// - 有其他本地分支也含着的 commit 碰过它：重放结果按 commit 跨分支共享（`memo`、`plan_other` 用同一份
+///   `superseded`），「顶端与 SVN 相同」只对当前分支成立。另一条分支从中间版本分出去时，整条换会把那条
+///   分支上的改动静默丢掉；
+/// - 碰过它的 commit 或其父提交里它不是普通文件（目录换成文件等）：重放只能按文件换；
+/// - 分支上有合并提交：重放本来就要求线性；
+/// - 读不出树条目、commit 或分支：一律不整条换，退回逐个核对。
+fn whole_paths(
+    repo: &str,
+    branch: &str,
+    named: &BTreeSet<String>,
+    new_base: &str,
+    tip: &str,
+) -> Vec<Touching> {
+    let none = Vec::new;
+    if named.is_empty() {
+        return none();
+    }
+    let read = |rev: &str| match entries_at(repo, rev, named, &FOLLOW_CODES) {
+        Ok(e) => Some(e),
+        Err(e) => {
+            log::warn!("F2 ①：读不出 {rev} 的树条目，不整条换：{}", e.message);
+            None
+        }
+    };
+    let (Some(at_tip), Some(at_base)) = (read(tip), read(new_base)) else {
+        return none();
+    };
+    let regular = |e: &(String, String)| e.0 == "100644" || e.0 == "100755";
+    let mut whole: BTreeSet<String> = named
+        .iter()
+        .filter(|p| match (at_tip.get(*p), at_base.get(*p)) {
+            (Some(t), Some(b)) => t == b && regular(t),
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    if whole.is_empty() {
+        return none();
+    }
+    let commits = match commits_between(repo, new_base, tip, &FOLLOW_CODES) {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("F2 ①：列不出分支上的 commit，不整条换：{}", e.message);
+            return none();
+        }
+    };
+    let Some(shared_upto) = shared_with_others(repo, branch, &commits) else {
+        return none();
+    };
+    // 每个 commit 碰过的、候选里的路径。没碰过的 commit 不换：换了也不改结果，还要为它多读两次树条目；
+    // 它的树里这条路径还是目录时，重放取条目会报内部错误（第二轮独立 review）
+    let mut touched: Vec<BTreeSet<String>> = Vec::with_capacity(commits.len());
+    for (i, c) in commits.iter().enumerate() {
+        let [parent] = c.parents.as_slice() else {
+            return none();
+        };
+        let t = match touched_paths(repo, parent, &c.oid, &whole) {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("F2 ①：读不出 commit 改过的路径，不整条换：{}", e.message);
+                return none();
+            }
+        };
+        if c.local_only || shared_upto.is_some_and(|s| i <= s) {
+            whole.retain(|p| !t.contains(p));
+        } else if !t.is_empty() {
+            // 换的是父提交与提交两边的条目：任何一边不是普通文件（目录换成文件、符号链接），不整条换
+            for rev in [parent.as_str(), c.oid.as_str()] {
+                match entries_at(repo, rev, &t, &FOLLOW_CODES) {
+                    Ok(e) => whole.retain(|p| e.get(p).is_none_or(regular)),
+                    Err(e) => {
+                        log::warn!("F2 ①：读不出 {rev} 的树条目，不整条换：{}", e.message);
+                        return none();
+                    }
+                }
+            }
+        }
+        touched.push(t);
+    }
+    let touching: Vec<Touching> = commits
+        .into_iter()
+        .zip(touched)
+        .filter(|(c, _)| !c.local_only)
+        .map(|(c, t)| (c, t.intersection(&whole).cloned().collect::<BTreeSet<_>>()))
+        .filter(|(_, t)| !t.is_empty())
+        .collect();
+    for p in &whole {
+        log::info!("F2 ①：{p} 在分支顶端与 SVN 版本相同，分支上改过它的 commit 都换成 SVN 版本");
+    }
+    touching
+}
+
+/// 分支上（`commits`，从旧到新、线性）也在其他本地分支里的那一段的末尾下标：`Some(None)` 是一个都没有。
+/// 读不出分支或公共祖先时 `None`，调用方不整条换。
+///
+/// 线性的分支上，与另一条分支共享的 commit 正好是两者的公共祖先及更早的，取各条分支里最靠后的那个。
+fn shared_with_others(repo: &str, branch: &str, commits: &[ReplayCommit]) -> Option<Option<usize>> {
+    let Some(last) = commits.last() else {
+        return Some(None);
+    };
+    let at: BTreeMap<&str, usize> = commits
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.oid.as_str(), i))
+        .collect();
+    let branches = match local_branches(repo) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("F2 ①：列不出本地分支，不整条换：{}", e.message);
+            return None;
+        }
+    };
+    let mut upto: Option<usize> = None;
+    for b in branches.iter().filter(|b| b.name != branch) {
+        match git_read::merge_base(repo, &last.oid, &b.oid) {
+            Ok(Some(mb)) => {
+                if let Some(&i) = at.get(mb.as_str()) {
+                    upto = Some(upto.map_or(i, |u| u.max(i)));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!(
+                    "F2 ①：算不出与 {} 的公共祖先，不整条换：{}",
+                    b.name,
+                    e.message
+                );
+                return None;
+            }
+        }
+    }
+    Some(upto)
 }
 
 /// F2 ① 的一路线索：`head` 和它的祖先（新基线的历史除外）都早于我在 `paths` 上的 SVN 提交，
@@ -2334,6 +2530,10 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     // 要等它读完再动手（2026-11-27 事故报告第 ① 条，第二轮独立 review 第 3 条）。登记随本函数返回
     // 注销，调用方之后自己拿锁，不会等到自己身上
     let _read = svn_lock::background_read(repo)?;
+    // 收件箱清理的截点（[`FollowReport::evidence_cutoff_ms`]）：在读工作副本之前取。之后才到的事件，
+    // 这次的基线不一定含它。部分跟进的第二遍复用第一遍的录制，截点也沿用第一遍的（2026-12-09 现场：
+    // 第二遍重新取截点，录制之后提交的 r74165 被当成已处理清掉）
+    let started_ms = partial.map_or_else(unix_now_ms, |p| p.started_ms);
     if svn_journal::read(repo)?.is_some() {
         return Err(unfinished());
     }
@@ -2381,6 +2581,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                 Some(p) => p.rec.clone(),
                 None => record_from_old_base(repo, &cfg, &old_base)?,
             };
+            fault::reach(fault::Point::Recorded, None);
             let rec = match partial {
                 Some(p) => partial_record(repo, &old_base, &full, &p.held)?,
                 None => full.clone(),
@@ -2469,7 +2670,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     // 快照写漏时也认得出（2026-11-30 使用报告方案 A）
     sources.extend(reflog_sources(repo, &who, &ext.changes, &old_head));
     // 换之前逐个提交核对，改动不全在 SVN 版本里就不换（2026-11-26 使用报告第 6.2 节）
-    let plan = supersede_plan(repo, &sources, &new_base);
+    let plan = supersede_plan(repo, &sources, &new_base, &branch, &old_head);
     // 事后排查要的输入与结论（2026-11-30 使用报告方案 D：现场只能从 reflog 和收件箱倒推当时的快照）
     // 性能记录不带路径、分支名、错误原文（设计 2026-11-12-performance-monitor-design §4.5）：只记数量、
     // revision 号、毫秒时刻和 10 位 oid。oid 不是仓库内容，现场倒推要拿它对 reflog
@@ -2544,7 +2745,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         } else {
             Evidence::Heuristic
         },
-        evidence_cutoff_ms: who.events_read_at_ms,
+        evidence_cutoff_ms: who.events_read_at_ms.map(|t| t.min(started_ms)),
         held_back,
         ..Default::default()
     };
@@ -2758,6 +2959,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         who,
         overlap_err,
         disk_used,
+        started_ms,
     })
 }
 
@@ -3848,11 +4050,59 @@ fn still_valid(repo: &str, plan: &Plan) -> Result<Recheck> {
         compute_map(&map.repos_root, &map.uuid, &files, &nodes, map.gone.clone()),
         Ok(again) if again == *map
     );
-    Ok(if same {
+    // 映射只按录好的文件清单重算，清单外录制之后才提交的文件看不到（2026-12-09 现场 r74165：基线发布时
+    // 缺它，下一次跟进与分支上的同一个文件撞成 add/add）
+    let appeared = plan
+        .rec
+        .as_ref()
+        .map(|r| committed_after_recording(repo, &r.nodes, &nodes))
+        .unwrap_or_default();
+    if !appeared.is_empty() {
+        log::info!(
+            "发布前复核：录制之后又提交了 {} 个文件（{}），重新准备",
+            appeared.len(),
+            appeared.join("、")
+        );
+    }
+    Ok(if same && appeared.is_empty() {
         Recheck::Valid { nodes: Some(nodes) }
     } else {
         Recheck::Changed
     })
+}
+
+/// 录制时还不是「已提交的版本化文件」、此刻是了的路径（[`still_valid`]）。
+///
+/// 两边用同一个判法：录制读的是 `svn status`，里面有未版本控制的条目，此刻读的可能是 wc.db，没有。
+/// 只比路径的话，录制时还是 `?` 的文件提交之后路径不变，就漏了（现场两个新文件提交前都在磁盘上）。
+///
+/// 只认带服务器 revision、有最后修改 revision 的文件：`svn add` 了还没提交的、未版本控制的、被忽略的
+/// 都不是 SVN 内容，算进来会让构建产物把自动跟进一直卡在「仓库在变」。目录不算：两条读法给目录的形状
+/// 不完全一样（`svn_wcdb::node_statuses` 的说明），新目录里的文件会被算到。
+fn committed_after_recording(
+    repo: &str,
+    recorded: &[NodeStatus],
+    now: &[NodeStatus],
+) -> Vec<String> {
+    let committed = |n: &NodeStatus| {
+        n.node_rev.is_some()
+            && n.commit_rev.is_some()
+            && !n.copied
+            && !matches!(
+                n.item.as_str(),
+                "added" | "replaced" | "unversioned" | "ignored" | "external"
+            )
+    };
+    let before: BTreeSet<&str> = recorded
+        .iter()
+        .filter(|n| committed(n))
+        .map(|n| n.path.as_str())
+        .collect();
+    now.iter()
+        .filter(|n| committed(n) && !before.contains(n.path.as_str()))
+        .filter(|n| Path::new(repo).join(&n.path).is_file())
+        .map(|n| n.path.clone())
+        .collect()
 }
 
 /// 跟进发布之后的判定，随结局带回前端，前端不再为它扫一遍 `svn status`（2026-11-24 分析方案 4）。
@@ -4343,18 +4593,35 @@ fn finish(repo: &str, j: &mut Journal) -> Result<FollowOutcome> {
     }
     // 换成收尾这一刻的快照，不留空窗（2026-11-26 使用报告第 2.4 节）
     renew_mark_after_follow(repo);
-    // 跟进完成：读收件箱之前到的事件都已反映在新基线里（C1h）。之后才到的留给下一次
+    // 跟进完成：准备开始之前到的事件都已反映在新基线里（C1h），留在旧基线上的文件除外。之后才到的、
+    // 碰到留下的文件的，留给下一次
     if let Some(cutoff) = report.evidence_cutoff_ms {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
-        prune_inbox(repo, &|e| e.at_ms <= cutoff, now);
+        let held: Vec<&str> = report.held_back.iter().map(|h| h.path.as_str()).collect();
+        prune_inbox(
+            repo,
+            &|e| e.at_ms <= cutoff && !touches_held(&e.paths, &held),
+            unix_now_ms(),
+        );
     }
     trim_pins(repo, &j.opid);
     fault::reach(fault::Point::BeforeFinish, None);
     svn_journal::remove(repo)?;
     Ok(FollowOutcome::Done {
         report: Box::new(report),
+    })
+}
+
+/// 事件的路径碰到部分跟进留在旧基线上的文件：路径就是它，或者是它所在的目录（提交框里勾的是目录）。
+///
+/// 这类事件的提交没进新基线（2026-12-09 现场：step.py 留在 r74070，r74164 的事件却被清掉，下一次跟进
+/// 认不出是自己的提交）。整条事件留着：别的路径已经在基线里，下一次跟进不会再带进来，线索用不上，无害。
+fn touches_held(paths: &[String], held: &[&str]) -> bool {
+    paths.iter().any(|p| {
+        held.iter().any(|h| {
+            *h == p.as_str()
+                || h.strip_prefix(p.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        })
     })
 }
 
@@ -4594,6 +4861,8 @@ pub mod fault {
     /// 发布途中可注入的位置，按执行顺序。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Point {
+        /// 准备阶段录完新基线，还没读收件箱
+        Recorded,
         /// 准备阶段做完，还没拿同步锁
         Prepared,
         /// journal 写好，还没动 `svn/base`
