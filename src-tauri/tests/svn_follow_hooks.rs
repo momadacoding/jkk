@@ -1383,3 +1383,29 @@ fn a_commit_reached_only_through_the_mark_is_still_checked() {
     let side = show(&fx, "side:Code/A.cs");
     assert!(side.starts_with("dbg\n"), "side 上的调试行不能丢：{side}");
 }
+
+#[test]
+fn a_whole_path_that_was_a_directory_earlier_does_not_break_the_follow() {
+    // 第二轮独立 review：整条换原来给分支上每个 commit 都换这条路径，没碰过它的也算。前面的 commit 里它
+    // 还是目录时，重放取条目报「不是文件」，整次跟进失败。目录那个 commit 在快照之后、不在线索里：
+    // 改动之前它不换任何路径，照常重放（这里会是目录 / 文件冲突，交给冲突框），不能变成内部错误
+    let fx = hybrid_with_colleague();
+    const F: &str = "Code/F.cs";
+    write(&fx, B, "b-early\n");
+    commit_all(&fx, "快照之前的工作");
+    mark_at(&fx, 1_000);
+    std::fs::create_dir_all(fx.wc().join(F)).unwrap();
+    write(&fx, "Code/F.cs/inner.cs", "inner\n");
+    commit_all(&fx, "先是目录");
+    std::fs::remove_dir_all(fx.wc().join(F)).unwrap();
+    write(&fx, F, "f-final\n");
+    commit_all(&fx, "目录换成文件");
+    svn_cmd(&fx.wc(), &["add", "--non-interactive", "--", F]);
+    hook_commit(&fx, F, 2_000, 2_100);
+    let _h = healthy();
+
+    match follow(&fx.wc_str(), "op1").unwrap() {
+        FollowOutcome::Done { .. } | FollowOutcome::NeedsManual { .. } => {}
+        other => panic!("不能是内部错误：{other:?}"),
+    }
+}

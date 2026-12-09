@@ -2104,31 +2104,23 @@ fn supersede_plan(
             }
         }
     }
-    // 整条换的路径：分支到 `tip` 的每个 commit 都进 `chain`，`tip` 晚于线索的那段也算
+    // 整条换的路径：分支到 `tip` 为止碰过它的 commit 都进 `chain`，`tip` 晚于线索的那段也算。
+    // 只对当前分支上碰过它的 commit 强制换。快照那一路可能落在别的分支上（快照写在别的分支上时），那些
+    // commit 照旧逐个核对，否则那条分支跟着重放会丢改动（独立 review）；没碰过它的 commit 不换（第二轮）
     let named: BTreeSet<String> = eligible.values().flatten().cloned().collect();
-    let (whole, tip_commits) = whole_paths(repo, branch, &named, new_base, tip);
-    // 整条换只对当前分支上的 commit 成立。快照那一路可能落在别的分支上（快照写在别的分支上时），那些
-    // commit 照旧逐个核对，否则那条分支跟着重放会丢改动（独立 review）
-    let mut on_tip: BTreeSet<String> = BTreeSet::new();
-    if !whole.is_empty() {
-        for c in tip_commits.into_iter().filter(|c| !c.local_only) {
-            on_tip.insert(c.oid.clone());
-            match eligible.get_mut(&c.oid) {
-                Some(p) => p.extend(whole.iter().cloned()),
-                None => {
-                    eligible.insert(c.oid.clone(), whole.clone());
-                    chain.push(c);
-                }
+    let touching = whole_paths(repo, branch, &named, new_base, tip);
+    let mut forced_on: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (c, t) in touching {
+        forced_on.insert(c.oid.clone(), t.clone());
+        match eligible.get_mut(&c.oid) {
+            Some(p) => p.extend(t),
+            None => {
+                eligible.insert(c.oid.clone(), t);
+                chain.push(c);
             }
         }
     }
-    let forced = |oid: &str| -> BTreeSet<String> {
-        if on_tip.contains(oid) {
-            eligible[oid].intersection(&whole).cloned().collect()
-        } else {
-            BTreeSet::new()
-        }
-    };
+    let forced = |oid: &str| forced_on.get(oid).cloned().unwrap_or_default();
     let everything: BTreeSet<String> = eligible.values().flatten().cloned().collect();
     // 每个 commit 要逐个核对的路径（当前分支上整条换的不用核对）
     let to_check: BTreeMap<String, BTreeSet<String>> = eligible
@@ -2199,7 +2191,10 @@ fn supersede_plan(
     plan
 }
 
-/// [`supersede_plan`] 里整条换的路径，以及分支到 `tip` 的 commit（从旧到新）。
+/// 分支上碰过整条换路径的一个 commit，和它碰过的那几条（[`whole_paths`]）。
+type Touching = (ReplayCommit, BTreeSet<String>);
+
+/// [`supersede_plan`] 里整条换的：分支到 `tip` 为止碰过整条换路径的 commit 与各自碰过的那几条（从旧到新）。
 ///
 /// 一条线索里的路径（有本机提交事件或快照为证），在 `tip` 与新基线里是同一个普通文件、同一个 blob：
 /// 分支上的改动合起来就是 SVN 版本，每个 commit 在它上面的改动都换掉，重放到 `tip` 时内容不变，只是
@@ -2210,6 +2205,7 @@ fn supersede_plan(
 /// - 有其他本地分支也含着的 commit 碰过它：重放结果按 commit 跨分支共享（`memo`、`plan_other` 用同一份
 ///   `superseded`），「顶端与 SVN 相同」只对当前分支成立。另一条分支从中间版本分出去时，整条换会把那条
 ///   分支上的改动静默丢掉；
+/// - 碰过它的 commit 或其父提交里它不是普通文件（目录换成文件等）：重放只能按文件换；
 /// - 分支上有合并提交：重放本来就要求线性；
 /// - 读不出树条目、commit 或分支：一律不整条换，退回逐个核对。
 fn whole_paths(
@@ -2218,8 +2214,8 @@ fn whole_paths(
     named: &BTreeSet<String>,
     new_base: &str,
     tip: &str,
-) -> (BTreeSet<String>, Vec<ReplayCommit>) {
-    let none = || (BTreeSet::new(), Vec::new());
+) -> Vec<Touching> {
+    let none = Vec::new;
     if named.is_empty() {
         return none();
     }
@@ -2255,24 +2251,47 @@ fn whole_paths(
     let Some(shared_upto) = shared_with_others(repo, branch, &commits) else {
         return none();
     };
+    // 每个 commit 碰过的、候选里的路径。没碰过的 commit 不换：换了也不改结果，还要为它多读两次树条目；
+    // 它的树里这条路径还是目录时，重放取条目会报内部错误（第二轮独立 review）
+    let mut touched: Vec<BTreeSet<String>> = Vec::with_capacity(commits.len());
     for (i, c) in commits.iter().enumerate() {
         let [parent] = c.parents.as_slice() else {
             return none();
         };
+        let t = match touched_paths(repo, parent, &c.oid, &whole) {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("F2 ①：读不出 commit 改过的路径，不整条换：{}", e.message);
+                return none();
+            }
+        };
         if c.local_only || shared_upto.is_some_and(|s| i <= s) {
-            match touched_paths(repo, parent, &c.oid, &whole) {
-                Ok(t) => whole.retain(|p| !t.contains(p)),
-                Err(e) => {
-                    log::warn!("F2 ①：读不出 commit 改过的路径，不整条换：{}", e.message);
-                    return none();
+            whole.retain(|p| !t.contains(p));
+        } else if !t.is_empty() {
+            // 换的是父提交与提交两边的条目：任何一边不是普通文件（目录换成文件、符号链接），不整条换
+            for rev in [parent.as_str(), c.oid.as_str()] {
+                match entries_at(repo, rev, &t, &FOLLOW_CODES) {
+                    Ok(e) => whole.retain(|p| e.get(p).is_none_or(regular)),
+                    Err(e) => {
+                        log::warn!("F2 ①：读不出 {rev} 的树条目，不整条换：{}", e.message);
+                        return none();
+                    }
                 }
             }
         }
+        touched.push(t);
     }
+    let touching: Vec<Touching> = commits
+        .into_iter()
+        .zip(touched)
+        .filter(|(c, _)| !c.local_only)
+        .map(|(c, t)| (c, t.intersection(&whole).cloned().collect::<BTreeSet<_>>()))
+        .filter(|(_, t)| !t.is_empty())
+        .collect();
     for p in &whole {
         log::info!("F2 ①：{p} 在分支顶端与 SVN 版本相同，分支上改过它的 commit 都换成 SVN 版本");
     }
-    (whole, commits)
+    touching
 }
 
 /// 分支上（`commits`，从旧到新、线性）也在其他本地分支里的那一段的末尾下标：`Some(None)` 是一个都没有。

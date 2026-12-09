@@ -11,7 +11,7 @@
 | T3 整条路径 supersede | 完成 | `svn_follow.rs`（`supersede_plan`、`whole_paths`） | 新用例改前 `NeedsManual`（与现场同一句「分支上有 2 个提交改过它」）、改后通过 |
 
 全部验证（2026-12-09，worktree `follow-commit-during-follow`，含 review 修复之后重跑）：`cargo fmt --check`、
-`cargo clippy --all-targets` 无告警；`cargo test --lib` 262 过；`svn_follow_hooks` 47 过；跟进相关的 28 个测试二进制（`svn_follow*`、`tsvn_inbox`、`svn_backend`、`svn_journal`、
+`cargo clippy --all-targets` 无告警；`cargo test --lib` 262 过；`svn_follow_hooks` 48 过；跟进相关的 28 个测试二进制（`svn_follow*`、`tsvn_inbox`、`svn_backend`、`svn_journal`、
 `svn_leak`、`svn_recheck_wcdb*`、`svn_restore_local_only`、`svn_supersede_blobs`）分三批全过。其余测试二进制没跑：
 改动只在 `svn_follow.rs`，全量会被内存回收。
 
@@ -77,5 +77,14 @@
   包括只经失焦快照那一路进来、不在当前分支上的 commit（快照写在别的分支上时），这些 commit 连核对都跳过了，
   另一条分支跟着重放会丢改动（`a_commit_reached_only_through_the_mark_is_still_checked`，修前 side 上的调试行
   没了）。改为只对当前分支到 `tip` 的 commit 强制换，其余照旧走 `supersede_safe`。
+- **第二轮独立 review 发现并修掉的回归**：整条换原来给当前分支上每个 commit 都换这条路径，没碰过它的也算。
+  前面的 commit 里这条路径还是目录时，重放取条目报「不是文件」，整次跟进变成内部错误
+  （`a_whole_path_that_was_a_directory_earlier_does_not_break_the_follow`，修前 `Refused svn_follow_replay_failed`）；
+  每个 commit 还要多读两次树条目。改为只对碰过它的 commit 换它碰过的那几条；碰过它的 commit 或父提交里它
+  不是普通文件时不整条换。
+- **改动之前就有的问题（没修，记下）**：线索里的 commit 本身碰到「这条路径在该 commit 里是目录」时，
+  `pre_check` 按「不是普通文件、整个文件的操作」直接放行进 `safe`，重放同样会报「不是文件」。第二轮用例第一版
+  就是撞上的这一支，所以改成目录 commit 落在线索之后的形状，只测本 PR 引入的那一支。要修得改 `pre_check`
+  对目录的判法，影响原有 F2 ① 的语义，另开处理。
 - **计划没写的坑**：新用例第一版分支上只有 A 的两个提交，顶端整体等于新基线，走「整条直接落到基线」的捷径，
   没复现冲突。加一个别的本地提交（B）后复现出与现场同一句「分支上有 2 个提交改过它」。
