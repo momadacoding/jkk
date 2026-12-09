@@ -134,29 +134,34 @@ describe('Toolbar 的 Fetch / Pull / Push / Stash 按住 Ctrl 不变宽', () => 
     )
   }
 
+  const tagOf = (a: string) => gitButton(a).querySelector('.toolbar-keytip')?.textContent ?? null
+
   // 用户报的问题：鼠标停在 Fetch 上，按下 Ctrl 后文字变长、按钮变宽、后面的按钮往右挪，
-  // 一点就点到了旁边那个。宽度只能取决于「两种文字都放得下」，不能取决于当前显示哪个
-  it('按下 Ctrl 前后，每个按钮排版的文字完全一样，只是显示的那个换了', () => {
+  // 一点就点到了旁边那个。按钮里排版的文字（决定宽度）按 Ctrl 前后必须完全一样
+  it('按下 Ctrl 前后，每个按钮排版的文字完全一样', () => {
     mountGit()
     const actions = ['fetch', 'pull', 'push', 'stash']
     const before = actions.map((a) => laidOutTexts(gitButton(a)))
-    // 每个按钮至少排着普通、变体两份文字，否则下面的「前后一样」是空集比空集
-    for (const texts of before) expect(texts.length).toBeGreaterThanOrEqual(2)
+    // 每个按钮都排着名字，否则下面的「前后一样」是空集比空集
+    expect(before.map((t) => t.includes('…') && t.length === 2)).toEqual([true, true, true, true])
+
+    fireEvent.keyDown(window, { key: 'Control' })
+    expect(actions.map((a) => laidOutTexts(gitButton(a)))).toEqual(before)
+  })
+
+  it('按住 Ctrl：可访问名称换成变体全名，按钮下挂出小标签；松开后都恢复', () => {
+    mountGit()
     expect(screen.getByRole('button', { name: 'Fetch' })).toBe(gitButton('fetch'))
+    expect(tagOf('fetch')).toBeNull()
 
     fireEvent.keyDown(window, { key: 'Control' })
     expect(screen.getByRole('button', { name: 'Fetch all' })).toBe(gitButton('fetch'))
     expect(screen.getByRole('button', { name: 'Force push' })).toBe(gitButton('push'))
-    expect(actions.map((a) => laidOutTexts(gitButton(a)))).toEqual(before)
+    expect(['fetch', 'pull', 'push', 'stash'].map(tagOf)).toEqual(['all', 'rebase', 'force', 'tracked'])
 
     fireEvent.keyUp(window, { key: 'Control' })
     expect(screen.getByRole('button', { name: 'Fetch' })).toBe(gitButton('fetch'))
-  })
-
-  it('两种文字都排进去，例如 Fetch 按钮里同时有 Fetch 和 Fetch all', () => {
-    mountGit()
-    expect(laidOutTexts(gitButton('fetch'))).toEqual(expect.arrayContaining(['Fetch', 'Fetch all']))
-    expect(laidOutTexts(gitButton('stash'))).toEqual(expect.arrayContaining(['Stash', 'Stash tracked']))
+    expect(tagOf('fetch')).toBeNull()
   })
 })
 

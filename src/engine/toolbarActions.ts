@@ -17,8 +17,13 @@ export function visibleToolbarActions(caps: Capabilities): ToolbarAction[] {
 }
 
 export interface ToolbarPlan {
-  /** 按钮上显示的文字。按住 Ctrl 时必须变化，否则变体功能无从发现。 */
+  /** 这次要做的动作的全名（`Fetch all`），作按钮的可访问名称；按钮上显示的始终是普通动作的名字。 */
   label: string
+  /**
+   * 按住 Ctrl 时挂在按钮下方的小标签（`all`），说明这一下会做成变体，否则变体功能无从发现；
+   * 不按 Ctrl 时为 `null`。不写进按钮文字：文字一变按钮就变宽，鼠标下面就换成了别的按钮。
+   */
+  tag: string | null
   /** 要 invoke 的 Tauri 命令名。 */
   command: string
   /** 除 path 之外的参数。 */
@@ -44,6 +49,7 @@ export function planToolbarAction(
     case 'fetch':
       return {
         label: ctrl ? 'Fetch all' : 'Fetch',
+        tag: ctrl ? 'all' : null,
         command: 'fetch',
         args: { all: ctrl },
         confirm: null,
@@ -52,6 +58,7 @@ export function planToolbarAction(
     case 'pull':
       return {
         label: ctrl ? 'Pull (rebase)' : 'Pull',
+        tag: ctrl ? 'rebase' : null,
         command: 'pull',
         args: { rebase: ctrl },
         confirm: null,
@@ -60,6 +67,7 @@ export function planToolbarAction(
     case 'push':
       return {
         label: ctrl ? 'Force push' : 'Push',
+        tag: ctrl ? 'force' : null,
         command: 'push',
         args: { force: ctrl },
         // 工具栏上唯一可能覆盖远程历史的动作，值得拦一道
@@ -73,6 +81,7 @@ export function planToolbarAction(
       // 切分支、修 bug 时很容易混进别的提交。Ctrl 留给少数只想收已跟踪文件的时候
       return {
         label: ctrl ? 'Stash tracked' : 'Stash',
+        tag: ctrl ? 'tracked' : null,
         command: 'stash_push',
         args: { message: null, includeUntracked: !ctrl },
         confirm: null,

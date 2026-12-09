@@ -180,21 +180,19 @@ export function Toolbar({
       {visibleToolbarActions(capabilities).map((action) => {
         const plan = planToolbarAction(action, ctrl, branch)
         const count = badge(action)
-        const shown = busy === action ? '…' : plan.label
-        // 普通、变体两种文字（和执行中的「…」）叠在同一格里全部排版，只显示当前那个：
-        // 按钮宽度由最长的那个决定，按下 Ctrl 不会变宽、把后面的按钮挤走，
-        // 鼠标停着不动时按住 Ctrl 再点，点到的还是原来那个按钮
-        const texts = [
-          planToolbarAction(action, false, branch).label,
-          planToolbarAction(action, true, branch).label,
-          '…',
-        ]
+        // 按钮上始终是普通动作的名字，按 Ctrl 只换色、在下方挂一个小标签（plan.tag）：
+        // 文字不变按钮就不变宽，鼠标停着不动按住 Ctrl 再点，点到的还是原来那个按钮。
+        // 执行中的「…」和名字叠在同一格里排版，转圈时按钮也不缩
+        const name = planToolbarAction(action, false, branch).label
+        const shown = busy === action ? '…' : name
+        const texts = [name, '…']
         return (
           <button
             key={action}
             className={`toolbar-button${ctrl ? ' variant' : ''}`}
             disabled={busy !== null}
             title={plan.title ?? undefined}
+            aria-label={plan.label}
             onClick={() => void run(action)}
             data-action={action}
           >
@@ -212,6 +210,11 @@ export function Toolbar({
             {count > 0 && (
               <span className="toolbar-badge">
                 {action === 'pull' ? '↓' : '↑'}&thinsp;{count}
+              </span>
+            )}
+            {plan.tag && (
+              <span className="toolbar-keytip" aria-hidden>
+                {plan.tag}
               </span>
             )}
           </button>
