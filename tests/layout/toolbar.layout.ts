@@ -11,28 +11,25 @@ function rects(page: Page) {
 }
 
 // 用户报的问题：鼠标停在一个按钮上，按住 Ctrl 后文字变长、按钮变宽、后面的按钮往右挪，
-// 一点就点到了旁边那个。jsdom 不做布局，只能在这里真量
-test('按住 Ctrl 前后，Fetch / Pull / Push / Stash 位置和宽度都不变', async ({ page }) => {
+// 一点就点到了旁边那个。jsdom 不做布局，只能在这里真量；顺带用真实的 Ctrl+点击
+// 确认跑的是变体（变体只看点击事件的 ctrlKey，按钮上看不出 Ctrl 状态）
+test('鼠标停在 Pull 上按住 Ctrl：四个按钮不动，点下去是 Pull (rebase)', async ({ page }) => {
   await page.setViewportSize({ width: 800, height: 600 })
   await page.goto('/tests/layout/harness.html?scenario=toolbar-ctrl')
   await expect(page.locator('[data-action="stash"]')).toBeVisible()
 
   const before = await rects(page)
-  // 鼠标停在 Pull 正中，再按住 Ctrl：变体文字出现，鼠标下面仍是 Pull
   const pull = page.locator('[data-action="pull"]')
   await pull.hover()
   await page.keyboard.down('Control')
-  // 等 Ctrl 状态真的渲染出来再量：按钮外观不变，能看出来的只有可访问名称换成了变体全名。
-  // 不能用 toHaveText 之类看文字的等法，否则量到的可能是按下之前的位置
-  await expect(page.getByRole('button', { name: /^Pull \(rebase\)/ })).toBeVisible()
   const after = await rects(page)
-  const box = (await pull.boundingBox())!
-  const hit = await page.evaluate(
-    ({ x, y }) => document.elementFromPoint(x, y)?.closest('[data-action]')?.getAttribute('data-action'),
-    { x: box.x + box.width / 2, y: box.y + box.height / 2 },
-  )
+  // 不挪鼠标，就在原地点下去
+  await page.mouse.down()
+  await page.mouse.up()
   await page.keyboard.up('Control')
 
   expect(after).toEqual(before)
-  expect(hit).toBe('pull')
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { __toolbarRuns?: unknown[] }).__toolbarRuns))
+    .toEqual([{ command: 'pull', args: { rebase: true } }])
 })

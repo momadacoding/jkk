@@ -455,13 +455,16 @@ const SCENES: Record<string, () => ReactNode> = {
       </div>
     </div>
   ),
-  // 工具栏不是弹框，不进 SCENARIOS：toolbar.layout.ts 量按住 Ctrl 前后按钮挪没挪；
-  // 带上落后 / 领先数，徽标也在按钮里占宽度
+  // 工具栏不是弹框，不进 SCENARIOS：toolbar.layout.ts 量按住 Ctrl 前后按钮挪没挪、
+  // Ctrl+点击跑的是不是变体（记在 window.__toolbarRuns 里）；带上落后 / 领先数，徽标也在按钮里占宽度
   'toolbar-ctrl': () => (
     <Toolbar
       branch="main"
       upstream={{ branch: 'main', upstream: 'origin/main', ahead: 3, behind: 12 }}
-      onRun={async () => {}}
+      onRun={async (command, args) => {
+        const w = window as unknown as { __toolbarRuns?: unknown[] }
+        ;(w.__toolbarRuns ??= []).push({ command, args })
+      }}
       commandContext={{ worktree: 'C:/repo', branch: 'main', headHash: 'abc1234' }}
       capabilities={ALL_CAPABILITIES}
     />

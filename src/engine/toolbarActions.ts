@@ -17,7 +17,7 @@ export function visibleToolbarActions(caps: Capabilities): ToolbarAction[] {
 }
 
 export interface ToolbarPlan {
-  /** 这次要做的动作的全名（`Fetch all`），作按钮的可访问名称；按钮上显示的始终是普通动作的名字。 */
+  /** 动作的名字（`Fetch` / `Fetch all`）。按钮上始终显示普通动作的；变体的写进悬停说明。 */
   label: string
   /** 要 invoke 的 Tauri 命令名。 */
   command: string

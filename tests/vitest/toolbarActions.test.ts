@@ -67,7 +67,7 @@ describe('planToolbarAction', () => {
     }
   })
 
-  it('变体动作的全名与普通动作不同（作按钮的可访问名称）', () => {
+  it('变体的名字与普通动作不同（悬停说明里靠它区分两种点法）', () => {
     for (const action of ['fetch', 'pull', 'push', 'stash'] as const) {
       const plain = planToolbarAction(action, false, 'master').label
       const ctrl = planToolbarAction(action, true, 'master').label
