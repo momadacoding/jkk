@@ -2074,6 +2074,7 @@ fn supersede_plan(
     repo: &str,
     sources: &[SupersedeSource],
     new_base: &str,
+    branch: &str,
     tip: &str,
 ) -> BTreeMap<String, SupersedeCheck> {
     let mut plan = BTreeMap::new();
@@ -2105,7 +2106,7 @@ fn supersede_plan(
     }
     // 整条换的路径：分支到 `tip` 的每个 commit 都进 `chain`，`tip` 晚于线索的那段也算
     let named: BTreeSet<String> = eligible.values().flatten().cloned().collect();
-    let (whole, tip_commits) = whole_paths(repo, &named, new_base, tip);
+    let (whole, tip_commits) = whole_paths(repo, branch, &named, new_base, tip);
     if !whole.is_empty() {
         for c in tip_commits.into_iter().filter(|c| !c.local_only) {
             match eligible.get_mut(&c.oid) {
@@ -2197,10 +2198,14 @@ fn supersede_plan(
 ///
 /// 不整条换：
 /// - 有 Local-Only commit 碰过它：补丁重放回来时，与「SVN 版本已经含补丁」叠在一起，交给 F3 与泄漏检查；
+/// - 有其他本地分支也含着的 commit 碰过它：重放结果按 commit 跨分支共享（`memo`、`plan_other` 用同一份
+///   `superseded`），「顶端与 SVN 相同」只对当前分支成立。另一条分支从中间版本分出去时，整条换会把那条
+///   分支上的改动静默丢掉；
 /// - 分支上有合并提交：重放本来就要求线性；
-/// - 读不出树条目或 commit：一律不整条换，退回逐个核对。
+/// - 读不出树条目、commit 或分支：一律不整条换，退回逐个核对。
 fn whole_paths(
     repo: &str,
+    branch: &str,
     named: &BTreeSet<String>,
     new_base: &str,
     tip: &str,
@@ -2238,18 +2243,18 @@ fn whole_paths(
             return none();
         }
     };
-    for c in &commits {
+    let Some(shared_upto) = shared_with_others(repo, branch, &commits) else {
+        return none();
+    };
+    for (i, c) in commits.iter().enumerate() {
         let [parent] = c.parents.as_slice() else {
             return none();
         };
-        if c.local_only {
+        if c.local_only || shared_upto.is_some_and(|s| i <= s) {
             match touched_paths(repo, parent, &c.oid, &whole) {
                 Ok(t) => whole.retain(|p| !t.contains(p)),
                 Err(e) => {
-                    log::warn!(
-                        "F2 ①：读不出 Local-Only commit 改过的路径，不整条换：{}",
-                        e.message
-                    );
+                    log::warn!("F2 ①：读不出 commit 改过的路径，不整条换：{}", e.message);
                     return none();
                 }
             }
@@ -2259,6 +2264,48 @@ fn whole_paths(
         log::info!("F2 ①：{p} 在分支顶端与 SVN 版本相同，分支上改过它的 commit 都换成 SVN 版本");
     }
     (whole, commits)
+}
+
+/// 分支上（`commits`，从旧到新、线性）也在其他本地分支里的那一段的末尾下标：`Some(None)` 是一个都没有。
+/// 读不出分支或公共祖先时 `None`，调用方不整条换。
+///
+/// 线性的分支上，与另一条分支共享的 commit 正好是两者的公共祖先及更早的，取各条分支里最靠后的那个。
+fn shared_with_others(repo: &str, branch: &str, commits: &[ReplayCommit]) -> Option<Option<usize>> {
+    let Some(last) = commits.last() else {
+        return Some(None);
+    };
+    let at: BTreeMap<&str, usize> = commits
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.oid.as_str(), i))
+        .collect();
+    let branches = match local_branches(repo) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("F2 ①：列不出本地分支，不整条换：{}", e.message);
+            return None;
+        }
+    };
+    let mut upto: Option<usize> = None;
+    for b in branches.iter().filter(|b| b.name != branch) {
+        match git_read::merge_base(repo, &last.oid, &b.oid) {
+            Ok(Some(mb)) => {
+                if let Some(&i) = at.get(mb.as_str()) {
+                    upto = Some(upto.map_or(i, |u| u.max(i)));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!(
+                    "F2 ①：算不出与 {} 的公共祖先，不整条换：{}",
+                    b.name,
+                    e.message
+                );
+                return None;
+            }
+        }
+    }
+    Some(upto)
 }
 
 /// F2 ① 的一路线索：`head` 和它的祖先（新基线的历史除外）都早于我在 `paths` 上的 SVN 提交，
@@ -2595,7 +2642,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     // 快照写漏时也认得出（2026-11-30 使用报告方案 A）
     sources.extend(reflog_sources(repo, &who, &ext.changes, &old_head));
     // 换之前逐个提交核对，改动不全在 SVN 版本里就不换（2026-11-26 使用报告第 6.2 节）
-    let plan = supersede_plan(repo, &sources, &new_base, &old_head);
+    let plan = supersede_plan(repo, &sources, &new_base, &branch, &old_head);
     // 事后排查要的输入与结论（2026-11-30 使用报告方案 D：现场只能从 reflog 和收件箱倒推当时的快照）
     // 性能记录不带路径、分支名、错误原文（设计 2026-11-12-performance-monitor-design §4.5）：只记数量、
     // revision 号、毫秒时刻和 10 位 oid。oid 不是仓库内容，现场倒推要拿它对 reflog

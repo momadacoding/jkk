@@ -1336,3 +1336,26 @@ fn every_commit_on_a_file_whose_tip_equals_svn_is_superseded() {
     assert_eq!(show(&fx, "HEAD:Code/A.cs"), "1\n2\n3\n4\n5\n6\n7\nfinal");
     assert_eq!(show(&fx, "HEAD:Code/B.cs"), "b-local");
 }
+
+#[test]
+fn a_commit_shared_with_another_branch_is_not_superseded_by_this_tip() {
+    // T3 自查：重放结果按 commit 跨分支共享（memo）。side 从带调试行的 C1 分出去，调试行在 side 上一直
+    // 留着；按 work 的顶端整条换掉 C1，side 跟着重放就静默丢了调试行
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "dbg\n2\n3\n4\n5\n6\n7\nmid\n");
+    commit_all(&fx, "中间版本，带调试行");
+    git(&fx, &["branch", "side"]);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nfinal\n");
+    commit_all(&fx, "最终版");
+    write(&fx, B, "b-local\n");
+    commit_all(&fx, "别的本地工作");
+    mark_at(&fx, 1_000);
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+
+    let _ = follow(&fx.wc_str(), "op1").unwrap();
+
+    let side = show(&fx, "side:Code/A.cs");
+    assert!(side.starts_with("dbg\n"), "side 上的调试行不能丢：{side}");
+}
