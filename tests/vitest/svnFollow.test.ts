@@ -87,7 +87,7 @@ describe('自动跟进（事故分析 6.12）', () => {
   it('重放冲突的文件组：文件行与新内容列表同一种写法，分支落后时说清它们不一定在新内容里', () => {
     const m = describeAutoFollowConflict({
       files: [
-        { path: 'Code/A.cs', rev: 69007, author: 'xiebin', svnRemoved: false },
+        { path: 'Code/A.cs', rev: 14007, author: 'frank', svnRemoved: false },
         { path: 'Code/C.cs', rev: 5, author: null, svnRemoved: false },
         { path: 'Code/D.cs', rev: null, author: null, svnRemoved: false },
         { path: 'Code/E.cs', rev: 6, author: 'li', svnRemoved: true },
@@ -96,7 +96,7 @@ describe('自动跟进（事故分析 6.12）', () => {
     })
     expect(m.title).toBe('没有自动跟进：当前分支的提交重放到新基线上，有 4 个文件冲突')
     expect(m.files).toEqual([
-      'Code/A.cs  r69007  xiebin',
+      'Code/A.cs  r14007  frank',
       'Code/C.cs  r5',
       'Code/D.cs',
       'Code/E.cs  SVN 上已删除',
@@ -112,10 +112,10 @@ describe('自动跟进（事故分析 6.12）', () => {
   })
 
   it('冲突文件你自己也用 TortoiseSVN 提交过：点出那次提交，不只写最后改它的同事', () => {
-    // 2026-11-30 使用报告：横幅写「r72020 wengtaiyao」，冲突其实来自自己的 r71997
+    // 2026-11-30 使用报告：横幅写「r17020 heidi」，冲突其实来自自己的 r16997
     const m = describeAutoFollowConflict({
       files: [
-        { path: 'Code/A.cs', rev: 72020, author: 'wengtaiyao', svnRemoved: false, mineRev: 71997 },
+        { path: 'Code/A.cs', rev: 17020, author: 'heidi', svnRemoved: false, mineRev: 16997 },
         { path: 'Code/B.cs', rev: 8, author: 'me', svnRemoved: false, mineRev: 8 },
         { path: 'Code/C.cs', rev: null, author: null, svnRemoved: false, mineRev: 5 },
         { path: 'Code/D.cs', rev: 9, author: 'li', svnRemoved: false, mineRev: null },
@@ -123,7 +123,7 @@ describe('自动跟进（事故分析 6.12）', () => {
       lagging: false,
     })
     expect(m.files).toEqual([
-      'Code/A.cs  r72020  wengtaiyao（你自己在 r71997 也提交过它）',
+      'Code/A.cs  r17020  heidi（你自己在 r16997 也提交过它）',
       'Code/B.cs  r8  me（你自己的提交）',
       'Code/C.cs（你自己在 r5 提交过它）',
       'Code/D.cs  r9  li',
@@ -900,8 +900,8 @@ describe('describeFollowOutcome', () => {
       details: [
         {
           path: 'Code/A.cs',
-          svnRev: 66464,
-          svnAuthor: 'liuhao',
+          svnRev: 11464,
+          svnAuthor: 'ken',
           svnRemoved: false,
           preview: '<<<<<<< 新基线（SVN）\nnew\n=======\nmine\n>>>>>>> 你的提交',
         },
@@ -909,7 +909,7 @@ describe('describeFollowOutcome', () => {
         { path: 'Code/X.cs', svnRev: null, svnAuthor: null, svnRemoved: false, preview: null },
       ],
     })
-    expect(n.detail).toContain('Code/A.cs（SVN 上 r66464 liuhao 改过）')
+    expect(n.detail).toContain('Code/A.cs（SVN 上 r11464 ken 改过）')
     expect(n.detail).toContain('Code/G.cs（SVN 上已删除）')
     expect(n.detail).toMatch(/· Code\/X\.cs\n/)
     expect(n.detail).toContain('<<<<<<< 新基线（SVN）\nnew\n=======\nmine\n>>>>>>> 你的提交')
@@ -1107,8 +1107,8 @@ describe('手动跟进', () => {
     })
 
     it('被带回的 SVN 已删文件单独成段；磁盘上还在的只从 git 里删，不动 SVN 工作副本里那份', () => {
-      const n = drift({ resurrected: ['Tools/sim_lowmem.lua'] })
-      expect(n.detail).toContain('Tools/sim_lowmem.lua')
+      const n = drift({ resurrected: ['Tools/sim_debug.lua'] })
+      expect(n.detail).toContain('Tools/sim_debug.lua')
       expect(n.detail).toContain('显示为删除')
       expect(n.detail).toContain('git rm --cached -- <文件>')
       expect(n.detail).not.toContain('git restore')
@@ -1582,28 +1582,28 @@ describe('报告三节的写法（计划 2026-11-16-follow-report-usability 的 
   const real: FollowReport = {
     ...report,
     changes: [
-      { path: 'Lua/ImpChat.lua', rev: 68460, author: 'xiebin' },
-      { path: 'Lua/ImpUnionParade.lua', rev: 68461, author: 'xiebin' },
-      { path: 'Lua/UnionMainBaseUI.lua', rev: 68463, author: 'xiebin' },
-      { path: 'Editor/LuaSourceRoot.cs', rev: 68339, author: 'liuhao' },
+      { path: 'Lua/Chat.lua', rev: 13460, author: 'frank' },
+      { path: 'Lua/Event.lua', rev: 13461, author: 'frank' },
+      { path: 'Lua/MainUI.lua', rev: 13463, author: 'frank' },
+      { path: 'Editor/SourceRoot.cs', rev: 13339, author: 'ken' },
     ],
     dropped: [luaWorktree],
-    drift: ['Lua/ImpChat.lua', 'Lua/ImpUnionParade.lua', 'Lua/UnionMainBaseUI.lua'],
+    drift: ['Lua/Chat.lua', 'Lua/Event.lua', 'Lua/MainUI.lua'],
     overlap: [
-      { path: 'Lua/ImpChat.lua', commits: ['9f1e2d3 [Local-Only] 调试日志'], matchesDisk: false },
-      { path: 'Lua/ImpUnionParade.lua', commits: ['9f1e2d3 [Local-Only] 调试日志'], matchesDisk: false },
-      { path: 'Lua/UnionMainBaseUI.lua', commits: ['c028e264 小婉问答'], matchesDisk: false },
+      { path: 'Lua/Chat.lua', commits: ['9f1e2d3 [Local-Only] 调试日志'], matchesDisk: false },
+      { path: 'Lua/Event.lua', commits: ['9f1e2d3 [Local-Only] 调试日志'], matchesDisk: false },
+      { path: 'Lua/MainUI.lua', commits: ['c028e264 问答功能'], matchesDisk: false },
     ],
-    restorable: ['Lua/ImpChat.lua', 'Lua/ImpUnionParade.lua'],
+    restorable: ['Lua/Chat.lua', 'Lua/Event.lua'],
     restore: {
       restored: [],
       skipped: [
-        { path: 'Lua/ImpChat.lua', reason: NOT_MINE },
-        { path: 'Lua/ImpUnionParade.lua', reason: NOT_MINE },
+        { path: 'Lua/Chat.lua', reason: NOT_MINE },
+        { path: 'Lua/Event.lua', reason: NOT_MINE },
       ],
       commits: {
-        'Lua/ImpChat.lua': ['9f1e2d3 [Local-Only] 调试日志'],
-        'Lua/ImpUnionParade.lua': ['9f1e2d3 [Local-Only] 调试日志'],
+        'Lua/Chat.lua': ['9f1e2d3 [Local-Only] 调试日志'],
+        'Lua/Event.lua': ['9f1e2d3 [Local-Only] 调试日志'],
       },
     },
     leaks: [
@@ -1611,14 +1611,14 @@ describe('报告三节的写法（计划 2026-11-16-follow-report-usability 的 
         branch: 'work',
         commit: luaWorktree,
         subject: 'lua worktree',
-        path: 'Editor/LuaSourceRoot.cs',
+        path: 'Editor/SourceRoot.cs',
         hunks: [{ oldStart: 0, lines: 0, verdict: 'present' }],
       },
       {
         branch: 'work',
         commit: editorTweak,
         subject: 'editor 便利性优化',
-        path: 'Editor/RuntimePrefabSourceTracker.cs',
+        path: 'Editor/PrefabTracker.cs',
         hunks: [{ oldStart: 4, lines: 2, verdict: 'unknown' }],
       },
     ],
@@ -1640,12 +1640,12 @@ describe('报告三节的写法（计划 2026-11-16-follow-report-usability 的 
           label: '',
           items: [
             {
-              text: 'Lua/ImpChat.lua',
-              meta: '补丁来自 9f1e2d3 [Local-Only] 调试日志 · SVN 最后提交：xiebin（r68460）',
+              text: 'Lua/Chat.lua',
+              meta: '补丁来自 9f1e2d3 [Local-Only] 调试日志 · SVN 最后提交：frank（r13460）',
             },
             {
-              text: 'Lua/ImpUnionParade.lua',
-              meta: '补丁来自 9f1e2d3 [Local-Only] 调试日志 · SVN 最后提交：xiebin（r68461）',
+              text: 'Lua/Event.lua',
+              meta: '补丁来自 9f1e2d3 [Local-Only] 调试日志 · SVN 最后提交：frank（r13461）',
             },
           ],
         },
@@ -1669,8 +1669,8 @@ describe('报告三节的写法（计划 2026-11-16-follow-report-usability 的 
         restore: {
           ...real.restore!,
           skipped: [
-            { path: 'Lua/ImpChat.lua', reason: NOT_MINE },
-            { path: 'Lua/ImpUnionParade.lua', reason: '文件被别的程序占用' },
+            { path: 'Lua/Chat.lua', reason: NOT_MINE },
+            { path: 'Lua/Event.lua', reason: '文件被别的程序占用' },
           ],
         },
       }
@@ -1683,12 +1683,12 @@ describe('报告三节的写法（计划 2026-11-16-follow-report-usability 的 
     it('SVN 最后提交者没有作者、或这次没跟进到它：照实写或不写', () => {
       const r: FollowReport = {
         ...real,
-        changes: [{ path: 'Lua/ImpChat.lua', rev: 68460, author: null }],
+        changes: [{ path: 'Lua/Chat.lua', rev: 13460, author: null }],
       }
       const items = describeFollowReport(r).sections.find((x) => x.id === 'restorePending')!
         .groups[0].items
       expect(items[0].meta).toBe(
-        '补丁来自 9f1e2d3 [Local-Only] 调试日志 · SVN 最后提交：没有作者（r68460）',
+        '补丁来自 9f1e2d3 [Local-Only] 调试日志 · SVN 最后提交：没有作者（r13460）',
       )
       expect(items[1].meta).toBe('补丁来自 9f1e2d3 [Local-Only] 调试日志')
     })
@@ -1699,7 +1699,7 @@ describe('报告三节的写法（计划 2026-11-16-follow-report-usability 的 
 
     it('只列不能放回的文件，后面写上重放后仍改过它的提交', () => {
       expect(s.groups[0].items).toEqual([
-        { text: 'Lua/UnionMainBaseUI.lua', meta: '改过它的提交：c028e264 小婉问答' },
+        { text: 'Lua/MainUI.lua', meta: '改过它的提交：c028e264 问答功能' },
       ])
     })
 
@@ -1714,7 +1714,7 @@ describe('报告三节的写法（计划 2026-11-16-follow-report-usability 的 
     it('旧后端没有 overlap：照原样只列文件名', () => {
       const r: FollowReport = { ...real, overlap: undefined }
       const d = describeFollowReport(r).sections.find((x) => x.id === 'drift')!
-      expect(d.groups[0].items).toEqual([{ text: 'Lua/UnionMainBaseUI.lua' }])
+      expect(d.groups[0].items).toEqual([{ text: 'Lua/MainUI.lua' }])
     })
   })
 
@@ -1725,53 +1725,53 @@ describe('报告三节的写法（计划 2026-11-16-follow-report-usability 的 
 
     it('2026-11-16 那次：分支比 SVN 少 7 行，后面跟着造成差异的提交', () => {
       expect(
-        drift({ 'Lua/UnionMainBaseUI.lua': { added: 0, removed: 7, binary: false } }),
+        drift({ 'Lua/MainUI.lua': { added: 0, removed: 7, binary: false } }),
       ).toEqual({
-        text: 'Lua/UnionMainBaseUI.lua',
-        meta: '分支比 SVN 少 7 行 · 改过它的提交：c028e264 小婉问答',
+        text: 'Lua/MainUI.lua',
+        meta: '分支比 SVN 少 7 行 · 改过它的提交：c028e264 问答功能',
       })
     })
 
     it('多出来的、两边都有的、二进制的各有说法', () => {
       const meta = (added: number, removed: number, binary = false) =>
-        drift({ 'Lua/UnionMainBaseUI.lua': { added, removed, binary } }).meta
-      expect(meta(3, 0)).toBe('分支比 SVN 多 3 行 · 改过它的提交：c028e264 小婉问答')
-      expect(meta(2, 7)).toBe('分支比 SVN 多 2 行、少 7 行 · 改过它的提交：c028e264 小婉问答')
-      expect(meta(0, 0, true)).toBe('二进制文件，内容不同 · 改过它的提交：c028e264 小婉问答')
+        drift({ 'Lua/MainUI.lua': { added, removed, binary } }).meta
+      expect(meta(3, 0)).toBe('分支比 SVN 多 3 行 · 改过它的提交：c028e264 问答功能')
+      expect(meta(2, 7)).toBe('分支比 SVN 多 2 行、少 7 行 · 改过它的提交：c028e264 问答功能')
+      expect(meta(0, 0, true)).toBe('二进制文件，内容不同 · 改过它的提交：c028e264 问答功能')
     })
 
     it('SVN 上已删、分支把它带回来的文件：说清是整个文件，不只是「多 N 行」（独立 review nit 5）', () => {
       const r: FollowReport = {
         ...real,
-        removed: ['Lua/UnionMainBaseUI.lua'],
-        driftLines: { 'Lua/UnionMainBaseUI.lua': { added: 120, removed: 0, binary: false } },
+        removed: ['Lua/MainUI.lua'],
+        driftLines: { 'Lua/MainUI.lua': { added: 120, removed: 0, binary: false } },
       }
       const item = describeFollowReport(r).sections.find((x) => x.id === 'drift')!.groups[0].items[0]
       expect(item.meta).toBe(
-        'SVN 上已删除，分支里还有这个文件（120 行） · 改过它的提交：c028e264 小婉问答',
+        'SVN 上已删除，分支里还有这个文件（120 行） · 改过它的提交：c028e264 问答功能',
       )
       const bin: FollowReport = {
         ...r,
-        driftLines: { 'Lua/UnionMainBaseUI.lua': { added: 0, removed: 0, binary: true } },
+        driftLines: { 'Lua/MainUI.lua': { added: 0, removed: 0, binary: true } },
       }
       expect(
         describeFollowReport(bin).sections.find((x) => x.id === 'drift')!.groups[0].items[0].meta,
-      ).toBe('SVN 上已删除，分支里还有这个文件 · 改过它的提交：c028e264 小婉问答')
+      ).toBe('SVN 上已删除，分支里还有这个文件 · 改过它的提交：c028e264 问答功能')
     })
 
     it('没有行数（旧后端、后端算不出来）：照原样只写提交', () => {
-      expect(drift(undefined).meta).toBe('改过它的提交：c028e264 小婉问答')
-      expect(drift({}).meta).toBe('改过它的提交：c028e264 小婉问答')
+      expect(drift(undefined).meta).toBe('改过它的提交：c028e264 问答功能')
+      expect(drift({}).meta).toBe('改过它的提交：c028e264 问答功能')
     })
 
     it('有行数、没有提交时只写行数', () => {
       const r: FollowReport = {
         ...real,
         overlap: undefined,
-        driftLines: { 'Lua/UnionMainBaseUI.lua': { added: 0, removed: 7, binary: false } },
+        driftLines: { 'Lua/MainUI.lua': { added: 0, removed: 7, binary: false } },
       }
       const d = describeFollowReport(r).sections.find((x) => x.id === 'drift')!
-      expect(d.groups[0].items).toEqual([{ text: 'Lua/UnionMainBaseUI.lua', meta: '分支比 SVN 少 7 行' }])
+      expect(d.groups[0].items).toEqual([{ text: 'Lua/MainUI.lua', meta: '分支比 SVN 少 7 行' }])
     })
   })
 
@@ -1781,7 +1781,7 @@ describe('报告三节的写法（计划 2026-11-16-follow-report-usability 的 
     it('丢弃的提交单列一组，不再写成「分支 work：…」', () => {
       expect(s.groups.map((g) => g.label)).toEqual(['拿不准', '已从分支移除：内容都在 SVN 上了'])
       expect(s.groups[1].items).toEqual([
-        { text: 'Editor/LuaSourceRoot.cs', meta: 'lua worktree，原在分支 work' },
+        { text: 'Editor/SourceRoot.cs', meta: 'lua worktree，原在分支 work' },
       ])
       expect(s.groups[0].items[0].meta).toBe('分支 work：editor 便利性优化')
       expect(s.note).toContain('已从分支移除')
@@ -1804,11 +1804,11 @@ describe('报告三节的写法（计划 2026-11-16-follow-report-usability 的 
       expect(l.groups).toEqual([
         {
           label: '这些改动已确认在 SVN 上',
-          items: [{ text: 'Editor/LuaSourceRoot.cs', meta: '分支 work2：lua worktree' }],
+          items: [{ text: 'Editor/SourceRoot.cs', meta: '分支 work2：lua worktree' }],
         },
         {
           label: '已从分支移除：内容都在 SVN 上了',
-          items: [{ text: 'Editor/LuaSourceRoot.cs', meta: 'lua worktree，原在分支 work' }],
+          items: [{ text: 'Editor/SourceRoot.cs', meta: 'lua worktree，原在分支 work' }],
         },
       ])
     })
@@ -1831,7 +1831,7 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
   ): Extract<FollowOutcome, { kind: 'needsManual' }> => ({
     kind: 'needsManual',
     at,
-    files: ['LuaScripts/Client/SettingMgr.lua'],
+    files: ['LuaScripts/Client/Settings.lua'],
     baselinePublished: true,
     leaks: [],
     staleDisk: false,
@@ -1839,8 +1839,8 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
     diskReady,
     details: [
       {
-        path: 'LuaScripts/Client/SettingMgr.lua',
-        svnRev: 70760,
+        path: 'LuaScripts/Client/Settings.lua',
+        svnRev: 15760,
         svnAuthor: 'li',
         svnRemoved: false,
         preview: '<<<<<<< 新基线（SVN）\nnew\n=======\nmine\n>>>>>>> 你的提交',
@@ -1858,10 +1858,10 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
     expect(m.warning).toBeNull()
     expect(m.action).toContain('不写工作区')
     const f = m.files[0]
-    expect(f.origin).toBe('SVN 上 r70760 li 改过，你的提交也改了同一处。')
+    expect(f.origin).toBe('SVN 上 r15760 li 改过，你的提交也改了同一处。')
     expect(f.diskLine).toBe('✓ 你已经在 SVN 里合并好了，磁盘上就是合并结果。')
     expect(f.compare).toEqual({ kind: 'worktree', from: base, file: f.path })
-    expect(f.sides).toBe('左：SVN 新版本 r70760　右：磁盘上的合并结果')
+    expect(f.sides).toBe('左：SVN 新版本 r15760　右：磁盘上的合并结果')
     expect(m.confirmed).toEqual([f.path])
   })
 
@@ -1872,7 +1872,7 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
     const f = m.files[0]
     expect(f.diskLine).toBe('✗ 不能直接用磁盘上的内容：磁盘上还有冲突标记')
     expect(f.compare).toEqual({ kind: 'range', from: base, to: at, file: f.path, oldFile: null })
-    expect(f.sides).toBe('左：SVN 新版本 r70760　右：你的提交')
+    expect(f.sides).toBe('左：SVN 新版本 r15760　右：你的提交')
   })
 
   it('不内嵌冲突标记：预览只作为没有对比工具时的退路交给框', () => {
@@ -1891,7 +1891,7 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
         { ...one.details![0], commit: at },
         {
           path: 'Code/G.cs',
-          svnRev: 70761,
+          svnRev: 15761,
           svnAuthor: null,
           svnRemoved: false,
           preview: null,
@@ -1928,7 +1928,7 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
   it('跟进报告单列按磁盘内容解决的文件', () => {
     const r = describeFollowReport({
       ...report,
-      diskResolved: [[at, ['LuaScripts/Client/SettingMgr.lua']]],
+      diskResolved: [[at, ['LuaScripts/Client/Settings.lua']]],
     })
     const s = r.sections.find((x) => x.id === 'diskResolved')
     expect(s?.title).toBe('按磁盘内容解决的冲突')

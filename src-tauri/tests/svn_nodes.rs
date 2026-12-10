@@ -140,7 +140,7 @@ fn parse_node_status_marks_wc_locked_dirs() {
    revision="2">
 <commit
    revision="2">
-<author>liuhao</author>
+<author>ken</author>
 </commit>
 </wc-status>
 </entry>
@@ -152,7 +152,7 @@ fn parse_node_status_marks_wc_locked_dirs() {
    revision="2">
 <commit
    revision="2">
-<author>liuhao</author>
+<author>ken</author>
 </commit>
 </wc-status>
 </entry>

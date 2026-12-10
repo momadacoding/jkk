@@ -12,7 +12,7 @@
 
 ## 1. 问题清单
 
-环境：Windows 11、24 核；Client 仓库 git 跟踪 17,602 个文件，白名单 23 个目录，`.svn\wc.db` 117 MB；D 盘挂着深信服（file_filter / load_driver / sfaioguard）、火绒 sysdiag、Defender WdFilter 四层文件过滤驱动。
+环境：Windows 11、24 核；Client 仓库 git 跟踪 17,602 个文件，白名单 23 个目录，`.svn\wc.db` 117 MB；工作副本所在的盘挂着两款第三方终端安全软件和 Defender WdFilter，共四层文件过滤驱动。
 
 | # | 问题 | 实测 | 根因 | 状态 |
 |---|---|---|---|---|
@@ -28,7 +28,7 @@
 
 | 优先级 | 内容 | 预期收益 | 前置 / 风险 |
 |---|---|---|---|
-| P0（不改代码） | 火绒信任区加 `D:\Program\trunk`；深信服排除找 IT | 所有起进程的开销整体下降，最大杠杆 | 深信服可能不可控 |
+| P0（不改代码） | 把工作副本目录加进安全软件的信任区；管控类的那款要找 IT 加排除 | 所有起进程的开销整体下降，最大杠杆 | 管控类安全软件可能不可控 |
 | **P1（本计划）** | A'：第一档只比 wc.db 戳；C：检测入口共用带「强制」标记的单飞队列 | 文件变动时 svn 进程 138 → 0（戳没变时）；任何时刻最多一轮在跑 + 一轮排队 | 见 Review Focus |
 | P2 | 跟进 R2b：`ls-files -s` 一次读全、`update-index` 合成一次 `--index-info`（含删除）、`svn cat` + `hash-object --path` 有界并行（4–8 路） | 65 s 那一步预计降到十几秒；约 500 个进程省下约 290 个 | `hash-object` 必须带 `--path`（`svn_baseline.rs` `replace_blob` 注释）；`update-index` 必须串行 |
 | P3 | 跟进成功后复用它得出的结论，不再为自己引起的 `repo-changed` 跑第二档 | 发布后的 472 个进程 | 先在 P1 之后复测还剩多少 |

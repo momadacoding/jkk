@@ -387,7 +387,7 @@ describe('FileHistoryView：混合仓库的 SVN 补全', () => {
     store.readFileHistory.mockReset().mockImplementation(fresh(svnHistory))
     store.readSvnFileHistory.mockReset().mockResolvedValue({
       groups: {
-        [S]: [svnRev(8, 'gao', '调整打包参数')],
+        [S]: [svnRev(8, 'grace', '调整打包参数')],
         [I]: [svnRev(3, 'pan', '初始版本'), svnRev(2, 'pan', '更早')],
       },
       cursor: null,
@@ -448,7 +448,7 @@ describe('FileHistoryView：混合仓库的 SVN 补全', () => {
     store.readSvnFileHistory
       .mockReset()
       .mockRejectedValueOnce(new Error('工作副本被锁'))
-      .mockResolvedValueOnce({ groups: { [S]: [svnRev(8, 'gao', '调整打包参数')] }, cursor: null, error: null })
+      .mockResolvedValueOnce({ groups: { [S]: [svnRev(8, 'grace', '调整打包参数')] }, cursor: null, error: null })
     mountSvn('history')
     // 顶部横幅一处 + 两条基线行各一处（不是连不上服务器，横幅用同一句）
     expect((await screen.findAllByText('SVN 明细没取到：工作副本被锁')).length).toBe(3)
@@ -471,7 +471,7 @@ describe('FileHistoryView：混合仓库的 SVN 补全', () => {
     // 两条基线行各一处
     expect((await screen.findAllByText('正在读取 SVN 日志…')).length).toBe(2)
     expect(screen.queryByText('0 次 SVN 提交')).toBeNull()
-    pending.resolve({ groups: { [S]: [svnRev(8, 'gao', '调整打包参数')] }, cursor: null, error: null })
+    pending.resolve({ groups: { [S]: [svnRev(8, 'grace', '调整打包参数')] }, cursor: null, error: null })
     expect(await screen.findByText('1 次 SVN 提交')).toBeTruthy()
     expect(screen.getByText('0 次 SVN 提交')).toBeTruthy()
   })
@@ -487,13 +487,13 @@ describe('FileHistoryView：混合仓库的 SVN 补全', () => {
     const late = deferred<unknown>()
     store.readSvnFileHistory
       .mockReturnValueOnce(late.promise)
-      .mockResolvedValueOnce({ groups: { [S]: [svnRev(8, 'gao', '新的那次')] }, cursor: null, error: null })
+      .mockResolvedValueOnce({ groups: { [S]: [svnRev(8, 'grace', '新的那次')] }, cursor: null, error: null })
     const { rerender } = mountSvn('history')
     await waitFor(() => expect(store.readSvnFileHistory).toHaveBeenCalledTimes(1))
     rerender({ headHash: 'x'.repeat(40) })
     expect(await screen.findByText('新的那次')).toBeTruthy()
     // 换一个 revision：同号会被 mergePage 去重，测不出丢没丢弃
-    late.resolve({ groups: { [S]: [svnRev(5, 'gao', '旧的那次')] }, cursor: null, error: null })
+    late.resolve({ groups: { [S]: [svnRev(5, 'grace', '旧的那次')] }, cursor: null, error: null })
     await new Promise((r) => setTimeout(r, 0))
     expect(screen.queryByText('旧的那次')).toBeNull()
   })

@@ -379,7 +379,7 @@ it('plain git repo never calls the svn functions')
 
 ### Task 10: 真实窗口验证与收尾
 
-- [ ] **Step 1:** 在 scratch 目录建一个 fixture 混合仓库（file:// SVN，同事提交几次、更新、交付一次、再本地提交一次），`pnpm tauri dev` 打开它（核对跑的是本 worktree 的二进制，见记忆 tauri-dev-worktree-binary-check）。逐条走 spec §10 的验收 1–5（用 fixture 文件代替 `BuildPlayerConfig.cs`）；断网用把 fixture 仓库目录临时改名来模拟 `file://` 不可达，并另测一次 `svn://` 拒绝端口。结果记进决策日志。
+- [ ] **Step 1:** 在 scratch 目录建一个 fixture 混合仓库（file:// SVN，同事提交几次、更新、交付一次、再本地提交一次），`pnpm tauri dev` 打开它（核对跑的是本 worktree 的二进制，见记忆 tauri-dev-worktree-binary-check）。逐条走 spec §10 的验收 1–5（用 fixture 文件代替 `BuildConfig.cs`）；断网用把 fixture 仓库目录临时改名来模拟 `file://` 不可达，并另测一次 `svn://` 拒绝端口。结果记进决策日志。
 - [ ] **Step 2:** 更新 `docs/superpowers/plans/2026-11-08-file-history-blame.md` 的非目标那一条，注明「混合仓库已由 2026-11-27 设计改为 SVN 补全」；更新 `src-tauri/src/commands/history.rs` 顶部注释里「SVN 混合仓库看的同样是 git 这边的历史」那句。
 - [ ] **Step 3:** 全量验证：前端 `pnpm build`、`pnpm test`；Rust `cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`（按测试二进制分批）。
 - [ ] **Step 4:** 独立 review（`/code-review` 或 review subagent，按 AGENTS.md §13），高危问题修完再复跑 Step 3。

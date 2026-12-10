@@ -11,7 +11,7 @@
 - 两次基线之间同事的多次 SVN 提交压成一条
 - 初始化时整个工作副本作为一条「新增」导入，之前的历史全部看不到
 
-实测（2026-11-27，`BuildPlayerConfig.cs`）：SVN 上 85 次提交，jkk History 只有 3 条；Blame 2614 行作者全是本人。
+实测（2026-11-27，`BuildConfig.cs`）：SVN 上 85 次提交，jkk History 只有 3 条；Blame 2614 行作者全是本人。
 
 看历史是为了回答「谁、在哪个版本、为什么改」。只有 SVN 日志能回答。本设计让混合仓库的 History / Blame
 显示真实的 SVN 提交，同时保留 git 那一侧（没交付的本地提交、没提交的改动）的信息。
@@ -141,12 +141,12 @@ SvnRevEntry = { rev, author, time, message }   // message 是完整说明，列�
 
 ```text
 ● a1b2c3d  修改打包参数                 你      11-26   未交付
-● 9f8e7d6  svn: r70424                  基线    11-21   ▾ 1 次 SVN 提交
-    r70193  调整 BuildPlayerConfig      gaozhaotai  11-20
-● 5e4d3c2  svn: r67184                  基线    11-07   ▾ 1 次 SVN 提交
-    r67080  ……                          panyixiao   11-06
-● 1a2b3c4  svn: r65816（初始化导入）    基线    10-30   ▾ 50 次 SVN 提交（已加载 50）
-    r65228  ……
+● 9f8e7d6  svn: r15424                  基线    11-21   ▾ 1 次 SVN 提交
+    r15193  调整 BuildConfig      ivan  11-20
+● 5e4d3c2  svn: r12184                  基线    11-07   ▾ 1 次 SVN 提交
+    r12080  ……                          judy   11-06
+● 1a2b3c4  svn: r10816（初始化导入）    基线    10-30   ▾ 50 次 SVN 提交（已加载 50）
+    r10228  ……
     …
     [加载更多]
 ```
@@ -233,10 +233,10 @@ Rust 集成测试，全部在 `svn_fixtures.rs` 风格的临时 `file://` 仓库
 
 ## 10. 验收
 
-1. `BuildPlayerConfig.cs` 的 History：r70424 那条展开出 r70193 · gaozhaotai，初始化那条展开出 r65228 及更早，条目与 `svn log` 一致。
+1. `BuildConfig.cs` 的 History：r15424 那条展开出 r15193 · ivan，初始化那条展开出 r10228 及更早，条目与 `svn log` 一致。
 2. 没交付的提交在最上面，标「未交付」。
-3. 点 r70193，diff 与 `svn diff -c 70193 <文件>` 的改动行一致。
-4. Blame：原来算在 r65816 的 2608 行改成实际作者与版本，与 `svn blame` 一致；本地未交付 / 未提交的行保持 git 归属。
+3. 点 r15193，diff 与 `svn diff -c 15193 <文件>` 的改动行一致。
+4. Blame：原来算在 r10816 的 2608 行改成实际作者与版本，与 `svn blame` 一致；本地未交付 / 未提交的行保持 git 归属。
 5. 拔网线：git 列表照常立即出现，基线行显示原因，顶部有提示，15 秒内结束等待。
 6. 纯 git 仓库的 History / Blame 行为不变（现有测试全过）。
 

@@ -637,15 +637,15 @@ describe('GraphView 按改动路径搜索', () => {
   it('路径到达之前只按文本、显示加载状态；到达之后计数更新', () => {
     const { view, input, count, note, Harness } = renderPaths()
     view.rerender(<Harness note="正在读取改动文件…" />)
-    fireEvent.change(input, { target: { value: 'MapMarchMgr' } })
+    fireEvent.change(input, { target: { value: 'MapView' } })
     act(() => { vi.advanceTimersByTime(200) })
     expect(count()).toBe('无匹配')
     expect(note()).toBe('正在读取改动文件…')
 
     const paths: PathLookup = {
       git: new Map([
-        ['c7', ['LuaScripts/Map/MapMarchMgr.lua']],
-        ['c40', ['LuaScripts/Map/MapMarchMgr.lua', 'x.txt']],
+        ['c7', ['LuaScripts/Map/MapView.lua']],
+        ['c40', ['LuaScripts/Map/MapView.lua', 'x.txt']],
       ]),
       svn: new Map(),
     }

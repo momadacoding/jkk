@@ -31,7 +31,7 @@ const git = (id: string, message: string): CommitNode => ({
 const r16 = (deliveredFrom: CommitNode[], message = 'demo3 修跳跃'): CommitNode => ({
   id: 'svn:16',
   parents: ['svn:15'],
-  author: 'liuhao',
+  author: 'ken',
   time: 1_700_000_100,
   message,
   vcs: 'svn',
@@ -118,16 +118,16 @@ describe('CommitDetailView：点开收着的提交之后', () => {
 })
 
 describe('CommitDetailView：SVN 没返回作者和时间的 revision', () => {
-  // 2026-11-26 报告：r67823 的 svn log 只有 revision 号，详情里显示 1970、作者空白、说明空白
+  // 2026-11-26 报告：r12823 的 svn log 只有 revision 号，详情里显示 1970、作者空白、说明空白
   const hidden: CommitNode = {
-    id: 'svn:67823',
-    parents: ['svn:67822'],
+    id: 'svn:12823',
+    parents: ['svn:12822'],
     author: '',
     time: 1_700_000_000, // 借来排序用的，不能显示出来
     timeUnknown: true,
     message: '',
     vcs: 'svn',
-    svnRev: 67823,
+    svnRev: 12823,
   }
 
   it('写「时间未知」「SVN 未返回」，并说明为什么是空的', () => {

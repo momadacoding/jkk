@@ -7,7 +7,7 @@ import {
 } from '@/components/FollowConflictDialog'
 import { describeFollowConflictModel, type FollowOutcome } from '@/engine/svnFollow'
 
-const PATH = 'LuaScripts/Client/SettingMgr.lua'
+const PATH = 'LuaScripts/Client/Settings.lua'
 
 function outcome(ready: boolean): Extract<FollowOutcome, { kind: 'needsManual' }> {
   return {
@@ -22,7 +22,7 @@ function outcome(ready: boolean): Extract<FollowOutcome, { kind: 'needsManual' }
     details: [
       {
         path: PATH,
-        svnRev: 70760,
+        svnRev: 15760,
         svnAuthor: 'li',
         svnRemoved: false,
         preview: '<<<<<<< 新基线（SVN）\nnew\n=======\nmine\n>>>>>>> 你的提交',
@@ -78,7 +78,7 @@ describe('FollowConflictDialog', () => {
     expect(opened).toHaveBeenCalledTimes(1)
     // 全角空格会被 getByText 归一成半角，直接比元素的文字
     expect(document.querySelector('.conflict-sides')?.textContent).toBe(
-      '左：SVN 新版本 r70760　右：磁盘上的合并结果',
+      '左：SVN 新版本 r15760　右：磁盘上的合并结果',
     )
     expect(document.body.textContent).not.toContain('<<<<<<<')
   })

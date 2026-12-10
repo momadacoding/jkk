@@ -461,7 +461,7 @@ fn a_partial_tortoise_commit_with_a_conflict_elsewhere_is_not_superseded() {
 #[test]
 fn two_commits_on_a_file_merged_and_committed_whole_in_tortoise_are_both_superseded() {
     // 现场的两个 .cs：两个本地提交各改一处，同事也改了这个文件，TortoiseSVN update 合好后整个提交
-    // （r71669）。每个提交的改动都在 SVN 版本里，两个都换，变空后丢掉
+    // （r16669）。每个提交的改动都在 SVN 版本里，两个都换，变空后丢掉
     let fx = hybrid_with_colleague();
     seed_lines(&fx, A);
     write(&fx, A, "d1\n2\n3\n4\n5\n6\n7\n8\n");
@@ -689,7 +689,7 @@ fn commit_all_at(fx: &SvnFixture, msg: &str, secs: i64) -> String {
 #[test]
 fn two_commits_squashed_into_one_tortoise_commit_are_superseded_without_a_usable_mark() {
     // 现场 11-28 / 11-30：唯一的快照是上一次跟进收尾写的，早于两个提交；同事随后在同一文件别处
-    // 改了一行（r72020）。两个提交都在 SVN 提交开始那一刻的 HEAD 里，都换成 SVN 版本，变空丢掉
+    // 改了一行（r17020）。两个提交都在 SVN 提交开始那一刻的 HEAD 里，都换成 SVN 版本，变空丢掉
     let fx = hybrid_with_colleague();
     set_me(&fx, "somebody-else");
     intermediate_then_final(&fx);
@@ -714,7 +714,7 @@ fn two_commits_squashed_into_one_tortoise_commit_are_superseded_without_a_usable
 
 #[test]
 fn a_mark_written_after_the_tortoise_commit_does_not_hide_the_earlier_commits() {
-    // 「错过一次就一直卡住」：11-28 15:21 之后的快照都晚于 r71997，按快照判那次提交不算「快照之后」。
+    // 「错过一次就一直卡住」：11-28 15:21 之后的快照都晚于 r16997，按快照判那次提交不算「快照之后」。
     // reflog 不看快照，照样认得出
     let fx = hybrid_with_colleague();
     set_me(&fx, "somebody-else");
@@ -734,7 +734,7 @@ fn a_mark_written_after_the_tortoise_commit_does_not_hide_the_earlier_commits() 
 
 #[test]
 fn a_branch_left_behind_by_the_earlier_conflict_is_followed_once_the_commits_are_recognised() {
-    // 现场 11-30：11-28 15:20 那次跟进冲突、只发布了基线（基线已含 r71997），work 从此落后；
+    // 现场 11-30：11-28 15:20 那次跟进冲突、只发布了基线（基线已含 r16997），work 从此落后；
     // 之后同事又改了同一文件。分支落后时 F2 ① 按分支自己的基线算，两个提交照样认得出
     let fx = hybrid_with_colleague();
     set_me(&fx, "somebody-else");
@@ -801,7 +801,7 @@ fn a_tortoise_commit_not_yet_in_the_new_baseline_is_not_used_by_reflog() {
 
 #[test]
 fn the_auto_conflict_names_my_own_tortoise_commit_on_the_file() {
-    // 现场横幅只写了「r72020 wengtaiyao」，冲突来自自己的 r71997。Post 没配上 Pre（提交开始时刻不知道）
+    // 现场横幅只写了「r17020 heidi」，冲突来自自己的 r16997。Post 没配上 Pre（提交开始时刻不知道）
     // 时 reflog 帮不上，照样冲突，但横幅要点出自己的那次提交
     let fx = hybrid_with_colleague();
     set_me(&fx, "somebody-else");
@@ -1230,7 +1230,7 @@ fn once_at(p: fault::Point, f: impl FnOnce() + 'static) -> fault::Armed {
 
 #[test]
 fn a_file_committed_in_tortoise_after_the_recording_is_in_the_new_baseline() {
-    // T1：r74165 在录制之后新增了文件，发布前复核只按录好的文件清单重算、没看到它，基线发布时缺这个
+    // T1：r19165 在录制之后新增了文件，发布前复核只按录好的文件清单重算、没看到它，基线发布时缺这个
     // 文件，下一次跟进与分支上的同一个文件撞成 add/add
     let fx = hybrid_with_colleague();
     const N: &str = "Code/N.cs";
@@ -1286,7 +1286,7 @@ fn an_event_that_arrives_after_the_recording_started_is_kept() {
 
 #[test]
 fn a_tortoise_commit_left_on_the_old_baseline_keeps_its_events() {
-    // T2：现场 step.py 被部分跟进留在 r74070，r74164 的事件却按时刻清掉了，下一次跟进认不出是自己的提交
+    // T2：现场 step.py 被部分跟进留在 r19070，r19164 的事件却按时刻清掉了，下一次跟进认不出是自己的提交
     let fx = hybrid_with_colleague();
     write(&fx, A, "a3\n");
     let t = now_ms();

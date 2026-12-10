@@ -99,11 +99,11 @@
 
 ### Task 10
 
-- **真实窗口 E2E（2026-11-28）：** `pnpm tauri dev --config`（identifier `com.momadacoding.jkk.e2efh`，用完删掉两个配置目录）+ CDP。已核对进程是本 worktree 的 `src-tauri\target\debug\app.exe`。fixture 是 scratchpad 里的 `file://` 仓库：alice / bob 在初始化前提交 r1–r3，初始化后 gao 提交 r4，经窗口里的 `svn_sync_in` 更新，再本地提交一次、最后经 `svn_sync_out` 交付成 r5。逐条对照 spec §10：
-  1. History：`svn: r4` 下展开 `r4 gao 调整第三行`，初始化那条下展开 r3 / r2 / r1，作者和说明与 `svn log` 一致 —— 通过
+- **真实窗口 E2E（2026-11-28）：** `pnpm tauri dev --config`（identifier `com.momadacoding.jkk.e2efh`，用完删掉两个配置目录）+ CDP。已核对进程是本 worktree 的 `src-tauri\target\debug\app.exe`。fixture 是 scratchpad 里的 `file://` 仓库：alice / bob 在初始化前提交 r1–r3，初始化后 grace 提交 r4，经窗口里的 `svn_sync_in` 更新，再本地提交一次、最后经 `svn_sync_out` 交付成 r5。逐条对照 spec §10：
+  1. History：`svn: r4` 下展开 `r4 grace 调整第三行`，初始化那条下展开 r3 / r2 / r1，作者和说明与 `svn log` 一致 —— 通过
   2. 本地提交标「未交付」；交付后变成「已交付 r5」，r5 没有再单列一次 —— 通过
-  3. 点 r4，diff 是 `-line3 / +line3 gao`，与 `svn diff -c 4` 一致；「Blame 这一版」置灰 —— 通过
-  4. Blame：五行分别显示 r1 alice / r2 bob / r4 gao / r3 alice，本地那一行保持 git 提交 —— 通过
+  3. 点 r4，diff 是 `-line3 / +line3 grace`，与 `svn diff -c 4` 一致；「Blame 这一版」置灰 —— 通过
+  4. Blame：五行分别显示 r1 alice / r2 bob / r4 grace / r3 alice，本地那一行保持 git 提交 —— 通过
   5. 把 fixture 的 `repo` 目录改名模拟断网，打开从没查过的 `B.cs`：git 列表照常出现，顶部「连不上 SVN，基线条目显示的是快照」；目录改回后点「加载更多」补出 r1 —— 通过
   6. 四个命令按 camelCase 参数名在真实窗口里调通；参数名写错（`group` 代替 `groups`）返回 `missing required key groups` —— 通过
 - **E2E 发现并修掉的问题：** 「N 次 SVN 提交」原来接在作者、日期后面，列表一窄就被截掉看不见。改成基线行下单独一行（截图复验已显示）。jsdom 测不到布局，没有对应的自动化测试。

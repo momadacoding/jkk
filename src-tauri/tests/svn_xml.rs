@@ -326,7 +326,7 @@ const INFO_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <depth>infinity</depth>\r\n\
 </wc-info>\r\n\
 <commit\r\n   revision=\"4\">\r\n\
-<author>liuhao</author>\r\n\
+<author>ken</author>\r\n\
 <date>2026-09-13T07:26:05.899080Z</date>\r\n\
 </commit>\r\n\
 </entry>\r\n\
@@ -717,12 +717,12 @@ fn an_empty_diff_is_an_empty_list() {
 const LOG_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <log>\r\n\
 <logentry\r\n   revision=\"3\">\r\n\
-<author>liuhao</author>\r\n\
+<author>ken</author>\r\n\
 <date>2026-09-15T15:21:22.337313Z</date>\r\n\
 <msg>r3 deep change plus new dir</msg>\r\n\
 </logentry>\r\n\
 <logentry\r\n   revision=\"2\">\r\n\
-<author>liuhao</author>\r\n\
+<author>ken</author>\r\n\
 <date>2026-09-15T15:21:22.106490Z</date>\r\n\
 <msg>r2 subject line\r\n\
 \r\n\
@@ -735,7 +735,7 @@ fn log_reads_revision_author_and_date() {
     let got = parse_log(LOG_XML).unwrap();
     assert_eq!(got.len(), 2);
     assert_eq!(got[0].revision, 3);
-    assert_eq!(got[0].author, "liuhao");
+    assert_eq!(got[0].author, "ken");
     assert_eq!(got[0].date, "2026-09-15T15:21:22.337313Z");
     // 默认降序（实测 M1b）。解析层原样保留顺序，不自己重排。
     assert_eq!(got[1].revision, 2);
@@ -762,7 +762,7 @@ fn log_treats_a_missing_msg_as_empty_rather_than_an_error() {
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <log>\r\n\
 <logentry\r\n   revision=\"4\">\r\n\
-<author>liuhao</author>\r\n\
+<author>ken</author>\r\n\
 <date>2026-09-15T15:23:50.323496Z</date>\r\n\
 </logentry>\r\n\
 </log>\r\n";
@@ -782,7 +782,7 @@ fn log_treats_a_missing_author_as_empty() {
 #[test]
 fn log_keeps_a_revision_whose_paths_are_all_unreadable_with_empty_fields() {
     // 2026-11-27 实测（svnserve + authz，匿名读一个只改了 /secret 的 revision）：SVN 只给
-    // revision 号，author / date / msg 三个元素都不出现。2026-11-26 报告里的 r67823 就是这样。
+    // revision 号，author / date / msg 三个元素都不出现。2026-11-26 报告里的 r12823 就是这样。
     // 这条要留下来（锚点靠它挂工作分支），三个字段给空；前端 `svnTimes` 认空时间，借邻居的时间排序。
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <log>\r\n\
@@ -826,7 +826,7 @@ const LIST_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <entry\r\n   kind=\"dir\">\r\n\
 <name>Code</name>\r\n\
 <commit\r\n   revision=\"1\">\r\n\
-<author>liuhao</author>\r\n\
+<author>ken</author>\r\n\
 <date>2026-09-15T15:22:51.983752Z</date>\r\n\
 </commit>\r\n\
 </entry>\r\n\
@@ -834,7 +834,7 @@ const LIST_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <name>Code/A.cs</name>\r\n\
 <size>10</size>\r\n\
 <commit\r\n   revision=\"1\">\r\n\
-<author>liuhao</author>\r\n\
+<author>ken</author>\r\n\
 <date>2026-09-15T15:22:51.983752Z</date>\r\n\
 </commit>\r\n\
 </entry>\r\n\
@@ -1145,7 +1145,7 @@ const INFO_KEYS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 </wc-info>
 <commit
    revision=\"1\">
-<author>liuhao</author>
+<author>ken</author>
 <date>2026-11-08T16:56:33.866691Z</date>
 </commit>
 </entry>
@@ -1202,7 +1202,7 @@ fn info_base_keys_take_url_uuid_last_changed_revision_and_checksum() {
                     url: "file:///C:/r/trunk/Code/A.cs".to_string(),
                     uuid: "8569f55e-87b3-144b-ad76-7581640ee523".to_string(),
                     commit_rev: 1,
-                    author: Some("liuhao".to_string()),
+                    author: Some("ken".to_string()),
                     date: "2026-11-08T16:56:33.866691Z".to_string(),
                     checksum: "7fcfcddddbcb63dedf6d38e97c9de2c0e92da45a".to_string(),
                 })

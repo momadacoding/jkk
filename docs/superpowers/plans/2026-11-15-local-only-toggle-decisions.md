@@ -1,6 +1,6 @@
 # Local-Only 标记可取消、可拆分（2026-11-15）设计与实现日志
 
-输入：2026-11-11 使用报告 9.2。「add @avatarclass」整个标成了 Local-Only（66 个文件），其中 ImpDatabase.lua 那一处要上服务器；结果提交时被钩子拦、跟进时报泄漏、分支被标成落后。标记是 commit message 里的 `Local-Only: true`，原来只能在 Amend 最新一个 commit 时改。报告要求「先出设计：与跟进 journal、其他分支、重放 memo 的关系都要说清」。没有单独的计划文件，设计写在本文件。
+输入：2026-11-11 使用报告 9.2。「add @avatarclass」整个标成了 Local-Only（66 个文件），其中 Database.lua 那一处要上服务器；结果提交时被钩子拦、跟进时报泄漏、分支被标成落后。标记是 commit message 里的 `Local-Only: true`，原来只能在 Amend 最新一个 commit 时改。报告要求「先出设计：与跟进 journal、其他分支、重放 memo 的关系都要说清」。没有单独的计划文件，设计写在本文件。
 
 ## 进度总账
 

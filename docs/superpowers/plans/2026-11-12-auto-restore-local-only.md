@@ -4,7 +4,7 @@
 
 ## 问题
 
-固定工作流：分支上有 Local-Only 提交（如 `add @avatarclass` 改了 `ImpChat.lua`）；提交 SVN 前在磁盘上去掉补丁 → TortoiseSVN 提交 → `svn update`。之后：
+固定工作流：分支上有 Local-Only 提交（如 `add @avatarclass` 改了 `Chat.lua`）；提交 SVN 前在磁盘上去掉补丁 → TortoiseSVN 提交 → `svn update`。之后：
 
 | 位置 | 内容 |
 |---|---|

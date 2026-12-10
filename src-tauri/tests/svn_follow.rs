@@ -2936,7 +2936,7 @@ fn manual_follow_reports_a_merge_that_silently_changed_the_disk_and_keeps_the_ba
 
 #[test]
 fn manual_follow_reports_a_file_svn_deleted_that_the_snapshot_brought_back() {
-    // 2026-11-05 的 sim_lowmem.lua：SVN 把它改了名，快照提交里还是旧名字，重放后被加回分支。
+    // 2026-11-05 的 sim_debug.lua：SVN 把它改了名，快照提交里还是旧名字，重放后被加回分支。
     // 磁盘上没有它（这是对的），git 侧却显示成一条已暂存的删除，过程中没有任何提示。
     let fx = hybrid_with_colleague();
     snapshot_commit(&fx, "Code/Old.cs", "o\n");
@@ -3170,7 +3170,7 @@ fn edit_on_top_of_svn_scene_with(
 
 #[test]
 fn manual_follow_puts_back_the_disk_for_a_file_no_local_commit_touched() {
-    // 问题 5（SkillDetailInfoBaseUI.lua）：基准是旧 HEAD 的「5」，一边是 SVN 的「5-colleague」，
+    // 问题 5（DetailUI.lua）：基准是旧 HEAD 的「5」，一边是 SVN 的「5-colleague」，
     // 一边是磁盘上的「5-colleague-mine」——同一行两种改法。可磁盘上那份本来就含着 SVN 的改动
     let fx = hybrid_with_colleague();
     edit_on_top_of_svn_scene(&fx, "a-svn\n");

@@ -776,7 +776,7 @@ describe('findDelivered', () => {
   })
 })
 
-// 2026-11-26 报告第 6 节：SVN 对没有读权限的 revision 只给 revision 号（实测 r67823 的
+// 2026-11-26 报告第 6 节：SVN 对没有读权限的 revision 只给 revision 号（实测 r12823 的
 // `svn log --xml` 没有 author / date / msg），后端照原样把空字符串传过来。
 describe('spliceHistory：SVN 没返回时间的 revision', () => {
   /** 后端 parse_log 对空 logentry 的产物：三个字段都是空字符串。 */
@@ -785,24 +785,24 @@ describe('spliceHistory：SVN 没返回时间的 revision', () => {
   const ts = (iso: string) => Math.floor(Date.parse(iso) / 1000)
 
   it('不再把更早的 git 提交顶到它上面', () => {
-    // 真实形状：r67826、r67822 是 11-10 的；分支上 10-30 的三个提交从 r65816 的基线分出来
+    // 真实形状：r12826、r12822 是 11-10 的；分支上 10-30 的三个提交从 r10816 的基线分出来
     const revs = [
-      at(67826, '2026-11-10T08:00:00Z'),
-      hidden(67823),
-      at(67822, '2026-11-10T07:00:00Z'),
-      at(65816, '2026-10-20T00:00:00Z'),
+      at(12826, '2026-11-10T08:00:00Z'),
+      hidden(12823),
+      at(12822, '2026-11-10T07:00:00Z'),
+      at(10816, '2026-10-20T00:00:00Z'),
     ]
     const oct30 = ts('2026-10-30T00:00:00Z')
     const commits = [
       git('k3', ['k2'], { time: oct30 + 2 }),
       git('k2', ['k1'], { time: oct30 + 1 }),
-      git('k1', ['b65816'], { time: oct30 }),
-      baseline('b65816', [], 65816),
+      git('k1', ['b10816'], { time: oct30 }),
+      baseline('b10816', [], 10816),
     ]
     const out = spliceHistory(revs, commits, ['k3']).map((c) => c.id)
-    expect(out.indexOf('svn:67823')).toBe(out.indexOf('svn:67826') + 1)
-    expect(out.indexOf('svn:67822')).toBe(out.indexOf('svn:67823') + 1)
-    for (const k of ['k1', 'k2', 'k3']) expect(out.indexOf(k)).toBeGreaterThan(out.indexOf('svn:67822'))
+    expect(out.indexOf('svn:12823')).toBe(out.indexOf('svn:12826') + 1)
+    expect(out.indexOf('svn:12822')).toBe(out.indexOf('svn:12823') + 1)
+    for (const k of ['k1', 'k2', 'k3']) expect(out.indexOf(k)).toBeGreaterThan(out.indexOf('svn:12822'))
   })
 
   it('排序借下一个更早 revision 的时间，并标明时间未知', () => {

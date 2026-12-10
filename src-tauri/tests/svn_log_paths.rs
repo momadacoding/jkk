@@ -138,7 +138,7 @@ fn svn_paths_map_to_local_paths_by_longest_unit_prefix() {
         &units,
         "u", // uuid 大小写不敏感
         &strs(&[
-            "/trunk/Client/LuaScripts/Map/MapMarchMgr.lua",
+            "/trunk/Client/LuaScripts/Map/MapView.lua",
             "/TRUNK/client/a.lua", // 前缀大小写不同
             "/vendor/lib/x.c",
             "/trunk/美术 Res/图.png",
@@ -146,7 +146,7 @@ fn svn_paths_map_to_local_paths_by_longest_unit_prefix() {
             "/branches/foo/b.lua",
             "/trunk/ClientX/no.lua", // 只是前缀像，不在单元下
             "/trunk/Client",         // 单元根本身
-            "/trunk/Client/LuaScripts/Map/MapMarchMgr.lua", // 重复
+            "/trunk/Client/LuaScripts/Map/MapView.lua", // 重复
         ]),
     );
     assert!(!truncated);
@@ -156,7 +156,7 @@ fn svn_paths_map_to_local_paths_by_longest_unit_prefix() {
             "Art Res/图.png",
             "Client",
             "Client/Lib/x.c",
-            "Client/LuaScripts/Map/MapMarchMgr.lua",
+            "Client/LuaScripts/Map/MapView.lua",
             "Client/a.lua",
         ])
     );
@@ -195,9 +195,9 @@ fn paths_cache_degrades_to_empty_and_round_trips() {
 
     let mut c = PathsCache::new("U");
     c.revs.insert(
-        72020,
+        17020,
         StoredPaths {
-            svn_paths: strs(&["/trunk/Client/LuaScripts/Map/MapMarchMgr.lua"]),
+            svn_paths: strs(&["/trunk/Client/LuaScripts/Map/MapView.lua"]),
             truncated: false,
         },
     );

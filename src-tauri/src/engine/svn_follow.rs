@@ -506,7 +506,7 @@ pub struct AutoConflictFile {
     /// SVN 上已经删掉了。
     pub svn_removed: bool,
     /// 本机钩子事件里我提交过这个文件的最新 revision（钩子不健康、没有这样的事件时没有）。`rev` 是同事时
-    /// 冲突也可能来自这次提交，横幅要点出来（2026-11-30 使用报告：横幅只写了 r72020 的同事）。
+    /// 冲突也可能来自这次提交，横幅要点出来（2026-11-30 使用报告：横幅只写了 r17020 的同事）。
     pub mine_rev: Option<u64>,
 }
 
@@ -2339,7 +2339,7 @@ fn shared_with_others(repo: &str, branch: &str, commits: &[ReplayCommit]) -> Opt
 /// F2 ① 的一路线索：`head` 和它的祖先（新基线的历史除外）都早于我在 `paths` 上的 SVN 提交，
 /// 这些 commit 在 `paths` 上的改动可以换成 SVN 版本（仍要过 [`supersede_safe`]）。
 struct SupersedeSource {
-    /// 写进日志的来源，如「失焦快照」「r71997 提交时的 HEAD」。
+    /// 写进日志的来源，如「失焦快照」「r16997 提交时的 HEAD」。
     from: String,
     head: String,
     paths: BTreeSet<String>,
@@ -2532,7 +2532,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     let _read = svn_lock::background_read(repo)?;
     // 收件箱清理的截点（[`FollowReport::evidence_cutoff_ms`]）：在读工作副本之前取。之后才到的事件，
     // 这次的基线不一定含它。部分跟进的第二遍复用第一遍的录制，截点也沿用第一遍的（2026-12-09 现场：
-    // 第二遍重新取截点，录制之后提交的 r74165 被当成已处理清掉）
+    // 第二遍重新取截点，录制之后提交的 r19165 被当成已处理清掉）
     let started_ms = partial.map_or_else(unix_now_ms, |p| p.started_ms);
     if svn_journal::read(repo)?.is_some() {
         return Err(unfinished());
@@ -2677,7 +2677,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     crate::engine::perf::mark("follow.supersede", || {
         let short = |s: &str| s.chars().take(10).collect::<String>();
         let mark = who.mark.as_ref();
-        // `r71997@1764311447000+`：revision、提交开始时刻、是否晚于快照（`+` 晚于，`-` 不晚于）
+        // `r16997@1764311447000+`：revision、提交开始时刻、是否晚于快照（`+` 晚于，`-` 不晚于）
         let hook_commits = who.events.as_ref().map(|e| {
             e.commits
                 .iter()
@@ -3894,7 +3894,7 @@ fn summary_lines(changes: &[ExternalChange], removed: usize, me: Option<&str>) -
     lines
 }
 
-/// 冲突的文件，带上 SVN 上最后改它的 revision 与作者（读得到时）：`Code/A.cs（r69007 xiebin）`。
+/// 冲突的文件，带上 SVN 上最后改它的 revision 与作者（读得到时）：`Code/A.cs（r14007 frank）`。
 /// SVN 上删掉了的标成「SVN 上已删除」，不然看着像一个没有任何信息的文件名（独立 review）。
 /// 托盘那句的文件名。与横幅（前端 `describeAutoFollowConflict`）同一套说法：我自己也提交过时点出来，
 /// 否则只写最后改它的同事，冲突来自自己的提交也像是同事的（2026-11-30 使用报告）。
@@ -4050,7 +4050,7 @@ fn still_valid(repo: &str, plan: &Plan) -> Result<Recheck> {
         compute_map(&map.repos_root, &map.uuid, &files, &nodes, map.gone.clone()),
         Ok(again) if again == *map
     );
-    // 映射只按录好的文件清单重算，清单外录制之后才提交的文件看不到（2026-12-09 现场 r74165：基线发布时
+    // 映射只按录好的文件清单重算，清单外录制之后才提交的文件看不到（2026-12-09 现场 r19165：基线发布时
     // 缺它，下一次跟进与分支上的同一个文件撞成 add/add）
     let appeared = plan
         .rec
@@ -4613,7 +4613,7 @@ fn finish(repo: &str, j: &mut Journal) -> Result<FollowOutcome> {
 
 /// 事件的路径碰到部分跟进留在旧基线上的文件：路径就是它，或者是它所在的目录（提交框里勾的是目录）。
 ///
-/// 这类事件的提交没进新基线（2026-12-09 现场：step.py 留在 r74070，r74164 的事件却被清掉，下一次跟进
+/// 这类事件的提交没进新基线（2026-12-09 现场：step.py 留在 r19070，r19164 的事件却被清掉，下一次跟进
 /// 认不出是自己的提交）。整条事件留着：别的路径已经在基线里，下一次跟进不会再带进来，线索用不上，无害。
 fn touches_held(paths: &[String], held: &[&str]) -> bool {
     paths.iter().any(|p| {

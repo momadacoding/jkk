@@ -1351,7 +1351,7 @@ mod blame_tests {
    line-number="1">
 <commit
    revision="1">
-<author>liuhao</author>
+<author>ken</author>
 <date>2026-11-27T16:01:47.309689Z</date>
 </commit>
 </entry>
@@ -1359,7 +1359,7 @@ mod blame_tests {
    line-number="2">
 <commit
    revision="2">
-<author>liuhao</author>
+<author>ken</author>
 <date>2026-11-27T16:01:47.380512Z</date>
 </commit>
 </entry>
@@ -1367,7 +1367,7 @@ mod blame_tests {
    line-number="3">
 <commit
    revision="2">
-<author>liuhao</author>
+<author>ken</author>
 <date>2026-11-27T16:01:47.380512Z</date>
 </commit>
 </entry>
@@ -1380,7 +1380,7 @@ mod blame_tests {
         let revs: Vec<Option<u64>> = lines.iter().map(|l| l.as_ref().map(|b| b.rev)).collect();
         assert_eq!(revs, vec![Some(1), Some(2), Some(2)]);
         let first = lines[0].as_ref().unwrap();
-        assert_eq!(first.author, "liuhao");
+        assert_eq!(first.author, "ken");
         assert_eq!(first.date, "2026-11-27T16:01:47.309689Z");
     }
 

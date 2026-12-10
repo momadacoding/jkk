@@ -181,7 +181,7 @@ function FollowConflict() {
     diskReady: true,
     details: files.map((path, i) => ({
       path,
-      svnRev: 70760 + i,
+      svnRev: 15760 + i,
       svnAuthor: 'a-colleague-with-a-very-long-svn-user-name',
       svnRemoved: false,
       preview: null,
@@ -190,7 +190,7 @@ function FollowConflict() {
     // 开头那句写出冲突的提交说明（计划 2026-12-02-follow-speedup-2 §3.3），说明可能很长
     commitSubjects: {
       ['c'.repeat(40)]:
-        '小婉问答：把联盟主界面的入口改成按钮，顺带修掉切页时的闪烁、对话框关不掉、红点不消失、' +
+        '问答功能：把主界面的入口改成按钮，顺带修掉切页时的闪烁、对话框关不掉、红点不消失、' +
         '切到后台再回来时列表滚动位置丢失这几个问题，另外把调试日志的开关挪到设置页',
     },
   })
@@ -275,7 +275,7 @@ function Follow() {
     commitSubjects: Object.fromEntries([
       ...Array.from({ length: 30 }, (_, i) => [
         i.toString(16).padStart(40, '0'),
-        `小婉问答：把联盟主界面的入口改成按钮，顺带修掉切页时的闪烁、对话框关不掉、红点不消失这几个问题（第 ${i} 次）`,
+        `问答功能：把主界面的入口改成按钮，顺带修掉切页时的闪烁、对话框关不掉、红点不消失这几个问题（第 ${i} 次）`,
       ]),
       ['f'.repeat(40), '整包提交 svn update 之后的 Assets/Wwise 目录，顺带把音频工程的平台设置改回默认'],
     ]),
@@ -290,7 +290,7 @@ function Follow() {
     overlap: paths(100).map((path) => ({
       path,
       commits: [
-        'c028e264 小婉问答：把联盟主界面的入口改成按钮，顺带修掉切页时的闪烁',
+        'c028e264 问答功能：把主界面的入口改成按钮，顺带修掉切页时的闪烁',
         '9f1e2d3a [Local-Only] 调试日志',
       ],
       matchesDisk: false,

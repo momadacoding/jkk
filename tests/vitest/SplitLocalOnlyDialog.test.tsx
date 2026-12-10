@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { SplitLocalOnlyDialog } from '@/components/SplitLocalOnlyDialog'
 
-const FILES = ['Proxy/ImpChat.lua', 'Proxy/ImpDatabase.lua', 'Proxy/Other.lua']
+const FILES = ['Proxy/Chat.lua', 'Proxy/Database.lua', 'Proxy/Other.lua']
 
 function open(split = vi.fn(async (_: string[]) => {})) {
   const onClose = vi.fn()
@@ -19,7 +19,7 @@ describe('SplitLocalOnlyDialog（使用报告 9.2）', () => {
   it('一个都没勾时拆不了；勾一个就能拆', () => {
     const { primary, box } = open()
     expect(primary().disabled).toBe(true)
-    fireEvent.click(box('Proxy/ImpDatabase.lua'))
+    fireEvent.click(box('Proxy/Database.lua'))
     expect(primary().disabled).toBe(false)
     expect(primary().textContent).toBe('拆出 1 个文件')
   })
@@ -34,10 +34,10 @@ describe('SplitLocalOnlyDialog（使用报告 9.2）', () => {
   it('交给后端的是勾出来的文件，按列表顺序；成功后关框', async () => {
     const { split, onClose, primary, box } = open()
     fireEvent.click(box('Proxy/Other.lua'))
-    fireEvent.click(box('Proxy/ImpChat.lua'))
+    fireEvent.click(box('Proxy/Chat.lua'))
     fireEvent.click(primary())
     await waitFor(() => expect(onClose).toHaveBeenCalled())
-    expect(split).toHaveBeenCalledWith(['Proxy/ImpChat.lua', 'Proxy/Other.lua'])
+    expect(split).toHaveBeenCalledWith(['Proxy/Chat.lua', 'Proxy/Other.lua'])
   })
 
   it('后端拒绝：框留在原地显示原因，可以重试', async () => {
@@ -45,7 +45,7 @@ describe('SplitLocalOnlyDialog（使用报告 9.2）', () => {
       throw { code: 'local_only_edit_unfinished_sync', message: '有一次 SVN 同步还没做完。' }
     })
     const { onClose, primary, box } = open(split)
-    fireEvent.click(box('Proxy/ImpDatabase.lua'))
+    fireEvent.click(box('Proxy/Database.lua'))
     fireEvent.click(primary())
     // 错误文案按全应用的统一写法带上错误码（`toErrorMessage`）
     expect(await screen.findByText(/有一次 SVN 同步还没做完。/)).toBeTruthy()

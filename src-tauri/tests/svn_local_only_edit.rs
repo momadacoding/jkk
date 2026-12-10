@@ -64,7 +64,7 @@ struct Repo {
     dir: std::path::PathBuf,
     /// 基线之上的普通 commit。
     a: String,
-    /// Local-Only commit：改了 Proxy/ImpChat.lua 与 Proxy/ImpDatabase.lua。
+    /// Local-Only commit：改了 Proxy/Chat.lua 与 Proxy/Database.lua。
     l: String,
     /// Local-Only 之后的普通 commit。
     b: String,
@@ -91,15 +91,15 @@ fn repo() -> Repo {
     let dir = tmp.path().to_path_buf();
     git(&dir, &["init", "-q", "-b", "work"]);
     git(&dir, &["config", "core.autocrlf", "false"]);
-    write(&dir, "Proxy/ImpChat.lua", "chat\n");
-    write(&dir, "Proxy/ImpDatabase.lua", "db\n");
+    write(&dir, "Proxy/Chat.lua", "chat\n");
+    write(&dir, "Proxy/Database.lua", "db\n");
     write(&dir, "Proxy/Other.lua", "other\n");
     commit(&dir, "baseline", "1700000000 +0800");
     git(&dir, &["branch", "svn/base"]);
     write(&dir, "Proxy/Other.lua", "other 2\n");
     let a = commit(&dir, "normal A", "1700000100 +0800");
-    write(&dir, "Proxy/ImpChat.lua", "---@class Avatar\nchat\n");
-    write(&dir, "Proxy/ImpDatabase.lua", "---@class Avatar\ndb\n");
+    write(&dir, "Proxy/Chat.lua", "---@class Avatar\nchat\n");
+    write(&dir, "Proxy/Database.lua", "---@class Avatar\ndb\n");
     let l = commit(&dir, L_MSG, "1700000200 +0800");
     write(&dir, "Proxy/Other.lua", "other 3\n");
     let b = commit(&dir, "normal B\n\nbody line", "1700000300 +0800");
@@ -163,15 +163,11 @@ fn unmarking_rewrites_only_the_message_and_keeps_every_tree() {
 fn the_working_tree_and_the_index_are_not_touched() {
     let r = repo();
     // 一处已暂存、一处没暂存的改动，一个没跟踪的文件
+    write(&r.dir, "Proxy/Chat.lua", "---@class Avatar\nchat staged\n");
+    r.git(&["add", "Proxy/Chat.lua"]);
     write(
         &r.dir,
-        "Proxy/ImpChat.lua",
-        "---@class Avatar\nchat staged\n",
-    );
-    r.git(&["add", "Proxy/ImpChat.lua"]);
-    write(
-        &r.dir,
-        "Proxy/ImpChat.lua",
+        "Proxy/Chat.lua",
         "---@class Avatar\nchat staged and more\n",
     );
     write(&r.dir, "new.txt", "x");
@@ -183,7 +179,7 @@ fn the_working_tree_and_the_index_are_not_touched() {
     assert_eq!(r.git(&["status", "--porcelain"]), status);
     assert_eq!(r.git(&["diff", "--cached"]), staged);
     assert_eq!(
-        std::fs::read_to_string(r.dir.join("Proxy/ImpChat.lua")).unwrap(),
+        std::fs::read_to_string(r.dir.join("Proxy/Chat.lua")).unwrap(),
         "---@class Avatar\nchat staged and more\n"
     );
 }
@@ -232,18 +228,18 @@ fn splitting_moves_the_chosen_files_into_a_normal_commit_before_the_local_only_o
         &r.path(),
         "op",
         &r.l,
-        &["Proxy/ImpDatabase.lua".to_string()],
+        &["Proxy/Database.lua".to_string()],
     ));
 
     assert_eq!(r.git(&["rev-parse", "HEAD^{tree}"]), old_tip_tree);
     assert_eq!(out.tip, r.git(&["rev-parse", "HEAD"]));
-    // A ← C1（普通，只有 ImpDatabase）← C2（Local-Only，只有 ImpChat）← B'
+    // A ← C1（普通，只有 Database）← C2（Local-Only，只有 Chat）← B'
     let c2 = r.git(&["rev-parse", "HEAD~1"]);
     let c1 = r.git(&["rev-parse", "HEAD~2"]);
     assert_eq!(r.git(&["rev-parse", "HEAD~3"]), r.a);
-    assert_eq!(r.changed(&c1), "Proxy/ImpDatabase.lua");
+    assert_eq!(r.changed(&c1), "Proxy/Database.lua");
     assert_eq!(r.msg(&c1), "add @avatarclass");
-    assert_eq!(r.changed(&c2), "Proxy/ImpChat.lua");
+    assert_eq!(r.changed(&c2), "Proxy/Chat.lua");
     assert_eq!(r.msg(&c2), L_MSG);
     assert_eq!(
         r.git(&["log", "-1", "--format=%an|%at", &c1]),
@@ -256,7 +252,7 @@ fn splitting_moves_the_chosen_files_into_a_normal_commit_before_the_local_only_o
 fn splitting_handles_a_deleted_file() {
     let r = repo();
     std::fs::remove_file(r.dir.join("Proxy/Other.lua")).unwrap();
-    write(&r.dir, "Proxy/ImpChat.lua", "---@class Avatar\nchat 2\n");
+    write(&r.dir, "Proxy/Chat.lua", "---@class Avatar\nchat 2\n");
     let c = commit(
         &r.dir,
         "local cleanup\n\nLocal-Only: true",
@@ -274,7 +270,7 @@ fn splitting_handles_a_deleted_file() {
         .git(&["ls-tree", "-r", "--name-only", &c1])
         .lines()
         .all(|l| l != "Proxy/Other.lua"));
-    assert_eq!(r.changed("HEAD"), "Proxy/ImpChat.lua");
+    assert_eq!(r.changed("HEAD"), "Proxy/Chat.lua");
 }
 
 #[test]
@@ -395,8 +391,8 @@ fn split_refuses_bad_selections() {
             "op",
             &r.l,
             &[
-                "Proxy/ImpChat.lua".to_string(),
-                "Proxy/ImpDatabase.lua".to_string()
+                "Proxy/Chat.lua".to_string(),
+                "Proxy/Database.lua".to_string()
             ]
         )),
         "local_only_split_bad_selection"
@@ -418,7 +414,7 @@ fn the_dialog_lists_exactly_the_paths_the_split_accepts() {
     let r = repo();
     assert_eq!(
         local_only_files(&r.path(), &r.l).unwrap(),
-        vec!["Proxy/ImpChat.lua", "Proxy/ImpDatabase.lua"]
+        vec!["Proxy/Chat.lua", "Proxy/Database.lua"]
     );
 }
 
@@ -432,7 +428,7 @@ fn the_outcome_names_the_rewritten_commit_so_the_graph_can_select_it() {
         &r.path(),
         "op",
         &r.l,
-        &["Proxy/ImpDatabase.lua".to_string()],
+        &["Proxy/Database.lua".to_string()],
     ));
     // 拆分时是留下的那个 Local-Only commit
     assert_eq!(out.commit, r.git(&["rev-parse", "HEAD~1"]));
@@ -446,14 +442,14 @@ fn split_refuses_a_commit_that_turned_a_directory_into_a_file() {
     commit(&r.dir, "add dir", "1700000400 +0800");
     std::fs::remove_dir_all(r.dir.join("Proxy/Dir")).unwrap();
     write(&r.dir, "Proxy/Dir", "now a file\n");
-    write(&r.dir, "Proxy/ImpChat.lua", "chat changed\n");
+    write(&r.dir, "Proxy/Chat.lua", "chat changed\n");
     let c = commit(
         &r.dir,
         "dir to file\n\nLocal-Only: true",
         "1700000500 +0800",
     );
     let tip = r.git(&["rev-parse", "HEAD"]);
-    for pick in ["Proxy/Dir", "Proxy/Dir/x.lua", "Proxy/ImpChat.lua"] {
+    for pick in ["Proxy/Dir", "Proxy/Dir/x.lua", "Proxy/Chat.lua"] {
         assert_eq!(
             err_code(split_local_only(&r.path(), "op", &c, &[pick.to_string()])),
             "local_only_split_dir_file",
@@ -470,7 +466,7 @@ fn split_accepts_windows_style_paths() {
         &r.path(),
         "op",
         &r.l,
-        &["Proxy\\ImpDatabase.lua".to_string()],
+        &["Proxy\\Database.lua".to_string()],
     ));
-    assert_eq!(r.changed("HEAD~2"), "Proxy/ImpDatabase.lua");
+    assert_eq!(r.changed("HEAD~2"), "Proxy/Database.lua");
 }

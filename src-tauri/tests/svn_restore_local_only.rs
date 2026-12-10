@@ -109,11 +109,11 @@ fn followed_case_for(fx: &SvnFixture, files: &[&str]) -> FollowReport {
         write(fx, f, &format!("{CLASS}{}", base_text()));
     }
     commit_all(fx, L_MSG);
-    // 「小婉问答」：在 git 里删掉这一行，另加功能，再整个文件用 TortoiseSVN 提交
+    // 「问答功能」：在 git 里删掉这一行，另加功能，再整个文件用 TortoiseSVN 提交
     for f in files {
         write(fx, f, &feature_text());
     }
-    commit_all(fx, "小婉问答");
+    commit_all(fx, "问答功能");
     write_mark(&fx.wc_str()).unwrap();
     for f in files {
         tortoise_commit(fx, f);
@@ -415,7 +415,7 @@ fn path_with_spaces_and_percent_is_restored() {
     write(&fx, p, &format!("{CLASS}{}", base_text()));
     commit_all(&fx, L_MSG);
     write(&fx, p, &feature_text());
-    commit_all(&fx, "小婉问答");
+    commit_all(&fx, "问答功能");
     write_mark(&fx.wc_str()).unwrap();
     tortoise_commit(&fx, p);
     let rep = done(follow(&fx.wc_str(), "op1").unwrap());
@@ -460,7 +460,7 @@ fn a_file_held_open_during_follow_stays_pending_until_the_banner_restores_it() {
     for f in [A, B] {
         write(&fx, f, &feature_text());
     }
-    commit_all(&fx, "小婉问答");
+    commit_all(&fx, "问答功能");
     write_mark(&fx.wc_str()).unwrap();
     for f in [A, B] {
         tortoise_commit(&fx, f);

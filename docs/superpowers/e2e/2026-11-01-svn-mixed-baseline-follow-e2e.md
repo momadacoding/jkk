@@ -648,10 +648,10 @@ Wc 'Code/Deep/R.cs' "---@class R`nclass R {`n  int a;`n}`n"
 G add Code/Deep/R.cs; G commit -q -m "add class`n`nLocal-Only: true"
 # 普通 commit：删掉这一行，另加功能
 Wc 'Code/Deep/R.cs' "class R {`n  int a;`n  int b;`n}`n"
-G add Code/Deep/R.cs; G commit -q -m '小婉问答'
+G add Code/Deep/R.cs; G commit -q -m '问答功能'
 ```
 
-**先点一下应用窗口，再点回操作窗口**（真实工作流里这两个 commit 是在 jkk 里做的，切去 TortoiseSVN 的那一刻失焦快照才包含它们；漏了这一步，快照停在两个 commit 之前，跟进会把「小婉问答」当成还没上 SVN 的提交照常重放，分支与磁盘一致，看不到放回）：
+**先点一下应用窗口，再点回操作窗口**（真实工作流里这两个 commit 是在 jkk 里做的，切去 TortoiseSVN 的那一刻失焦快照才包含它们；漏了这一步，快照停在两个 commit 之前，跟进会把「问答功能」当成还没上 SVN 的提交照常重放，分支与磁盘一致，看不到放回）：
 
 ```powershell
 SvnCommit 'Code/Deep/R.cs'

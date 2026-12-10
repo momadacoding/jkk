@@ -2,9 +2,9 @@
 
 ## 问题
 
-2026-11-11 的使用报告：跟进报告「分支与磁盘对不上」列出 `ImpChat.lua`。分支比磁盘多一行 `---@class Avatar`，来自 Local-Only commit「add @avatarclass」；磁盘就是 SVN r67973，`svn status` 干净。
+2026-11-11 的使用报告：跟进报告「分支与磁盘对不上」列出 `Chat.lua`。分支比磁盘多一行 `---@class Avatar`，来自 Local-Only commit「add @avatarclass」；磁盘就是 SVN r12973，`svn status` 干净。
 
-成因：普通 commit「小婉问答」在 git 里删了这一行，这个文件随 r67973 上了 SVN。跟进时，普通 commit 改过的路径换成 SVN 版本，于是这个 commit 变空、被丢弃；Local-Only commit 不换，照常把这一行加回分支。
+成因：普通 commit「问答功能」在 git 里删了这一行，这个文件随 r12973 上了 SVN。跟进时，普通 commit 改过的路径换成 SVN 版本，于是这个 commit 变空、被丢弃；Local-Only commit 不换，照常把这一行加回分支。
 
 按「Local-Only 改动永远留在本地」的语义，分支是对的，缺的是磁盘。现在只报告，用户得自己去「本地改动」里丢弃这个文件，补丁才回到磁盘。
 
