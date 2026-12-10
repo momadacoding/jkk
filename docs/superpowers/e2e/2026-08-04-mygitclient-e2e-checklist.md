@@ -36,9 +36,9 @@ B1–B11 已全部修复并用同一套 CDP 手法复验，下方条目已更新
 
 ## 仓库打开
 - [x] 启动后自动打开 `C:\Users\liuhao\workspace\dev\Dev\mygitclient`
-- [~] 空仓库时显示错误提示而非无限 Loading
-      —— 代码验证：`openRepo` catch 置 `loading:false` + `error`，不会卡 Loading；
-      错误文案已修复为真实 git 报错（B7）。未构造空仓库实测。
+- [x] 空仓库（`git init` 后还没提交）能打开：无红条，图上显示空态提示，Local Changes 能做首次提交
+      —— 2026-12-10 在 `pnpm tauri dev` 真实窗口实测，orphan 分支同样能打开
+      （`plans/2026-12-10-unborn-head-decisions.md` Task 4）。
 - [~] 大仓库时提交图最多加载 5000 条，UI 不卡死
       —— 上限存在于 `src-tauri/src/engine/graph.rs:33`；未用大仓库实测。
 

@@ -58,6 +58,14 @@ describe('commitGate', () => {
     expect(commitGate('normal', 0, 1)).toEqual({ label: 'Commit', blocked: null, note: null })
   })
 
+  it('还没有提交（空仓库、orphan 分支）时勾了 Amend：拦下，git 只会报 nothing to amend', () => {
+    expect(commitGate('normal', 0, 1, true, false).blocked).toBe('还没有提交，没有可以 Amend 的提交，取消勾选后再提交')
+  })
+
+  it('还没有提交、没勾 Amend：照常可以做首次提交', () => {
+    expect(commitGate('normal', 0, 1, false, false)).toEqual({ label: 'Commit', blocked: null, note: null })
+  })
+
   it('有未解决的冲突时拦下并说清还剩几个', () => {
     expect(commitGate('merge', 2, 0).blocked).toBe('还有 2 个冲突文件未解决，解决并暂存之后才能提交')
   })

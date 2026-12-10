@@ -1,4 +1,4 @@
-use crate::error::{GitError, Result};
+use crate::error::Result;
 use git2::Repository;
 use serde::Serialize;
 
@@ -99,7 +99,11 @@ pub fn load(path: &str) -> Result<GraphData> {
     // 合并提交下面，而合并连向第二父的线正好经过该 tip 所在的车道，
     // 于是那条线从它的圆点上穿过去，看上去它不是分支 tip 而是合并线的中转点。
     walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)?;
-    walk.push_head()?;
+    // HEAD 还没有提交（空仓库、orphan 分支）时没有起点可 push，其他分支和 tag 照常。
+    // 一个起点都没有时 revwalk 直接结束，图为空。损坏的 HEAD 不在此列，照旧报错
+    if crate::engine::repo::unborn_branch(&repo)?.is_none() {
+        walk.push_head()?;
+    }
     for branch in crate::engine::refs::branches(&repo, None)? {
         if let Some(oid) = branch.get().target() {
             walk.push(oid)?;
@@ -150,13 +154,6 @@ pub fn load(path: &str) -> Result<GraphData> {
         if commits.len() >= limit {
             break;
         }
-    }
-
-    if commits.is_empty() {
-        return Err(GitError::new(
-            "empty_repo",
-            "This repository has no commits yet",
-        ));
     }
 
     // reflog 证据只对图里的提交有用：amend 掉的、5000 条之外的都用不上。从不 gc 的仓库

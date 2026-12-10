@@ -8,6 +8,7 @@ import { usePanelLayout } from '@/store/layoutStore'
 import { GraphView } from './GraphView'
 import { parseSearch } from '../engine/commitSearch'
 import { searchPathNote } from '../engine/searchPaths'
+import { unbornGraphHint } from '../engine/workdir'
 import { useSearchPaths } from '../store/searchPathsStore'
 import { BranchView } from './BranchView'
 import { TagView } from './TagView'
@@ -1721,6 +1722,12 @@ export function RepoTab({
                     revealSeq={revealSeq}
                     onSelect={selectCommit}
                     headHash={graphHeadHash}
+                    emptyHint={unbornGraphHint({
+                      path: state.path,
+                      loading: state.loading,
+                      headHash: state.headHash,
+                      commitCount: state.commits.length,
+                    })}
                     changeCount={state.status.unstaged.length + state.status.staged.length}
                     onOpenChanges={() => setViewMode('changes')}
                     onCommitAction={(action, commit) => void handleCommitAction(action, commit)}
@@ -1771,6 +1778,7 @@ export function RepoTab({
                 onResolveTakeSide={handleTakeSide}
                 onOpenFileHistory={openFileHistory}
                 repoState={repoState}
+                hasHead={state.headHash !== ''}
               />
             )}
           </Panel>

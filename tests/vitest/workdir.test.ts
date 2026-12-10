@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { WORKDIR_ID, withWorkdirRow } from '../../src/engine/workdir'
+import { UNBORN_GRAPH_HINT, WORKDIR_ID, unbornGraphHint, withWorkdirRow } from '../../src/engine/workdir'
 import { computeLayout } from '../../src/engine/layout'
 import { computePaths } from '../../src/engine/paths'
 import type { CommitNode, RefPointer } from '../../src/engine/types'
@@ -74,5 +74,26 @@ describe('虚线标记', () => {
   it('没有伪行时一条虚线都没有', () => {
     const paths = computePaths(computeLayout(commits, refs), 28, 20)
     expect(paths.flatMap((p) => p.segments).some((s) => s.dashed)).toBe(false)
+  })
+})
+
+describe('unbornGraphHint', () => {
+  const opened = { path: 'D:/repo', loading: false, headHash: '', commitCount: 0 }
+
+  it('打开完、HEAD 没有提交、图上也没有提交：给出空态提示', () => {
+    expect(unbornGraphHint(opened)).toBe(UNBORN_GRAPH_HINT)
+  })
+
+  it('HEAD 有提交：不提示（图还没读回来的那一下也不闪）', () => {
+    expect(unbornGraphHint({ ...opened, headHash: 'a'.repeat(40) })).toBeNull()
+  })
+
+  it('orphan 分支：HEAD 没有提交，但图上有别的分支的提交，不提示', () => {
+    expect(unbornGraphHint({ ...opened, commitCount: 3 })).toBeNull()
+  })
+
+  it('还在打开、或还没打开任何仓库：不提示', () => {
+    expect(unbornGraphHint({ ...opened, loading: true })).toBeNull()
+    expect(unbornGraphHint({ ...opened, path: null })).toBeNull()
   })
 })

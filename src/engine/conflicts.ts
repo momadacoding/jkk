@@ -175,12 +175,17 @@ export interface CommitGate {
  * @param conflicts Unstaged 区里的冲突文件数
  * @param staged Staged 区的文件数
  * @param amend Amend 勾选框
+ * @param hasHead HEAD 是否已有提交。空仓库、orphan 分支上为 false，此时没有可 Amend 的提交，
+ *   git 只报英文的 `You have nothing to amend`
  */
-export function commitGate(state: string, conflicts: number, staged: number, amend = false): CommitGate {
+export function commitGate(state: string, conflicts: number, staged: number, amend = false, hasHead = true): CommitGate {
   const name = FINISHED_BY_COMMIT[state]
   const label = name ? `提交${spaced(name)}` : 'Commit'
   if (conflicts > 0) {
     return { label, blocked: `还有 ${conflicts} 个冲突文件未解决，解决并暂存之后才能提交`, note: null }
+  }
+  if (amend && !hasHead) {
+    return { label, blocked: '还没有提交，没有可以 Amend 的提交，取消勾选后再提交', note: null }
   }
   const amendRefused = name ? state : SEQUENCES[state]
   if (amend && amendRefused) {
