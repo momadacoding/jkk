@@ -576,15 +576,10 @@ Unity 场景用 UnityYAMLMerge 解冲突、看 diff 仍用 BC 的写法（路径
 
 ## 设计文档
 
-- 设计规格：`docs/superpowers/specs/2026-08-04-mygitclient-design.md`
-- 实现计划：
-  - `docs/superpowers/plans/2026-08-04-mygitclient-engine-and-skeleton-plan.md`
-  - `docs/superpowers/plans/2026-08-04-mygitclient-graph-rendering-plan.md`
-  - `docs/superpowers/plans/2026-08-04-mygitclient-ui-closure-plan.md`
-- E2E 验证清单：`docs/superpowers/e2e/2026-08-04-mygitclient-e2e-checklist.md`
-- 工具栏自定义命令：`docs/superpowers/specs/2026-08-09-custom-toolbar-commands-design.md`、
-  `docs/superpowers/plans/2026-08-09-custom-toolbar-commands.md`、
-  `docs/superpowers/e2e/2026-08-09-custom-toolbar-commands.md`
+- 设计规格：`docs/superpowers/specs/`，总体设计见 `2026-08-04-mygitclient-design.md`
+- 决策日志：`docs/superpowers/plans/*-decisions.md`，记录实现时偏离计划的地方、git / SVN 的真实行为和踩过的坑。
+  已经实现完的计划文档已删除，需要时可以从 git 历史里取回。
+- 手测清单：`docs/superpowers/e2e/`，保留的是 SVN 混合模式和外部工具的清单，配合 `scripts/e2e-*-fixture.ps1` 使用
 
 ## 会话还原
 

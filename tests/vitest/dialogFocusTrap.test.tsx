@@ -127,7 +127,7 @@ describe('五个弹框都把 Tab 圈在框里', () => {
     act(() => {
       void deliver({
         model: describeDeliverPreview(preview),
-        initialMessage: '修复跳跃',
+        initialMessage: '修复排版',
         onMessageChange: () => {},
         action: async () => {},
       })

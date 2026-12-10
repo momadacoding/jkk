@@ -3,12 +3,12 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { SplitLocalOnlyDialog } from '@/components/SplitLocalOnlyDialog'
 
-const FILES = ['Proxy/Chat.lua', 'Proxy/Database.lua', 'Proxy/Other.lua']
+const FILES = ['Grp/Delta.lua', 'Grp/Epsilon.lua', 'Grp/Other.lua']
 
 function open(split = vi.fn(async (_: string[]) => {})) {
   const onClose = vi.fn()
   render(
-    <SplitLocalOnlyDialog request={{ label: 'fae50a8 add @avatarclass', files: FILES, split }} onClose={onClose} />,
+    <SplitLocalOnlyDialog request={{ label: '0a1b2c3 add @klass', files: FILES, split }} onClose={onClose} />,
   )
   const primary = () => screen.getByRole('button', { name: /拆出/ }) as HTMLButtonElement
   const box = (name: string) => screen.getByLabelText(name) as HTMLInputElement
@@ -19,7 +19,7 @@ describe('SplitLocalOnlyDialog（使用报告 9.2）', () => {
   it('一个都没勾时拆不了；勾一个就能拆', () => {
     const { primary, box } = open()
     expect(primary().disabled).toBe(true)
-    fireEvent.click(box('Proxy/Database.lua'))
+    fireEvent.click(box('Grp/Epsilon.lua'))
     expect(primary().disabled).toBe(false)
     expect(primary().textContent).toBe('拆出 1 个文件')
   })
@@ -33,11 +33,11 @@ describe('SplitLocalOnlyDialog（使用报告 9.2）', () => {
 
   it('交给后端的是勾出来的文件，按列表顺序；成功后关框', async () => {
     const { split, onClose, primary, box } = open()
-    fireEvent.click(box('Proxy/Other.lua'))
-    fireEvent.click(box('Proxy/Chat.lua'))
+    fireEvent.click(box('Grp/Other.lua'))
+    fireEvent.click(box('Grp/Delta.lua'))
     fireEvent.click(primary())
     await waitFor(() => expect(onClose).toHaveBeenCalled())
-    expect(split).toHaveBeenCalledWith(['Proxy/Chat.lua', 'Proxy/Other.lua'])
+    expect(split).toHaveBeenCalledWith(['Grp/Delta.lua', 'Grp/Other.lua'])
   })
 
   it('后端拒绝：框留在原地显示原因，可以重试', async () => {
@@ -45,7 +45,7 @@ describe('SplitLocalOnlyDialog（使用报告 9.2）', () => {
       throw { code: 'local_only_edit_unfinished_sync', message: '有一次 SVN 同步还没做完。' }
     })
     const { onClose, primary, box } = open(split)
-    fireEvent.click(box('Proxy/Database.lua'))
+    fireEvent.click(box('Grp/Epsilon.lua'))
     fireEvent.click(primary())
     // 错误文案按全应用的统一写法带上错误码（`toErrorMessage`）
     expect(await screen.findByText(/有一次 SVN 同步还没做完。/)).toBeTruthy()
@@ -56,12 +56,12 @@ describe('SplitLocalOnlyDialog（使用报告 9.2）', () => {
   it('只改了一个文件的 commit：一打开就说明拆不了，勾上之后也只有一行（独立 review 第 6 条）', () => {
     render(
       <SplitLocalOnlyDialog
-        request={{ label: 'x', files: ['Proxy/Only.lua'], split: vi.fn() }}
+        request={{ label: 'x', files: ['Grp/Only.lua'], split: vi.fn() }}
         onClose={vi.fn()}
       />,
     )
     expect(screen.getAllByText(/只改了一个文件/)).toHaveLength(1)
-    fireEvent.click(screen.getByLabelText('Proxy/Only.lua'))
+    fireEvent.click(screen.getByLabelText('Grp/Only.lua'))
     expect(screen.getAllByText(/只改了一个文件/)).toHaveLength(1)
   })
 

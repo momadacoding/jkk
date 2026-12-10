@@ -25,7 +25,7 @@ TortoiseSVN 提交或更新之后，切回 jkk（钩子注册过的话不用切�
 2026-11-07 由 Claude 在 `pnpm tauri dev` 真实窗口里跑了下面勾上的几项：本地 `file://` fixture，TortoiseSVN 用命令行
 `svn commit` 代替，钩子事件按 `tsvn_inbox::write_event` 的格式手工写进收件箱，「切回窗口」用 CDP 派发 `focus` 事件。
 另验了两条新命令的参数名：`set_svn_auto_follow({ enabled })` 生效、写进 `settings.json`；故意写成 `{ enable }`
-时被拒绝（`missing required key enabled`）。没勾的要在公司机器上用真的 TortoiseSVN 跑。
+时被拒绝（`missing required key enabled`）。没勾的要在用户机器上用真的 TortoiseSVN 跑。
 
 - [x] 场景 1：只提交、不更新 → 自动跟进 → 「本地改动」只剩没提交的，提示可展开（「查看详情」打开报告，「知道了」关掉）
 - [ ] 场景 2：同事改了文件，对它局部更新 → 自动跟进，报告里作者是同事
@@ -45,7 +45,7 @@ TortoiseSVN 提交或更新之后，切回 jkk（钩子注册过的话不用切�
 
 ## 准备
 
-在公司那台机器、已初始化的混合仓库里做；或者照 `2026-11-01-svn-mixed-baseline-follow-e2e.md` 的「准备」搭一个
+在用户那台机器、已初始化的混合仓库里做；或者照 `2026-11-01-svn-mixed-baseline-follow-e2e.md` 的「准备」搭一个
 本地 `file://` 仓库。开始前确认：设置 → 「SVN 混合仓库」下「TortoiseSVN 提交或更新之后自动跟进」是勾上的
 （升级上来默认就是开的）。
 

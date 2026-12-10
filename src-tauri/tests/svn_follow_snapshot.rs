@@ -183,7 +183,7 @@ fn snapshot_content_of_a_newer_baseline_yields_to_the_new_baseline() {
 
 #[test]
 fn snapshot_does_not_bring_back_a_file_svn_deleted() {
-    // 11-05 的 sim_debug.lua：快照里有它，SVN 之后把它删了（改名）。原来重放干净地把它加回分支
+    // 11-05 的 omicron.lua：快照里有它，SVN 之后把它删了（改名）。原来重放干净地把它加回分支
     let fx = hybrid_with_colleague();
     let (_, snap) = lagging_snapshot(&fx, D, Some("d1\n"), &[(A, "a-mine\n")]);
     colleague_removes(&fx, D);
@@ -471,7 +471,7 @@ fn a_clean_but_wrong_replay_is_reported_as_drift() {
 
 #[test]
 fn reverting_a_change_that_svn_now_has_reports_how_many_lines_the_branch_lacks() {
-    // 2026-11-16 MainUI.lua：一个提交加了 7 行、下一个又撤销；同事把同样的 7 行提交进 SVN。
+    // 2026-11-16 Iota.lua：一个提交加了 7 行、下一个又撤销；同事把同样的 7 行提交进 SVN。
     // 重放后加行的提交变空，撤销的提交照样删 → 分支比 SVN 少 7 行（计划 2026-11-16 的 B）
     let fx = hybrid_with_colleague();
     let orig = read(&fx, A);

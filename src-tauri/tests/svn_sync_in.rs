@@ -317,7 +317,7 @@ fn a_branch_switched_since_the_preview_is_refused() {
 
 #[test]
 fn a_whitelist_inside_a_same_repo_external_updates() {
-    // 必测 #49：公司项目就是这个形态（spec §16.0）。S5 在项目根递归 update 会
+    // 必测 #49：用户的项目就是这个形态（spec §16.0）。S5 在项目根递归 update 会
     // 连带更新 external；记账单位取 external 那个 WC 的 revision，trailer 的
     // url 取 Repository Root（§6.6.5）
     let fx = svn_fixtures::hybrid_whitelist_in_external();
@@ -1725,7 +1725,7 @@ fn an_update_cut_off_by_a_held_file_keeps_the_record_and_continues_after_cleanup
 #[cfg(windows)]
 #[test]
 fn an_update_cut_off_inside_an_external_continues_after_release() {
-    // 独立 review H1：公司项目的白名单在 external 里，external 有自己的 wc.db 和工作队列。被占的文件在
+    // 独立 review H1：用户项目的白名单在 external 里，external 有自己的 wc.db 和工作队列。被占的文件在
     // external 里时锁留在 external 根上，只查 / 只清主工作副本根的话「继续」照样被当成「不知道是谁改的」
     let fx = svn_fixtures::hybrid_whitelist_in_external();
     fx.colleague_commits("A.cs", "a-server\n");

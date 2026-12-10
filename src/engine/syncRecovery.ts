@@ -185,7 +185,7 @@ export function describeStrandedEdits(e: StrandedEdits): string {
   return (
     // 时刻是 jkk 发现的时刻（`Date.now()`），不是文件被改的时刻：重启 jkk 之后可能晚很多（独立 review L4）
     `jkk 在 ${clockSeconds(e.since)} 发现有程序改了下面这些 git 管的文件。工作区现在是服务器原版，不该有人改它们；` +
-    '先让那个程序停下（后台的 Claude、Codex、导表工具等），否则点「继续」会被拦下：\n' +
+    '先让那个程序停下（后台的 Claude、Codex、代码生成工具等），否则点「继续」会被拦下：\n' +
     shown.join('\n')
   )
 }

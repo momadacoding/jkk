@@ -782,7 +782,7 @@ fn log_treats_a_missing_author_as_empty() {
 #[test]
 fn log_keeps_a_revision_whose_paths_are_all_unreadable_with_empty_fields() {
     // 2026-11-27 实测（svnserve + authz，匿名读一个只改了 /secret 的 revision）：SVN 只给
-    // revision 号，author / date / msg 三个元素都不出现。2026-11-26 报告里的 r12823 就是这样。
+    // revision 号，author / date / msg 三个元素都不出现。2026-11-26 报告里的 r40061 就是这样。
     // 这条要留下来（锚点靠它挂工作分支），三个字段给空；前端 `svnTimes` 认空时间，借邻居的时间排序。
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <log>\r\n\

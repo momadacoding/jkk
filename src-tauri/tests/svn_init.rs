@@ -598,7 +598,7 @@ fn the_gitignore_phase_shows_up_in_timings() {
 
 #[test]
 fn a_failed_init_reports_how_long_each_phase_took() {
-    // 用户在公司装机版上复现，而 Rust 日志插件只在 debug 构建启用——
+    // 用户在自己机器的安装版上复现，而 Rust 日志插件只在 debug 构建启用——
     // 耗时只有放进错误正文，用户才看得到。
     let fx = svn_repo();
     add_uncommitted_nested_repo(&fx);

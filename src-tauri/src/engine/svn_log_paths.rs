@@ -129,7 +129,7 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     .then(|| &s[n..])
 }
 
-/// 一个单元在 SVN 仓库里的前缀（`/trunk/Client/Code`，仓库根本身是空串）与它的本地 `wc_root`。
+/// 一个单元在 SVN 仓库里的前缀（`/trunk/ProjA/Code`，仓库根本身是空串）与它的本地 `wc_root`。
 ///
 /// `url` 和 `repos_root` 都是 `svn info` 给的**编码过的** URL，而 `svn log -v` 的路径是解码后的，
 /// 两边都先解码再比，否则带中文或空格的路径永远对不上（设计 §10 第 3 条）。

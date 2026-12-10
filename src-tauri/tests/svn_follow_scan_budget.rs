@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言，见 clippy.toml
 //! 检测与自动跟进各跑几遍 `svn status` 全量扫描（日志 `2026-11-14-follow-latency-decisions.md`）。
 //!
-//! 公司机器上一遍全量扫描约 4 秒，跟进的耗时主要由遍数决定。这里把遍数钉住：以后谁在这条
+//! 用户机器上一遍全量扫描约 4 秒，跟进的耗时主要由遍数决定。这里把遍数钉住：以后谁在这条
 //! 链路上多加一次扫描，测试会变红，而不是等用户说「又慢了」。
 //!
 //! 单独一个测试二进制，理由同 `svn_follow_reuse_base.rs`：全局的性能记录器一个进程只能装一次。
@@ -137,7 +137,7 @@ fn detection_and_auto_follow_stay_within_their_scan_budget() {
     };
     let (add, write_tree) = (one("git add", "-A"), one("git write-tree", ""));
     // 体检的 floor：这个工作副本形状规整，由本地回答，不再发 floor `svn diff`（日志
-    // `2026-11-17-floor-check-by-status-decisions.md`；公司机器上那条 diff 7–15 s）
+    // `2026-11-17-floor-check-by-status-decisions.md`；用户机器上那条 diff 7–15 s）
     let floor_diffs: Vec<&Rec> = during
         .iter()
         .filter(|r| r.name == "svn diff" && r.flags.iter().any(|f| f == "--summarize"))

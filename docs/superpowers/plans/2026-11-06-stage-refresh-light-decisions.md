@@ -16,7 +16,7 @@
 | R | 独立 review 发现的问题 | 完成 | 见「独立 review」 | `pnpm test` 1215/1215，`cargo test` 见 V |
 | A2 | 前端：Stage / Unstage 后就地合并列表 | 完成 | `src/engine/statusPatch.ts`、`src/store/repoStore.ts`、`src/components/RepoTab.tsx`、`tests/vitest/statusPatch.test.ts`、`tests/vitest/repoStoreStatusPatch.test.ts` | 新 store 测试实现前 5/10 失败、实现后 10/10 |
 | C2 | 前端：右侧 diff 按选中的单个文件读 | 完成 | `src/engine/fileSelection.ts`、`src/store/repoStore.ts`、`src/components/{RepoTab,LocalChangesView}.tsx`、`src/styles.css`、相关测试 | 实现前 11 条失败、实现后全过；`pnpm test` 1211/1211；`pnpm build` 通过 |
-| V | 前后对比基准 + `pnpm tauri dev` 实测 invoke | 完成 | scratchpad 基准（不进仓库） | 见下文「V」；公司机器真实工作副本上的复测未做 |
+| V | 前后对比基准 + `pnpm tauri dev` 实测 invoke | 完成 | scratchpad 基准（不进仓库） | 见下文「V」；用户机器真实工作副本上的复测未做 |
 
 ## 决策条目
 
@@ -134,7 +134,7 @@ Unstaged（index 对比工作区，字面量 pathspec）+ `ignoreCase`。`read_s
 ### V
 
 **基准**（release 构建，开发机 SSD、文件缓存是热的）：50 × 20 × 15 = 15,000 个跟踪文件，30 处修改、8 个未跟踪文件，
-`.git/info/exclude` 460 条 `**/genN/**` 规则（模拟公司仓库的白名单规则数）。每项 7 轮取中位数。
+`.git/info/exclude` 460 条 `**/genN/**` 规则（模拟用户仓库的白名单规则数）。每项 7 轮取中位数。
 
 | 环节 | 旧 | 新 |
 |---|---|---|
@@ -144,8 +144,8 @@ Unstaged（index 对比工作区，字面量 pathspec）+ `ignoreCase`。`read_s
 
 - 30 个路径的 46 ms 大部分是这 30 个文件的行数统计（逐个读内容），全量读同样要付这部分。Stage All 的情形下
   这些路径暂存之后在 Unstaged 一侧已经没有差异，不产生补丁，所以局部重读不会比全量读更慢（推理，没有单独测）。
-- 绝对值远小于报告里公司仓库的 1.35–2.33 秒/次全量：fixture 复刻不了真实仓库的规模和白名单结构。
-  **公司机器上的实际收益仍需在那台机器上用报告留下的 `bench.py` 复测**，复测后删掉 `%TEMP%` 里的工具。
+- 绝对值远小于报告里用户仓库的 1.35–2.33 秒/次全量：fixture 复刻不了真实仓库的规模和白名单结构。
+  **用户机器上的实际收益仍需在那台机器上用报告留下的 `bench.py` 复测**，复测后删掉 `%TEMP%` 里的工具。
 
 **`pnpm tauri dev` 实测**（核对过运行的是本 worktree 的 `src-tauri\target\debug\app.exe`；session.json 先备份、结束后恢复，
 哈希一致；WebView2 配置目录隔开）。fixture 仓库建在本 worktree 被忽略的 `src-tauri/target/v-fixture`。经 CDP：

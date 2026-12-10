@@ -386,7 +386,7 @@ fn matcher_gives_up_on_a_template_without_hunks_or_unbalanced_markers() {
 #[test]
 fn marker_detection_needs_the_marker_at_line_start() {
     assert!(has_conflict_markers(b"x\n<<<<<<< .mine\ny\n"));
-    assert!(has_conflict_markers(b">>>>>>> .r15760\n"));
+    assert!(has_conflict_markers(b">>>>>>> .r40177\n"));
     assert!(has_conflict_markers(b"<<<<<<<\n"));
     assert!(!has_conflict_markers(b"-- a <<<<<<< b\n"));
     assert!(

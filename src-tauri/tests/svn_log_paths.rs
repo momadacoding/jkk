@@ -122,9 +122,9 @@ fn strs(v: &[&str]) -> Vec<String> {
 #[test]
 fn svn_paths_map_to_local_paths_by_longest_unit_prefix() {
     let units = vec![
-        unit("Client", "https://svn.example/repo/trunk/Client", "U"),
+        unit("ProjA", "https://svn.example/repo/trunk/ProjA", "U"),
         // 嵌套 external：比外层具体
-        unit("Client/Lib", "https://svn.example/repo/vendor/lib", "U"),
+        unit("ProjA/Lib", "https://svn.example/repo/vendor/lib", "U"),
         // URL 是编码过的
         unit(
             "Art Res",
@@ -138,15 +138,15 @@ fn svn_paths_map_to_local_paths_by_longest_unit_prefix() {
         &units,
         "u", // uuid 大小写不敏感
         &strs(&[
-            "/trunk/Client/LuaScripts/Map/MapView.lua",
-            "/TRUNK/client/a.lua", // 前缀大小写不同
+            "/trunk/ProjA/Pkg/M1/Alpha.lua",
+            "/TRUNK/proja/a.lua", // 前缀大小写不同
             "/vendor/lib/x.c",
             "/trunk/美术 Res/图.png",
             "/trunk/Other/o.txt",
             "/branches/foo/b.lua",
-            "/trunk/ClientX/no.lua", // 只是前缀像，不在单元下
-            "/trunk/Client",         // 单元根本身
-            "/trunk/Client/LuaScripts/Map/MapView.lua", // 重复
+            "/trunk/ProjAX/no.lua",          // 只是前缀像，不在单元下
+            "/trunk/ProjA",                  // 单元根本身
+            "/trunk/ProjA/Pkg/M1/Alpha.lua", // 重复
         ]),
     );
     assert!(!truncated);
@@ -154,10 +154,10 @@ fn svn_paths_map_to_local_paths_by_longest_unit_prefix() {
         got,
         strs(&[
             "Art Res/图.png",
-            "Client",
-            "Client/Lib/x.c",
-            "Client/LuaScripts/Map/MapView.lua",
-            "Client/a.lua",
+            "ProjA",
+            "ProjA/Lib/x.c",
+            "ProjA/Pkg/M1/Alpha.lua",
+            "ProjA/a.lua",
         ])
     );
 }
@@ -195,9 +195,9 @@ fn paths_cache_degrades_to_empty_and_round_trips() {
 
     let mut c = PathsCache::new("U");
     c.revs.insert(
-        17020,
+        40208,
         StoredPaths {
-            svn_paths: strs(&["/trunk/Client/LuaScripts/Map/MapView.lua"]),
+            svn_paths: strs(&["/trunk/ProjA/Pkg/M1/Alpha.lua"]),
             truncated: false,
         },
     );

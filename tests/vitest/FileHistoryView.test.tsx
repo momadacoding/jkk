@@ -387,7 +387,7 @@ describe('FileHistoryView：混合仓库的 SVN 补全', () => {
     store.readFileHistory.mockReset().mockImplementation(fresh(svnHistory))
     store.readSvnFileHistory.mockReset().mockResolvedValue({
       groups: {
-        [S]: [svnRev(8, 'grace', '调整打包参数')],
+        [S]: [svnRev(8, 'grace', '调整参数')],
         [I]: [svnRev(3, 'pan', '初始版本'), svnRev(2, 'pan', '更早')],
       },
       cursor: null,
@@ -399,7 +399,7 @@ describe('FileHistoryView：混合仓库的 SVN 补全', () => {
 
   it('expands a baseline row into svn entries', async () => {
     mountSvn('history')
-    expect(await screen.findByText('调整打包参数')).toBeTruthy()
+    expect(await screen.findByText('调整参数')).toBeTruthy()
     expect(screen.getByText('1 次 SVN 提交')).toBeTruthy()
     expect(screen.getByText('2 次 SVN 提交')).toBeTruthy()
     expect(store.readSvnFileHistory).toHaveBeenCalledWith(
@@ -448,13 +448,13 @@ describe('FileHistoryView：混合仓库的 SVN 补全', () => {
     store.readSvnFileHistory
       .mockReset()
       .mockRejectedValueOnce(new Error('工作副本被锁'))
-      .mockResolvedValueOnce({ groups: { [S]: [svnRev(8, 'grace', '调整打包参数')] }, cursor: null, error: null })
+      .mockResolvedValueOnce({ groups: { [S]: [svnRev(8, 'grace', '调整参数')] }, cursor: null, error: null })
     mountSvn('history')
     // 顶部横幅一处 + 两条基线行各一处（不是连不上服务器，横幅用同一句）
     expect((await screen.findAllByText('SVN 明细没取到：工作副本被锁')).length).toBe(3)
     expect(screen.queryByText('0 次 SVN 提交')).toBeNull()
     fireEvent.click(screen.getByText('加载更多'))
-    expect(await screen.findByText('调整打包参数')).toBeTruthy()
+    expect(await screen.findByText('调整参数')).toBeTruthy()
     // 重试从第一组起
     expect(store.readSvnFileHistory).toHaveBeenLastCalledWith('C:/r', expect.any(Array), [7], {
       group: 0,
@@ -471,14 +471,14 @@ describe('FileHistoryView：混合仓库的 SVN 补全', () => {
     // 两条基线行各一处
     expect((await screen.findAllByText('正在读取 SVN 日志…')).length).toBe(2)
     expect(screen.queryByText('0 次 SVN 提交')).toBeNull()
-    pending.resolve({ groups: { [S]: [svnRev(8, 'grace', '调整打包参数')] }, cursor: null, error: null })
+    pending.resolve({ groups: { [S]: [svnRev(8, 'grace', '调整参数')] }, cursor: null, error: null })
     expect(await screen.findByText('1 次 SVN 提交')).toBeTruthy()
     expect(screen.getByText('0 次 SVN 提交')).toBeTruthy()
   })
 
   it('clicking an svn entry reads its diff with the group peg', async () => {
     mountSvn('history')
-    fireEvent.click(await screen.findByText('调整打包参数'))
+    fireEvent.click(await screen.findByText('调整参数'))
     await waitFor(() => expect(store.readSvnRevFileDiff).toHaveBeenCalledWith('C:/r', 'Code/A.cs', 9, 8, DEFAULT_OPTIONS))
     expect((screen.getByText('Blame 这一版') as HTMLButtonElement).disabled).toBe(true)
   })

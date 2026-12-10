@@ -21,7 +21,7 @@
 
 - **注册会写你这台机器的 `HKCU\Software\TortoiseSVN\hooks`。** jkk 只追加 / 删除自己为 fixture 仓库挂的条目，你已有的钩子逐字节保留。最后的场景 8 撤销注册；中途放弃时也请在 jkk 里点「撤销注册」，或在 TortoiseSVN 设置 → Hook Scripts 里删掉命令行里带 `--tsvn-hook` 的条目。
 - **钩子只挂在 fixture 的工作副本路径上**，你真实工程的提交不受影响。
-- 按 `AGENTS.md` 开篇的最高优先级约束，下面所有 git / svn 写操作**只在 fixture 里做**。不要拿公司的 Unity 工程跑这份清单。
+- 按 `AGENTS.md` 开篇的最高优先级约束，下面所有 git / svn 写操作**只在 fixture 里做**。不要拿真实的 Unity 工程跑这份清单。
 
 ## 状态
 

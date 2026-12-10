@@ -56,9 +56,9 @@ describe('DeliverDialog', () => {
       void deliver()(request({ onMessageChange }))
     })
     expect(deliverButton().disabled).toBe(true)
-    fireEvent.change(messageBox(), { target: { value: '修复跳跃' } })
+    fireEvent.change(messageBox(), { target: { value: '修复排版' } })
     expect(deliverButton().disabled).toBe(false)
-    expect(onMessageChange).toHaveBeenLastCalledWith('修复跳跃')
+    expect(onMessageChange).toHaveBeenLastCalledWith('修复排版')
   })
 
   it('列出被摘掉的本地补丁与文件清单', () => {

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言，见 clippy.toml
 //! F2 ① 核对（`supersede_plan`）读 blob 起了几个 git 进程（计划 `2026-12-02-follow-speedup-2.md` §3.2）。
 //!
-//! 2026-12-02 Client 仓库那次跟进：7 个文件的核对起了 28 个 `cat-file`、2 个 `hash-object`，每个
+//! 2026-12-02 ProjA 仓库那次跟进：7 个文件的核对起了 28 个 `cat-file`、2 个 `hash-object`，每个
 //! 57–200 ms。这里把「读 blob 的进程数不随文件数增长」钉住：自己用 TortoiseSVN 交了的文件，覆盖
 //! 两个本地提交里的多个文件（各含一个新文件），整次跟进的 `cat-file` 不超过 2 个、`hash-object` 不超过 2 个
 //! （空 blob 一个，核对磁盘内容的 `--stdin-paths` 一个）。

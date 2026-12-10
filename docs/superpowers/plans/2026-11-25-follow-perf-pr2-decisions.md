@@ -46,7 +46,7 @@
   `svn_sync_status`：补发的 `repo-changed` 只读了 HEAD 和 wc.db 戳，2 秒后的尾随复查也只读了戳。横幅撤掉，
   「已自动跟进」提示挂出。直接 invoke `svn_follow`（没东西可跟）返回 `kind: 'refused'`、没有 `sync`。
 - 没测到的：点「跟进」完整发布、冲突两种结局在真实窗口里的表现（由 `tests/svn_follow_carry_sync.rs` 与
-  `svnSyncFlow.test.ts` 覆盖）；公司机器上的实际省时要看现场 `--perf`。
+  `svnSyncFlow.test.ts` 覆盖）；用户机器上的实际省时要看现场 `--perf`。
 - 收尾：停掉本 worktree 的 `app.exe`，删掉 fixture 与两处 identifier 目录。
 - review 之后改了前端的写回条件（下一节），没有再起一次 `pnpm tauri dev`：Tauri 命令签名与返回形状没变，
   改动是 `canApplyFollowedSync` 多了两种「不写、照原来复查」的情形，由 vitest 覆盖。

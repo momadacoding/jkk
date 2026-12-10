@@ -20,8 +20,8 @@ use std::process::Command;
 use svn_fixtures::{hybrid_with_colleague, svn_cmd, SvnFixture};
 
 const A: &str = "Code/A.cs";
-const L_MSG: &str = "add @avatarclass\n\nLocal-Only: true";
-const CLASS: &str = "---@class Avatar\n";
+const L_MSG: &str = "add @klass\n\nLocal-Only: true";
+const CLASS: &str = "---@class Klass\n";
 
 fn git(fx: &SvnFixture, args: &[&str]) -> String {
     run_git(&fx.wc_str(), args)
@@ -109,11 +109,11 @@ fn followed_case_for(fx: &SvnFixture, files: &[&str]) -> FollowReport {
         write(fx, f, &format!("{CLASS}{}", base_text()));
     }
     commit_all(fx, L_MSG);
-    // 「问答功能」：在 git 里删掉这一行，另加功能，再整个文件用 TortoiseSVN 提交
+    // 「功能 A」：在 git 里删掉这一行，另加功能，再整个文件用 TortoiseSVN 提交
     for f in files {
         write(fx, f, &feature_text());
     }
-    commit_all(fx, "问答功能");
+    commit_all(fx, "功能 A");
     write_mark(&fx.wc_str()).unwrap();
     for f in files {
         tortoise_commit(fx, f);
@@ -139,7 +139,7 @@ fn follow_puts_the_patch_back_when_i_was_the_last_to_commit_the_file() {
     let commits = &restore.commits[A];
     assert_eq!(commits.len(), 1, "{commits:?}");
     assert!(
-        commits[0].ends_with(" add @avatarclass"),
+        commits[0].ends_with(" add @klass"),
         "写明是哪个补丁：{commits:?}"
     );
     assert_eq!(read(&fx, A), format!("{CLASS}{}", feature_text()));
@@ -407,7 +407,7 @@ fn refuses_while_another_git_holds_the_index() {
 fn path_with_spaces_and_percent_is_restored() {
     let fx = hybrid_with_colleague();
     i_commit(&fx);
-    let p = "Code/avatar members 100%.cs";
+    let p = "Code/klass members 100%.cs";
     write(&fx, p, &base_text());
     svn_cmd(&fx.wc(), &["add", "-q", "--", p]);
     tortoise_commit(&fx, p);
@@ -415,7 +415,7 @@ fn path_with_spaces_and_percent_is_restored() {
     write(&fx, p, &format!("{CLASS}{}", base_text()));
     commit_all(&fx, L_MSG);
     write(&fx, p, &feature_text());
-    commit_all(&fx, "问答功能");
+    commit_all(&fx, "功能 A");
     write_mark(&fx.wc_str()).unwrap();
     tortoise_commit(&fx, p);
     let rep = done(follow(&fx.wc_str(), "op1").unwrap());
@@ -460,7 +460,7 @@ fn a_file_held_open_during_follow_stays_pending_until_the_banner_restores_it() {
     for f in [A, B] {
         write(&fx, f, &feature_text());
     }
-    commit_all(&fx, "问答功能");
+    commit_all(&fx, "功能 A");
     write_mark(&fx.wc_str()).unwrap();
     for f in [A, B] {
         tortoise_commit(&fx, f);
@@ -530,7 +530,7 @@ fn a_file_last_committed_by_someone_else_is_left_to_the_banner() {
         pending[0]
             .commits
             .iter()
-            .any(|c| c.ends_with(" add @avatarclass")),
+            .any(|c| c.ends_with(" add @klass")),
         "{pending:?}"
     );
 

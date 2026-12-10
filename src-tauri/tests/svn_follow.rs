@@ -2936,7 +2936,7 @@ fn manual_follow_reports_a_merge_that_silently_changed_the_disk_and_keeps_the_ba
 
 #[test]
 fn manual_follow_reports_a_file_svn_deleted_that_the_snapshot_brought_back() {
-    // 2026-11-05 的 sim_debug.lua：SVN 把它改了名，快照提交里还是旧名字，重放后被加回分支。
+    // 2026-11-05 的 omicron.lua：SVN 把它改了名，快照提交里还是旧名字，重放后被加回分支。
     // 磁盘上没有它（这是对的），git 侧却显示成一条已暂存的删除，过程中没有任何提示。
     let fx = hybrid_with_colleague();
     snapshot_commit(&fx, "Code/Old.cs", "o\n");
@@ -3170,7 +3170,7 @@ fn edit_on_top_of_svn_scene_with(
 
 #[test]
 fn manual_follow_puts_back_the_disk_for_a_file_no_local_commit_touched() {
-    // 问题 5（DetailUI.lua）：基准是旧 HEAD 的「5」，一边是 SVN 的「5-colleague」，
+    // 问题 5（Nu.lua）：基准是旧 HEAD 的「5」，一边是 SVN 的「5-colleague」，
     // 一边是磁盘上的「5-colleague-mine」——同一行两种改法。可磁盘上那份本来就含着 SVN 的改动
     let fx = hybrid_with_colleague();
     edit_on_top_of_svn_scene(&fx, "a-svn\n");
@@ -3264,7 +3264,7 @@ fn manual_follow_keeps_the_backup_when_a_settled_conflict_meets_a_stage() {
 
 #[test]
 fn manual_follow_does_not_report_a_svn_move_as_rename_delete() {
-    // 问题 4（map_resource.lua）：同事把文件挪了目录、顺手改了一行。svn update 之后 git 看到的是
+    // 问题 4（pi.lua）：同事把文件挪了目录、顺手改了一行。svn update 之后 git 看到的是
     // 「旧路径已删除 + 新路径未跟踪」，stash 把两者分开收；放回时只有已跟踪部分参与三方合并，
     // 新 HEAD 那边被认成改名，于是报 rename/delete。两边的最终状态其实一致
     let fx = hybrid_with_colleague();
@@ -4059,7 +4059,7 @@ fn follow_falls_back_to_an_empty_index_when_the_old_base_has_files_outside_the_w
 
 // —— 录制期间文件被改（计划 2026-12-02-record-files-changed）——
 //
-// 现场：导表工具在跟进进行的那几秒里重写了几个干净的文件。前置校验的 status 说它们干净（没换成
+// 现场：代码生成工具在跟进进行的那几秒里重写了几个干净的文件。前置校验的 status 说它们干净（没换成
 // SVN 版本），体检的 svn diff 却看到与服务器不同，于是报 `svn_baseline_lying`。这里用外层扫描缓存
 // 造「status 之后才改」的时序：缓存里的 status 是改之前读的。
 
@@ -4106,7 +4106,7 @@ fn a_file_rewritten_after_the_status_scan_is_reported_as_changed_during_recordin
             "前提：缓存里的判定是有新内容，{:?}",
             seen.verdict
         );
-        // 导表工具重写了一个干净的文件，不提交
+        // 代码生成工具重写了一个干净的文件，不提交
         write(&fx, A, "a-tool\n");
         follow_auto(&fx.wc_str(), "auto1").unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
     });
@@ -4175,7 +4175,7 @@ fn a_file_deleted_after_recording_counts_as_changed() {
 #[cfg(windows)]
 #[test]
 fn a_file_held_open_exclusively_counts_as_changed_instead_of_failing_the_check() {
-    // 独立 review 低-1：导表工具正以独占方式写着。读不了就是还在变；让整次核对失败的话，报回的
+    // 独立 review 低-1：代码生成工具正以独占方式写着。读不了就是还在变；让整次核对失败的话，报回的
     // 又是「基线体检没通过」
     use std::os::windows::fs::OpenOptionsExt;
     let fx = hybrid_with_colleague();

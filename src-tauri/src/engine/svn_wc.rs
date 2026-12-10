@@ -42,7 +42,7 @@ pub struct WcIdentity {
 ///
 /// 每一层（先是白名单，再是上一层里新冒出来的 external 根）只发一次 `svn info`、一次
 /// `svn status`，所有 target 一起传（计划 2026-11-09 Task 2）。原来每个 target 各两个进程，
-/// 公司机器上 23 个目录光 `info` 就 1.25 s、一次传 82 ms。外部嵌套通常只有一两层。
+/// 用户机器上 23 个目录光 `info` 就 1.25 s、一次传 82 ms。外部嵌套通常只有一两层。
 ///
 /// 在 `svn_cli::with_scan_cache` 的范围里，`svn status` 用的是 [`STATUS_SCAN`]：紧接着读节点
 /// revision 或脏条目的调用方拿到的是这里已经读过的那份输出，不再遍历一遍磁盘。不在范围里时
@@ -144,13 +144,13 @@ const EXTERNALS_ONLY_SCAN: &[&str] = &["status", "--xml", "--"];
 /// 后缀 `@`**。
 ///
 /// SVN 把 target 里**最后一个** `@` 之后的部分当 peg revision 解析，而 `--`
-/// 只管「这之后不是选项」，**挡不住 peg 解析**。`Code/Team@Home` 是一个完全
+/// 只管「这之后不是选项」，**挡不住 peg 解析**。`Code/Dir@Home` 是一个完全
 /// 合法的目录名、也过得了配置校验（`@` 不是通配符），送进去却是：
 ///
 /// | 命令 | 报错 |
 /// |---|---|
-/// | `svn info -- Code/Team@Home` | `E205000: Syntax error parsing peg revision 'Home'` |
-/// | `svn status -- Code/Team@Home` | `E200009: a peg revision is not allowed here` |
+/// | `svn info -- Code/Dir@Home` | `E205000: Syntax error parsing peg revision 'Home'` |
+/// | `svn status -- Code/Dir@Home` | `E200009: a peg revision is not allowed here` |
 ///
 /// 两条 `enumerate_wcs` 都要发，所以整个白名单条目直接不可用。
 ///

@@ -78,7 +78,7 @@
 
 - **偏离计划（抄自计划）**：B1 / B13（执行时锁内复核）；B3（D5 失败只在全部错误码属「服务器确定没变」集合时回滚）；B4（`committing` 阶段继续 / 放弃都拒绝）；B10（D8d 无 Local-Only 时 `update-ref` CAS + 一次切分支）；B11（rebase 前的 merge 门槛对 `merge-base(NEWBASE, origHead)..origHead` 做）；B14（`svn commit --force-log`）。
 
-- **偏离计划（本 Task 新增）——D5 的提交信息改走 `-F` 文件**：计划 B14 用 `-m <message> --force-log`。实测（本机 ACP 1252 / OEMCP 437，SlikSvn 1.14.2）svn.exe 的 C 运行库按系统 ANSI 代码页解码命令行：`-m 修复跳跃` 在服务器上**存成了 `Art`**（参数整体错位），`-m "-m 第一行\n第二行"` 存成 `-m ???\n???`。改为把 message 写进 `.git/mygitclient-commit-msg.txt`（相对仓库根，UTF-8），`svn commit -F .git/mygitclient-commit-msg.txt --encoding UTF-8`，提交后删文件；`--force-log` 保留（用户 `svn add --force .` 会把 `.git` 登记成受控，那时 svn 拒绝受控文件当 `-F`，实测 `add --force .` 确实会 `Adding .git`）。ACP 936 的中文系统上 `-m` 本可工作，但 `-F` 与代码页无关。
+- **偏离计划（本 Task 新增）——D5 的提交信息改走 `-F` 文件**：计划 B14 用 `-m <message> --force-log`。实测（本机 ACP 1252 / OEMCP 437，SlikSvn 1.14.2）svn.exe 的 C 运行库按系统 ANSI 代码页解码命令行：`-m 修复排版` 在服务器上**存成了 `Art`**（参数整体错位），`-m "-m 第一行\n第二行"` 存成 `-m ???\n???`。改为把 message 写进 `.git/mygitclient-commit-msg.txt`（相对仓库根，UTF-8），`svn commit -F .git/mygitclient-commit-msg.txt --encoding UTF-8`，提交后删文件；`--force-log` 保留（用户 `svn add --force .` 会把 `.git` 登记成受控，那时 svn 拒绝受控文件当 `-F`，实测 `add --force .` 确实会 `Adding .git`）。ACP 936 的中文系统上 `-m` 本可工作，但 `-F` 与代码页无关。
   - Ruling：`-F` + `--encoding UTF-8` 替代 `-m` —— 提交信息必须原样（Review Focus 1），而 `-m` 在非中文代码页的机器上会静默存错 —— 代价：多一次文件写 / 删；写失败走 `rollback_exit`（D5 之前，服务器未动）。
   - 测试改动：`a_plain_delivery…` 与 `a_message_that_looks_like…` 原用文本 `svn log` + `contains` 断言，文本输出同样按代码页转码（中文变 `?`、日期 `(??, 10 ?? 2026)`），区分不了「存坏了」与「显示坏了」。新增 `server_msg()` 读 `svn log --xml`（恒 UTF-8）并逐字 `assert_eq!`。改测试后先看到 RED（`left: "Art"` / `left: "-m ???\n???"`），再改实现转 GREEN。`assert_settled` 加一条「提交信息文件已删」。
 - **计划的错误**：B14 的 `-m` 方案在 ACP ≠ 936 的 Windows 上会存错提交信息（见上）。
@@ -203,8 +203,8 @@
 - **真实窗口冒烟（`scripts/e2e-svn-fixture.ps1` 造的 `phase1c_696a6c45`）**：
   1. 初始化（白名单 `Code/`、扩展名 `.cs`）；改 `Code/A.cs` 提交；改 `Code/Deep/D.cs` 勾「仅本地，不交付」提交。
   2. 「交付」：框列出「修改 1 · Code/A.cs」和 1 个本地补丁，「交付」按钮置灰；工具栏「更新」与「交付」都禁用。截图：默认窗口尺寸（2904×1572 物理像素）。头部 / 缩进 / 置灰都正常。
-  3. 写「修复跳跃」、Ctrl+Enter → 「已交付 r2」，正文说还有 1 个本地补丁、请保留分支，没有「可以删除」，也没有横幅。
-  4. 核对：`svn log --xml -v -r 2` 只有 `M /Code/A.cs`，`<msg>修复跳跃</msg>` 原样；服务器 `D.cs` 仍是 `class D {}`；磁盘 `D.cs` 仍带补丁；`work` = 本地补丁接在 `svn/base`（r2）上；`git status` 干净；没有 journal、交付 ref、提交信息临时文件。
+  3. 写「修复排版」、Ctrl+Enter → 「已交付 r2」，正文说还有 1 个本地补丁、请保留分支，没有「可以删除」，也没有横幅。
+  4. 核对：`svn log --xml -v -r 2` 只有 `M /Code/A.cs`，`<msg>修复排版</msg>` 原样；服务器 `D.cs` 仍是 `class D {}`；磁盘 `D.cs` 仍带补丁；`work` = 本地补丁接在 `svn/base`（r2）上；`git status` 干净；没有 journal、交付 ref、提交信息临时文件。
   5. 视觉证据：窗口缩到 800 宽，用 git 在 wc1 造一笔 25 个新文件（长文件名）的提交、叠在本地补丁之上。框内清单限高滚动，长路径没有撑出横向滚动，输入框和按钮都在视野内；滚动条问题见上，修后复截。写「批量新增」交付 → 「已交付 r3」：服务器 26 条路径（`A dir /Code/Many` + 25 个文件，新父目录进了 target），`D.cs` 未交付；`many files` 被重放成新 OID（`bc09ca5` → `b64ead0`，慢路径），本地补丁接回 r3 之上，工作区干净。
   - 观察（非缺陷）：提交图上交付的那笔提交（`class A`）从 r1 分出、并回 r2——新基线的父提交是交付树（spec §8.2.2），图上能看出 r2 交付的是哪一笔。
   - 四个新 invoke 里预览、执行两个已在真实窗口里打通；继续 / 放弃在 Task 13 的 E2E 场景里验证。
@@ -223,7 +223,7 @@
   - 详情面板：svn 节点显示「录这条基线之前已交付的本地提交」清单；有 `diffBase` 时复用文件树 + diff 布局，注明「相对 rP，按本地两版基线算，只含 git 管的文件」；否则说明前一版没有本地基线、要等 Phase 4。
 - **偏离 / 措辞上的取舍**：基线 trailer 记的是 D6 更新到的 revision，不是 D5 的提交 revision；D5–D6 间同事又提交过时，「交付自」会挂在同事那个 revision 上。所以文案写「录这条基线之前已交付的本地提交」，不写「这个 revision 就是这些提交」。要精确对应需要把 `committed_rev` 写进基线 commit，留作后续。
 - **测试**：`svnGraph.test.ts` +13（隐藏规则 6、基线字段 3、`commitDiffScope` 4），先 RED 11 条；`fixtures.rs` +2（`range` 跨多个提交、5 种畸形 scope 报错），先 RED。
-- **真实窗口**：重启后图为 `D, only local [work] → 批量新增 [svn/base] r3 → 修复跳跃 r2 → r1`，交付提交不再悬挂；点 r2：显示「已交付：79c661c class A」「相对 r1 的变化」、文件树只有 `Code/A.cs`、diff `class A {}` → `class A { int x; }`。
+- **真实窗口**：重启后图为 `D, only local [work] → 批量新增 [svn/base] r3 → 修复排版 r2 → r1`，交付提交不再悬挂；点 r2：显示「已交付：79c661c class A」「相对 r1 的变化」、文件树只有 `Code/A.cs`、diff `class A {}` → `class A { int x; }`。
 - **为什么这么改是安全的**：前端只改「画不画」与「读哪段 diff」，不改任何 git 数据；隐藏判据保守（被 ref / HEAD 指着、或有非基线子节点的一律显示），最坏情况是该隐藏的没隐藏，不会藏掉用户的分支。后端只加一个只读分支，畸形输入报错而不是退回工作区 diff。
 - **验证**：`pnpm build` 过；`pnpm test` 38 files / 540 tests；`cargo fmt --check` 过、`cargo clippy --all-targets` 无告警、`cargo test` 55 套 / 847 passed / 0 failed。
 

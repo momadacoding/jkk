@@ -454,7 +454,7 @@ export interface AuditMark {
  * 服务器清单按 revision 列，revision 不可变；基线动了、磁盘上的文件变了都会发 `repo-changed`；
  * 工作副本的变化（update、commit、`--set-depth`）都写 wc.db。所以「上次核对之后 wc.db 戳没变、
  * 没来过 `repo-changed`、上次得出了结论」时重跑一定得出同一个结论。原来空闲时每 5 分钟照跑，
- * 公司机器上每轮约 18 秒的 svn 进程，其中 `svn ls -R` 要访问服务器。
+ * 用户机器上每轮约 18 秒的 svn 进程，其中 `svn ls -R` 要访问服务器。
  *
  * 比的是核对**开始**那一刻的现场：核对期间变了的，下一次照跑（同 `recordAfterSuccess` 的规矩）。
  * 读不出戳、上次没得出结论、离上次超过 `SVN_AUDIT_MAX_AGE_MS` 时照跑。
@@ -648,7 +648,7 @@ export type SvnCheckOutcome = 'skipped' | 'superseded' | 'applied'
  * # 第一档只看 wc.db 戳（计划 2026-11-08 Task 1）
  *
  * 原来文件变动时还要读各工作副本根的 revision（`svn_root_revs`）。它每次都重新枚举工作副本，
- * 公司机器上 23 个白名单目录一轮就是 69 个 svn 进程、约 10 秒，存一次盘跑两轮。而 revision 就存在
+ * 用户机器上 23 个白名单目录一轮就是 69 个 svn 进程、约 10 秒，存一次盘跑两轮。而 revision 就存在
  * wc.db 里：`svn update` 改了 revision 必然写 wc.db，戳的信号已经覆盖它；反过来只提交不更新时
  * revision 不动、wc.db 变。戳没变时后端只有几次 `stat`（枚举结果有缓存，见 Rust `wc_db_stamps`）。
  * `svn status` 不写 wc.db（E19），所以校验本身不会让下一次判成变了。

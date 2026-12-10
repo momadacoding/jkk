@@ -65,16 +65,16 @@ describe('CommitRow：混合基线', () => {
 
   it('普通提交没有这个标注', () => {
     const { baselineFloor: _f, baselineNewer: _n, ...plain } = mixed
-    row({ ...plain, message: '修跳跃', vcs: 'git' }, [])
-    expect(screen.getByText('修跳跃')).toBeTruthy()
+    row({ ...plain, message: '修排版', vcs: 'git' }, [])
+    expect(screen.getByText('修排版')).toBeTruthy()
     expect(screen.queryByText(/svn\/base：/)).toBeNull()
   })
 })
 
 describe('CommitRow：SVN 没返回作者和时间的 revision', () => {
-  // 2026-11-26 报告：r12823 显示成 1970-01-01、作者空白
+  // 2026-11-26 报告：r40061 显示成 1970-01-01、作者空白
   it('写「时间未知」和「SVN 未返回」，不出现 1970', () => {
-    const [node] = spliceHistory([{ rev: 12823, author: '', date: '', message: '' }], [])
+    const [node] = spliceHistory([{ rev: 40061, author: '', date: '', message: '' }], [])
     row(node, [])
     expect(screen.getByText('时间未知')).toBeTruthy()
     expect(screen.getByText('SVN 未返回')).toBeTruthy()

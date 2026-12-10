@@ -91,7 +91,7 @@ fn an_excluded_directory() {
 #[test]
 fn excluded_nodes_outside_the_whitelist_are_not_reported() {
     let fx = svn_repo_for_health();
-    exclude(&fx.wc(), "Art/boss.fbx");
+    exclude(&fx.wc(), "Art/big.fbx");
     exclude(&fx.wc(), "Code/Art.psd");
     assert_eq!(keys(&same(&fx, &["Code/"])), vec![("Code/Art.psd", "file")]);
 }
@@ -111,10 +111,10 @@ fn a_whitelist_entry_below_the_working_copy_root() {
 fn two_whitelist_entries() {
     let fx = svn_repo_for_health();
     exclude(&fx.wc(), "Code/Deep");
-    exclude(&fx.wc(), "Art/boss.fbx");
+    exclude(&fx.wc(), "Art/big.fbx");
     assert_eq!(
         keys(&same(&fx, &["Code/", "Art/"])),
-        vec![("Art/boss.fbx", "file"), ("Code/Deep", "dir")]
+        vec![("Art/big.fbx", "file"), ("Code/Deep", "dir")]
     );
 }
 
@@ -471,7 +471,7 @@ fn changelists_modified_and_unmodified_members() {
     // 没修改也能挂 changelist，svn status 照样列出它
     cl(&wc, "logs", "Code/Deep/D.cs");
     // 白名单外的不报
-    cl(&wc, "art", "Art/boss.fbx");
+    cl(&wc, "art", "Art/big.fbx");
     assert_eq!(
         keys(&cl_same(&fx, &["Code/"])),
         vec![("Code/A.cs", "speed"), ("Code/Deep/D.cs", "logs")]
@@ -484,10 +484,10 @@ fn changelists_below_the_working_copy_root_and_two_entries() {
     let wc = fx.wc();
     cl(&wc, "a", "Code/A.cs");
     cl(&wc, "d", "Code/Deep/D.cs");
-    cl(&wc, "art", "Art/boss.fbx");
+    cl(&wc, "art", "Art/big.fbx");
     assert_eq!(
         keys(&cl_same(&fx, &["Code/Deep/", "Art/"])),
-        vec![("Art/boss.fbx", "art"), ("Code/Deep/D.cs", "d")]
+        vec![("Art/big.fbx", "art"), ("Code/Deep/D.cs", "d")]
     );
 }
 

@@ -54,7 +54,7 @@ fn a_normal_repo_matches() {
 #[test]
 fn art_files_on_the_server_are_not_reported_as_missing() {
     // fixture 的服务器上有 `Code/Art.psd`（白名单内但扩展名不符）与
-    // `Art/boss.fbx`（白名单外）。两者**本来就不该**进 git。
+    // `Art/big.fbx`（白名单外）。两者**本来就不该**进 git。
     //
     // 不做同一套过滤的话，每个真实 Unity 工程一打开就会报出几千条「漏收」——
     // 那种噪音等于把这条检查关掉。

@@ -20,7 +20,7 @@
 | `svn_replay::ls_entries` | `ls-tree` ×2 | 读 | 有要换回 SVN 版本的路径时 |
 | `svn_replay::c_prime_tree` | 临时索引 + `write-tree` | 写 | 同上 |
 
-2026-11-16 Client 仓库那次 11 个提交：`log -1` 11 次 0.9 s，`ls-tree` 9 次 0.7 s，`rev-parse` 等约 12 次 0.8 s。
+2026-11-16 ProjA 仓库那次 11 个提交：`log -1` 11 次 0.9 s，`ls-tree` 9 次 0.7 s，`rev-parse` 等约 12 次 0.8 s。
 
 ## 进度总账
 
@@ -66,7 +66,7 @@
 
 ### C5
 
-- **偏离计划**：计划 §8.2 说先给 2 万文件 bench fixture 加分支提交再量时间。`tools/bench` 的 path 依赖指向主仓库的 `src-tauri`，量不到 worktree 里的改动；fixture 是共用的，改它会影响以后的对比。改为在测试里装性能记录器、数进程：结果确定，不受机器冷热影响，以后谁在每个提交的循环里加一次 git 读，测试会变红。时间上的收益按 2026-11-16 的实测单价推算，没有在 Client 仓库上复测。
+- **偏离计划**：计划 §8.2 说先给 2 万文件 bench fixture 加分支提交再量时间。`tools/bench` 的 path 依赖指向主仓库的 `src-tauri`，量不到 worktree 里的改动；fixture 是共用的，改它会影响以后的对比。改为在测试里装性能记录器、数进程：结果确定，不受机器冷热影响，以后谁在每个提交的循环里加一次 git 读，测试会变红。时间上的收益按 2026-11-16 的实测单价推算，没有在 ProjA 仓库上复测。
 
 ### 独立 review（2026-11-17，opus subagent）
 

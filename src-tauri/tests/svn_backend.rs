@@ -516,7 +516,7 @@ fn sync_state_serializes_to_camel_case() {
         started_at: 1,
         rolling_back: false,
         expected_start_rev: Some(12),
-        commit_message: Some("修复跳跃".into()),
+        commit_message: Some("修复排版".into()),
         committed_rev: None,
         orig_branch: None,
         last_error: None,
@@ -1174,7 +1174,7 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
                     reason: "不是你".into(),
                     retry: true,
                 }],
-                commits: [("Code/E.cs".to_string(), vec!["fae50a8 add".to_string()])]
+                commits: [("Code/E.cs".to_string(), vec!["0a1b2c3 add".to_string()])]
                     .into_iter()
                     .collect(),
             }),
@@ -1285,7 +1285,7 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
         serde_json::json!({
             "restored": ["Code/E.cs"],
             "skipped": [{ "path": "Code/H.cs", "reason": "不是你" }],
-            "commits": { "Code/E.cs": ["fae50a8 add"] },
+            "commits": { "Code/E.cs": ["0a1b2c3 add"] },
         }),
         "实际 {v}"
     );

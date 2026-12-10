@@ -62,7 +62,7 @@
 | U4 | 开发中 stash，去修 bug，修完再继续之前的工作 |
 | U5 | 建 feature 分支做大功能，开发一两周；中途切回 main 修 bug 并提交到 SVN，再切回 feature 继续；完成后整体提交到 SVN，或先 merge 回 main 再提交 |
 | U6 | TortoiseSVN 里有一个 ignore 开头的 changelist，放着永远不能提交的本地改动（例如注释掉的 log 输出）；同一个文件里也可能有要提交的功能改动，需要像 git 的 hunk 一样区分 |
-| U7 | 根目录一周只更新一两次，但子目录可能每天局部更新一次：例如开发道具功能时，会更新邮件、背包、时装等相关模块的代码。更新之后要在 git 里分清哪些是自己的改动，不能把从 SVN 拉下来的同事改动也算在自己身上 |
+| U7 | 根目录一周只更新一两次，但子目录可能每天局部更新一次：例如开发某个功能时，会更新几个相关模块的代码。更新之后要在 git 里分清哪些是自己的改动，不能把从 SVN 拉下来的同事改动也算在自己身上 |
 
 逐项核对见 §6.14。
 
@@ -89,9 +89,9 @@ E1–E11、W1–W14：2026-10-30，SlikSvn 1.14.5、git 2.55.0.windows.5、`file
 
 | # | 场景 | 结果 |
 |---|---|---|
-| E1 | 改 a、b，只提交 a | a → r2；b（modified）、c、目录 `LuaScripts` 仍是 r1；根 revision 仍是 1 |
+| E1 | 改 a、b，只提交 a | a → r2；b（modified）、c、目录 `Pkg` 仍是 r1；根 revision 仍是 1 |
 | E2 | 各节点 `svn cat -r BASE` | a: a-mine（r2 内容）、b: b-r1、c: c-r1——每个节点给出自己 revision 的内容 |
-| E3 | 单一 `@1` 对白名单根做 `svn diff --summarize` | 报 a.lua（已提交）与 b.lua（本地修改），外加目录的属性行——与用户截图的形状一致。探针用的是 `--new=. -- LuaScripts`；现行代码按工作副本单元发 `--new=<wc_root>`、不带尾随 target（`svn_health.rs:159`），比对范围相同 |
+| E3 | 单一 `@1` 对白名单根做 `svn diff --summarize` | 报 a.lua（已提交）与 b.lua（本地修改），外加目录的属性行——与用户截图的形状一致。探针用的是 `--new=. -- Pkg`；现行代码按工作副本单元发 `--new=<wc_root>`、不带尾随 target（`svn_health.rs:159`），比对范围相同 |
 | E4 | 同事提交 c（r3）后按 revision 分组体检：floor 组 `@1` 显式列 b c，a 组 `@2` 显式列 a | floor 组只报 b（本地修改，属于 S 集合）；a 组无输出 ✅ |
 | E5 | 我改 c（BASE=r1，服务器已 r3）再提交 | `E155011: File '...c.lua' is out of date`——SVN 自己按节点拒绝过期提交；`svn status -u` 给 c.lua 标 `*` |
 | E6 | 新增 d.lua 并提交 | d → r4，父目录仍是 r1 |
@@ -100,7 +100,7 @@ E1–E11、W1–W14：2026-10-30，SlikSvn 1.14.5、git 2.55.0.windows.5、`file
 | E9 | `svn commit` 前后的 `.svn/wc.db` mtime | 变了 |
 | E10 | 混合状态下整体 `svn update` | 全部节点归一到 HEAD（r6） |
 | E11 | 文件放进 `ignore-on-commit` changelist，再经 `git stash push -u` / `apply`、来回切分支 | 每一步之后都仍在 changelist 里；stash 收走改动、文件回到未修改时，成员关系照样保留 |
-| E12 | 两份工作副本：同事改 `Bag/b1.lua` 并提交为 r2；我只对 `Bag` 目录局部更新，`Mail` 下另有本地修改 | `svn status -v`：b1 节点 r2、最后修改 r2、作者 colleague；b2、b3 内容没变，节点也被推到 r2，最后修改仍是 r1、作者 me；`Mail` 仍是 r1。即**局部更新会推高整个目录下所有文件的节点 revision，内容变没变要看最后修改 revision**，见 §6.2 |
+| E12 | 两份工作副本：同事改 `ModA/b1.lua` 并提交为 r2；我只对 `ModA` 目录局部更新，`ModB` 下另有本地修改 | `svn status -v`：b1 节点 r2、最后修改 r2、作者 colleague；b2、b3 内容没变，节点也被推到 r2，最后修改仍是 r1、作者 me；`ModB` 仍是 r1。即**局部更新会推高整个目录下所有文件的节点 revision，内容变没变要看最后修改 revision**，见 §6.2 |
 
 ### 3.2 git 侧：工作分支跟进新基线的几种做法
 
@@ -113,7 +113,7 @@ W1–W9 的场景统一为：a 已提交 SVN、b 改了没提交、新增 d 已�
 | W3 | `git reset --mixed svn/base` | 只剩 b 与 c（c 原先是暂存的）✅；磁盘一个字节不动；代价是暂存状态丢失、内容仍在 |
 | W4 | 工作分支上已有改 a 的 git commit，a 又被 TortoiseSVN 提交 | `rebase --empty=drop` 之后该 commit 变空被丢弃，`svn/base..work` 剩 0 个 ✅ |
 | W5 | 快路径改用 `git read-tree -m <旧基线> <新基线>`（不带 `-u`），再 CAS 移分支；暂存区里：a 整文件暂存后被 svn 提交、c 暂存了没提交、e 未暂存 | a 变干净，c 仍是暂存，e 仍是未暂存 ✅；磁盘不动。⚠️ 只因为 a 恰好已暂存才成立，见 W8 |
-| W6 | 同上，但 b 只暂存了一部分，之后整文件被 svn 提交 | `read-tree -m` 整体拒绝：`Entry 'LuaScripts/b.lua' would be overwritten by merge`；索引与磁盘原样未动 |
+| W6 | 同上，但 b 只暂存了一部分，之后整文件被 svn 提交 | `read-tree -m` 整体拒绝：`Entry 'Pkg/b.lua' would be overwritten by merge`；索引与磁盘原样未动 |
 | W7 | 慢路径（现为手动跟进，§6.5）用 `git stash apply --index` | 暂存与未暂存的区分都保住了 ✅ |
 | W8 | 同 W5，但 a 没暂存（最常见：改完直接在 TortoiseSVN 提交） | ❌ `Entry 'L/a.lua' not uptodate. Cannot merge.`——不带 `-u` 也检查工作区，`read-tree -m` 这条路走不通 |
 | W9 | 按规则拼索引（§6.11.1）：临时索引先读入新基线，再把「已暂存、且新基线没改这个文件」的条目写回；换入真实索引后 CAS 移分支。场景：a 未暂存、已提交、提交后又改了一行；b 部分暂存、整文件已提交；c 暂存未提交；d 新增已提交；e 未暂存未提交 | a 只剩提交后改的那一行；b 变干净并报告「暂存已过期」；c 仍暂存；d 变成已跟踪且干净（不需要 A17）；e 仍未暂存 ✅；磁盘一个字节不动 |
@@ -200,7 +200,7 @@ G4（在 jkk 里交付也不更新）依赖 C-α 的记账模型：交付后的�
 
 ### 5.1 与 `.svnwip` 存档方案的对比
 
-`.svnwip` 是用户在 jkk 的 SVN 模式之前（2026-09-11）自用的一套脚本，放在公司工程里，不在本仓库：README 加 7 个 shell 脚本，约 400 行。它在 SVN 工作副本上叠一层纯本地 git：
+`.svnwip` 是用户在 jkk 的 SVN 模式之前（2026-09-11）自用的一套脚本，放在用户工程里，不在本仓库：README 加 7 个 shell 脚本，约 400 行。它在 SVN 工作副本上叠一层纯本地 git：
 
 | 命令 | 做什么 |
 |---|---|
@@ -229,7 +229,7 @@ G4（在 jkk 里交付也不更新）依赖 C-α 的记账模型：交付后的�
 | TortoiseSVN 只提交、不更新 | 零摩擦。git 不管版本号，混合版本对它不存在 | 自动跟进（§6.12）；条件不满足时点一下「跟进」 |
 | 想知道还有什么没提交到 SVN | git 回答不了，要看 TortoiseSVN 或 `svn st`（该工程全量约 14 秒） | 直接看「本地改动」 |
 | 每周更新，分开「我的」和「别人的」 | 先存档再 `svn up` 再记一笔，两边各是一个 commit | 「更新」流程；别人的改动在图上是 SVN 节点，与 SVN 历史对齐 |
-| 局部更新、按版本更新 | `git up LuaScripts`、`git up -r N` | 局部 update 后点「跟进」；「更新」本身只做全量 |
+| 局部更新、按版本更新 | `git up Pkg`、`git up -r N` | 局部 update 后点「跟进」；「更新」本身只做全量 |
 | 存档与回退 | 强项。随手存档，存档点永久保留 | 可以在工作分支上提交，但跟进时内容已进 SVN 的 commit 会被收掉（W4），存档历史留不住 |
 | 并行多个任务（分支、stash） | 基本做不到：切分支会改磁盘，SVN 会看成本地修改 | 支持，分支的基准就是服务器内容 |
 | 本地补丁 | `ignore-on-commit`，TortoiseSVN 提交时自动跳过 | jkk 的 Local-Only commit 只在 jkk 交付时有效，TortoiseSVN 看不见（主规格 §15 第 11 条）；继续用 `ignore-on-commit` 照样有效 |
@@ -304,10 +304,10 @@ svn: r1234（另有 7 个文件在更新的 revision，1 个文件已删除）
 
 Svn-Base-Repo: <Repository Root> <uuid>
 Svn-Base-Floor: 1234
-Svn-Base-Rev: 1240 LuaScripts/Battle/Settle.lua
-Svn-Base-Rev: 1240 LuaScripts/Battle/Reward.lua
-Svn-Base-Rev: 1241 LuaScripts/UI/Panel/ShopPanel.lua
-Svn-Base-Gone: 1242 LuaScripts/UI/Old/Legacy.lua
+Svn-Base-Rev: 1240 Pkg/M2/Upsilon.lua
+Svn-Base-Rev: 1240 Pkg/M2/Phi.lua
+Svn-Base-Rev: 1241 Pkg/UI/Panel/Chi.lua
+Svn-Base-Gone: 1242 Pkg/UI/Old/Psi.lua
 ```
 
 - **取值规则：** F = 白名单内所有文件节点与目录节点 revision 的最小值（不只看文件：目录 revision 更低时只看文件会发布假的单值）；c(f) ≤ F 的文件隐含 F，不列；其余文件记 n(f) 逐行列出。这样根目录更新后映射自动回到单值、旧格式，局部更新只让内容真的变了的文件进映射。正确性：f 在 c(f) 之后没改过，对任意 r ∈ [c(f), n(f)]，`f@r` 都等于当前的 pristine，而 F 与 n(f) 都落在这个区间里。`compute_map`（`svn_nodes.rs`）是这条规则的唯一实现，`added` / `replaced` / copied 的 c(f) 缺失时取 n(f) 作保守标签，算不出 n(f) 报 `svn_map_unknown_node`
@@ -691,7 +691,7 @@ journal 记下每一步之前的 OID，重开时从断点补做。不变量：**
 
 > **第八轮：** C1h 已实现，本节按 TortoiseSVN 1.14.9 上的实测（C1h 日志 H1–H5、E2E）回写。
 
-文档已确认（TortoiseSVN 手册 `tsvn-dug-settings.html`「Client Side Hook Scripts」，经 Context7 查得）：
+文档已确认（TortoiseSVN 手册 `tsvn-dug-settings.html`「ProjA Side Hook Scripts」，经 Context7 查得）：
 
 - 钩子类型：Start-commit、Manual Pre-commit、Check-commit、Pre-commit、Post-commit、Start-update、Pre-update、Post-update、Pre-connect、Pre-lock、Post-lock
 - 参数随钩子类型不同：`PATH`（临时文件，列出本次操作涉及的路径）、`DEPTH`、`MESSAGEFILE`、`REVISION`、`ERROR`、`CWD`、`RESULTPATH`（临时文件，列出操作实际碰过的路径）等
@@ -717,7 +717,7 @@ journal 记下每一步之前的 OID，重开时从断点补做。不变量：**
 - 钩子只做一件事：把参数与 `PATH` / `RESULTPATH` 文件的内容写成一条事件，放进 `.git/mygitclient/tsvn-inbox/<时间戳>-<序号>.json`，立即返回 0（Check-commit 不写事件，只做 §6.13.4 的拦截）。不连接 jkk 进程
 - 收件箱只在跟进时读。按事件即时触发属于 C2（§6.13.6），C1h 发现外部提交仍靠焦点 + wc.db 戳（§6.6）。jkk 没开也绝不卡住提交
 - 跟进完成（Done）之后清理：读收件箱之前记下时刻 `evidence_cutoff_ms`，早于它的事件都已反映在新基线里，可以删。原设想的「事件 revision 不大于映射 revision」不可比：更新事件的 revision 是「更新到哪个版本」，映射记的是文件最后修改的 revision。收件箱的条目数与保留时长设上限
-- 钩子本体是 jkk 的 exe 自带 `--tsvn-hook <kind> --repo "<仓库>"` 子命令（用户决定 D1），在 Tauri builder 之前分流。实测 GUI 子系统的 exe 当钩子没有控制台闪现，stderr 与退出码都能被 TortoiseSVN 拿到。不用 PowerShell 脚本：启动慢（冷启动约 0.35s），公司机器的 ExecutionPolicy 也可能禁止
+- 钩子本体是 jkk 的 exe 自带 `--tsvn-hook <kind> --repo "<仓库>"` 子命令（用户决定 D1），在 Tauri builder 之前分流。实测 GUI 子系统的 exe 当钩子没有控制台闪现，stderr 与退出码都能被 TortoiseSVN 拿到。不用 PowerShell 脚本：启动慢（冷启动约 0.35s），用户机器的 ExecutionPolicy 也可能禁止
 - 多个 wc(P) 时每个工作副本根各注册一次。**`CWD` 不能用来定位仓库：** 它是勾选文件的公共父目录，不是工作副本根，所以仓库路径写在注册的命令行里。TortoiseSVN 按路径前缀匹配钩子
 
 #### 6.13.3 有事件时的暂存与 commit 判定

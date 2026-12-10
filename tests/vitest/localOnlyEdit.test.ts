@@ -14,7 +14,7 @@ const commit = (over: Partial<CommitNode> = {}): CommitNode =>
     parents: ['b'.repeat(40)],
     author: 'me',
     time: 1_700_000_000,
-    message: 'add @avatarclass',
+    message: 'add @klass',
     ...over,
   }) as CommitNode
 
@@ -56,7 +56,7 @@ describe('describeLocalOnlyToggle', () => {
   it('确认框说清楚：改写的是这个及之后的 commit、工作区不动、别的分支不动', () => {
     const m = describeLocalOnlyToggle(commit({ localOnly: true }), false)
     expect(m.title).toBe('取消「仅本地」')
-    expect(m.message).toContain('add @avatarclass')
+    expect(m.message).toContain('add @klass')
     expect(m.warning).toContain('之后的 commit')
     expect(m.warning).toContain('工作区')
     expect(m.warning).toContain('别的分支')

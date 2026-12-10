@@ -80,7 +80,7 @@ try {
     # 白名单内但扩展名不符 + 白名单外各一个：这两个**本来就不该**进 git，
     # 场景 6 的漏收提示不能把它们报出来（报了就是几千条噪音）。
     Set-Content 'Code\Art.psd'   -Value 'PSD' -NoNewline
-    Set-Content 'Art\boss.psd'   -Value 'PSD' -NoNewline
+    Set-Content 'Art\big.psd'   -Value 'PSD' -NoNewline
     Write-Host "[3/5] 提交 r1"
     Invoke-Checked svn @('add', 'Code', 'Art', '--non-interactive')
     Invoke-Checked svn @('commit', '-m', 'r1', '--non-interactive')

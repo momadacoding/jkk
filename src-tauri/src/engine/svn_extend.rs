@@ -1,4 +1,4 @@
-//! 纳入更多扩展名（计划 `docs/superpowers/plans/2026-12-03-svn-append-extensions.md`）。
+//! 纳入更多扩展名（计划 `docs/superpowers/plans/2026-12-03-svn-append-extensions-decisions.md`）。
 //!
 //! # 为什么不能只改配置
 //!

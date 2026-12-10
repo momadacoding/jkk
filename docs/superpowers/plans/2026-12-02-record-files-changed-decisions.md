@@ -37,7 +37,7 @@
 | 条目 | 处理 |
 |---|---|
 | 中-1：带 `GIT_INDEX_FILE` 并不能让 `hash-object` 走「索引里已有 CRLF 就不归一」的规则（review 实测 git 2.51.2）。录入的 blob 带 CRLF、`autocrlf` 开着时，没动过的文件会被判成「内容不同」，一次真 Lying 可能被误报成新码 | 已修：先比原样字节的 blob。新增 `an_unchanged_file_whose_recorded_blob_kept_crlf_does_not_count_as_changed` |
-| 低-1：导表工具独占着文件时 `hash-object` 整批失败，核对退回成「基线体检没通过」，正是要修的场景 | 已修：读不了的单个文件算被改了，不让整次核对失败。新增 `a_file_held_open_exclusively_counts_as_changed_instead_of_failing_the_check`（Windows，`share_mode(0)`） |
+| 低-1：代码生成工具独占着文件时 `hash-object` 整批失败，核对退回成「基线体检没通过」，正是要修的场景 | 已修：读不了的单个文件算被改了，不让整次核对失败。新增 `a_file_held_open_exclusively_counts_as_changed_instead_of_failing_the_check`（Windows，`share_mode(0)`） |
 | 低-2：第 3 次之后横幅是「不用处理：……点「跟进」」，自相矛盾；初始化、重建也报这个码，那里没有自动重试 | 已修：后端文案不再以「不用处理」开头，改说「不是基线出了问题」；前端只在还会自动再试时加「不用处理：」 |
 | 低-3：定时器与 wc.db 触发的重试叠加时，最多多出 1 次尝试 | 接受：计数封住了新定时器，不会循环；多一次就是多一遍录制，约 7 秒 |
 | 低-4：缺「核对本身失败 → 退回 lying」与 autocrlf 的用例 | 已补：`a_check_that_cannot_finish_keeps_the_refusal_as_a_lying_baseline`、上面的 CRLF 用例 |
@@ -65,7 +65,7 @@
 
 ### 计划没写的坑
 
-- **第 3 次之后现场仍放掉，判定什么时候会重新写回。** 核对了 `repoStore.ts`：文件事件与切回窗口走 `requestSvnCheck(path, false)`，wc.db 戳没变就不跑第二档，`svnSync` 不会被重新写回；导表一直写文件也不会触发重试。会触发的是 wc.db 变化（撤销、更新、提交）、HEAD 变化、切换标签（effect 的 `active` 依赖），与 `svn_preflight_conflicted` 现有的行为相同，没有新增触发源。
+- **第 3 次之后现场仍放掉，判定什么时候会重新写回。** 核对了 `repoStore.ts`：文件事件与切回窗口走 `requestSvnCheck(path, false)`，wc.db 戳没变就不跑第二档，`svnSync` 不会被重新写回；代码生成一直写文件也不会触发重试。会触发的是 wc.db 变化（撤销、更新、提交）、HEAD 变化、切换标签（effect 的 `active` 依赖），与 `svn_preflight_conflicted` 现有的行为相同，没有新增触发源。
 
 ### 为什么这么改是安全的
 

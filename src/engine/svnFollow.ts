@@ -368,13 +368,13 @@ export const RECHECK_SKIPS: ReadonlySet<string> = new Set(['svn_preflight_confli
 
 /**
  * 录基线的那几秒里文件被改了（后端 `svn_init::files_changed_error`，计划 2026-12-02-record-files-changed）：
- * 导表工具正在写。在 `RECHECK_SKIPS` 里：在 TortoiseSVN 里撤销改动会改 wc.db，判定写回后再试。
+ * 代码生成工具正在写。在 `RECHECK_SKIPS` 里：在 TortoiseSVN 里撤销改动会改 wc.db，判定写回后再试。
  * 文件写完却没撤销时 wc.db 不变，所以另外定时再试（`filesChangedRetry`）。
  */
 export const FILES_CHANGED_SKIP = 'svn_record_files_changed'
-/** 被 `FILES_CHANGED_SKIP` 拦下之后等多久再试。导表写一批文件通常几秒。 */
+/** 被 `FILES_CHANGED_SKIP` 拦下之后等多久再试。代码生成写一批文件通常几秒。 */
 export const FILES_CHANGED_RETRY_MS = 5000
-/** 同一现场最多自动试几次（含第一次）。每次是一遍录制，公司机器上约 7 秒。 */
+/** 同一现场最多自动试几次（含第一次）。每次是一遍录制，用户机器上约 7 秒。 */
 export const FILES_CHANGED_MAX_TRIES = 3
 
 /** 同一现场被 `FILES_CHANGED_SKIP` 拦下了几次。 */

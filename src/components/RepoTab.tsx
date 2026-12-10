@@ -1098,7 +1098,7 @@ export function RepoTab({
   const unregisterHooks = async () => {
     const ok = await confirm({
       title: '撤销 TortoiseSVN 钩子',
-      message: '从 TortoiseSVN 的设置里删掉 jkk 为这个仓库挂的钩子。你自己或公司的钩子不受影响。',
+      message: '从 TortoiseSVN 的设置里删掉 jkk 为这个仓库挂的钩子。你自己或管理员的钩子不受影响。',
       confirmLabel: '撤销',
     })
     if (!ok) return

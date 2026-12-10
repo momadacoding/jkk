@@ -4,7 +4,7 @@
 
 ## 1. 背景
 
-提交图搜索（`src/engine/commitSearch.ts`）只在已加载的提交上做前端匹配，字段是：标题、作者、ref 名、hash 前缀（≥ 4 位）、SVN revision。用户想输入 `MapView` 就找到所有改过 `LuaScripts/Map/MapView.lua` 的提交，现在做不到：提交图和 SVN 历史缓存里都没有「每个提交改了哪些文件」。这是 `docs/superpowers/plans/2026-11-27-graph-search-decisions.md`「遗留」里的第 2 条。
+提交图搜索（`src/engine/commitSearch.ts`）只在已加载的提交上做前端匹配，字段是：标题、作者、ref 名、hash 前缀（≥ 4 位）、SVN revision。用户想输入 `Alpha` 就找到所有改过 `Pkg/M1/Alpha.lua` 的提交，现在做不到：提交图和 SVN 历史缓存里都没有「每个提交改了哪些文件」。这是 `docs/superpowers/plans/2026-11-27-graph-search-decisions.md`「遗留」里的第 2 条。
 
 文件历史（2026-11-27 设计，后端 `svn_file_history`）已经能显示一个文件真实的 SVN 提交，但用户得先知道完整的文件、一次只能看一个文件，提交图里也不会高亮。用户知道这一点之后，仍然选了在提交图里直接搜。
 
@@ -46,9 +46,9 @@
 | 详情面板的单提交 diff 对第一个父提交比较，根提交对空树 | `src-tauri/src/engine/diff.rs` 的 `scope_trees` |
 | 所有 `#[tauri::command]` 必须是 `(async)`，有测试扫源码 | `src-tauri/tests/commands_are_async.rs` |
 
-实测（2026-11-30，用户的 `Client` 工作副本，只读；本次核对的机器上没有这个仓库，数字未复核）：
+实测（2026-11-30，用户的工作副本，只读；本次核对的机器上没有这个仓库，数字未复核）：
 
-- `svn log -v --xml -l 200 <Client URL>`：XML 291 KB，耗时 971 ms；200 个 revision 共 1316 条路径，每个 revision 的路径数中位数 3、p90 14、最大 63；路径平均 87 个字符。
+- `svn log -v --xml -l 200 <ProjA URL>`：XML 291 KB，耗时 971 ms；200 个 revision 共 1316 条路径，每个 revision 的路径数中位数 3、p90 14、最大 63；路径平均 87 个字符。
 - 现有 SVN 历史缓存 2.2 MB，23 个 target，约 8000 条记录（同一个 revision 可能出现在多个 target 里）。
 
 实测（2026-11-30，临时 svnadmin fixture，SlikSvn 1.14.2，`file://`）：
@@ -91,7 +91,7 @@ pub struct CommitPaths {
 
 ```json
 { "version": 1, "uuid": "<仓库 uuid>",
-  "revs": { "17020": { "svnPaths": ["/trunk/Client/LuaScripts/Map/MapView.lua"], "truncated": false } } }
+  "revs": { "40208": { "svnPaths": ["/trunk/ProjA/Pkg/M1/Alpha.lua"], "truncated": false } } }
 ```
 
 存的是 `svn log -v` 给的**仓库根相对原始路径**，不是换算后的本地路径；每次读时用当前的单元换算。白名单改了、`svn update` 带来新的 external 之后，原来没落在单元下的路径也能搜到（独立 review 中危第 3 条）。
@@ -102,10 +102,10 @@ pub struct CommitPaths {
 - 23 个 target 里同一个 revision 会重复出现，按 revision 单独存可以去重。
 - 失败隔离：路径文件坏了、版本不认识、uuid 对不上，都按「没有路径」处理，搜索退化成只搜文本，图不受影响（与主缓存「降级成空、不抛错」的原则相同）。
 
-路径换算（`svn log -v` 给的是仓库根相对、**已解码**的路径，如 `/trunk/Client/LuaScripts/…`）：
+路径换算（`svn log -v` 给的是仓库根相对、**已解码**的路径，如 `/trunk/ProjA/Pkg/…`）：
 
 1. 只用 uuid 与主仓库相同的工作副本单元（见非目标）。
-2. 每个单元：`decode_url(url)` 去掉 `decode_url(repos_root)` 得到它在 SVN 仓库里的前缀（如 `/trunk/Client`），**两边都要先解码**，否则带中文或空格的路径永远对不上。
+2. 每个单元：`decode_url(url)` 去掉 `decode_url(repos_root)` 得到它在 SVN 仓库里的前缀（如 `/trunk/ProjA`），**两边都要先解码**，否则带中文或空格的路径永远对不上。
 3. 一条 SVN 路径取**最长**匹配的前缀（嵌套 external 比外层具体），ASCII 大小写不敏感（同 `unit_of`），换成该单元的 `wc_root` + 剩余部分。
 4. 不落在任何单元下的路径丢掉：图上本来只有这些 target 的历史，留着只会占体积，还会让 `trunk` 这类词命中一切。
 
@@ -160,7 +160,7 @@ Rust（`src-tauri/tests/`，全部用临时 fixture 仓库）：
 - `commitSearch.test.ts`：只按路径命中；文本和路径的 AND 组合（一个词命中标题、另一个命中路径）；`\` 输入；已交付提交的路径算到 SVN 节点；paths 为空时行为不变。
 - `GraphView.test.tsx`：路径到达后计数更新；加载状态与失败提示。
 
-验收：在用户仓库里输入 `MapView`，能高亮 r17020、r16997 这类 SVN 节点，以及改过它、还没交付的本地提交；按 AGENTS.md §5.1 跑完前后端两侧的验证，并在 `pnpm tauri dev` 里确认新命令确实调得通。
+验收：在用户仓库里输入 `Alpha`，能高亮 r40208、r40198 这类 SVN 节点，以及改过它、还没交付的本地提交；按 AGENTS.md §5.1 跑完前后端两侧的验证，并在 `pnpm tauri dev` 里确认新命令确实调得通。
 
 ## 8. 未决问题
 

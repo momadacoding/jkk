@@ -362,13 +362,13 @@ describe('放回 Local-Only 补丁（使用报告 9.1）', () => {
         restore: {
           restored: ['Code/B.cs'],
           skipped: [{ path: 'Code/A.cs', reason: '不是你' }],
-          commits: { 'Code/A.cs': ['fae50a8 add @avatarclass'] },
+          commits: { 'Code/A.cs': ['0a1b2c3 add @klass'] },
         },
       },
       { restoreLocalOnly: vi.fn() },
     )
     expect(screen.getByRole('button', { name: '放回 Local-Only 补丁（1 个文件）' })).toBeTruthy()
-    expect(screen.getAllByText(/fae50a8 add @avatarclass/).length).toBe(1)
+    expect(screen.getAllByText(/0a1b2c3 add @klass/).length).toBe(1)
   })
 
   it('放回按钮就在「要不要放回」那一节里，文件和原因只出现一次（计划 2026-11-16 的 A）', () => {
@@ -378,7 +378,7 @@ describe('放回 Local-Only 补丁（使用报告 9.1）', () => {
         restore: {
           restored: [],
           skipped: [{ path: 'Code/A.cs', reason: '不是你。' }],
-          commits: { 'Code/A.cs': ['fae50a8 add @avatarclass'] },
+          commits: { 'Code/A.cs': ['0a1b2c3 add @klass'] },
         },
       },
       { restoreLocalOnly: vi.fn() },
