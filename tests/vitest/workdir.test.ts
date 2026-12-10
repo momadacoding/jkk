@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { UNBORN_GRAPH_HINT, WORKDIR_ID, unbornGraphHint, withWorkdirRow } from '../../src/engine/workdir'
+import { UNBORN_GRAPH_HINT, WORKDIR_ID, isUnbornHead, unbornGraphHint, withWorkdirRow } from '../../src/engine/workdir'
 import { computeLayout } from '../../src/engine/layout'
 import { computePaths } from '../../src/engine/paths'
 import type { CommitNode, RefPointer } from '../../src/engine/types'
@@ -74,6 +74,17 @@ describe('虚线标记', () => {
   it('没有伪行时一条虚线都没有', () => {
     const paths = computePaths(computeLayout(commits, refs), 28, 20)
     expect(paths.flatMap((p) => p.segments).some((s) => s.dashed)).toBe(false)
+  })
+})
+
+describe('isUnbornHead', () => {
+  it('git worktree list 给的 40 个 0、或空串：还没有提交', () => {
+    expect(isUnbornHead('0'.repeat(40))).toBe(true)
+    expect(isUnbornHead('')).toBe(true)
+  })
+
+  it('正常 oid，哪怕以 0 开头：不是', () => {
+    expect(isUnbornHead(`000${'a'.repeat(37)}`)).toBe(false)
   })
 })
 

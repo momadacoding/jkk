@@ -73,6 +73,9 @@ fn an_unborn_repo_with_staged_files_opens_through_the_whole_open_sequence() {
 
     let wts = worktree::read_worktrees_cmd(s(p)).unwrap();
     assert_eq!(wts.len(), 1);
+    // git worktree list 对没有提交的 HEAD 给 40 个 0。前端点侧边栏 worktree 时
+    // 按这个形态认出「还没有提交」，不去图上找（`isUnbornHead`）
+    assert_eq!(wts[0].head, "0".repeat(40));
 
     let up = repo::read_upstream(s(p)).unwrap();
     assert_eq!(up.branch, "master");

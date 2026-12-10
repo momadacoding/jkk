@@ -10,6 +10,14 @@ export { WORKDIR_ID }
  * 正上方；`computeLayout` 会把它排除在归属与装箱之外，只让它继承父的车道。
  * 空仓库或游离状态取不到 HEAD 时不插，图上就没有这一行。
  */
+/**
+ * worktree 的 HEAD 还没有提交。`git worktree list --porcelain` 对 unborn HEAD 给 40 个 0
+ * （`src-tauri/tests/unborn_head.rs` 实测），`open_repo` 给空串，两种都认。
+ */
+export function isUnbornHead(oid: string): boolean {
+  return /^0*$/.test(oid)
+}
+
 /** 空仓库的提示。第一句先说现状，第二句说怎么做。 */
 export const UNBORN_GRAPH_HINT = '还没有提交。到左侧 Local Changes 暂存文件并提交，图上就会出现第一个提交。'
 

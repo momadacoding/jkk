@@ -54,3 +54,10 @@
   - 首次提交后：无红条，空态提示消失，图上 1 个提交 + 工作区伪行，HEAD 标记 1 处，Amend 恢复可用。计划第 5 节说的「HEAD 靠文件监听更新」在 2.5 秒内完成
   - orphan 分支：无红条，路径栏 `@ side`，图显示 master 的 1 个提交，没有 HEAD 标记，不显示空态提示
 - **清理**：dev 进程已停，`%APPDATA%` 和 `%LOCALAPPDATA%` 下的隔离配置目录已删。
+
+### 独立 review（`/code-review high`）
+
+- **发现（important）**：空仓库里点侧边栏的 worktree 报红条「worktree "x" 的 HEAD (0000000) 不在当前提交图中」。`read_worktrees_cmd` 对 unborn HEAD 给 40 个 0，`RepoTab.tsx` 的 `handleSelectWorktree` 在图上找不到它就报错。空仓库打不开时到不了这条路径，本次改动让它变得可达。
+- **计划没写的坑**：计划第 2 节只把 `read_worktrees_cmd` 列为「已能处理」（命令本身不报错），没看它的结果被前端怎么用。
+- **修复**：新增纯函数 `isUnbornHead`（`src/engine/workdir.ts`，认 40 个 0 和空串），`handleSelectWorktree` 遇到它只切到提交图，不定位、不报错。`tests/unborn_head.rs` 补断言固定 `head` 是 40 个 0；vitest 补 2 条（先失败后通过）。其余读 worktree `head` 的地方（`sidebarLink.ts`）只做匹配、不报错，不用改。
+- **复验**：`pnpm build`、`pnpm test`（2400 条）、`cargo fmt --check`、`cargo test --test unborn_head` 通过；真实窗口里空仓库点 worktree：无红条，空态提示仍在。
