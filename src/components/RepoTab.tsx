@@ -8,6 +8,7 @@ import { usePanelLayout } from '@/store/layoutStore'
 import { GraphView } from './GraphView'
 import { parseSearch } from '../engine/commitSearch'
 import { searchPathNote } from '../engine/searchPaths'
+import { isUnbornHead, unbornGraphHint } from '../engine/workdir'
 import { useSearchPaths } from '../store/searchPathsStore'
 import { BranchView } from './BranchView'
 import { TagView } from './TagView'
@@ -956,6 +957,8 @@ export function RepoTab({
     setSelectedWorktree(wt.path)
     setSelectedBranch(branchOfWorktree(state.refs, wt))
     setViewMode('commits')
+    // 还没有提交（空仓库、orphan 分支）：图上本来就没有它，不是错误。主工作区的图上有空态提示
+    if (isUnbornHead(headHash)) return
     // 游离 HEAD 指向的提交可能不在任何分支上，也就不在这张图里。
     // 直接选中会留下一个悬空的 selectedId——详情面板空白且毫无解释，
     // 所以先确认它在图上，不在就明说原因。
@@ -1721,6 +1724,12 @@ export function RepoTab({
                     revealSeq={revealSeq}
                     onSelect={selectCommit}
                     headHash={graphHeadHash}
+                    emptyHint={unbornGraphHint({
+                      path: state.path,
+                      loading: state.loading,
+                      headHash: state.headHash,
+                      commitCount: state.commits.length,
+                    })}
                     changeCount={state.status.unstaged.length + state.status.staged.length}
                     onOpenChanges={() => setViewMode('changes')}
                     onCommitAction={(action, commit) => void handleCommitAction(action, commit)}
@@ -1771,6 +1780,7 @@ export function RepoTab({
                 onResolveTakeSide={handleTakeSide}
                 onOpenFileHistory={openFileHistory}
                 repoState={repoState}
+                hasHead={state.headHash !== ''}
               />
             )}
           </Panel>

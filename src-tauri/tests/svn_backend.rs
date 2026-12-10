@@ -145,6 +145,18 @@ fn a_hybrid_repo_with_a_broken_config_fails_at_open() {
 }
 
 #[test]
+fn a_hybrid_repo_whose_head_has_no_commit_refuses_to_open_in_chinese() {
+    // 普通 git 仓库允许空 HEAD（tests/unborn_head.rs），混合仓库不允许：第二档、跟进都以
+    // HEAD 上的提交为前提。`hybrid` 只 git init、不提交，正是这个形态。
+    let fx = svn_repo();
+    hybrid(&fx);
+    let backend = backend_for(&fx.wc_str()).unwrap();
+    let err = backend.open().expect_err("混合仓库的空 HEAD 必须拒绝");
+    assert_eq!(err.code, "svn_unborn_head");
+    assert!(err.message.contains("还没有提交"), "实际：{}", err.message);
+}
+
+#[test]
 fn a_git_backend_advertises_every_capability() {
     let dir = TempDir::new().unwrap();
     git_init(dir.path());

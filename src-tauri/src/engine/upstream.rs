@@ -19,15 +19,19 @@ pub struct UpstreamInfo {
 /// 而且它会跟着每次 repo-changed 事件刷新。
 pub fn read(path: &str) -> Result<UpstreamInfo> {
     let repo = Repository::open(path)?;
-    let head = repo.head()?;
-    let branch_name = head.shorthand().unwrap_or("HEAD").to_string();
-
     let none = |branch: String| UpstreamInfo {
         branch,
         upstream: None,
         ahead: 0,
         behind: 0,
     };
+
+    // 还没有提交的分支不可能 push 过，按「无上游」
+    if let Some(name) = crate::engine::repo::unborn_branch(&repo)? {
+        return Ok(none(name));
+    }
+    let head = repo.head()?;
+    let branch_name = head.shorthand().unwrap_or("HEAD").to_string();
 
     // 游离 HEAD 没有分支，也就没有上游
     if !head.is_branch() {
