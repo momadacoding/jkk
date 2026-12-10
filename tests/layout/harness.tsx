@@ -32,7 +32,7 @@ import type { HookEntry } from '@/engine/tsvnHooks'
 import type { WorktreeHolder } from '@/engine/worktreeHolders'
 
 const paths = (n: number) =>
-  Array.from({ length: n }, (_, i) => `Assets/Scripts/Sub/Dir/Deep/File${i}.cs`)
+  Array.from({ length: n }, (_, i) => `Assets/Scripts/Aaaaaaaa/Bbbbbb/Ccccc/Ddddddddddd${i}.cs`)
 const LONG_ERROR = paths(200).join('\n')
 const noop = () => {}
 
@@ -190,7 +190,7 @@ function FollowConflict() {
     // 开头那句写出冲突的提交说明（计划 2026-12-02-follow-speedup-2 §3.3），说明可能很长
     commitSubjects: {
       ['c'.repeat(40)]:
-        '功能 A：把主界面的入口改成按钮，顺带修掉切页时的闪烁、对话框关不掉、标记不消失、' +
+        '功能甲乙：把模块主界面的入口改成按钮，顺带修掉切页时的闪烁、对话框关不掉、标记不消失、' +
         '切到后台再回来时列表滚动位置丢失这几个问题，另外把调试日志的开关挪到设置页',
     },
   })
@@ -215,7 +215,7 @@ function FollowConflict() {
 function SvnConflicts() {
   const { showSvnConflicts, dialog } = useSvnConflictsDialog()
   const art = (n: number) =>
-    Array.from({ length: n }, (_, i) => `Assets/Art/UI/Prefabs/Sub/Dir/Very/Deep/Item_${i}.prefab`)
+    Array.from({ length: n }, (_, i) => `Assets/Art/UI/Prefabs/Bbbbbb/Ccccc/Very/Deep/Eeeeeeeeeeeeee_${i}.prefab`)
   const initial: SvnConflict[] = [
     ...art(40).map((path, i) => ({
       path,
@@ -275,9 +275,9 @@ function Follow() {
     commitSubjects: Object.fromEntries([
       ...Array.from({ length: 30 }, (_, i) => [
         i.toString(16).padStart(40, '0'),
-        `功能 A：把主界面的入口改成按钮，顺带修掉切页时的闪烁、对话框关不掉、标记不消失这几个问题（第 ${i} 次）`,
+        `功能甲乙：把模块主界面的入口改成按钮，顺带修掉切页时的闪烁、对话框关不掉、标记不消失这几个问题（第 ${i} 次）`,
       ]),
-      ['f'.repeat(40), '整包提交 svn update 之后的 Assets/Plugin 目录，顺带把插件的平台设置改回默认'],
+      ['f'.repeat(40), '整包提交 svn update 之后的 Assets/Plugin 目录，顺带把插件工程的平台设置改回默认'],
     ]),
     drift: paths(100),
     // 附注是「分支比 SVN 多 120 行、少 7 行 · 改过它的提交：…」（计划 2026-11-16 的 B），提交说明可能
@@ -290,7 +290,7 @@ function Follow() {
     overlap: paths(100).map((path) => ({
       path,
       commits: [
-        'd4e5f6a7 功能 A：把主界面的入口改成按钮，顺带修掉切页时的闪烁',
+        'd4e5f6a7 功能甲乙：把模块主界面的入口改成按钮，顺带修掉切页时的闪烁',
         '9f1e2d3a [Local-Only] 调试日志',
       ],
       matchesDisk: false,
@@ -479,7 +479,7 @@ const SCENES: Record<string, () => ReactNode> = {
   'split-local-only-long': () => (
     <SplitLocalOnlyDialog
       request={{
-        label: `0a1b2c3 ${'add @klass '.repeat(8)}`,
+        label: `0a1b2c3 ${'add @klassklassx '.repeat(8)}`,
         files: paths(66),
         split: () => Promise.reject(new Error(LONG_ERROR)),
       }}
