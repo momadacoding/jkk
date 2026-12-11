@@ -61,6 +61,8 @@ interface GraphViewProps {
   onLoadMoreSvn?: () => void
   /** 已经拉到 r1 了，按钮禁用。 */
   svnLogComplete?: boolean
+  /** 图上没有提交时显示的一句话（空仓库，`unbornGraphHint`）。null / 不传不显示。 */
+  emptyHint?: string | null
   /**
    * 搜索框里的原文。由上层保管：切到 Local Changes / 文件历史时 GraphView 会被卸载，
    * 放在组件里的话回来就没了（独立 review 第 3 条）。
@@ -77,7 +79,7 @@ const renderer = createSvgRenderer()
 
 export function GraphView({
   commits, refs, pullRequests, selectedId, revealSeq, onSelect, headHash, changeCount, onOpenChanges, onCommitAction,
-  capabilities, onLoadMoreSvn, svnLogComplete, searchQuery, onSearchQueryChange, searchPaths, searchPathNote,
+  capabilities, onLoadMoreSvn, svnLogComplete, emptyHint, searchQuery, onSearchQueryChange, searchPaths, searchPathNote,
 }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const { menu, open, close } = useContextMenu()
@@ -460,6 +462,7 @@ export function GraphView({
         onContextMenu={handleContextMenu}
         style={{ overflow: 'auto', flex: 1, minHeight: 0 }}
       >
+        {emptyHint && commits.length === 0 && <div className="graph-empty">{emptyHint}</div>}
         <div style={{ position: 'relative', height: totalHeight, minWidth: layoutWidth + 300 }}>
           <div style={{ position: 'absolute', top: bandTop, left: 0, zIndex: 1 }}>
             {svg}

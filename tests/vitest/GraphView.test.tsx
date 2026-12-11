@@ -80,6 +80,7 @@ function renderGraph(props: {
   headHash?: string
   changeCount?: number
   onLoadMoreSvn?: () => void
+  emptyHint?: string | null
 }) {
   const element = (p: typeof props) => (
     <GraphView
@@ -95,6 +96,7 @@ function renderGraph(props: {
       onCommitAction={() => {}}
       capabilities={ALL_CAPABILITIES}
       onLoadMoreSvn={p.onLoadMoreSvn}
+      emptyHint={p.emptyHint}
       searchQuery=""
       onSearchQueryChange={() => {}}
     />
@@ -663,5 +665,22 @@ describe('GraphView 按改动路径搜索', () => {
     act(() => { vi.advanceTimersByTime(200) })
     expect(count()).toBe('1 / 1')
     expect(note()).toBe('SVN 提交的改动文件没补到（连不上服务器）')
+  })
+})
+
+describe('GraphView 空态提示', () => {
+  it('传了 emptyHint 且图上没有提交：显示这句话', () => {
+    const { el } = renderGraph({ commits: [], selectedId: '', revealSeq: 0, emptyHint: '还没有提交。' })
+    expect(el.querySelector('.graph-empty')?.textContent).toBe('还没有提交。')
+  })
+
+  it('图上有提交时即使传了 emptyHint 也不显示', () => {
+    const { el } = renderGraph({ selectedId: '', revealSeq: 0, emptyHint: '还没有提交。' })
+    expect(el.querySelector('.graph-empty')).toBeNull()
+  })
+
+  it('没传 emptyHint：不显示', () => {
+    const { el } = renderGraph({ commits: [], selectedId: '', revealSeq: 0 })
+    expect(el.querySelector('.graph-empty')).toBeNull()
   })
 })

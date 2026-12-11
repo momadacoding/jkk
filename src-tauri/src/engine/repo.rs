@@ -16,10 +16,50 @@ pub struct RepoInfo {
     pub head_parents: Vec<String>,
 }
 
+/// HEAD 指向的分支还没有任何提交（`git init` 之后、`git switch --orphan` 之后）时返回分支名。
+///
+/// 只认 libgit2 的 `UnbornBranch`：它只在「HEAD 是符号引用、且目标 ref 查不到」时才报
+/// （libgit2 1.9.6 `repository.c` 的 `git_repository_head`）。ref 文件乱码这类损坏报的是
+/// 别的错误，照旧抛出——把「读不出 HEAD」当空仓库，丢弃改动删过用户文件
+/// （`plans/2026-09-12-vcs-abstraction-phase0-decisions.md`）。
+///
+/// 与 `ops.rs` 的 `head_is_unborn` 是两套判定：那边是写路径，走 git CLI；这里是读路径，
+/// 与它读 HEAD 用的 libgit2 保持一致（AGENTS.md §6.2：两侧行为不互相推断）。
+pub(crate) fn unborn_branch(repo: &Repository) -> Result<Option<String>> {
+    match repo.head() {
+        Ok(_) => Ok(None),
+        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => Ok(Some(unborn_name(repo)?)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// HEAD 指着的那个还不存在的分支名，去掉 `refs/heads/`。
+fn unborn_name(repo: &Repository) -> Result<String> {
+    let head = repo.find_reference("HEAD")?;
+    let target = head.symbolic_target().unwrap_or("HEAD");
+    Ok(target
+        .strip_prefix("refs/heads/")
+        .unwrap_or(target)
+        .to_string())
+}
+
 pub fn open(path: &str) -> Result<RepoInfo> {
     let repo = Repository::open(path)
         .map_err(|_| GitError::new("not_repo", format!("{} is not a git repository", path)))?;
-    let head = repo.head()?;
+    let head = match repo.head() {
+        Ok(h) => h,
+        // 还没有提交：给出分支名，oid 和父提交留空。前端按 headHash 为空处理
+        // （不插工作区伪行、图上给空态提示、不许 Amend）
+        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => {
+            return Ok(RepoInfo {
+                path: path.to_string(),
+                head: unborn_name(&repo)?,
+                head_hash: String::new(),
+                head_parents: Vec::new(),
+            })
+        }
+        Err(e) => return Err(e.into()),
+    };
     let head_name = head.shorthand().unwrap_or("HEAD").to_string();
     // 符号引用要 resolve 之后才有 target
     let head_oid = head.resolve().ok().and_then(|r| r.target());

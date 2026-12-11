@@ -307,6 +307,8 @@ interface LocalChangesViewProps {
   onOpenFileHistory?: (target: FileHistoryTarget) => void
   /** `repo_state` 的结果（merge / cherry-pick / …）；不传按 normal。决定提交按钮叫什么（第 74 条）。 */
   repoState?: string
+  /** HEAD 是否已有提交；空仓库、orphan 分支上为 false，Amend 无从谈起。不传按 true。 */
+  hasHead?: boolean
   /**
    * 每加一次，就把当前选中的文件露出来：展开收起的上层目录、滚到那一行、焦点给文件列表
    * （点冲突横幅，第 50 条）。0 = 没有请求；挂载时已经大于 0 也照做（从别的视图点横幅切过来）。
@@ -314,7 +316,7 @@ interface LocalChangesViewProps {
   revealSeq?: number
 }
 
-export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, onCommit, svnMode, onBaselineBranch, externalTools, conflicts, onResolveDeleteModify, onResolveTakeSide, selection: selectionProp, onSelectionChange, onOpenFileHistory, repoState = 'normal', revealSeq = 0 }: LocalChangesViewProps) {
+export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, onCommit, svnMode, onBaselineBranch, externalTools, conflicts, onResolveDeleteModify, onResolveTakeSide, selection: selectionProp, onSelectionChange, onOpenFileHistory, repoState = 'normal', hasHead = true, revealSeq = 0 }: LocalChangesViewProps) {
   const [ownSelection, setOwnSelection] = useState<FileSelection>(emptyFileSelection)
   const setSelection = onSelectionChange ?? setOwnSelection
   // 文件列表 | diff、Unstaged / Staged 两处分割都记住，所有仓库标签共用
@@ -604,7 +606,7 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
   const [committing, setCommitting] = useState(false)
   const committingRef = useRef(false)
   // 还有未解决冲突时同样从这个判据拦（第 74 条），Ctrl+Enter 走的也是它
-  const gate = commitGate(repoState, conflicted.size, status.staged.length, amend)
+  const gate = commitGate(repoState, conflicted.size, status.staged.length, amend, hasHead)
   const canCommit = subject.trim().length > 0 && !onBaselineBranch && !committing && gate.blocked === null
 
   const handleCommit = async () => {
@@ -734,7 +736,14 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
         />
         <div className="commit-actions">
           <label className="changes-amend">
-            <input type="checkbox" checked={amend} onChange={(e) => setAmend(e.target.checked)} /> Amend
+            {/* 没有提交时不让勾；已经勾着（勾完才切到 orphan 分支）仍可取消，按钮下方 gate 会说明 */}
+            <input
+              type="checkbox"
+              checked={amend}
+              disabled={!hasHead && !amend}
+              title={hasHead ? undefined : '还没有提交，没有可以 Amend 的提交'}
+              onChange={(e) => setAmend(e.target.checked)}
+            /> Amend
           </label>
           {svnMode && (
             <label className="changes-local-only">

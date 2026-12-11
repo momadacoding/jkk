@@ -3029,6 +3029,12 @@ body {
 }
 
 /* 图底部的「加载更多」。SVN 历史每次都走网络，所以按需加载（spec §10.2）。 */
+.graph-empty {
+  padding: 24px 16px;
+  color: #888;
+  text-align: center;
+}
+
 .graph-load-more {
   padding: 6px 12px;
   text-align: center;

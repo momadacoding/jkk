@@ -75,10 +75,20 @@ impl Vcs for SvnGitBackend {
         }
     }
 
-    // 以下全部原样委托。Phase 1a 不改变任何 git 行为。
+    /// 普通 git 仓库允许 HEAD 还没有提交（决策日志 `2026-12-10-unborn-head-decisions.md`），混合仓库不允许：
+    /// 初始化必定先提交基线，出现空 HEAD 只能是用户切到了 orphan 分支之类的异常。
+    /// 第二档、跟进都以 HEAD 上的提交为前提，在这里就拦下，不让后面的流程拿空 oid 往下跑。
     fn open(&self) -> Result<RepoInfo> {
-        self.git.open()
+        let info = self.git.open()?;
+        if info.head_hash.is_empty() {
+            return Err(GitError::new(
+                "svn_unborn_head",
+                "当前分支还没有提交，jkk 的 SVN 模式需要至少一个提交。请切回有提交的分支。",
+            ));
+        }
+        Ok(info)
     }
+    // 以下全部原样委托。Phase 1a 不改变任何 git 行为。
     fn graph(&self) -> Result<GraphData> {
         self.git.graph()
     }
