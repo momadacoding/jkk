@@ -48,6 +48,7 @@ use crate::engine::svn_base_blobs::{config_stamp, read_attrs};
 use crate::engine::svn_baseline::{
     copy_with_mtime, git_dir, unique_git_dir_path, IndexEdit, TempIndex,
 };
+use crate::engine::svn_nested::NestedGit;
 use crate::engine::svn_scope::WScope;
 use crate::error::{GitError, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,11 +84,17 @@ struct Rules {
 
 impl Rules {
     /// 读不出来时 `None`：这次不用也不写缓存，照常从空索引录。
-    fn read(repo_root: &str, whitelist: &[String], hidden: &[String]) -> Option<Self> {
+    fn read(
+        repo_root: &str,
+        whitelist: &[String],
+        hidden: &[String],
+        nested: &NestedGit,
+    ) -> Option<Self> {
         let config = stamp(repo_root)?;
         let read = || -> Result<(BTreeSet<String>, BTreeMap<String, String>)> {
             // 只走目录、不读内容，与预检的预言同一口径
-            let mut expected = TempIndex::empty(repo_root)?.ls_others(repo_root, whitelist)?;
+            let mut expected =
+                TempIndex::empty(repo_root)?.ls_others_nested(repo_root, whitelist, nested)?;
             expected.extend(hidden.iter().map(|p| p.replace('\\', "/")));
             let attrs = attrs_of(repo_root, &expected)?;
             Ok((expected, attrs))
@@ -137,13 +144,13 @@ impl Meta {
 /// 与原来从空索引录的口径相同：`add -A -- <W>`，再补回已在基线里、被 `.gitignore` 挡住的文件
 /// （`WScope::hidden_tracked_on_disk`）。全程只写临时索引和 `.git/` 下的缓存，不碰真实索引、
 /// HEAD 与工作区。
-pub fn record_disk_tree(repo_root: &str, scope: &WScope) -> Result<DiskTree> {
+pub fn record_disk_tree(repo_root: &str, scope: &WScope, nested: &NestedGit) -> Result<DiskTree> {
     let lock = repo_lock(repo_root)?;
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let hidden = scope.hidden_tracked_on_disk()?;
-    let rules = Rules::read(repo_root, scope.whitelist(), &hidden);
+    let rules = Rules::read(repo_root, scope.whitelist(), &hidden, nested);
     if let Some(rules) = &rules {
-        match reuse(repo_root, scope.whitelist(), &hidden, rules) {
+        match reuse(repo_root, scope.whitelist(), &hidden, nested, rules) {
             Ok(Some(tree)) => return Ok(DiskTree { tree, reused: true }),
             Ok(None) => {}
             Err(e) => log::warn!(
@@ -154,7 +161,7 @@ pub fn record_disk_tree(repo_root: &str, scope: &WScope) -> Result<DiskTree> {
         }
     }
     let idx = TempIndex::empty(repo_root)?;
-    idx.add_all(repo_root, scope.whitelist())?;
+    idx.add_all_nested(repo_root, scope.whitelist(), nested)?;
     idx.add_paths(repo_root, &hidden)?;
     let tree = idx.write_tree(repo_root)?;
     if let Some(rules) = &rules {
@@ -171,6 +178,7 @@ fn reuse(
     repo_root: &str,
     whitelist: &[String],
     hidden: &[String],
+    nested: &NestedGit,
     rules: &Rules,
 ) -> Result<Option<String>> {
     let dir = git_dir(repo_root)?;
@@ -199,7 +207,7 @@ fn reuse(
         .map(|(path, _)| IndexEdit::Remove { path })
         .collect();
     idx.apply_edits(repo_root, &stale)?;
-    idx.add_all(repo_root, whitelist)?;
+    idx.add_all_nested(repo_root, whitelist, nested)?;
     idx.add_paths(repo_root, hidden)?;
 
     let got = idx.ls_files(repo_root)?;

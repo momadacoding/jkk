@@ -16,6 +16,7 @@ use crate::engine::git_cli::{
 };
 use crate::engine::svn_basemap::{format_message, parse_message, BaseMap, MAX_MAP_ENTRIES};
 use crate::engine::svn_config::BASELINE_BRANCH;
+use crate::engine::svn_nested::NestedGit;
 use crate::error::{GitError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -122,13 +123,85 @@ impl TempIndex {
     /// 而那玩意被 git 跟踪之后一次 checkout 就能毁掉一个正在用的工作副本
     /// （spec §6.3）。`AGENTS.md` §6.2 记过本仓库已经因空 pathspec 误伤过一次。
     pub fn add_all(&self, repo_root: &str, w_paths: &[String]) -> Result<()> {
+        self.add_all_nested(repo_root, w_paths, &NestedGit::default())
+    }
+
+    /// 同 [`Self::add_all`]，另外处理白名单里的嵌套 git 仓库（[`crate::engine::svn_nested`]）：
+    /// SVN 管的先放占位条目，git 才会进去收文件；SVN 不管的整个排除，不会被记成子模块指针。
+    ///
+    /// 有排除项时 pathspec 一律从 stdin 传：目录多时命令行会超过 Windows 约 32K 字符的上限，
+    /// 而 `--pathspec-from-file` 不能与命令行上的 pathspec 并用，白名单的也一起走 stdin。
+    /// 没有嵌套仓库时命令与原来逐字相同。
+    pub fn add_all_nested(
+        &self,
+        repo_root: &str,
+        w_paths: &[String],
+        nested: &NestedGit,
+    ) -> Result<()> {
         let paths = w_pathspecs(w_paths);
         if paths.is_empty() {
             return Ok(());
         }
-        let mut args: Vec<&str> = vec!["add", "-A", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        self.git(repo_root, &args)?;
+        if nested.is_empty() {
+            let mut args: Vec<&str> = vec!["add", "-A", "--"];
+            args.extend(paths.iter().map(String::as_str));
+            self.git(repo_root, &args)?;
+            return Ok(());
+        }
+        let seeds = self.seed_nested(repo_root, nested)?;
+        let mut input = Vec::new();
+        let excludes = nested.exclude_pathspecs(repo_root)?;
+        for p in paths.iter().chain(&excludes) {
+            input.extend_from_slice(p.as_bytes());
+            input.push(0);
+        }
+        self.git_stdin(
+            repo_root,
+            &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            &input,
+        )?;
+        // `git add -A` 已经把磁盘上不存在的占位条目当删除摘掉（git 2.51 实测）；再摘一次兜底，
+        // 不让它混进基线树
+        self.unseed(repo_root, &seeds)
+    }
+
+    /// 给每个 SVN 管的嵌套仓库放一条占位条目（空 blob，磁盘上不存在）。返回放了哪些路径。
+    ///
+    /// git 只要在索引里看到某目录下已有条目，就会走进带 `.git` 的目录收文件，新文件也收；
+    /// 从空索引起步时那里没有条目，整个目录会被记成一条子模块指针。
+    fn seed_nested(&self, repo_root: &str, nested: &NestedGit) -> Result<Vec<String>> {
+        let seeds = nested.seed_paths(repo_root);
+        if seeds.is_empty() {
+            return Ok(seeds);
+        }
+        // 只算 OID、不写对象：`--index-info` 不要求对象存在（git 2.51 实测），预检也就一个对象都不写
+        let empty = hash_blob_dry(repo_root, &seeds[0], b"")?;
+        let mut input = Vec::new();
+        for p in &seeds {
+            input.extend_from_slice(
+                format!("100644 {empty}\t{}", normalize_entry_path(p)?).as_bytes(),
+            );
+            input.push(0);
+        }
+        self.git_stdin(repo_root, &["update-index", "-z", "--index-info"], &input)?;
+        Ok(seeds)
+    }
+
+    /// 摘掉占位条目。已经不在索引里的照样成功。
+    fn unseed(&self, repo_root: &str, seeds: &[String]) -> Result<()> {
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        let mut input = Vec::new();
+        for p in seeds {
+            input.extend_from_slice(normalize_entry_path(p)?.as_bytes());
+            input.push(0);
+        }
+        self.git_stdin(
+            repo_root,
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            &input,
+        )?;
         Ok(())
     }
 
@@ -203,6 +276,26 @@ impl TempIndex {
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/').to_string())
             .collect())
+    }
+
+    /// 同 [`Self::ls_others`]，口径与 [`Self::add_all_nested`] 相同：SVN 管的嵌套仓库先放占位条目
+    /// （占位条目是已跟踪的，不出现在输出里），SVN 不管的目录在输出上滤掉——`ls-files` 没有
+    /// `--pathspec-from-file`，排除项放命令行可能超长。没提交的嵌套仓库在输出里只是一条 `目录/`，
+    /// 不会让命令失败。
+    pub fn ls_others_nested(
+        &self,
+        repo_root: &str,
+        w_paths: &[String],
+        nested: &NestedGit,
+    ) -> Result<BTreeSet<String>> {
+        if w_pathspecs(w_paths).is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let seeds = self.seed_nested(repo_root, nested)?;
+        let mut out = self.ls_others(repo_root, w_paths)?;
+        self.unseed(repo_root, &seeds)?;
+        nested.drop_unmanaged(&mut out);
+        Ok(out)
     }
 
     /// 某个路径在候选索引里已有的 mode（`100644` / `100755` / `120000`…）。
@@ -298,10 +391,19 @@ impl TempIndex {
             match oid {
                 Some(oid) => {
                     if let Some(other) = displaced_entry(&present, p) {
+                        // 子模块指针是 git 把一个嵌套仓库整个记成了一条（spec 2026-12-11-svn-nested-git-design），
+                        // 说成「一个是文件」会把人引到错的方向上
+                        let what = if current.get(&other).map(String::as_str) == Some("160000") {
+                            format!(
+                                "`{other}` 是一个嵌套的 git 仓库，git 只给它记了一条子模块指针、没收里面的文件"
+                            )
+                        } else {
+                            format!("它与已有的 `{other}` 一个是文件、一个是目录")
+                        };
                         return Err(GitError::new(
                             "svn_baseline_index_conflict",
                             format!(
-                                "要放进候选索引的 `{p}` 与已有的 `{other}` 一个是文件、一个是目录，\
+                                "要放进候选索引的 `{p}` 放不进去：{what}。\
                                  放进去会把 `{other}` 挤掉，而它不在这次要改写的清单里。\
                                  没有写入任何条目。"
                             ),

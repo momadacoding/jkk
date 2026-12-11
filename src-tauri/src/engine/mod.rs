@@ -62,6 +62,7 @@ pub mod svn_log;
 pub mod svn_log_cache;
 pub mod svn_log_paths;
 pub mod svn_mismatch;
+pub mod svn_nested;
 pub mod svn_nodes;
 pub mod svn_preflight;
 pub mod svn_pristine;

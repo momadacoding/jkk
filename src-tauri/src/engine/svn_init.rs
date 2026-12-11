@@ -37,6 +37,7 @@ use crate::engine::svn_health::{
     prefetch_floor_diffs, ExcludedAhead, ExplainedOrigin, Health, HealthMap,
 };
 use crate::engine::svn_include_check::{dry_run_include_set, verify_include_set_listing};
+use crate::engine::svn_nested::NestedGit;
 use crate::engine::svn_nodes::{compute_map, read_node_status, NodeStatus};
 use crate::engine::svn_preflight::{check_targets, run_preflight_with, Preflight};
 use crate::engine::svn_pristine::{cat_base, BaseContent};
@@ -1122,9 +1123,11 @@ fn record_server_index_timed(
     // `S` 先算出来，再拿它驱动改写——**同一个集合**既决定动哪些路径，也交给体检。
     // 分两份算的话，两份迟早会不一致，而「体检那份更大」这个方向会悄悄削弱判据。
     let touched = explained_paths(&fixes, &scope)?;
+    // 白名单里的嵌套 git 仓库：SVN 不管的整个排除、SVN 管的先放占位条目，否则被记成子模块指针
+    let nested = NestedGit::from_dirty(repo_root, &pre.dirty);
 
     clock.run("录入磁盘内容（git add）", || {
-        idx.add_all(repo_root, &cfg.whitelist)?;
+        idx.add_all_nested(repo_root, &cfg.whitelist, &nested)?;
         // 「尊重 .gitignore」时，已在基线里、被后来的 .gitignore 挡住的文件 `add -A`
         // 收不到（从空索引起步时）。git 的语义是已跟踪文件不受 .gitignore 影响，
         // 不补回来基线会悄悄变小（设计 §4）。从 HEAD 起步时它们本来就在，再加一次无害。
@@ -1433,7 +1436,8 @@ fn dry_run_before_add(
         let touched = explained_paths(&fixes, &scope)?;
         // 6.2 第 2 轮 review M-a：在 `git add` 之前就停，大工程上 add 要跑很久
         refuse_replaced(pre, &fixes, &touched)?;
-        dry_run_include_set(root, &scope, &fixes, &touched)
+        let nested = NestedGit::from_dirty(root, &pre.dirty);
+        dry_run_include_set(root, &scope, &fixes, &touched, &nested)
     })
 }
 
@@ -2406,7 +2410,9 @@ pub fn check_current_baseline(repo_root: &str) -> Result<Health> {
     // 磁盘树沿用上一次体检自己录出的索引，不再每次全量哈希（第 103 号 issue）。它不借基线树
     // 也不借真实索引起步，录出的树与从空索引录的相同，理由见 `svn_check_index`。已在基线里、
     // 被后来的 .gitignore 挡住的文件照样补回来，否则它们会被当成「基线树 ≠ 磁盘树」报成撒谎（设计 §4）
-    let disk_tree = crate::engine::svn_check_index::record_disk_tree(repo_root, &scope)?.tree;
+    let nested = NestedGit::from_dirty(repo_root, &dirty);
+    let disk_tree =
+        crate::engine::svn_check_index::record_disk_tree(repo_root, &scope, &nested)?.tree;
     let tree_evidence: Vec<String> = run_git(
         repo_root,
         &[

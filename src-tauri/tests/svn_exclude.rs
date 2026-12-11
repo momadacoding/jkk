@@ -916,6 +916,7 @@ fn dry_run(root: &str, w: &[String], e: &[String]) -> app_lib::error::Result<()>
         &WScope::plain(w, e),
         &std::collections::BTreeMap::new(),
         &BTreeSet::new(),
+        &app_lib::engine::svn_nested::NestedGit::default(),
     )
 }
 

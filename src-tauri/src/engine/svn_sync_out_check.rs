@@ -207,6 +207,11 @@ fn require_on_latest_baseline(repo: &str, base: &str, head: &str, branch: &str) 
 }
 
 /// 白名单内 git 的未提交改动，含未跟踪文件。
+///
+/// 不含未跟踪的嵌套 git 仓库：`--untracked-files=all` 下只有它们是一条带尾斜杠的目录（`?? X/`）。
+/// 它们在 git 里提交不了（只会记成子模块指针），交付也不碰它们；算进来的话，白名单里的一个
+/// worktree 就让交付永远过不去（spec 2026-12-11-svn-nested-git-design）。受 SVN 管的嵌套仓库
+/// 在 git 里有条目，里面的改动照常按文件列出。
 pub(crate) fn git_dirty(repo: &str, cfg: &SvnConfig) -> Result<Vec<String>> {
     let roots = normalize_roots(&cfg.whitelist);
     if roots.is_empty() {
@@ -218,7 +223,8 @@ pub(crate) fn git_dirty(repo: &str, cfg: &SvnConfig) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     let mut it = out.split('\0').filter(|s| !s.is_empty());
     while let Some(entry) = it.next() {
-        if entry.len() > 3 {
+        let untracked_repo = entry.starts_with("?? ") && entry.ends_with('/');
+        if entry.len() > 3 && !untracked_repo {
             paths.push(entry[3..].to_string());
         }
         // `-z` 下改名 / 复制的条目后面紧跟一个原路径字段

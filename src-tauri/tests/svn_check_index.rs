@@ -11,6 +11,7 @@ use app_lib::engine::svn_check_index::{record_disk_tree, DiskTree, INDEX_FILE};
 use app_lib::engine::svn_config::{read_config, SvnConfig};
 use app_lib::engine::svn_health::Health;
 use app_lib::engine::svn_init::{check_current_baseline, init_hybrid, InitRequest};
+use app_lib::engine::svn_nested::NestedGit;
 use app_lib::engine::svn_scope::WScope;
 use std::path::Path;
 use std::process::Command;
@@ -54,7 +55,8 @@ fn reference_tree(wc: &Path, pathspecs: &[&str]) -> String {
 
 fn record(wc: &str, cfg: &SvnConfig) -> DiskTree {
     let scope = WScope::for_repo(wc, cfg).unwrap();
-    record_disk_tree(wc, &scope).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+    record_disk_tree(wc, &scope, &NestedGit::default())
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
 }
 
 fn hybrid() -> (SvnFixture, SvnConfig) {

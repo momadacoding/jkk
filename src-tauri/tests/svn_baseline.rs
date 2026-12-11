@@ -631,6 +631,36 @@ fn apply_edits_refuses_a_file_directory_conflict() {
 }
 
 #[test]
+fn a_conflict_with_a_submodule_pointer_names_the_nested_repo() {
+    // 2026-12-11 现场：嵌套仓库被记成子模块指针，提示却说「一个是文件、一个是目录」
+    let (dir, idx) = index_with_three();
+    let root = dir.path().to_str().unwrap();
+    let out = Command::new("git")
+        .current_dir(dir.path())
+        .env("GIT_INDEX_FILE", idx.path())
+        .args([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,1234567890123456789012345678901234567890,Code/Nested",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let err = idx
+        .apply_edits(root, &[put("Code/Nested/N.cs", root, b"n")])
+        .unwrap_err();
+    assert_eq!(err.code, "svn_baseline_index_conflict");
+    assert!(err.message.contains("嵌套的 git 仓库"), "{}", err.message);
+    assert!(!err.message.contains("一个是文件"), "{}", err.message);
+}
+
+#[test]
 fn apply_edits_allows_a_file_that_becomes_a_directory_when_the_file_is_removed_in_the_same_batch() {
     // 旧的逐条写法按路径顺序先剔除 `Code/A.cs` 再放 `Code/A.cs/X.cs`，能成功；批量版不能更严
     let (dir, idx) = index_with_three();
