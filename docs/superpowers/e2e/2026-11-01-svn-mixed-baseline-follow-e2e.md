@@ -63,7 +63,7 @@
 | **操作窗口** | 造 fixture、扮演你自己在 TortoiseSVN 里提交、扮演同事提交、改文件、查结果 |
 
 ⚠️ 按 `AGENTS.md` 开篇的最高优先级约束，这份清单里的 git / svn 写操作**只能在临时 fixture 里做**。
-**不要拿公司的 Unity 工程或任何真实的 SVN 工作副本来跑这份清单。** fixture 是 `%TEMP%` 下一个一次性的
+**不要拿真实的 Unity 工程或任何真实的 SVN 工作副本来跑这份清单。** fixture 是 `%TEMP%` 下一个一次性的
 SVN 仓库，跑完整个目录删掉。
 
 ### 0.1 起应用（应用窗口）
@@ -135,14 +135,14 @@ function Base { git -C $WC log -1 --format=%B svn/base }
 
 > 这些定义只在当前 PowerShell 会话里有效。**操作窗口别关。**
 
-### 0.4 再铺几个模块，模拟游戏工程的目录（操作窗口）
+### 0.4 再铺几个模块，模拟 Unity 工程的目录（操作窗口）
 
 ```powershell
-Wc 'Code/Bag/B1.cs' 'class B1 {}'
-Wc 'Code/Bag/B2.cs' "// B2`nint l2;`nint l3;`nint l4;`nint l5;`n"
-Wc 'Code/Mail/M1.cs' 'class M1 {}'
-Wc 'Code/Mail/M2.cs' 'class M2 {}'
-svn add -q --parents --non-interactive (Join-Path $WC 'Code/Bag') (Join-Path $WC 'Code/Mail')
+Wc 'Code/ModA/B1.cs' 'class B1 {}'
+Wc 'Code/ModA/B2.cs' "// B2`nint l2;`nint l3;`nint l4;`nint l5;`n"
+Wc 'Code/ModB/M1.cs' 'class M1 {}'
+Wc 'Code/ModB/M2.cs' 'class M2 {}'
+svn add -q --parents --non-interactive (Join-Path $WC 'Code/ModA') (Join-Path $WC 'Code/ModB')
 svn commit -q --non-interactive -m 'modules' $WC
 svn update -q --non-interactive $WC
 svn info --show-item revision $WC
@@ -203,7 +203,7 @@ SvnCommit 'Code/A.cs'
 - 弹框页脚「判定依据」下面有一行 **「跟进用时 N 秒」**（2026-11-14 起；报告不等界面刷新完就弹，
   大工作副本上横幅可能在报告后面晚一两秒才消失）；
 - 弹框里有一行 **「我的 SVN 用户名」** 输入框（`file://` 仓库没法自动探测，所以会出现）。
-  填入 0.3 最后一行打印的登录名（例如 `liuhao`），保存，再点「知道了」。
+  填入 0.3 最后一行打印的登录名（例如 `ken`），保存，再点「知道了」。
 
 **核对（操作窗口）：**
 
@@ -217,7 +217,7 @@ Get-Content (Join-Path $fix.FullName 'wc1\.git\mygitclient.json') | Select-Strin
 
 - 只有一行 ` M Code/Deep/D.cs`——A 不再算你的本地改动；
 - 基线说明里有 `Svn-Base-Floor: 2` 和 `Svn-Base-Rev: 3 Code/A.cs`，**没有** `git-svn-id` 行（混合版本的新格式）；
-- `"svnUser": "liuhao"`（你的登录名）。
+- `"svnUser": "ken"`（你的登录名）。
 
 **看到别的说明：**
 
@@ -280,15 +280,15 @@ Get-Content (Join-Path $WC 'Code/A.cs')
 
 **造现场：** 每一步都要在两个窗口之间切换，因为快照是在你离开应用的那一刻拍的。
 
-1. **操作窗口：** `Wc 'Code/Bag/B1.cs' 'class B1 { int w1; }'`
-2. **应用：** 点回应用，暂存 `Code/Bag/B1.cs`，提交说明写 `wip1`，点提交。
-3. **操作窗口：** `Wc 'Code/Bag/B1.cs' 'class B1 { int w2; }'`
-4. **应用：** 暂存 `Code/Bag/B1.cs`，提交说明写 `wip2`，点提交。
+1. **操作窗口：** `Wc 'Code/ModA/B1.cs' 'class B1 { int w1; }'`
+2. **应用：** 点回应用，暂存 `Code/ModA/B1.cs`，提交说明写 `wip1`，点提交。
+3. **操作窗口：** `Wc 'Code/ModA/B1.cs' 'class B1 { int w2; }'`
+4. **应用：** 暂存 `Code/ModA/B1.cs`，提交说明写 `wip2`，点提交。
 5. **操作窗口：**
 
    ```powershell
-   Wc 'Code/Bag/B1.cs' 'class B1 { int final3; }'
-   SvnCommit 'Code/Bag/B1.cs'
+   Wc 'Code/ModA/B1.cs' 'class B1 { int final3; }'
+   SvnCommit 'Code/ModA/B1.cs'
    ```
 
 **操作（应用）：** 点回应用 → 横幅 → 点「跟进」。
@@ -300,7 +300,7 @@ Get-Content (Join-Path $WC 'Code/A.cs')
 
 ```powershell
 G log --oneline svn/base..HEAD
-Get-Content (Join-Path $WC 'Code/Bag/B1.cs')
+Get-Content (Join-Path $WC 'Code/ModA/B1.cs')
 G status --short
 ```
 
@@ -317,51 +317,51 @@ G status --short
 
 ## 场景 4：子目录局部更新
 
-同事改了背包模块，你只更新了 `Code/Bag`。同时你自己暂存了 B2 的另一处改动。
+同事改了模块 A，你只更新了 `Code/ModA`。同时你自己暂存了 B2 的另一处改动。
 
 **造现场：**
 
 1. **操作窗口：**
 
    ```powershell
-   Wc 'Code/Bag/B2.cs' "// B2`nint l2;`nint l3;`nint l4;`nint mine5;`n"
+   Wc 'Code/ModA/B2.cs' "// B2`nint l2;`nint l3;`nint l4;`nint mine5;`n"
    ```
 
-2. **应用：** 点回应用，暂存 `Code/Bag/B2.cs`。
+2. **应用：** 点回应用，暂存 `Code/ModA/B2.cs`。
 3. **操作窗口：**
 
    ```powershell
-   Colleague 'Code/Bag/B2.cs' "// B2 by colleague`nint l2;`nint l3;`nint l4;`nint l5;`n"
-   Wc 'Code/Mail/M1.cs' 'class M1 { int local4; }'
-   svn update -q --non-interactive (Join-Path $WC 'Code/Bag')
-   svn status -v (Join-Path $WC 'Code/Bag')
+   Colleague 'Code/ModA/B2.cs' "// B2 by colleague`nint l2;`nint l3;`nint l4;`nint l5;`n"
+   Wc 'Code/ModB/M1.cs' 'class M1 { int local4; }'
+   svn update -q --non-interactive (Join-Path $WC 'Code/ModA')
+   svn status -v (Join-Path $WC 'Code/ModA')
    ```
 
    `svn status` 里 B1、B2 的节点 revision 都被推到了最新（局部更新会推高整个目录），但只有 B2 的内容真的变了。
 
 **操作（应用）：** 点回应用。
 
-**应该看到：** 横幅「SVN 侧有 1 个文件有新内容」，**只列 `Code/Bag/B2.cs`**，作者 `colleague`。
-`Code/Bag/B1.cs` 不在列表里。点「跟进」→「跟进完成」里有「合并的暂存：`Code/Bag/B2.cs`」，
-「跟进的文件」按作者分组，`colleague` 下是 `Code/Bag/B2.cs`。
+**应该看到：** 横幅「SVN 侧有 1 个文件有新内容」，**只列 `Code/ModA/B2.cs`**，作者 `colleague`。
+`Code/ModA/B1.cs` 不在列表里。点「跟进」→「跟进完成」里有「合并的暂存：`Code/ModA/B2.cs`」，
+「跟进的文件」按作者分组，`colleague` 下是 `Code/ModA/B2.cs`。
 
 **核对（操作窗口）：**
 
 ```powershell
-G diff --cached Code/Bag/B2.cs
-G show svn/base:Code/Bag/B2.cs
+G diff --cached Code/ModA/B2.cs
+G show svn/base:Code/ModA/B2.cs
 G status --short
 ```
 
 - 暂存区的 diff **只有** `l5` → `mine5` 这一处，不含同事改的第一行（同事的改动不算到你头上）；
 - 基线里的 B2 第一行是 `// B2 by colleague`；
-- `status` 里有 `M  Code/Bag/B2.cs`（已暂存）、` M Code/Deep/D.cs`、` M Code/Mail/M1.cs`。
+- `status` 里有 `M  Code/ModA/B2.cs`（已暂存）、` M Code/Deep/D.cs`、` M Code/ModB/M1.cs`。
 
 **看到别的说明：**
 
 | 现象 | 含义 |
 |---|---|
-| 横幅里也列了 `Code/Bag/B1.cs` | 判定还在看节点 revision，没改看最后修改 revision（E12） |
+| 横幅里也列了 `Code/ModA/B1.cs` | 判定还在看节点 revision，没改看最后修改 revision（E12） |
 | 暂存的 diff 里有同事的那一行 | 暂存没做三方合并，同事的改动被算成了你的 |
 | B2 出现在「丢失的暂存」里 | 三方合并判成了冲突（两处改动隔了 3 行，不该冲突） |
 
@@ -399,7 +399,7 @@ G status --short
 Get-Content (Join-Path $WC 'Code/A.cs')
 ```
 
-`stash pop` 不报冲突；`status` 里回来 ` M Code/Deep/D.cs` 和 ` M Code/Mail/M1.cs`；A 是 `class A { int fix5; }`。
+`stash pop` 不报冲突；`status` 里回来 ` M Code/Deep/D.cs` 和 ` M Code/ModB/M1.cs`；A 是 `class A { int fix5; }`。
 
 **收尾（操作窗口）：** 把剩下的改动提交到 git，后面切分支要干净的工作区。
 
@@ -415,7 +415,7 @@ G commit -qam 'e2e 5 leftovers'
 
 ```powershell
 G switch -q -c feature
-Wc 'Code/Mail/M1.cs' 'class M1 { int feature6; }'
+Wc 'Code/ModB/M1.cs' 'class M1 { int feature6; }'
 G commit -qam 'feature M1'
 G switch -q work
 Wc 'Code/A.cs' 'class A { int fix6; }'
@@ -440,7 +440,7 @@ git -C $WC merge-base --is-ancestor svn/base feature; $LASTEXITCODE
 svn status (Join-Path $WC 'Code')
 ```
 
-列出 `M ... Code\Bag\B2.cs`、`M ... Code\Deep\D.cs`、`M ... Code\Mail\M1.cs` 三行——它们在场景 4、5 收尾时提交进了 git，但没提交到 SVN，对 SVN 来说本来就是已修改。
+列出 `M ... Code\ModA\B2.cs`、`M ... Code\Deep\D.cs`、`M ... Code\ModB\M1.cs` 三行——它们在场景 4、5 收尾时提交进了 git，但没提交到 SVN，对 SVN 来说本来就是已修改。
 **关键是没有 `Code\A.cs`**：A 没有显示成「已修改」，切分支没有把旧的 A 写回磁盘。
 
 **收尾（应用）：** 切回 `work`。
@@ -648,10 +648,10 @@ Wc 'Code/Deep/R.cs' "---@class R`nclass R {`n  int a;`n}`n"
 G add Code/Deep/R.cs; G commit -q -m "add class`n`nLocal-Only: true"
 # 普通 commit：删掉这一行，另加功能
 Wc 'Code/Deep/R.cs' "class R {`n  int a;`n  int b;`n}`n"
-G add Code/Deep/R.cs; G commit -q -m '小婉问答'
+G add Code/Deep/R.cs; G commit -q -m '功能 A'
 ```
 
-**先点一下应用窗口，再点回操作窗口**（真实工作流里这两个 commit 是在 jkk 里做的，切去 TortoiseSVN 的那一刻失焦快照才包含它们；漏了这一步，快照停在两个 commit 之前，跟进会把「小婉问答」当成还没上 SVN 的提交照常重放，分支与磁盘一致，看不到放回）：
+**先点一下应用窗口，再点回操作窗口**（真实工作流里这两个 commit 是在 jkk 里做的，切去 TortoiseSVN 的那一刻失焦快照才包含它们；漏了这一步，快照停在两个 commit 之前，跟进会把「功能 A」当成还没上 SVN 的提交照常重放，分支与磁盘一致，看不到放回）：
 
 ```powershell
 SvnCommit 'Code/Deep/R.cs'
@@ -691,7 +691,7 @@ svn status (Join-Path $WC 'Code/Deep/R.cs')                    # M
 ```powershell
 # Local-Only commit：加一行，磁盘带着补丁
 Wc 'Code/Deep/S.cs' "---@class S`nclass R {`n  int a;`n}`n"
-G add Code/Deep/S.cs; G commit -q -m "add @avatarclass`n`nLocal-Only: true"
+G add Code/Deep/S.cs; G commit -q -m "add @klass`n`nLocal-Only: true"
 ```
 
 **先点一下应用窗口，再点回操作窗口**（理由同 9B：失焦快照要包含这个 commit），然后：
@@ -707,7 +707,7 @@ SvnCommit 'Code/Deep/S.cs'
 **应该看到：**
 
 - 横幅上**没有**「没有自动跟进」的原因行；出现「已自动跟进 SVN 侧的新内容」，提示是安静的灰色；
-- 点「查看详情」：「已放回的 Local-Only 补丁」列出 `Code/Deep/S.cs ← <短 hash> add @avatarclass`；
+- 点「查看详情」：「已放回的 Local-Only 补丁」列出 `Code/Deep/S.cs ← <短 hash> add @klass`；
 - `Get-Content` 第一行是 `---@class S`；`G status --short` 里没有 S.cs；`svn status` 是 `M`。
 
 **同事改过的（操作窗口 + 应用）：** 有意去掉补丁、还没提交时，update 带来同事的改动，这时不替你放回。
@@ -745,21 +745,21 @@ svn update -q --non-interactive (Join-Path $WC 'Code/Deep/S.cs')
 **造现场（操作窗口）：**
 
 ```powershell
-svn delete -q --non-interactive (Join-Path $WC 'Code/Mail/M2.cs')
-SvnCommit 'Code/Mail/M2.cs'
+svn delete -q --non-interactive (Join-Path $WC 'Code/ModB/M2.cs')
+SvnCommit 'Code/ModB/M2.cs'
 ```
 
 **操作（应用）：** 点回应用。
 
-**应该看到：** 横幅出现，列出 `Code/Mail/M2.cs`（说明它在工作副本里已经没有了）。点「跟进」→
-「跟进的文件」里有 **「已在 SVN 上删除」：`Code/Mail/M2.cs`**。
+**应该看到：** 横幅出现，列出 `Code/ModB/M2.cs`（说明它在工作副本里已经没有了）。点「跟进」→
+「跟进的文件」里有 **「已在 SVN 上删除」：`Code/ModB/M2.cs`**。
 
 ```powershell
 Base | Select-String 'Svn-Base-Gone'
 G status --short
 ```
 
-应当有一行 `Svn-Base-Gone: <rev> Code/Mail/M2.cs`；`status` 里没有 `D Code/Mail/M2.cs`。
+应当有一行 `Svn-Base-Gone: <rev> Code/ModB/M2.cs`；`status` 里没有 `D Code/ModB/M2.cs`。
 
 **看到别的说明：** 点回应用后没有横幅——只提交删除没被发现（改造前就有的盲区，本期补上了）。
 
@@ -800,12 +800,12 @@ Start-Process svn -NoNewWindow -ArgumentList @('commit', '--editor-cmd', $bat, (
 **造现场（操作窗口）：** 同事这周提交了几次，你对整个工作副本 update。
 
 ```powershell
-Colleague 'Code/Bag/B1.cs' 'class B1 { int colleague12; }'
+Colleague 'Code/ModA/B1.cs' 'class B1 { int colleague12; }'
 Colleague 'Code/New12.cs' 'class New12 {}'
 svn update -q --non-interactive $WC
 ```
 
-**操作（应用）：** 点回应用 → 横幅列出 `Code/Bag/B1.cs` 和 `Code/New12.cs`（作者 `colleague`）→ 点「跟进」。
+**操作（应用）：** 点回应用 → 横幅列出 `Code/ModA/B1.cs` 和 `Code/New12.cs`（作者 `colleague`）→ 点「跟进」。
 
 **核对（操作窗口）：**
 
@@ -816,7 +816,7 @@ G status --short
 
 - 基线说明最后一行回到 **`git-svn-id: file:///.../repo@<最新 rev> <uuid>`**：单值的旧格式，
   没有 `Svn-Base-Rev`，也没有场景 10 留下的 `Svn-Base-Gone`（整体更新后墓碑自动清掉）；
-- `status` 里没有 `Code/Bag/B1.cs`、`Code/New12.cs`：同事的改动没算到你头上。
+- `status` 里没有 `Code/ModA/B1.cs`、`Code/New12.cs`：同事的改动没算到你头上。
 
 **看到别的说明：** 基线说明还是 `Svn-Base-Floor:` 格式——整体更新后映射没回到单值（映射取值规则有误）。
 
@@ -828,8 +828,8 @@ G status --short
 
 | 形态 | 下文的文件 |
 |---|---|
-| 已暂存 | `Code/Bag/B1.cs` |
-| 改了、没暂存 | `Code/Mail/M1.cs` |
+| 已暂存 | `Code/ModA/B1.cs` |
+| 改了、没暂存 | `Code/ModB/M1.cs` |
 | 新增、git 没跟踪（`??`） | `Code/New14.cs`、`Code/New14b.cs` |
 
 ### 14A：普通跟进不碰它们，自己 svn add 的新文件被认领
@@ -837,9 +837,9 @@ G status --short
 **造现场（操作窗口）：** 三种改动各来一份，再新建一个文件 `svn add` 后直接提交到 SVN。
 
 ```powershell
-Wc 'Code/Bag/B1.cs' 'class B1 { int staged14; }'
-G add Code/Bag/B1.cs
-Wc 'Code/Mail/M1.cs' 'class M1 { int unstaged14; }'
+Wc 'Code/ModA/B1.cs' 'class B1 { int staged14; }'
+G add Code/ModA/B1.cs
+Wc 'Code/ModB/M1.cs' 'class M1 { int unstaged14; }'
 Wc 'Code/New14.cs' 'class New14 { }'
 Wc 'Code/Mine14.cs' 'class Mine14 { }'
 svn add -q --non-interactive (Join-Path $WC 'Code/Mine14.cs')
@@ -847,7 +847,7 @@ SvnCommit 'Code/Mine14.cs'
 G status --short --untracked-files=all
 ```
 
-`status` 应当是四行：`M  Code/Bag/B1.cs`、` M Code/Mail/M1.cs`、`?? Code/Mine14.cs`、`?? Code/New14.cs`。
+`status` 应当是四行：`M  Code/ModA/B1.cs`、` M Code/ModB/M1.cs`、`?? Code/Mine14.cs`、`?? Code/New14.cs`。
 
 **操作（应用）：** 点回应用 → 横幅只列 `Code/Mine14.cs` → 点「跟进」→「跟进完成」。
 
@@ -855,12 +855,12 @@ G status --short --untracked-files=all
 
 ```powershell
 G status --short --untracked-files=all
-G show :Code/Bag/B1.cs
-Get-Content (Join-Path $WC 'Code/Mail/M1.cs')
+G show :Code/ModA/B1.cs
+Get-Content (Join-Path $WC 'Code/ModB/M1.cs')
 G show svn/base:Code/Mine14.cs
 ```
 
-- `status` 剩三行：`M  Code/Bag/B1.cs`、` M Code/Mail/M1.cs`、`?? Code/New14.cs`。`Mine14.cs` 不见了，因为它已经进了基线，磁盘上的内容和基线一样；
+- `status` 剩三行：`M  Code/ModA/B1.cs`、` M Code/ModB/M1.cs`、`?? Code/New14.cs`。`Mine14.cs` 不见了，因为它已经进了基线，磁盘上的内容和基线一样；
 - 暂存区里的 B1 还是 `staged14`，磁盘上的 M1 还是 `unstaged14`；
 - 基线里有 `class Mine14 { }`。
 
@@ -890,14 +890,14 @@ SvnCommit 'Code/A.cs'
 **接着（操作窗口）：** 在 side14 上放三种改动。
 
 ```powershell
-Wc 'Code/Bag/B1.cs' 'class B1 { int staged14b; }'
-G add Code/Bag/B1.cs
-Wc 'Code/Mail/M1.cs' 'class M1 { int unstaged14b; }'
+Wc 'Code/ModA/B1.cs' 'class B1 { int staged14b; }'
+G add Code/ModA/B1.cs
+Wc 'Code/ModB/M1.cs' 'class M1 { int unstaged14b; }'
 Wc 'Code/New14b.cs' 'class New14b { }'
 G status --short --untracked-files=all
 ```
 
-应当是：`M  Code/Bag/B1.cs`、` M Code/Mail/M1.cs`、`?? Code/New14b.cs`。
+应当是：`M  Code/ModA/B1.cs`、` M Code/ModB/M1.cs`、`?? Code/New14b.cs`。
 
 **操作（应用）：** 点回应用 → 黄色横幅「当前分支落后基线」上点「跟进」→ 转「手动跟进」→ 确认。
 弹出冲突、列出 `Code/A.cs` 时，**操作窗口**：
@@ -913,13 +913,13 @@ Wc 'Code/A.cs' 'class A { int fix14; int side14; }'
 ```powershell
 git -C $WC merge-base --is-ancestor svn/base HEAD; $LASTEXITCODE
 G status --short --untracked-files=all
-G show :Code/Bag/B1.cs
-Get-Content (Join-Path $WC 'Code/Mail/M1.cs')
+G show :Code/ModA/B1.cs
+Get-Content (Join-Path $WC 'Code/ModB/M1.cs')
 Get-Content (Join-Path $WC 'Code/New14b.cs')
 ```
 
 - 先是 `0`；
-- `status` 是和手动跟进之前完全一样的三行：`M  Code/Bag/B1.cs`（**仍然是已暂存**）、` M Code/Mail/M1.cs`、`?? Code/New14b.cs`；
+- `status` 是和手动跟进之前完全一样的三行：`M  Code/ModA/B1.cs`（**仍然是已暂存**）、` M Code/ModB/M1.cs`、`?? Code/New14b.cs`；
 - 内容依次是 `staged14b`、`unstaged14b`、`class New14b { }`。
 
 ### 14C：工具栏 Stash 与「Stash tracked」

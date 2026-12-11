@@ -101,16 +101,16 @@ pub fn svn_repo() -> SvnFixture {
 /// 在 [`svn_repo`] 的基础上加一个**名字里带 `@`** 的子目录。
 ///
 /// SVN 把 target 里**最后一个** `@` 之后的部分当 peg revision 解析，`--` 挡不住
-/// （2026-09-14 实测：`svn info -- Code/Team@Home` → `E205000: Syntax error
+/// （2026-09-14 实测：`svn info -- Code/Dir@Home` → `E205000: Syntax error
 /// parsing peg revision 'Home'`；同一个 target 送给 `svn status` → `E200009:
 /// a peg revision is not allowed here`）。追加一个空的 peg 后缀 `@` 两者都通过。
 pub fn svn_repo_with_at_sign_in_path() -> SvnFixture {
     let fx = svn_repo();
     let wc = fx.wc();
-    std::fs::create_dir_all(wc.join("Code/Team@Home")).unwrap();
-    std::fs::write(wc.join("Code/Team@Home/C.cs"), "c\n").unwrap();
+    std::fs::create_dir_all(wc.join("Code/Dir@Home")).unwrap();
+    std::fs::write(wc.join("Code/Dir@Home/C.cs"), "c\n").unwrap();
     // fixture 自己的 `svn add` 也要过同一道坎，所以这里同样带尾缀
-    run(&wc, "svn", &["add", "Code/Team@Home@", "--non-interactive"]);
+    run(&wc, "svn", &["add", "Code/Dir@Home@", "--non-interactive"]);
     run(&wc, "svn", &["commit", "-m", "r2", "--non-interactive"]);
     run(&wc, "svn", &["update", "--non-interactive"]);
     fx
@@ -430,7 +430,7 @@ pub fn svn_repo_with_svn_ignored_non_code_file() -> SvnFixture {
 /// Code/A.cs        ← 白名单内、匹配扩展名
 /// Code/Art.psd     ← 白名单内、**不**匹配扩展名（T3b 的误报对照组）
 /// Code/Deep/D.cs   ← 深层，服务器删掉它来覆盖 T7
-/// Art/boss.fbx     ← 白名单外（T3 的误报对照组）
+/// Art/big.fbx     ← 白名单外（T3 的误报对照组）
 /// ```
 pub fn svn_repo_for_health() -> SvnFixture {
     let dir = TempDir::new().unwrap();
@@ -448,7 +448,7 @@ pub fn svn_repo_for_health() -> SvnFixture {
     std::fs::write(wc.join("Code/A.cs"), "v1\n").unwrap();
     std::fs::write(wc.join("Code/Art.psd"), "p1\n").unwrap();
     std::fs::write(wc.join("Code/Deep/D.cs"), "d1\n").unwrap();
-    std::fs::write(wc.join("Art/boss.fbx"), "f1\n").unwrap();
+    std::fs::write(wc.join("Art/big.fbx"), "f1\n").unwrap();
     run(&wc, "svn", &["add", "Code", "Art", "--non-interactive"]);
     run(&wc, "svn", &["commit", "-m", "r1", "--non-interactive"]);
     run(&wc, "svn", &["update", "--non-interactive"]);

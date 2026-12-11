@@ -64,10 +64,10 @@ fn history() -> History {
     let dir = repo();
     let d = dir.path();
     write(d, "a.txt", "a");
-    write(d, "LuaScripts/Map/MapMarchMgr.lua", "1");
-    write(d, "LuaScripts/Other/X.lua", "x");
+    write(d, "Pkg/M1/Alpha.lua", "1");
+    write(d, "Pkg/Other/X.lua", "x");
     let root = commit(d, "root");
-    write(d, "LuaScripts/Map/MapMarchMgr.lua", "2");
+    write(d, "Pkg/M1/Alpha.lua", "2");
     let deep = commit(d, "deep");
     git(d, &["checkout", "-q", "-b", "side"]);
     write(d, "side.txt", "s");
@@ -119,14 +119,10 @@ fn each_commit_lists_paths_against_its_first_parent() {
     // 根提交对空树
     assert_eq!(
         paths_of(&got, &h.root),
-        [
-            "LuaScripts/Map/MapMarchMgr.lua",
-            "LuaScripts/Other/X.lua",
-            "a.txt"
-        ]
+        ["Pkg/M1/Alpha.lua", "Pkg/Other/X.lua", "a.txt"]
     );
     // 只改子目录：相同的子树被跳过，深处的改动仍然在
-    assert_eq!(paths_of(&got, &h.deep), ["LuaScripts/Map/MapMarchMgr.lua"]);
+    assert_eq!(paths_of(&got, &h.deep), ["Pkg/M1/Alpha.lua"]);
     assert_eq!(paths_of(&got, &h.side), ["side.txt"]);
     // 合并只对第一个父提交比：带进来的是 side 分支的文件
     assert_eq!(paths_of(&got, &h.merge), ["side.txt"]);

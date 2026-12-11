@@ -396,7 +396,7 @@ fn a_sync_out_journal_round_trips_with_its_svn_snapshot() {
         new_parent_dirs: vec!["Code/Deep".into(), "Code/Deep/Nested".into()],
         deliver_ref: Some("refs/mygitclient/deliver/op-out".into()),
         deliver_oid: Some("d".repeat(40)),
-        commit_message: Some("修复跳跃".into()),
+        commit_message: Some("修复排版".into()),
         expected_start_rev: Some(12),
         committed_rev: Some(13),
         ..Default::default()

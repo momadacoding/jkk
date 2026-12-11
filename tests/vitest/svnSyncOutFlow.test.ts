@@ -32,7 +32,7 @@ const preview: SyncOutPreview = {
 }
 
 /** 模拟两个对话框：`action` 抛错时与真对话框一样留在原地显示错误，之后用户关掉。 */
-function deps(log: string[], typed = '修复跳跃'): SvnSyncOutFlowDeps & { draft: { current: string } } {
+function deps(log: string[], typed = '修复排版'): SvnSyncOutFlowDeps & { draft: { current: string } } {
   const draft = { current: '' }
   return {
     repoPath: 'C:/wc1',
@@ -125,7 +125,7 @@ describe('handleSvnDeliver', () => {
     vi.mocked(store.svnSyncOutPreview).mockResolvedValue(preview)
     vi.mocked(store.svnSyncOut).mockResolvedValue({ kind: 'delivered', rev: 2, branch: 'work', localOnlyLeft: 0 })
     await createSvnSyncOutFlow(d).handleSvnDeliver()
-    expect(vi.mocked(store.svnSyncOut).mock.calls[0][1].message).toBe('修复跳跃')
+    expect(vi.mocked(store.svnSyncOut).mock.calls[0][1].message).toBe('修复排版')
     expect(log).toContain('refreshSvnSyncState')
     expect(d.draft.current).toBe('')
     expect(log.at(-1)).toBe('confirm:已交付 r2')
@@ -139,14 +139,14 @@ describe('handleSvnDeliver', () => {
     await createSvnSyncOutFlow(d).handleSvnDeliver()
     expect(log).toContain('dialogError:sync_out_server_ahead')
     expect(log).toContain('refreshSvnSyncState')
-    expect(d.draft.current).toBe('修复跳跃')
+    expect(d.draft.current).toBe('修复排版')
 
     // 下一次打开对话框，草稿原样带回来
     const log2: string[] = []
     const d2 = { ...deps(log2), draft: d.draft }
     vi.mocked(store.svnSyncOut).mockResolvedValue({ kind: 'delivered', rev: 3, branch: 'work', localOnlyLeft: 0 })
     await createSvnSyncOutFlow(d2).handleSvnDeliver()
-    expect(log2).toContain('deliver:initial=修复跳跃')
+    expect(log2).toContain('deliver:initial=修复排版')
   })
 
   it('交付成功后刷新失败：结局照常弹出，刷新的错误进错误条，不能让对话框以为交付失败了', async () => {
@@ -381,7 +381,7 @@ describe('「交付」执行时内容变了（2026-11-27 事故报告第 ⑦ 条
     expect(asked).toHaveLength(2)
     expect(asked[1].model.summary).toContain(PREVIEW_REFRESHED_NOTE)
     expect(asked[1].model.outsideFiles).toEqual(['Art/b.png.meta'])
-    expect(asked[1].initialMessage).toBe('修复跳跃')
+    expect(asked[1].initialMessage).toBe('修复排版')
     expect(vi.mocked(store.svnSyncOut).mock.calls[1][1].confirmedOutside).toEqual(['Art/b.png.meta'])
     expect(log).not.toContain('dialogError:sync_out_needs_reconfirm')
   })

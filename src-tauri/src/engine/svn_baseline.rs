@@ -259,7 +259,7 @@ impl TempIndex {
     /// 一次写入一批替换与剔除（R2b 批量版，计划 2026-11-08-svn-follow-batch Task 1）。
     ///
     /// 原来每个脏文件一次 `ls-files -s` + 一次 `update-index --cacheinfo`、每个剔除一次
-    /// `update-index --force-remove`；公司机器上一次跟进 192 个脏文件，单这几类就是近 300 个进程。
+    /// `update-index --force-remove`；用户机器上一次跟进 192 个脏文件，单这几类就是近 300 个进程。
     /// 这里固定两个：一次 `ls-files -s -z` 读出现有条目，一次 `update-index -z --index-info`。
     ///
     /// - `Put` 沿用索引里此刻已有的 mode（本批前面剔除过的不算），没有则 `100644`，理由见

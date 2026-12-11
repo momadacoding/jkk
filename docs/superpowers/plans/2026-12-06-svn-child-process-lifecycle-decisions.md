@@ -82,7 +82,7 @@ PID 那一行就停。
 | `svn status --xml`（`enumerate_wcs` 找 external） | `svn_fetch_log`、`svn_read_log`（`repo_uuid` 与 `log_targets` 各一次）、`svn_server_audit` |
 
 根因：打开标签 / 刷新时前端并发调用几条互相独立的 SVN 命令，每条都先 `svn_wc::enumerate_wcs`，发出
-逐字相同的 `svn status --xml` / `svn info`；`with_scan_cache` 只在单个线程里有效，跨命令不共用。公司机器上
+逐字相同的 `svn status --xml` / `svn info`；`with_scan_cache` 只在单个线程里有效，跨命令不共用。用户机器上
 一遍 status 约 4 秒（2026-11-07 报告 3.4 节），于是两条叠在一起，与第 205 条「7 秒内两个参数相同的
 `svn status`」吻合。dev 窗口开着 React StrictMode，effect 会跑两遍，`svn_fetch_log` 出现 3 次里可能有
 dev 才有的份；不同命令之间的重叠不受它影响。

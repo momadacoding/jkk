@@ -140,7 +140,7 @@ fn parse_node_status_marks_wc_locked_dirs() {
    revision="2">
 <commit
    revision="2">
-<author>liuhao</author>
+<author>ken</author>
 </commit>
 </wc-status>
 </entry>
@@ -152,7 +152,7 @@ fn parse_node_status_marks_wc_locked_dirs() {
    revision="2">
 <commit
    revision="2">
-<author>liuhao</author>
+<author>ken</author>
 </commit>
 </wc-status>
 </entry>
@@ -257,37 +257,42 @@ fn files(list: &[&str]) -> BTreeSet<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
-/// wc1 与服务器都在 r3：`Code/A.cs`、`Code/B.cs`（r1）、`Code/Bag/b1.cs`（r2）、`Code/Bag/b2.cs`（r3）。
+/// wc1 与服务器都在 r3：`Code/A.cs`、`Code/B.cs`（r1）、`Code/ModA/b1.cs`（r2）、`Code/ModA/b2.cs`（r3）。
 fn with_bag() -> SvnFixture {
     let fx = hybrid_with_colleague();
-    fx.colleague_commits("Code/Bag/b1.cs", "b1-v1\n"); // r2
-    fx.colleague_commits("Code/Bag/b2.cs", "b2-v1\n"); // r3
+    fx.colleague_commits("Code/ModA/b1.cs", "b1-v1\n"); // r2
+    fx.colleague_commits("Code/ModA/b2.cs", "b2-v1\n"); // r3
     svn_cmd(&fx.wc(), &["update", "--non-interactive"]);
     fx
 }
 
-const BAG_FILES: [&str; 4] = ["Code/A.cs", "Code/B.cs", "Code/Bag/b1.cs", "Code/Bag/b2.cs"];
+const BAG_FILES: [&str; 4] = [
+    "Code/A.cs",
+    "Code/B.cs",
+    "Code/ModA/b1.cs",
+    "Code/ModA/b2.cs",
+];
 
 #[test]
 fn compute_map_keeps_untouched_files_on_floor_after_partial_update() {
-    // E12：局部 update 把 Bag 下所有文件的节点 revision 推到 r4，内容只有 b1 变了
+    // E12：局部 update 把 ModA 下所有文件的节点 revision 推到 r4，内容只有 b1 变了
     let fx = with_bag();
-    fx.colleague_commits("Code/Bag/b1.cs", "b1-v2\n"); // r4
+    fx.colleague_commits("Code/ModA/b1.cs", "b1-v2\n"); // r4
     svn_cmd(
         &fx.wc(),
-        &["update", "--non-interactive", "--", "Code/Bag@"],
+        &["update", "--non-interactive", "--", "Code/ModA@"],
     );
 
     let nodes = nodes_of(&fx);
     // 前提：b2 的节点 revision 真的被推高了，而最后修改 revision 没变
-    let b2 = by_path(&nodes, "Code/Bag/b2.cs");
+    let b2 = by_path(&nodes, "Code/ModA/b2.cs");
     assert_eq!((b2.node_rev, b2.commit_rev), (Some(4), Some(3)), "{b2:?}");
 
     let map = compute_map(ROOT, UUID, &files(&BAG_FILES), &nodes, BTreeMap::new()).unwrap();
     assert_eq!(map.floor, 3, "floor 是节点 revision 的最小值");
     assert_eq!(
         map.revs,
-        BTreeMap::from([("Code/Bag/b1.cs".to_string(), 4)]),
+        BTreeMap::from([("Code/ModA/b1.cs".to_string(), 4)]),
         "只有内容真的变了的 b1 进映射"
     );
     assert!(map.gone.is_empty());
@@ -297,7 +302,7 @@ fn compute_map_keeps_untouched_files_on_floor_after_partial_update() {
 fn compute_map_after_root_update_is_single() {
     // 周一根目录 update：所有文件节点 revision 一致 ⇒ 回到单值、旧格式
     let fx = with_bag();
-    fx.colleague_commits("Code/Bag/b1.cs", "b1-v2\n"); // r4
+    fx.colleague_commits("Code/ModA/b1.cs", "b1-v2\n"); // r4
     svn_cmd(&fx.wc(), &["update", "--non-interactive"]);
 
     let map = compute_map(

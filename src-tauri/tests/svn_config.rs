@@ -261,7 +261,7 @@ fn dangerous_whitelist_entries_are_rejected() {
         "-rHEAD",           // 会被 svn 当成选项解析
         "--version",        // 同上
         // 2026-09-13 独立 review：白名单漏挡 glob 元字符。实测 `["*"]` + `[".cs"]`
-        // 生成的规则连 Art/boss.fbx 和 Code/Junk.psd 都收——**扩展名过滤被整个
+        // 生成的规则连 Art/big.fbx 和 Code/Junk.psd 都收——**扩展名过滤被整个
         // 绕开、白名单退化成「整个仓库」**。extensions 那侧早就挡了 * 和 ?。
         "*",
         "Code/*",
@@ -284,8 +284,8 @@ fn windows_backslashes_are_normalized_to_forward_slashes() {
         "Assets/Scripts/"
     );
     assert_eq!(
-        normalize_whitelist_entry(r"Assets\Scripts\Player.cs").unwrap(),
-        "Assets/Scripts/Player.cs"
+        normalize_whitelist_entry(r"Assets\Scripts\Thing.cs").unwrap(),
+        "Assets/Scripts/Thing.cs"
     );
 }
 

@@ -389,7 +389,7 @@ fn plan_diffs_except(
 ///
 /// # 为什么
 ///
-/// 这一步问服务器。公司机器上 23 个白名单目录逐个比一次跟进要 33.3 s，单目录最长 6.3 s；
+/// 这一步问服务器。用户机器上 23 个白名单目录逐个比一次跟进要 33.3 s，单目录最长 6.3 s；
 /// 每条命令都要单独起进程、连服务器、认证。
 ///
 /// # 为什么结论相同
@@ -631,7 +631,7 @@ fn excluded_nodes(repo_root: &str, units: &[WcIdentity]) -> Result<BTreeMap<Stri
     }
     let mut out = BTreeMap::new();
     // 全部单元一次传（计划 2026-11-09 Task 3）：输出是各单元递归结果的拼接（实测 M4）。
-    // 公司机器上逐单元跑一次跟进要 22.9 s
+    // 用户机器上逐单元跑一次跟进要 22.9 s
     for xml in run_svn_targets(repo_root, EXCLUDED_SCAN, &excluded_scan_targets(units))? {
         for (p, kind) in parse_excluded_nodes(&xml)? {
             out.insert(p, kind);
@@ -872,7 +872,7 @@ fn repo_rel_of(path: &str, cmd: &DiffCommand, prefix: &str) -> std::result::Resu
 ///
 /// # 为什么快
 ///
-/// 公司机器上 floor diff 7.4–15.8 s，慢在 svn 对每个文件的本地开销（内核态 12.9 s），同一片目录的
+/// 用户机器上 floor diff 7.4–15.8 s，慢在 svn 对每个文件的本地开销（内核态 12.9 s），同一片目录的
 /// `svn status` 1.4 s（2026-11-16 报告 §7）。
 #[derive(Debug, Default)]
 struct LocalFloor {
@@ -1777,7 +1777,7 @@ fn whitelist_not_under_base(
     base: &str,
     roots: &[String],
 ) -> Result<Option<String>> {
-    // 全部白名单根一次传（计划 2026-11-09 Task 3）。每次体检都要过这一步，公司机器上白名单
+    // 全部白名单根一次传（计划 2026-11-09 Task 3）。每次体检都要过这一步，用户机器上白名单
     // 有 23 个目录，逐个跑约 1.25 s。entry 按传入顺序对回（实测 M1）
     let args: Vec<String> = roots
         .iter()

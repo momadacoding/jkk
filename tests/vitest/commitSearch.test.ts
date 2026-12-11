@@ -120,27 +120,27 @@ describe('findMatches：SVN 节点', () => {
 describe('按改动路径搜索', () => {
   const svnNode = (rev: number, message: string, extra: Partial<CommitNode> = {}) =>
     commit(`svn:${rev}`, message, { vcs: 'svn', svnRev: rev, ...extra })
-  const local = commit(HASH_B, 'wip: tune march', { author: 'Me' })
+  const local = commit(HASH_B, 'wip: tune camera', { author: 'Me' })
   const commits = [
     commit(HASH_A, 'Fix login redirect', { author: 'Bob' }),
-    svnNode(72020, 'balance pass', { deliveredFrom: [local] }),
-    svnNode(71997, 'art drop'),
+    svnNode(40208, 'tweak pass', { deliveredFrom: [local] }),
+    svnNode(40198, 'asset drop'),
   ]
   const paths = {
     git: new Map([
       [HASH_A, ['src/Login.ts']],
-      [HASH_B, ['LuaScripts/Map/MapMarchMgr.lua']],
+      [HASH_B, ['Pkg/M1/Alpha.lua']],
     ]),
     svn: new Map([
-      [72020, ['LuaScripts/Battle/Balance.lua']],
-      [71997, ['LuaScripts/Map/MapMarchMgr.lua', 'Art/Map/bg.png']],
+      [40208, ['Pkg/M2/Omega.lua']],
+      [40198, ['Pkg/M1/Alpha.lua', 'Art/M1/bg.png']],
     ]),
   }
   const index = buildSearchIndex(commits, [], paths)
   const run = (q: string) => findMatches(index, parseSearch(q))
 
   it('只按路径命中：SVN 节点自己的路径，以及收着的已交付提交的路径', () => {
-    expect(run('MapMarchMgr')).toEqual([1, 2])
+    expect(run('Alpha')).toEqual([1, 2])
   })
 
   it('git 提交按路径命中，大小写不敏感', () => {
@@ -148,23 +148,23 @@ describe('按改动路径搜索', () => {
   })
 
   it('一个词命中标题、另一个命中路径（AND）', () => {
-    expect(run('art mapmarchmgr')).toEqual([2])
-    expect(run('balance bg.png')).toEqual([])
+    expect(run('asset alpha')).toEqual([2])
+    expect(run('tweak bg.png')).toEqual([])
   })
 
   it('反斜杠当成斜杠：从资源管理器复制的路径', () => {
-    expect(run('Map\\MapMarchMgr.lua')).toEqual([1, 2])
+    expect(run('M1\\Alpha.lua')).toEqual([1, 2])
   })
 
   it('不跨路径拼出命中：换行隔开', () => {
-    expect(run('mapmarchmgr.luaart')).toEqual([])
+    expect(run('alpha.luaart')).toEqual([])
   })
 
   it('没传路径、或这一行的路径还没到：只按文本匹配', () => {
-    expect(findMatches(buildSearchIndex(commits, []), ['mapmarchmgr'])).toEqual([])
-    const partial = buildSearchIndex(commits, [], { git: new Map(), svn: new Map([[71997, ['x/MapMarchMgr.lua']]]) })
-    expect(findMatches(partial, ['mapmarchmgr'])).toEqual([2])
-    expect(findMatches(partial, ['art'])).toEqual([2])
+    expect(findMatches(buildSearchIndex(commits, []), ['alpha'])).toEqual([])
+    const partial = buildSearchIndex(commits, [], { git: new Map(), svn: new Map([[40198, ['x/Alpha.lua']]]) })
+    expect(findMatches(partial, ['alpha'])).toEqual([2])
+    expect(findMatches(partial, ['asset'])).toEqual([2])
   })
 })
 

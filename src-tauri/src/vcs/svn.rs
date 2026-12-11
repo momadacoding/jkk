@@ -75,7 +75,7 @@ impl Vcs for SvnGitBackend {
         }
     }
 
-    /// 普通 git 仓库允许 HEAD 还没有提交（计划 `2026-12-10-unborn-head.md`），混合仓库不允许：
+    /// 普通 git 仓库允许 HEAD 还没有提交（决策日志 `2026-12-10-unborn-head-decisions.md`），混合仓库不允许：
     /// 初始化必定先提交基线，出现空 HEAD 只能是用户切到了 orphan 分支之类的异常。
     /// 第二档、跟进都以 HEAD 上的提交为前提，在这里就拦下，不让后面的流程拿空 oid 往下跑。
     fn open(&self) -> Result<RepoInfo> {

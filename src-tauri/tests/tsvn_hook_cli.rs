@@ -685,7 +685,7 @@ fn best_fit_substitution_counts_as_lossy() {
 fn english_fallback_with_chinese_path_keeps_the_english_template() {
     use app_lib::engine::tsvn_hook_cli::hook_stderr_bytes;
     let got = with_thread_locale(EN_CA, || {
-        hook_stderr_bytes("jkk：代码/甲.lua", "jkk: 代码/A.lua from \"小婉\"")
+        hook_stderr_bytes("jkk：代码/甲.lua", "jkk: 代码/A.lua from \"小王\"")
     });
     assert_eq!(got, b"jkk: ??/A.lua from \"??\"".to_vec());
 }

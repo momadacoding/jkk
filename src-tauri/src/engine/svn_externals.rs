@@ -168,7 +168,7 @@ fn looks_like_url(t: &str) -> bool {
 
 /// 剥掉 URL 尾部的 peg 后缀。只有「最后一个 `@` 之后全是数字」才算 peg。
 ///
-/// 不能一见 `@` 就当 peg：`^/team@home/lib` 是一个合法路径，误判会把它的 URL
+/// 不能一见 `@` 就当 peg：`^/dir@home/lib` 是一个合法路径，误判会把它的 URL
 /// 截断成 `^/team`，还凭空报出一条「钉死」。
 fn split_peg(url: &str) -> (String, Option<u64>) {
     let Some(i) = url.rfind('@') else {

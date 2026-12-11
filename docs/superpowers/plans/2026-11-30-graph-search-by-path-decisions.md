@@ -47,7 +47,7 @@
 - 计划没写的坑：`tests/svn_write_guard.rs` 要求 `commands/` 下每个命令都分好类，新文件 `search.rs` 没登记时 `every_command_outside_the_vcs_trait_is_classified` 失败。三条命令都是只读（SVN 两条只写 `.git` 里的路径文件），加进 `NOT_GIT_ONLY`。
 - 计划没写的坑：一次跑 23 个 SVN 测试二进制超过 10 分钟被杀（不是失败）；拆成每批 7–9 个。
 - E2E（2026-12-01，`pnpm tauri dev --config` 换 identifier 隔离，CDP 驱动；核对过 `app.exe` 在本 worktree 的 `target\debug\` 下）：
-  - git fixture：`read_commit_paths` 3 个提交 11 ms；参数名写错报 `missing required key oids`；空 oids 返回空。搜索框输入 `MapMarchMgr`：先显示「无匹配」，路径到达后 `1 / 2`，高亮的正是改过它的两个提交。
+  - git fixture：`read_commit_paths` 3 个提交 11 ms；参数名写错报 `missing required key oids`；空 oids 返回空。搜索框输入 `Alpha`：先显示「无匹配」，路径到达后 `1 / 2`，高亮的正是改过它的两个提交。
   - SVN 混合 fixture（经 `svn_init_hybrid` 初始化，r1–r3 + 一个本地提交）：补拉前 `svn_read_log_paths` 返回空；`svn_fetch_log_paths` 参数名写错报 `missing required key revs`。搜索后高亮本地提交、r2、r1，不高亮 r3；`.git/mygitclient-svnpaths.json` 写出 3 个 revision。
   - 把 SVN 仓库挪走、删掉路径文件后重载再搜：本地提交照样命中，计数旁显示「SVN 提交的改动文件没补到（连不上 SVN 服务器）」。
   - 验完删掉 `%APPDATA%` / `%LOCALAPPDATA%` 下的 `com.momadacoding.jkk.e2esearch`。
@@ -73,4 +73,4 @@
 
 ### 环境
 
-- 计划没写的坑：本机没有用户的 jkk 仓库（`D:\Program\trunk\Client` 不存在），设计 §3 的实测数字与最终验收（输入 `MapMarchMgr`）只能在那台机器上做；这里只用 fixture 验证。
+- 计划没写的坑：本机没有用户的 jkk 仓库（用户的工作副本不在这台机器上），设计 §3 的实测数字与最终验收（输入 `Alpha`）只能在那台机器上做；这里只用 fixture 验证。

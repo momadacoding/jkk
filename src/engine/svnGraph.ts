@@ -394,7 +394,7 @@ export function commitDiffScope(c: CommitNode | undefined): string | null {
  *
  * 原来解析不了就给 0，注释说「日期只是展示用的，图的拓扑不依赖它」——拓扑确实不依赖，
  * 但 `dateOrder` 的行序依赖。
- * 没有读权限的 revision，`svn log` 只给 revision 号（2026-11-26 实测 r67823：没有 author、date、msg）。
+ * 没有读权限的 revision，`svn log` 只给 revision 号（2026-11-26 实测 r40061：没有 author、date、msg）。
  * 时间是 0 就比所有提交都「旧」，`dateOrder` 会把 10-30 的分支提交排到这个 11-10 的 revision
  * 上面，它下面的 revision 也要等它排出来才轮得到——主线被拦腰截断。
  *

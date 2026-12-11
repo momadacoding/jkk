@@ -252,7 +252,7 @@
   （显示一律 Windows 形态；中文路径不经 svn 命令行参数）。Review Focus 五条各有用例。
   没有新的高危问题；Task 9 发现的两个缺陷已先写失败用例再修。
 - Final: minor (deferred)：建库与第 2 步的检测各多一次白名单子树遍历（`scan_tree` 与 `expected_set` 各走一遍），
-  扩展名不是 `*` 时还要对全部非 W-file 跑一次 `check-ignore`。大型 Unity 工程上可能多几秒，需在公司环境实测。
+  扩展名不是 `*` 时还要对全部非 W-file 跑一次 `check-ignore`。大型 Unity 工程上可能多几秒，需在用户环境实测。
 - Final: minor (deferred)：错误块标题前带 `[svn_gitignore_unconfirmed]` 这样的错误码前缀——既有的
   `toErrorMessage` 格式，与本功能无关。
 - 提交状态：未提交（`AGENTS.md` §1.1，等用户放行）。`src-tauri/Cargo.toml` 的行尾改动不纳入提交。

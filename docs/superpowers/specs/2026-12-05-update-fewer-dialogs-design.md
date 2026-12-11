@@ -13,7 +13,7 @@
 
 ## 2. 证据
 
-对象：用户的真实仓库（SVN 1.14.5），2026-12-05 10:39–10:44 的一次「更新」r73513 → r73689。下面用到的 svn 命令都是只读的。
+对象：用户的真实仓库（SVN 1.14.5），2026-12-05 10:39–10:44 的一次「更新」r40228 → r40248。下面用到的 svn 命令都是只读的。
 
 ### 2.1 这次更新的经过
 
@@ -27,7 +27,7 @@
 
 ### 2.2 两个树冲突是什么
 
-- 服务器：同事在 r73628 删除旧版页面（两个 prefab、对应 `.meta`、一个 `.playable`、两个 lua）。
+- 服务器：同事在 r40238 删除旧版页面（两个 prefab、对应 `.meta`、一个 `.playable`、两个 lua）。
 - 本地：`svn diff` 只有删掉开场动画字段，推断是 Unity 自动重新序列化，不是手改（没向用户确认）。
 - 范围：白名单（23 项）里没有 `Assets/Bundles/UI`。这两个路径不是 W-file，也不在任何白名单目录里，基线根本不收它们。
 
@@ -114,9 +114,9 @@
 
 ```text
 ⚠ 这次更新没走完：有 2 处冲突要在 TortoiseSVN 里处理
-   · Assets/Bundles/UI/Package/Prefab/EquipHouseV2UI.prefab
+   · Assets/Res/P1.prefab
      服务器删了这个文件，你本地改过。不要你的改动就接受删除。
-   · Assets/Bundles/UI/Package/Prefab/EquipListWndUI.prefab
+   · Assets/Res/P2.prefab
      服务器删了这个文件，你本地改过。不要你的改动就接受删除。
    处理好之后点「继续」。
 
@@ -141,12 +141,12 @@
 证据（同日第二次停住）：10:41:35 本机另一个 Claude Code 会话在 jkk 停在 `svn/base` 时，改了一个 git 管的 `.cs`。它改之前跑了 `git status`，看到的是服务器原版，显示干净。10:48 点「继续」报 `sync_in_baseline_stale`，「放弃」也被拦下（`sync_in_unsafe_to_return`，这条的文案已经说对了原因）；用户在 TortoiseSVN 里 Revert 之后，11:08 点「继续」才走完。
 
 - 只做「发现被改了」，不做「找出是谁」：那次编辑只开了文件几毫秒；占用检查（Restart Manager）只抓得到正开着文件的程序，事后也查不出是谁写的。
-- 当场提醒：恢复框开着时同步锁已经放开，文件监听没有挂起，RepoTab 已经在收 `repo-changed`（后端已去抖）。收到后调一个新的只读命令，跑和「继续」同一套 `dirty_w_files` 判定（同一时间只跑一个）。有结果就在第 1 层最上面标红：「hh:mm:ss 起有程序改了下面这些文件：…… 先让它停下（后台的 Claude、Codex、导表工具等）」。
+- 当场提醒：恢复框开着时同步锁已经放开，文件监听没有挂起，RepoTab 已经在收 `repo-changed`（后端已去抖）。收到后调一个新的只读命令，跑和「继续」同一套 `dirty_w_files` 判定（同一时间只跑一个）。有结果就在第 1 层最上面标红：「hh:mm:ss 起有程序改了下面这些文件：…… 先让它停下（后台的 Claude、Codex、代码生成工具等）」。
 - （12-06 修订）**排除冲突路径**：`dirty_w_files` 只看文件在 SVN 里干不干净，分不出是谁改的。停住的原因本身就是 git 管的文件冲突时，那些文件是 `C`；用户在 TortoiseSVN 里解决时选了保留本地，就成了 `M`。两种都不是「别的程序改的」。新命令要把当前冲突清单里的路径、以及这次停住时记下的冲突路径排除掉（具体做法见计划 Task 4b）。正常流程下 W-file 冲突很少（S2 已把它们换回原版），但这句文案是在说别的程序改了文件，说错了会误导用户。
 - 说对原因、给对出路（12-06 修订）：现在「继续」从中断处接着走（`fresh = false`）时，S4 发现 git 管的文件不干净，走 `on_stale_baseline` → `rolled_back(MaybeUpdated)` → `back_to_orig`，而 `back_to_orig` 第一步就是同一个 `dirty_w_files`，所以这次回退**必然失败**，用户看到的是 `stale_error`（叫人去「体检基线」「重建基线」）再接一句「另外：回到原分支也没成功……处理好之后点『放弃』」。改成：`fresh = false` 时**不再调 `rolled_back`**，直接报新错误码 `sync_in_edited_while_stranded`，记录原样保留。文案借用 `sync_in_unsafe_to_return` 已有的步骤：「更新停住期间，下面这些文件被别的程序改过：…… 要保留就先复制一份，再在 TortoiseSVN 里对它们 Revert，然后点『继续』」。本进程一路走过来（`fresh = true`）的 S4 照旧报 `stale_error` 并回退。
 - 「放弃」那条（`sync_in_unsafe_to_return`）的文案已经说对了原因，不改。
 - 不做：同步正在进行（持锁、监听挂起）的那一两分钟不提醒，被改的文件由 S4 和回退时的现有核对兜住。也不做「一键存起来、还原、走完再放回」（方案 ③），等这两项用一段时间再定。
-- jkk 之外已经做了的：2026-12-05 在那台机器的 Claude Code 全局设置里加了 PreToolUse hook。混合仓库的 HEAD 在基线分支上，或同步锁正被持有时，拒绝 Edit / Write / NotebookEdit 修改这个仓库的文件。它挡不住 shell 命令写文件、Codex 和导表工具，所以 jkk 里的提醒仍然要做。
+- jkk 之外已经做了的：2026-12-05 在那台机器的 Claude Code 全局设置里加了 PreToolUse hook。混合仓库的 HEAD 在基线分支上，或同步锁正被持有时，拒绝 Edit / Write / NotebookEdit 修改这个仓库的文件。它挡不住 shell 命令写文件、Codex 和代码生成工具，所以 jkk 里的提醒仍然要做。
 
 ## 6. 备选与取舍
 

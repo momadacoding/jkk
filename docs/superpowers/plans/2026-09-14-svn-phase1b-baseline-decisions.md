@@ -440,7 +440,7 @@ svn 输出的形态，手写理想 XML 等于没测」，而计划里那六段�
   内容来自前者，所以 `operative.or(peg)`。计划只说了「二者有其一即算钉死」，
   没说都有时报哪个。补了一条测试 `an_operative_revision_wins_over_the_peg_...`。
 
-- **不能一见 `@` 就当 peg。** `^/team@home/lib` 是合法路径；按「有 `@` 就是 peg」
+- **不能一见 `@` 就当 peg。** `^/dir@home/lib` 是合法路径；按「有 `@` 就是 peg」
   写会把 URL 截断成 `^/team`，还凭空报出一条「钉死」。判据必须是「最后一个 `@`
   之后**全是数字**」。这和 1a 的 `peg_safe` 是同一族坑的两面：那边是「`@` 会被
   SVN 当 peg 解析，所以要加空后缀」，这边是「不是每个 `@` 都是 peg」。
@@ -852,7 +852,7 @@ fixture，验完即删。**没有碰任何真实仓库。**
 
 | # | 场景 | 结果 |
 |---|---|---|
-| 11 | 干净工作副本走完向导 | ✅ HEAD 在 `work`；基线树只有 `Code/A.cs`、`Code/B.cs`（`Art.psd` 与 `Art/boss.fbx` 都没进）；trailer = `Repository Root@1 + UUID`；`git status` 空；无临时索引残留；服务器 revision 未变 |
+| 11 | 干净工作副本走完向导 | ✅ HEAD 在 `work`；基线树只有 `Code/A.cs`、`Code/B.cs`（`Art.psd` 与 `Art/big.fbx` 都没进）；trailer = `Repository Root@1 + UUID`；`git status` 空；无临时索引残留；服务器 revision 未变 |
 | 12 | 白名单内有本地修改 | ✅ P1 拦住（`svn_preflight_dirty`），消息点名 `Code/A.cs （modified）` 并写明「不会替你 revert」；**没有创建 `.git`**，本地修改原样保留 |
 | 13 | mixed-revision | ✅ P2 拦住，报 `{1, 2}`；白名单不在 external 内，给的是「先跑一次完整 svn update」那条有效引导 |
 | 14 | 白名单跨仓库 | ✅ P4 拦住，消息里两个 UUID 都点了名；没有创建 `.git` |

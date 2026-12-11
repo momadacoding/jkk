@@ -96,7 +96,7 @@ fn t3_a_modified_art_file_outside_the_whitelist_does_not_trigger_a_false_alarm()
     // 只传白名单根。这条是「不误报」那一侧，比 T2 更重要——误报会让一个
     // 正常仓库永远建不起来。
     let fx = svn_repo_for_health();
-    std::fs::write(fx.wc().join("Art/boss.fbx"), "CHANGED\n").unwrap();
+    std::fs::write(fx.wc().join("Art/big.fbx"), "CHANGED\n").unwrap();
     assert_eq!(
         check(&fx, 1),
         Health::Verified {

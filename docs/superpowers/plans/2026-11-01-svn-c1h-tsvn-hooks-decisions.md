@@ -319,7 +319,7 @@ Review 的 Minor 第 6 条（`post_update` 的 REVISION 真实取值）已由 E2
 
 ### Reviewer 搁置、由我裁定
 
-- Final: Ruling: `*` 通配钩子会不会被 jkk 更具体的条目遮住 — 未实测，本机没有这种配置；保持现状，由用户在 TortoiseSVN 设置里看得到全部条目 — 错了的代价：公司的通配钩子在这个工作副本上静默不跑。
+- Final: Ruling: `*` 通配钩子会不会被 jkk 更具体的条目遮住 — 未实测，本机没有这种配置；保持现状，由用户在 TortoiseSVN 设置里看得到全部条目 — 错了的代价：用户的通配钩子在这个工作副本上静默不跑。
 - Final: Ruling: `catch_unwind` 管不到的进程级崩溃（libgit2 段错误、栈溢出）— 不处理；结果是 TortoiseSVN 报钩子失败，用户可以越过 — 错了的代价：多点一次。
 - Final: Ruling: 一次提交跨多个工作副本根时 TortoiseSVN 选哪条钩子 — 未实测，不处理；缺事件时落到「拿不准」— 错了的代价：这类提交得不到精确判定。
 

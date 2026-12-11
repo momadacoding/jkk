@@ -57,9 +57,9 @@ fn the_peg_suffix_is_stripped_from_the_url() {
     let def = parse_external_line("^/lib@1 pinC").unwrap();
     assert_eq!(def.url, "^/lib");
     // 只有「最后一个 @ 之后全是数字」才算 peg；一个含 @ 的普通路径不该被误判
-    let def = parse_external_line("^/team@home/lib pinE").unwrap();
+    let def = parse_external_line("^/dir@home/lib pinE").unwrap();
     assert_eq!(def.pinned_rev, None, "@home 不是 peg");
-    assert_eq!(def.url, "^/team@home/lib");
+    assert_eq!(def.url, "^/dir@home/lib");
 }
 
 #[test]

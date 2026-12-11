@@ -446,7 +446,7 @@ pub fn normalize_whitelist_entry(raw: &str) -> Result<String> {
     // glob 元字符：与上面的 pathspec magic 同源，但后果更重。
     //
     // 2026-09-13 独立 review 实测：`whitelist:["*"] extensions:[".cs"]` 生成的规则
-    // 会把 `Art/boss.fbx`、`Code/Junk.psd` 一起收进 git ——**扩展名过滤被整个绕开，
+    // 会把 `Art/big.fbx`、`Code/Junk.psd` 一起收进 git ——**扩展名过滤被整个绕开，
     // 白名单退化成「全部」**。`Code/*`、`Code/**` 同样。`extensions` 那侧早就挡了
     // `*` / `?`，白名单这侧漏了。
     if let Some(c) = trimmed.chars().find(|c| matches!(c, '*' | '?' | '[' | ']')) {

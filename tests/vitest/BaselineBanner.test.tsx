@@ -435,12 +435,12 @@ describe('BaselineBanner：自动跟进（事故分析 6.12）', () => {
       ...advanced,
       verdict: {
         kind: 'externallyAdvanced',
-        changed: [{ path: 'LuaScripts/UI/Common/UIBaseWindow.lua', rev: 70514, author: 'gao' }],
+        changed: [{ path: 'Pkg/UI/Common/Gamma.lua', rev: 40147, author: 'grace' }],
         added: [],
         removed: [],
       },
     }
-    const files = [{ path: 'LuaScripts/UI/Common/UIBaseWindow.lua', reason, rev: 70514 }]
+    const files = [{ path: 'Pkg/UI/Common/Gamma.lua', reason, rev: 40147 }]
     const heldBack = { files, stale: false }
 
     it('按原因单独成组、样式同整次冲突；路径只出现一次，「跟进」只在按钮和组里那句说明里', () => {
@@ -449,9 +449,9 @@ describe('BaselineBanner：自动跟进（事故分析 6.12）', () => {
       expect(group.className).toContain('banner-baseline-conflict')
       expect(group.textContent).toContain('上一次自动跟进留下了 1 个文件，还停在旧基线上')
       expect(group.textContent).toContain(reason)
-      expect(group.textContent).toContain('LuaScripts/UI/Common/UIBaseWindow.lua  r70514  gao')
+      expect(group.textContent).toContain('Pkg/UI/Common/Gamma.lua  r40147  grace')
       const text = container.textContent ?? ''
-      expect(text.split('UIBaseWindow.lua').length - 1).toBe(1)
+      expect(text.split('Gamma.lua').length - 1).toBe(1)
       // 「跟进」出现在：组里的说明、按钮；正文里那句通用说明是「点「跟进」把基线推进……」，不是这次的事
       const detail = container.querySelector('.banner-baseline-detail')?.textContent ?? ''
       const outside = text.replace(detail, '')
@@ -467,7 +467,7 @@ describe('BaselineBanner：自动跟进（事故分析 6.12）', () => {
           kind: 'externallyAdvanced',
           changed: [
             ...(onlyHeld.verdict.kind === 'externallyAdvanced' ? onlyHeld.verdict.changed : []),
-            { path: 'Code/B.cs', rev: 70600, author: 'zhang' },
+            { path: 'Code/B.cs', rev: 40157, author: 'zhang' },
           ],
           added: [],
           removed: [],
@@ -478,7 +478,7 @@ describe('BaselineBanner：自动跟进（事故分析 6.12）', () => {
       expect(group.textContent).toContain(reason)
       expect(group.textContent).not.toContain('Code/B.cs')
       expect(screen.getByText('SVN 侧的新内容：')).toBeTruthy()
-      expect(screen.getByText('Code/B.cs  r70600  zhang', { normalizer: (s) => s })).toBeTruthy()
+      expect(screen.getByText('Code/B.cs  r40157  zhang', { normalizer: (s) => s })).toBeTruthy()
     })
 
     it('SVN 侧那个文件又有了更新的 revision：不再当成留下的', () => {
@@ -486,12 +486,12 @@ describe('BaselineBanner：自动跟进（事故分析 6.12）', () => {
         <BaselineBanner
           {...base}
           sync={onlyHeld}
-          heldBack={{ files: [{ ...files[0], rev: 70424 }], stale: false }}
+          heldBack={{ files: [{ ...files[0], rev: 40137 }], stale: false }}
         />,
       )
       expect(screen.queryByRole('alert')).toBeNull()
       expect(
-        screen.getByText('LuaScripts/UI/Common/UIBaseWindow.lua  r70514  gao', { normalizer: (s) => s }),
+        screen.getByText('Pkg/UI/Common/Gamma.lua  r40147  grace', { normalizer: (s) => s }),
       ).toBeTruthy()
     })
 
@@ -562,7 +562,7 @@ describe('BaselineBanner：自动跟进（事故分析 6.12）', () => {
 })
 
 describe('BaselineBanner「缺 Local-Only 补丁」横幅（计划 2026-11-12-auto-restore-local-only 的 C）', () => {
-  const pending = [{ path: 'Code/A.cs', commits: ['fae50a8 add @avatarclass'] }]
+  const pending = [{ path: 'Code/A.cs', commits: ['0a1b2c3 add @klass'] }]
   const idle: SyncState = { locked: false, holder: null, unfinished: null }
 
   function renderPending(over: Partial<Parameters<typeof BaselineBanner>[0]> = {}) {
@@ -593,7 +593,7 @@ describe('BaselineBanner「缺 Local-Only 补丁」横幅（计划 2026-11-12-au
   it('列出文件和补丁，「放回」「不放回」各走各的', () => {
     const { onRestorePending, onDismissPending } = renderPending()
     expect(screen.getByText('1 个文件缺 Local-Only 补丁')).toBeTruthy()
-    expect(screen.getByText('Code/A.cs ← fae50a8 add @avatarclass')).toBeTruthy()
+    expect(screen.getByText('Code/A.cs ← 0a1b2c3 add @klass')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '放回' }))
     fireEvent.click(screen.getByRole('button', { name: '不放回' }))
     expect(onRestorePending).toHaveBeenCalledTimes(1)

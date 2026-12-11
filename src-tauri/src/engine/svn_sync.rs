@@ -540,7 +540,7 @@ pub(crate) fn tree_files(repo_root: &str, oid: &str) -> Result<BTreeSet<String>>
 /// # 不是 O(1)
 ///
 /// 每次调用都先跑一遍 [`enumerate_wcs`]（每个工作副本一次 `svn info --xml` + 一次完整递归的
-/// `svn status --xml`），再每个工作副本一次 `--show-item`。2026-11-07 公司机器实测：23 个白名单
+/// `svn status --xml`），再每个工作副本一次 `--show-item`。2026-11-07 用户机器实测：23 个白名单
 /// 目录一轮 69 个 svn 进程、约 10 秒。它原来是前端的第一档，挂在每次 `repo-changed` 上；
 /// 计划 2026-11-08 Task 1 起第一档改看 wc.db 戳（`svn_follow_mark::wc_db_stamps`，枚举有缓存），
 /// 前端不再调用它。

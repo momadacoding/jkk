@@ -241,7 +241,7 @@ fn matches_ext(path: &str, extensions: &[String], fold: bool) -> bool {
 ///
 /// # 快路径：普通目录不再额外查属性、不再 `canonicalize`
 ///
-/// 2026-11-30 现场（Client 工作副本，4.7 万个文件、3900 个目录）这一遍要 4–9 秒，是录基线的关键
+/// 2026-11-30 现场（ProjA 工作副本，4.7 万个文件、3900 个目录）这一遍要 4–9 秒，是录基线的关键
 /// 路径：原来对每个条目调 `p.is_dir()`（再打开一次文件），对每个目录调 `canonicalize`（再打开一次、
 /// 解析真实路径）。现在只用目录项自带的类型（`DirEntry::file_type`，Windows 上来自
 /// `FindFirstFile` 的数据，含 reparse tag），分三种：
@@ -825,15 +825,15 @@ mod tests {
             "Code/Top.cs",
             "Code/a/b/c/d/e/f/Deep.cs",
             "Code/a/b/c/d/e/f/Deep.txt",
-            "Code/角色/技能.cs",
+            "Code/目录/文件.cs",
             "Code/Mixed/Loud.CS",
             "Code/Mixed/quiet.cs",
             "Code/.svn/wc.db",
             "Code/sub/.git/HEAD",
             "Code/sub/.SVN/x.cs",
             "Code/empty-sibling/readme.md",
-            "Assets/Level.unity",
-            "Assets/Level.unity.meta",
+            "Assets/Scene2.unity",
+            "Assets/Scene2.unity.meta",
             "Single.cs",
         ] {
             touch(root, rel);
@@ -855,7 +855,7 @@ mod tests {
         .unwrap();
         for want in [
             "Code/a/b/c/d/e/f/Deep.cs",
-            "Code/角色/技能.cs",
+            "Code/目录/文件.cs",
             "Code/Mixed/Loud.CS",
         ] {
             assert!(set.contains(want), "{want} 应在期望集合里：{set:?}");

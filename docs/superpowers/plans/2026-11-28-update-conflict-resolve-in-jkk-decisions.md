@@ -56,7 +56,7 @@
 
 - **偏离设计：冲突列表的弹出时机多了 `sync_in_update_conflict`。** 更新因为不能放行的冲突整次回退时也弹：列表把要去 TortoiseSVN 的和能在这里解决的分开给人看，比只读错误文案清楚。
 - **偏离设计：停在 git 冲突上（`rebaseConflict`、`stashConflict`、`stashBlocked`）时不弹。** 用户正在解 git 的冲突，流程没走完，等点「继续」走完再查（`offerAfterOutcome`）。
-- **`offerSvnConflicts` 不等、不抛。** 查冲突要跑一遍全量 `svn status`（公司机器上约 4 秒），放进 `running` 里会拖住下一次同步；查失败只记 console，主流程已经走完。代价：每次更新走完都多一遍全量 `svn status`，没有冲突时什么都不弹。
+- **`offerSvnConflicts` 不等、不抛。** 查冲突要跑一遍全量 `svn status`（用户机器上约 4 秒），放进 `running` 里会拖住下一次同步；查失败只记 console，主流程已经走完。代价：每次更新走完都多一遍全量 `svn status`，没有冲突时什么都不弹。
 - **外部合并工具按规则选（`toolFor(cfg, path, 'merge')`）。** `.prefab` 在工具配置里配成 UnityYAMLMerge 时就用它，不会落到 BC 的文本合并。没有可用的合并工具时，「用外部工具合并」和「标记已解决」两个按钮都不给。
 - **「用我的」「用服务器的」在行内确认，不另弹确认框。** 弹框里再弹框会盖住列表；错误也挂在那一行下面，长列表里挂在框底会出在视野外。
 
@@ -65,8 +65,8 @@
 - **全量测试里暴露的连带改动。** `tests/svn_sync_in.rs` 的 `a_rollback_blocked_by_a_server_added_file`（三条「回退被撞名挡住」用例共用的 helper）原来靠 `Art/x.psd` 的内容冲突触发回退；这类冲突现在放行，helper 改用目录 `Art` 上的属性冲突触发，三条用例要测的「回退停在 applying-stash」不变。
 - **E2E（`pnpm tauri dev`，2026-11-28）。** 临时 fixture（`file://` 仓库 + wc1/wc2，白名单 `Code/`、扩展名 `.cs`），`--config` 换 identifier 隔离，假合并工具（PowerShell 把 `$REMOTE` 拷成 `$MERGED`），经 CDP 驱动真实窗口；确认运行的 `app.exe` 在本 worktree 的 `target\debug` 下。
   1. invoke 参数名：`svn_resolve_conflict { path, file, choice }`、`open_svn_conflict_merge { path, toolId, file }` 正例到达后端；写错成 `choise` / `tool_id` 的反例被 Tauri 以 `missing required key` 拒绝。
-  2. 点「更新」：服务器 r2 同时改了 `Code/A.cs` 与四个 git 不管的文件（二进制 `Art/Hero.png`、属性 `Art/Icon.prefab.meta`、文本 `Art/UI_Main.prefab`、白名单内的 `Code/ui.png`）。更新完成，基线到 r2，回到 `work`；随后弹出冲突列表，四行，按钮符合预期（二进制、属性两个按钮，文本四个）。
-  3. 「用服务器的」（`Hero.png`）先在行内确认，确认后字节是服务器的、状态干净；「用我的」（`Icon.prefab.meta`）属性是本地值、状态 ` M`。
+  2. 点「更新」：服务器 r2 同时改了 `Code/A.cs` 与四个 git 不管的文件（二进制 `Art/Img.png`、属性 `Art/Icon.prefab.meta`、文本 `Art/P0.prefab`、白名单内的 `Code/ui.png`）。更新完成，基线到 r2，回到 `work`；随后弹出冲突列表，四行，按钮符合预期（二进制、属性两个按钮，文本四个）。
+  3. 「用服务器的」（`Img.png`）先在行内确认，确认后字节是服务器的、状态干净；「用我的」（`Icon.prefab.meta`）属性是本地值、状态 ` M`。
   4. 带冲突标记时「标记已解决」被拒（`svn_conflict_markers_left`，错误挂在该行下面）；用外部工具合并后再点，状态干净、`.mine/.rN` 被删。
   5. 还剩 `Code/ui.png` 冲突时再点「更新」：顶部报 `sync_in_svn_conflicted`（分两组列），冲突列表重新弹出。
   6. 解决最后一个后显示「冲突都解决了。」；`svn_update_conflicts` 返回空，`svn_sync_in_preview` 正常通过。

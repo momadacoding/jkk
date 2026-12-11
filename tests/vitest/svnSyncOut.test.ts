@@ -164,12 +164,12 @@ describe('横幅', () => {
       phase: 'committing',
       opid: 'op-1',
       expectedStartRev: 7,
-      commitMessage: '修复跳跃',
+      commitMessage: '修复排版',
     })!.detail
     // 提交若落地，第一个可能的位置就是 r8。「r8 之后」按字面会跳过它（最终 review 第 5 条）
     expect(d).toContain('从 r8 起')
     expect(d).not.toContain('r8 之后')
-    expect(d).toContain('修复跳跃')
+    expect(d).toContain('修复排版')
     expect(d).toContain('mygitclient:opid=op-1')
   })
 

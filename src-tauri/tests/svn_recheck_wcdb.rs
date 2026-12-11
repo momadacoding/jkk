@@ -417,13 +417,13 @@ fn with_ignored_only() -> SvnFixture {
         &fx,
         &["commit", "-m", "ignore", "--depth", "empty", "Code/Empty"],
     );
-    write(&fx, "Code/Empty/AkWwiseProjectData.asset", "a\n");
-    write(&fx, "Code/Empty/AkWwiseProjectData.asset.meta", "m\n");
+    write(&fx, "Code/Empty/ToolData.asset", "a\n");
+    write(&fx, "Code/Empty/ToolData.asset.meta", "m\n");
     write(&fx, "Code/Empty/IgDir/in.txt", "i\n");
     fx
 }
 
-/// 使用报告 2026-12-02 2.2：受控目录里只有被忽略的文件（现场是 `Assets/Wwise/Editor/ProjectData`）。
+/// 使用报告 2026-12-02 2.2：受控目录里只有被忽略的文件（现场是 `Assets/Plugin/Editor/Data`）。
 /// svn 那条路同样丢掉 ignored，两边都不把它当成有子项的目录，交给 svn 确认之后不必退回。
 #[test]
 fn a_versioned_directory_holding_only_ignored_files_reads_the_same() {

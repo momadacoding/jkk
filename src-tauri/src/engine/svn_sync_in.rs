@@ -459,7 +459,7 @@ fn edited_while_stranded(repo: &str, cfg: &SvnConfig, j: &Journal, dirty: Vec<St
         );
     }
     let mut message = format!(
-        "更新停住期间，下面这些 git 管的文件被别的程序改过（后台的 Claude、Codex、导表工具等）：\n{}\n\
+        "更新停住期间，下面这些 git 管的文件被别的程序改过（后台的 Claude、Codex、代码生成工具等）：\n{}\n\
          要保留这些改动就先复制到别处备份，再在 TortoiseSVN 里对它们 Revert（还原成服务器版本），\
          然后再点「继续」。只备份不还原的话，再点「继续」还会被同样拦下。\
          解决冲突时选了保留本地的文件也在这里，处理方法相同。",
@@ -1781,7 +1781,7 @@ pub fn remember_failure(repo: &str, e: &GitError, opid_before: Option<&str>) {
 ///
 /// # 每个工作副本根分别查、分别清（独立 review H1）
 ///
-/// 白名单在 external 里时（公司项目的形态），external 有自己的 wc.db 和工作队列：被占的文件在 external
+/// 白名单在 external 里时（用户项目的形态），external 有自己的 wc.db 和工作队列：被占的文件在 external
 /// 里，锁就留在 external 根上，主工作副本根可能是干净的；而 `svn cleanup` 不带 `--include-externals`
 /// 时不进 external。所以按 [`enumerate_wcs`] 列出的每个根都查一遍，只清锁着的那几个，不顺手清别的 external。
 ///

@@ -18,7 +18,7 @@
 
 ### P3：怎么让两轮强制复查变成一轮
 
-现状：同步命令（跟进、更新、交付）返回前，后端补发一次 `repo-changed`（`with_watch_suspended`）。同步多半挪了 HEAD，监听读到新 HEAD 就强制跑一轮第二档；流程收尾的 `refreshSvnSync` 又强制跑一轮。两轮各是一遍 `svn status` 全量扫描（公司机器约 4 秒一遍），结论相同。
+现状：同步命令（跟进、更新、交付）返回前，后端补发一次 `repo-changed`（`with_watch_suspended`）。同步多半挪了 HEAD，监听读到新 HEAD 就强制跑一轮第二档；流程收尾的 `refreshSvnSync` 又强制跑一轮。两轮各是一遍 `svn status` 全量扫描（用户机器约 4 秒一遍），结论相同。
 
 | 方案 | 做法 | 结论 |
 |---|---|---|
@@ -64,7 +64,7 @@ C 的两处配合：
 - **横幅「跟进」**（改了 A 和 D、只提交 A，自动跟进关着）：报告「跟进完成」，页脚「跟进用时 2.4 秒」；`svn_follow` 返回之后 `svn_sync_status` 只发了 **1 次**，后面两批 `repo-changed`（+0.3 s、+0.8 s）都没再发；关掉报告后横幅消失，`git status` 只剩 `D.cs`，基线记了 `Svn-Base-Rev: 3 Code/A.cs`。perf 记录里 `follow.report` 在 `svn_follow` 返回后 1 ms，`follow.refresh` 在那之后 239 ms 才结束。
 - **自动跟进**（同事改 M1、我局部更新）：提示「已自动跟进 SVN 侧的新内容」，「查看详情」里页脚「跟进用时 2.2 秒」；`svn_follow_auto` 返回之后 `svn_sync_status` 同样只有 1 次。
 - 之后 10 秒 0 次 IPC，没有反复检测或反复跟进。
-- **没验到的**：改动前在真实窗口里是几次（「2 次」来自读代码与 vitest 里旧实现的对照，没有在 master 的窗口里数）；公司机器上的耗时；真的 TortoiseSVN 钩子触发的那条路。开发机上刷新只要 0.1–0.2 秒，「报告比刷新早」在这里看不出体感差别，只有 perf 记录里的先后。
+- **没验到的**：改动前在真实窗口里是几次（「2 次」来自读代码与 vitest 里旧实现的对照，没有在 master 的窗口里数）；用户机器上的耗时；真的 TortoiseSVN 钩子触发的那条路。开发机上刷新只要 0.1–0.2 秒，「报告比刷新早」在这里看不出体感差别，只有 perf 记录里的先后。
 
 ## review 处理（`/code-review high`，2026-11-15）
 

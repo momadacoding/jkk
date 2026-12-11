@@ -151,7 +151,7 @@ reviewer 另外排除了两条疑虑，一并记下免得以后重新怀疑：`c
 
 - **SVN 的 peg revision 解析吃掉路径里的 `@`，`--` 挡不住。** 计划全程把
   `--` 当成「target 到此为止」的万能护栏，但那只管「这之后不是选项」。合法目录名
-  `Code/Team@Home` 会让 `svn info` 报 `E205000`、`svn status` 报 `E200009`。
+  `Code/Dir@Home` 会让 `svn info` 报 `E205000`、`svn status` 报 `E200009`。
   修法是无条件追加空 peg 后缀 `@`——实测不含 `@` 的普通路径也接受这个后缀，
   所以不需要条件分支（条件分支会被忘掉，恒等变换不会）。详见 9.7。
 
@@ -831,7 +831,7 @@ grep -c "commands::" src-tauri/src/lib.rs                     → 46
 |---|---|---|---|
 | B1 | 阻断 | **「`--cached ∪ --others` 与 `git add -A` 等价」这个结论是错的，而它被当成实测事实写进了文档、测试名和本文件。** 反例：已跟踪文件被从工作树删掉、删除还没 stage 时，`--cached` 仍列它而 `git add -A` 之后不列，`expected_set` 走磁盘也不含它 → 核对报「不该被跟踪、实际跟踪了 X」并硬阻断，而用户只是删了个文件还没提交 | `actual_set` 减去 `git ls-files --deleted`。补两条测试，其中一条断言的是**索引非空**时刻的等价性——原来那条跑在空索引上，`--cached` 恒为空，真正会分叉的那一半根本没执行到 |
 | B2 | 阻断 | **`parse_node_revs` 的守卫只挡住了 `--ignore-externals` 那一半，漏了 `-v` 时完全不响。** 干净工作副本上不带 `-v` 的 status 只输出 external 标记，守卫沉默、返回 `Ok(空集)`——正是本模块开头写明的那个失败形态：「单值不变量」以看起来通过的方式被绕过 | 空集直接报 `svn_xml_empty_node_revs`。补一条对照测试证明判据不误伤最窄的合法输入（target 就是 external 根本身） |
-| A1 | 应修 | **白名单不挡 glob 元字符**（`extensions` 那侧早就挡了）。实测 `whitelist:["*"]` + `extensions:[".cs"]` 会把 `Art/boss.fbx`、`Code/Junk.psd` 一起收进 git——扩展名过滤被整个绕开、白名单退化成「全部」 | `normalize_whitelist_entry` 拒掉 `* ? [ ]`，测试表里加 5 个形态 |
+| A1 | 应修 | **白名单不挡 glob 元字符**（`extensions` 那侧早就挡了）。实测 `whitelist:["*"]` + `extensions:[".cs"]` 会把 `Art/big.fbx`、`Code/Junk.psd` 一起收进 git——扩展名过滤被整个绕开、白名单退化成「全部」 | `normalize_whitelist_entry` 拒掉 `* ? [ ]`，测试表里加 5 个形态 |
 | A2 | 应修 | **目录条目漏写尾斜杠 → 静默变成「整棵树不过扩展名过滤」。** 尾斜杠是「目录 vs 单文件」的唯一区分，而单文件条目不过扩展名过滤，于是 `"Assets/Scripts"`（少一个 `/`）会把整棵子树收进 git。没有任何一层校验它和磁盘上的实际类型对不对得上 | 新增 `validate_whitelist_against_disk`，`SvnGitBackend::open` 里调用 |
 | A3 | 应修 | **Windows 大小写只处理了一半。** git 的忽略规则匹配大小写不敏感、**但 pathspec 匹配是敏感的**。`"code/"` 这种写法下 git 照常跟踪 `Code/Top.cs`，而 `git ls-files -- code/` 返回空 → 在一个工作完全正常的仓库上报「应当被跟踪、实际没有」 | 同上那道校验里逐段比对磁盘上的真实大小写。**不能用 `Path::exists()` 判**——NTFS 不区分大小写，只能列目录逐项比 |
 | A4 | 应修 | `p.is_dir()` 跟随 junction，junction 成环时递归没有出口 → 栈溢出 → Rust abort → **整个 Tauri 应用凭空消失** | 见下方「计划没写的坑」——reviewer 给的方向对一半，我实测后走了另一条路 |
@@ -870,15 +870,15 @@ loop 测试立刻失败）。
 |---|---|---|
 | P2-1 | **`validate_whitelist_against_disk` 遇到不存在的条目会整函数 `return Ok(())`**，把它**后面所有条目**的校验一并放行。反例 `["Missing/", "Code"]` 通过，而 `Code` 单独送进来是被拒的（漏尾斜杠 → 整棵树绕开扩展名过滤，正是上一轮 A2 要挡的东西）。「跳过这一条」写成了「跳过全部」 | 外层循环加标签，`return Ok(())` → `continue 'entries`。测试同时钉住三件事：后续条目的类型错误、大小写错误都要抓到，而缺失条目本身仍不报错 |
 | P2-2 | **能力裁剪的另一半**：`confirm()` 里 worktree 那半接了 `capabilities.worktrees`（上一轮 A5），**远程那半只看 `info.upstream`**，`remote` 的构造完全不判能力。混合仓库的 git 侧留着 remote 与上游是当前打开校验允许的，于是**正常的删除确认流程**就能调到 `delete_remote_branch`。这不是 PR 已披露的「绕过 UI 直接 invoke」，是 UI 自己走进去的 | 把两个目标的构造下沉成纯函数 `src/engine/deleteBranchTargets.ts`，勾选框渲染也加上 `capabilities.remotes` 的门与一条说明。**不是补上漏掉的那半就完**——分散写两段三元表达式正是缺口成因，收到一处才有测试可写（6 条 vitest） |
-| P2-3 | **SVN 把 target 里最后一个 `@` 之后的部分当 peg revision 解析，`--` 挡不住。** `Code/Team@Home` 是合法目录名、也过得了配置校验（`@` 不是通配符），但 `enumerate_wcs` 要发的两条命令**都**会失败 → 整个白名单条目不可用 | 新增 `peg_safe()`，两个 target 构造点都追加空 peg 后缀 `@`。递归发现的 external 从同一个 `pending` 出队，因此一并覆盖 |
+| P2-3 | **SVN 把 target 里最后一个 `@` 之后的部分当 peg revision 解析，`--` 挡不住。** `Code/Dir@Home` 是合法目录名、也过得了配置校验（`@` 不是通配符），但 `enumerate_wcs` 要发的两条命令**都**会失败 → 整个白名单条目不可用 | 新增 `peg_safe()`，两个 target 构造点都追加空 peg 后缀 `@`。递归发现的 external 从同一个 `pending` 出队，因此一并覆盖 |
 | P2-4 | **`core.ignoreCase` 只认字面量 `"true"`，而 git 的布尔解析还接受 `1` / `yes` / `on`。** 设成 `1` 时 git 照常纳入 `Code/Loud.CS`，期望集合却按大小写敏感算、不含它 → 核对在一个完全正常的仓库上报「不该被跟踪、实际跟踪了」并**硬阻断** | 改用 `git config --bool --get`，让 git 自己归一。测试把 4 个真值 + 3 个假值全跑一遍 |
 
 **实测记录（2026-09-14，临时 fixture，跑完即删）**
 
 | 实测项 | 结果 |
 |---|---|
-| `svn info --xml -- Code/Team@Home` | exit 1，`E205000: Syntax error parsing peg revision 'Home'` |
-| `svn status --xml -- Code/Team@Home` | exit 1，`E200009: a peg revision is not allowed here`（**和 info 不是同一个错**） |
+| `svn info --xml -- Code/Dir@Home` | exit 1，`E205000: Syntax error parsing peg revision 'Home'` |
+| `svn status --xml -- Code/Dir@Home` | exit 1，`E200009: a peg revision is not allowed here`（**和 info 不是同一个错**） |
 | 两者追加尾缀 `@` | 全部 exit 0，`<url>` 里没有多出来的 `@` |
 | **不含 `@` 的普通路径追加尾缀**（`svn info -- Code@`） | exit 0 —— 所以可以**无条件**追加，不必先探测 |
 | `git config --bool --get`：`1` / `yes` / `on` / `True` | 全部归一成 `true` |

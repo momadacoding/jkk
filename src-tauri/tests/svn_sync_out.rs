@@ -131,7 +131,7 @@ fn a_plain_delivery_goes_all_the_way_to_d10() {
     typical_work(&fx);
     let before = git(&fx, &["rev-parse", "HEAD"]);
 
-    let out = deliver(&fx, "修复跳跃").unwrap();
+    let out = deliver(&fx, "修复排版").unwrap();
     assert_eq!(
         out,
         SyncOutOutcome::Delivered {
@@ -152,7 +152,7 @@ fn a_plain_delivery_goes_all_the_way_to_d10() {
     ] {
         assert!(log.contains(line), "缺 {line}：{log}");
     }
-    assert_eq!(server_msg(&fx, 2), "修复跳跃");
+    assert_eq!(server_msg(&fx, 2), "修复排版");
     assert_eq!(server_cat(&fx, "Code/A.cs"), "a2\n");
 
     // 基线推进到新内容，trailer 记 r2；工作分支快进到它（spec §8.2.2）

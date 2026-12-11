@@ -30,7 +30,7 @@ export function describeAttention(blocked: ReadonlyMap<string, BlockedRepo>): st
 
 /**
  * 给人看的仓库名：一般是最后一级目录；同名的（同一个工程的几份工作副本，trunk 和分支各一份）
- * 多带一级，否则托盘上写「Client、Client」分不出是哪个（独立 review 第 8 条）。
+ * 多带一级，否则托盘上写「ProjA、ProjA」分不出是哪个（独立 review 第 8 条）。
  */
 function displayNames(paths: string[]): string[] {
   const short = paths.map(basename)

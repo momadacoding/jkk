@@ -68,7 +68,7 @@ fn workdir() -> TempDir {
     fs::write(p.join("Code/Junk.psd"), "x").unwrap();
     fs::write(p.join("Code/.svn/wc.db"), "x").unwrap();
     fs::write(p.join("Code/.svn/pristine/aa/d.svn-base"), "x").unwrap();
-    fs::write(p.join("Art/boss.fbx"), "x").unwrap();
+    fs::write(p.join("Art/big.fbx"), "x").unwrap();
     dir
 }
 

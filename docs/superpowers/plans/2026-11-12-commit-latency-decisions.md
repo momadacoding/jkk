@@ -1,6 +1,6 @@
 # 提交慢（2026-11-11 使用报告）实现日志
 
-输入是 2026-11-11 在公司机器（SVN 混合仓库，git 跟踪 17,602 个文件）上录的进程时间线：Ctrl+Enter 提交约 2 s 才完成，`git commit` 本身 255 ms。报告提出 H1–H4，本次实现 H1 与读代码新增的 H5。没有对应的计划文件。
+输入是 2026-11-11 在用户机器（SVN 混合仓库，git 跟踪 17,602 个文件）上录的进程时间线：Ctrl+Enter 提交约 2 s 才完成，`git commit` 本身 255 ms。报告提出 H1–H4，本次实现 H1 与读代码新增的 H5。没有对应的计划文件。
 
 ## 进度总账
 
@@ -9,7 +9,7 @@
 | H1 提交后不再跑 SVN 第二档 | 完成（按独立 review 重做过一次） | `engine/repo.rs`（`head_parents`）、`engine/svnSync.ts`（`sameHeadForSync` / `isPlainCommitOn`）、`store/repoStore.ts`（`noteOwnCommit` / `forceCheckAtHead`）、`RepoTab.tsx` | `fixtures.rs` 新增 1 个（含序列化键名）；`svnHeadMove.test.ts` 12 个；`repoStoreHeadMove.test.ts` 10 个。让 `noteOwnCommit` 什么都不做时 4 个变红，去掉第一轮第 8 条的衔接时 1 个变红，第二轮第 1 条的补跑在修之前红 |
 | H5 提交后状态与图并发读、状态先发 | 完成 | `RepoTab.tsx` `handleCommit` | 无自动化测试，原因见下 |
 | 独立 review（`/code-review high`） | 8 条全部处理 | 见下「review 处理」 | — |
-| 公司机器复测 | 未做 | — | 要用户在 qj-liuhao 上用新构建提交 3–4 个文件 |
+| 用户机器复测 | 未做 | — | 要用户在 qj-ken 上用新构建提交 3–4 个文件 |
 
 ## H1
 
@@ -50,7 +50,7 @@
 
 ### 为什么没有自动化测试
 
-时序取决于真实监听的去抖与 IPC 往返，`handleCommit` 在 `RepoTab` 组件里，jsdom 下要挂整个 RepoTab 并伪造监听时序，测到的只是假时序。改动本身是把几个独立刷新从串行改成并发，各自 `.catch`，写的是 state 里互不相关的字段（`status`/`diff`、`commits`/`refs`/`selectedId`、`head`/`headHash`）。效果靠公司机器复测确认。
+时序取决于真实监听的去抖与 IPC 往返，`handleCommit` 在 `RepoTab` 组件里，jsdom 下要挂整个 RepoTab 并伪造监听时序，测到的只是假时序。改动本身是把几个独立刷新从串行改成并发，各自 `.catch`，写的是 state 里互不相关的字段（`status`/`diff`、`commits`/`refs`/`selectedId`、`head`/`headHash`）。效果靠用户机器复测确认。
 
 ## review 处理（`/code-review high`，第一版实现）
 
@@ -82,5 +82,5 @@
 
 - 报告的 H2（`refreshChanges` 本身多慢）、H4（文件数影响）仍要 performance monitor 才能拆清。
 - 报告第 7 节的空闲时每 5 分钟约 18 s 的服务器核对，与提交慢无关，未处理。
-- `open_repo` 返回多了 `headParents`，AGENTS.md §5.1 要求的 `pnpm tauri dev` 实机验证没做：只有 Rust 侧序列化键名的断言和前端 mock 测试。键名错了的后果是优化静默失效（`?? []` → 照旧校验），不会出错。公司机器复测时顺带确认：提交后进程时间线里不再有 `svn info` + 两次 `svn status`。
+- `open_repo` 返回多了 `headParents`，AGENTS.md §5.1 要求的 `pnpm tauri dev` 实机验证没做：只有 Rust 侧序列化键名的断言和前端 mock 测试。键名错了的后果是优化静默失效（`?? []` → 照旧校验），不会出错。用户机器复测时顺带确认：提交后进程时间线里不再有 `svn info` + 两次 `svn status`。
 - `commands::watch::tests::stage_and_unstage_only_touch_the_index` 在本机时好时坏（连跑 5 次 2 次过），失败时多收到一条 `.git/hooks` 事件。本次没有改 `watch.rs` 及它调用的代码；没在 master 上复现确认。

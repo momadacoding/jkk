@@ -40,7 +40,7 @@
 
 ### Task 2
 
-- **计划没写的坑（实测，2026-12-02，git 2.51.2；Client 机器是 2.55，未在那边测）**：
+- **计划没写的坑（实测，2026-12-02，git 2.51.2；ProjA 机器是 2.55，未在那边测）**：
   - `cat-file --batch` 与 `cat-file blob`、`--batch-check=%(objectsize)` 一样认 replace ref，三者读到的都是替换后的内容；`--batch` 头一行写的是**请求的**名字，不是替换对象的。实现按请求顺序配对，不认头一行的名字。
   - 不存在的对象输出 `<名字> missing`。
   - 空 blob 不是虚拟对象：没写进对象库时 `cat-file blob e69de29…` 报 `bad file`，`merge-file --object-id` 同样读不到，所以仍要 `hash-object -w`。

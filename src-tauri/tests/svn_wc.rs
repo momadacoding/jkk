@@ -13,19 +13,19 @@ use svn_fixtures::{
 
 #[test]
 fn a_whitelist_path_containing_an_at_sign_is_not_parsed_as_a_peg_revision() {
-    // `Code/Team@Home` 是完全合法的目录名，也过得了配置校验（`@` 不是通配符），
+    // `Code/Dir@Home` 是完全合法的目录名，也过得了配置校验（`@` 不是通配符），
     // 但 SVN 把 target 里最后一个 `@` 之后的部分当 peg revision 解析，**`--`
     // 挡不住**。2026-09-14 实测：`svn info` 报 `E205000: Syntax error parsing
     // peg revision 'Home'`，`svn status` 报 `E200009: a peg revision is not
     // allowed here`——两条命令 `enumerate_wcs` 都要发，所以整个白名单条目不可用。
     let fx = svn_repo_with_at_sign_in_path();
-    let wcs = enumerate_wcs(&fx.wc_str(), &["Code/Team@Home/".to_string()]).unwrap();
+    let wcs = enumerate_wcs(&fx.wc_str(), &["Code/Dir@Home/".to_string()]).unwrap();
     assert_eq!(wcs.len(), 1, "实际枚举到 {wcs:?}");
     // 内部键必须是**原始**路径：那个 `@` 后缀只属于命令行，混进 wc_root 会让
     // 去重比对失效，也会原样显示给用户
-    assert_eq!(wcs[0].wc_root, "Code/Team@Home");
+    assert_eq!(wcs[0].wc_root, "Code/Dir@Home");
     assert!(
-        wcs[0].url.ends_with("Code/Team@Home"),
+        wcs[0].url.ends_with("Code/Dir@Home"),
         "实际 url={}",
         wcs[0].url
     );
@@ -168,18 +168,18 @@ fn many_whitelist_entries_in_one_call_resolve_each_to_its_own_identity() {
     // 带 `@` 的目录、重复条目和一条跨仓库的嵌套 external
     let fx = svn_repo_with_cross_repo_nested_external();
     let wc = fx.wc();
-    std::fs::create_dir_all(wc.join("Code/Team@Home")).unwrap();
-    std::fs::write(wc.join("Code/Team@Home/C.cs"), "c\n").unwrap();
+    std::fs::create_dir_all(wc.join("Code/Dir@Home")).unwrap();
+    std::fs::write(wc.join("Code/Dir@Home/C.cs"), "c\n").unwrap();
     std::fs::create_dir_all(wc.join("Tools")).unwrap();
     std::fs::write(wc.join("Tools/T.cs"), "t\n").unwrap();
     svn_cmd(
         &wc,
-        &["add", "Code/Team@Home@", "Tools", "--non-interactive"],
+        &["add", "Code/Dir@Home@", "Tools", "--non-interactive"],
     );
     svn_cmd(&wc, &["commit", "-m", "more", "--non-interactive"]);
     svn_cmd(&wc, &["update", "--non-interactive"]);
 
-    let whitelist: Vec<String> = ["Tools/", "Code/Team@Home/", "Code/", "Code/A.cs", "Code"]
+    let whitelist: Vec<String> = ["Tools/", "Code/Dir@Home/", "Code/", "Code/A.cs", "Code"]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -187,13 +187,7 @@ fn many_whitelist_entries_in_one_call_resolve_each_to_its_own_identity() {
     let roots: Vec<&str> = wcs.iter().map(|w| w.wc_root.as_str()).collect();
     assert_eq!(
         roots,
-        [
-            "Code",
-            "Code/A.cs",
-            "Code/Team@Home",
-            "Code/Vendor",
-            "Tools"
-        ],
+        ["Code", "Code/A.cs", "Code/Dir@Home", "Code/Vendor", "Tools"],
         "{wcs:?}"
     );
     for w in &wcs {

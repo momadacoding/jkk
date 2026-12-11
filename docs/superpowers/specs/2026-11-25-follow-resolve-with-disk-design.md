@@ -10,8 +10,8 @@
 
 ### 1.1 现场
 
-- Client 仓库，基线停在 r70684。在 TortoiseSVN 里 update 后，SVN 侧有 399 个文件有新内容。
-- `LuaScripts/Client/SettingMgr.lua`：SVN 上 r70760（同事）改过，我的提交 `7cc9113265` 也改了同一处。update 时 SVN 报冲突，我在 TortoiseSVN 里解决并标记了 Resolved。
+- ProjA 仓库，基线停在 r40167。在 TortoiseSVN 里 update 后，SVN 侧有 399 个文件有新内容。
+- `Pkg/ProjA/Beta.lua`：SVN 上 r40177（同事）改过，我的提交 `1a2b3c4d5e` 也改了同一处。update 时 SVN 报冲突，我在 TortoiseSVN 里解决并标记了 Resolved。
 - jkk 自动跟进时，把这个提交重放到新基线上又冲突了，横幅显示「没有自动跟进：当前分支的提交重放到新基线上，有 1 个文件冲突」。
 
 ### 1.2 现在的流程哪里不好
@@ -75,12 +75,12 @@
 
 ```text
 跟进遇到冲突
-把提交 7cc9113265 重放到新基线上时，有 1 个文件冲突：
+把提交 1a2b3c4d5e 重放到新基线上时，有 1 个文件冲突：
 
-  LuaScripts/Client/SettingMgr.lua
-  SVN 上 r70760 同事改过，你的提交也改了同一处。
+  Pkg/ProjA/Beta.lua
+  SVN 上 r40177 同事改过，你的提交也改了同一处。
   ✓ 你已经在 SVN 里合并好了，磁盘上就是合并结果。
-  [用 Beyond Compare 对比]  左：SVN 新版本 r70760　右：磁盘上的合并结果
+  [用 Beyond Compare 对比]  左：SVN 新版本 r40177　右：磁盘上的合并结果
 
 点「用磁盘上的内容跟进」：你的提交里这个文件会变成磁盘上的样子，不写工作区。
                          [Cancel]  [手动跟进]  [用磁盘上的内容跟进]
@@ -89,10 +89,10 @@
 ### 5.2 不能用磁盘内容时
 
 ```text
-  LuaScripts/Client/SettingMgr.lua
-  SVN 上 r70760 同事改过，你的提交也改了同一处。
+  Pkg/ProjA/Beta.lua
+  SVN 上 r40177 同事改过，你的提交也改了同一处。
   ✗ 不能直接用磁盘上的内容：磁盘上还有冲突标记
-  [用 Beyond Compare 对比]  左：SVN 新版本 r70760　右：你的提交
+  [用 Beyond Compare 对比]  左：SVN 新版本 r40177　右：你的提交
                                        [Cancel]  [手动跟进]
 ```
 

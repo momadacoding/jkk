@@ -312,8 +312,8 @@ mod tests {
     #[test]
     fn tooltip_puts_the_reason_on_a_second_line_and_flattens_newlines() {
         assert_eq!(
-            tooltip_text("jkk", Some("Client：没有自动跟进\n  重放有冲突")),
-            "jkk\nClient：没有自动跟进 重放有冲突"
+            tooltip_text("jkk", Some("ProjA：没有自动跟进\n  重放有冲突")),
+            "jkk\nProjA：没有自动跟进 重放有冲突"
         );
     }
 
@@ -383,7 +383,7 @@ mod tests {
         // 另一个仓库撤掉了，剩下那条原样留着：之前欠的那次闪还要补
         let mut a = Attention::default();
         a.set(on("2 个仓库"), true, true);
-        assert!(!a.set(on("Client 没有自动跟进：冲突"), false, true));
+        assert!(!a.set(on("ProjA 没有自动跟进：冲突"), false, true));
         assert!(a.on_blur());
     }
 

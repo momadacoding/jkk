@@ -374,7 +374,7 @@ export function formatDuration(millis: number): string {
 /**
  * 建库成功页的耗时说明。没有耗时时返回 `null`。
  *
- * 2026-10-27 用户在公司装机版上反馈「确认并建库」要半小时，但没法知道花在哪一步
+ * 2026-10-27 用户在自己机器的安装版上反馈「确认并建库」要半小时，但没法知道花在哪一步
  * ——装机版不落 Rust 日志，所以耗时只能放在界面上。
  */
 export function describeTimings(timings: PhaseTiming[] | undefined): Notice | null {

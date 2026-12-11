@@ -99,11 +99,11 @@
 
 ### Task 10
 
-- **真实窗口 E2E（2026-11-28）：** `pnpm tauri dev --config`（identifier `com.momadacoding.jkk.e2efh`，用完删掉两个配置目录）+ CDP。已核对进程是本 worktree 的 `src-tauri\target\debug\app.exe`。fixture 是 scratchpad 里的 `file://` 仓库：alice / bob 在初始化前提交 r1–r3，初始化后 gao 提交 r4，经窗口里的 `svn_sync_in` 更新，再本地提交一次、最后经 `svn_sync_out` 交付成 r5。逐条对照 spec §10：
-  1. History：`svn: r4` 下展开 `r4 gao 调整第三行`，初始化那条下展开 r3 / r2 / r1，作者和说明与 `svn log` 一致 —— 通过
+- **真实窗口 E2E（2026-11-28）：** `pnpm tauri dev --config`（identifier `com.momadacoding.jkk.e2efh`，用完删掉两个配置目录）+ CDP。已核对进程是本 worktree 的 `src-tauri\target\debug\app.exe`。fixture 是 scratchpad 里的 `file://` 仓库：alice / bob 在初始化前提交 r1–r3，初始化后 grace 提交 r4，经窗口里的 `svn_sync_in` 更新，再本地提交一次、最后经 `svn_sync_out` 交付成 r5。逐条对照 spec §10：
+  1. History：`svn: r4` 下展开 `r4 grace 调整第三行`，初始化那条下展开 r3 / r2 / r1，作者和说明与 `svn log` 一致 —— 通过
   2. 本地提交标「未交付」；交付后变成「已交付 r5」，r5 没有再单列一次 —— 通过
-  3. 点 r4，diff 是 `-line3 / +line3 gao`，与 `svn diff -c 4` 一致；「Blame 这一版」置灰 —— 通过
-  4. Blame：五行分别显示 r1 alice / r2 bob / r4 gao / r3 alice，本地那一行保持 git 提交 —— 通过
+  3. 点 r4，diff 是 `-line3 / +line3 grace`，与 `svn diff -c 4` 一致；「Blame 这一版」置灰 —— 通过
+  4. Blame：五行分别显示 r1 alice / r2 bob / r4 grace / r3 alice，本地那一行保持 git 提交 —— 通过
   5. 把 fixture 的 `repo` 目录改名模拟断网，打开从没查过的 `B.cs`：git 列表照常出现，顶部「连不上 SVN，基线条目显示的是快照」；目录改回后点「加载更多」补出 r1 —— 通过
   6. 四个命令按 camelCase 参数名在真实窗口里调通；参数名写错（`group` 代替 `groups`）返回 `missing required key groups` —— 通过
 - **E2E 发现并修掉的问题：** 「N 次 SVN 提交」原来接在作者、日期后面，列表一窄就被截掉看不见。改成基线行下单独一行（截图复验已显示）。jsdom 测不到布局，没有对应的自动化测试。
@@ -133,7 +133,7 @@
 
 - **第 1 条已修（首页在途时显示「0 次」）**：`loadSvn(null)` 把游标清成 null，`groupComplete(i, null)` 为真，第一页还没回来（最长 15 秒）时每条基线都显示「0 次 SVN 提交」。现在第一页带起点游标。RTL 用例 `while the first page is in flight every baseline row says loading, not 0 commits`。
 - **第 2 条已修（别的 SVN 库导入的 git-svn commit 被当成基线）**：`baseline_of` 原来只看提交说明能不能解析出记账。现在比对 `svn/base` tip 记账里的 `repos_root` 与 `uuid`，判据与 `svn_init::last_baseline_in_head` 一致；对不上的提交就不算基线，按普通提交标交付状态。没有 `svn/base` 时认不出是哪个库，退回原来「凡是记账都算」。**裁决**：认同一库的依据取 `svn/base` tip，不另跑 `svn info`，因为 `file_history` 不该为标注去碰服务器或工作副本。代价：tip 是别的库时（不应出现）全部基线都不认，只会少标，不会归错。用例 `a_git_svn_commit_from_another_svn_repository_is_not_a_baseline`。
-- **第 3 条已修（长历史文件的 blame 永远映射不上，每次重读都重跑）**：`run_svn_deadline` 的超时单独报 `svn_timeout`。`svn log` / `svn cat` 仍按设计 §7 当作 `svn_unreachable`；`svn blame` 的超时改为 60 秒（取值，未在公司服务器实测），超时后提示「svn blame 等了 60 秒还没算完…」。失败结果在进程内记一段时间，期间 Blame 重读不再去服务器：连不上、认证失败记 60 秒，blame 超时记 10 分钟；路径不存在和 svn 自身报错不记。用例：`a_server_that_never_answers_times_out` 改为断言 `svn_timeout`，加上 `a_log_or_cat_timeout_reads_as_unreachable`、`only_server_side_failures_are_remembered`、`a_remembered_failure_expires`。**没有测到的**：真实的 60 秒 blame 超时，测试要等一分钟，所以只测了记忆与 TTL 的逻辑。
+- **第 3 条已修（长历史文件的 blame 永远映射不上，每次重读都重跑）**：`run_svn_deadline` 的超时单独报 `svn_timeout`。`svn log` / `svn cat` 仍按设计 §7 当作 `svn_unreachable`；`svn blame` 的超时改为 60 秒（取值，未在用户的 SVN 服务器实测），超时后提示「svn blame 等了 60 秒还没算完…」。失败结果在进程内记一段时间，期间 Blame 重读不再去服务器：连不上、认证失败记 60 秒，blame 超时记 10 分钟；路径不存在和 svn 自身报错不记。用例：`a_server_that_never_answers_times_out` 改为断言 `svn_timeout`，加上 `a_log_or_cat_timeout_reads_as_unreachable`、`only_server_side_failures_are_remembered`、`a_remembered_failure_expires`。**没有测到的**：真实的 60 秒 blame 超时，测试要等一分钟，所以只测了记忆与 TTL 的逻辑。
 - **第 4 条已修（`$Id$` 等关键字被当成改动）**：`svn cat` 加了 `--ignore-keywords`。用例 `expanded_keywords_are_not_shown_as_changed`，RED 时多出的一行是 `$Id: K.cs 3 … $`。
 - **第 5 条已修（连不上时 8 个目标挨个等超时）**：一个单元报 `svn_unreachable` 或 `svn_auth` 之后，同一单元剩下的目标直接给同一个失败，不再起 svn。超时不算在内，因为多半只是这一个文件慢。用例 `an_unreachable_unit_is_asked_once_not_once_per_target_and_reload`：假服务器接下连接立刻断开，两个目标重读两次，RED 时被连了 4 次，GREEN 时 1 次。
 - **第 6 条已修（原 Minor 2 升级）**：超过 4 MB 的 `svn cat` 结果不进缓存。用例 `big_contents_are_not_cached`。单次 diff 时内容仍会整份读进内存，没有加大小上限。

@@ -7,7 +7,7 @@ import type { SvnCheckOutcome } from './svnSync'
  * # 为什么所有入口都要走它
  *
  * 打开仓库、文件变动、窗口焦点、HEAD 变化四个入口原来只有文件变动单飞。外部更新期间这几样事件
- * 一起来，2026-11-07 公司机器上录到最多 8 路并发的 `svn status`，还和 TortoiseSVN 抢 wc.db 的锁。
+ * 一起来，2026-11-07 用户机器上录到最多 8 路并发的 `svn status`，还和 TortoiseSVN 抢 wc.db 的锁。
  * `createLatestGate` 只保证最后一次的结论生效，挡不住早发起的请求在后台跑完。
  *
  * # 为什么要合并「强制」标记

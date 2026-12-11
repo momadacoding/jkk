@@ -41,7 +41,7 @@
   没有 `.git`，走不到这条规则。
 - **perf 打点**：每次发 `repo-changed` 写一条 `kind: "watch", name: "repo-changed cause"`，`meta.path` 是这一批
   里第一条 `Wake::Yes` 的路径，没有时取第一条 index 一类的。只在 `--perf` 下攒路径。
-- **现场验收（未做）**：报告 §2.1 的验收「停在冲突上空闲 1 分钟 `repo-changed` 为 0」只能在公司机器上带
+- **现场验收（未做）**：报告 §2.1 的验收「停在冲突上空闲 1 分钟 `repo-changed` 为 0」只能在用户机器上带
   `--perf` 验；`repo-changed cause` 会直接给出源头路径。
 
 ### T2

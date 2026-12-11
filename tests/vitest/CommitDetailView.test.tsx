@@ -28,10 +28,10 @@ const git = (id: string, message: string): CommitNode => ({
 })
 
 /** r16 的真实形状：一次交付三个提交，SVN 信息与其中一个相同；前一版没有本地记录，不进 diff 布局。 */
-const r16 = (deliveredFrom: CommitNode[], message = 'demo3 修跳跃'): CommitNode => ({
+const r16 = (deliveredFrom: CommitNode[], message = 'demo3 修排版'): CommitNode => ({
   id: 'svn:16',
   parents: ['svn:15'],
-  author: 'liuhao',
+  author: 'ken',
   time: 1_700_000_100,
   message,
   vcs: 'svn',
@@ -41,8 +41,8 @@ const r16 = (deliveredFrom: CommitNode[], message = 'demo3 修跳跃'): CommitNo
 
 const three = [
   git('91c3aab000', 'demo3 调参数'),
-  git('c47c8cb000', 'demo3 修音效'),
-  git('385dd64000', 'demo3 修跳跃'),
+  git('c47c8cb000', 'demo3 修文案'),
+  git('385dd64000', 'demo3 修排版'),
 ]
 
 const empty = { files: [] }
@@ -55,8 +55,8 @@ describe('CommitDetailView：svn 节点收着的本地提交', () => {
     const rows = screen.getAllByRole('button', { name: /demo3/ })
     expect(rows.map((r) => r.textContent)).toEqual([
       '91c3aab demo3 调参数',
-      'c47c8cb demo3 修音效',
-      '385dd64 demo3 修跳跃',
+      'c47c8cb demo3 修文案',
+      '385dd64 demo3 修排版',
     ])
     fireEvent.click(rows[1])
     expect(onSelectCommit).toHaveBeenCalledWith('c47c8cb000')
@@ -118,16 +118,16 @@ describe('CommitDetailView：点开收着的提交之后', () => {
 })
 
 describe('CommitDetailView：SVN 没返回作者和时间的 revision', () => {
-  // 2026-11-26 报告：r67823 的 svn log 只有 revision 号，详情里显示 1970、作者空白、说明空白
+  // 2026-11-26 报告：r40061 的 svn log 只有 revision 号，详情里显示 1970、作者空白、说明空白
   const hidden: CommitNode = {
-    id: 'svn:67823',
-    parents: ['svn:67822'],
+    id: 'svn:40061',
+    parents: ['svn:40060'],
     author: '',
     time: 1_700_000_000, // 借来排序用的，不能显示出来
     timeUnknown: true,
     message: '',
     vcs: 'svn',
-    svnRev: 67823,
+    svnRev: 40061,
   }
 
   it('写「时间未知」「SVN 未返回」，并说明为什么是空的', () => {

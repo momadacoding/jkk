@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言，见 clippy.toml
-//! 打开还没有提交的仓库（unborn HEAD），计划 `docs/superpowers/plans/2026-12-10-unborn-head.md`。
+//! 打开还没有提交的仓库（unborn HEAD），决策日志 `docs/superpowers/plans/2026-12-10-unborn-head-decisions.md`。
 //!
 //! 按前端 `openRepo` 的整条命令序列跑：只测 `engine::repo::open` 一个零件，
 //! 漏掉后面哪一步报错，界面上照样是一条红条（AGENTS.md §6.2）。

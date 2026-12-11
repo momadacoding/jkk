@@ -19,7 +19,7 @@ const UUID: &str = "8f3a1c7e-4b21-0410-9d2f-1a7b3c5d9e01";
 
 fn mixed() -> BaseMap {
     let mut revs = BTreeMap::new();
-    revs.insert("道具/装备 名称.lua".to_string(), 1240);
+    revs.insert("目录/文件 名称.lua".to_string(), 1240);
     revs.insert("a%b.lua".to_string(), 1241);
     // 末尾是全角空格：解析时若 `trim_end` 就会少一个字符
     revs.insert("文档/尾部全角空格\u{3000}".to_string(), 1241);
@@ -93,7 +93,7 @@ fn mixed_map_round_trips_with_spaces_percent_and_cjk() {
     assert_eq!(parse_message(&msg), Some(map.clone()));
 
     // 编码后的路径里不能再有会打断「一行一条、空格分字段」的字符
-    for p in ["道具/装备 名称.lua", "a%b.lua", "x\ty\r\nz", "\u{1}"] {
+    for p in ["目录/文件 名称.lua", "a%b.lua", "x\ty\r\nz", "\u{1}"] {
         let e = encode_path(p);
         assert!(
             !e.chars().any(|c| c == ' ' || (c as u32) < 0x20),
@@ -106,7 +106,7 @@ fn mixed_map_round_trips_with_spaces_percent_and_cjk() {
     assert_eq!(decode_path("a%zz"), None);
 
     // 映射的读法
-    assert_eq!(map.rev_of("道具/装备 名称.lua"), 1240);
+    assert_eq!(map.rev_of("目录/文件 名称.lua"), 1240);
     assert_eq!(map.rev_of("未列出的文件.lua"), 1234);
     assert_eq!(map.entry_count(), 4);
     assert!(!map.is_single());
@@ -156,7 +156,7 @@ fn parse_message_reads_legacy_baseline() {
 fn message_with_1200_entries_round_trips_through_commit_tree() {
     let mut revs = BTreeMap::new();
     for i in 0..1100 {
-        revs.insert(format!("道具/装备 名称 {i}.lua"), 1300 + (i % 7));
+        revs.insert(format!("目录/文件 名称 {i}.lua"), 1300 + (i % 7));
     }
     let mut gone = BTreeMap::new();
     for i in 0..100 {

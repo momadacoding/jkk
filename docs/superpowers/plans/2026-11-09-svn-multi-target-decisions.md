@@ -26,13 +26,13 @@
 
 ### Task 0：实测多目标语义
 
-2026-11-09，SlikSvn 1.14.2，开发机，`file://` 仓库。fixture：`Code`（含 `notes.txt`、被 `--set-depth=exclude` 的 `Code/Deep`、同仓库 external `Code/Vendor`）、`Tools`、`Team@Home`、r3 才加的 `Late`；`Code/A.cs`、`Tools/T.cs`、`Code/Vendor/V.cs` 改脏，`Tools/New.cs` 未版本控制。
+2026-11-09，SlikSvn 1.14.2，开发机，`file://` 仓库。fixture：`Code`（含 `notes.txt`、被 `--set-depth=exclude` 的 `Code/Deep`、同仓库 external `Code/Vendor`）、`Tools`、`Dir@Home`、r3 才加的 `Late`；`Code/A.cs`、`Tools/T.cs`、`Code/Vendor/V.cs` 改脏，`Tools/New.cs` 未版本控制。
 
 #### 计划没写的坑
 
 | # | 命令 | 结论 | 对实现的约束 |
 |---|---|---|---|
-| M1 | `info --xml -- Code@ Tools@ Code/Vendor@ Team@Home@` | 每个目标一条 entry，**按传入顺序**；`path` 是去掉 `@` 后缀的目标，嵌套的用反斜杠（`Code\Vendor`） | 按顺序对回目标，条数对不上就报错 |
+| M1 | `info --xml -- Code@ Tools@ Code/Vendor@ Dir@Home@` | 每个目标一条 entry，**按传入顺序**；`path` 是去掉 `@` 后缀的目标，嵌套的用反斜杠（`Code\Vendor`） | 按顺序对回目标，条数对不上就报错 |
 | M2 | `status --xml -- Code@ Tools@` | 每个目标一个 `<target path>` 块，内容与单独跑相同；不带 `--ignore-externals` 时照样下沉进 external | `parse_external_roots` 直接用 |
 | M3 | `status -v --no-ignore --ignore-externals --xml -- Code@ Code/Vendor@ Tools@` | `Code` 块里 `Code\Vendor` 是 `item="external"` 标记，`Code\Vendor` 块里是它自己的节点 | **`assert_externals_were_ignored` 按整份输出判会误报**：`Code\Vendor\V.cs` 落在 `Code` 块标出的 external 根之内。必须改成按 `<target>` 块判 |
 | M4 | `info -R --xml -- Code@ Tools@` | 两个目标的递归结果依次拼接，`Code\Deep` 的 `<depth>exclude</depth>` 照样在 | `parse_excluded_nodes` 直接用 |
@@ -122,7 +122,7 @@
 #### 计划没写的坑
 
 - 导出的 `src-tauri` 单独编译时，`tauri.conf.json` 的 `bundle.resources` 引用 `../THIRD_PARTY_NOTICES.md` 与 `../LICENSE`，缺了 build script 就失败，要一并放到导出目录的上一级。
-- 开发机上每起一个 svn 进程也要几十毫秒，所以 `file://` 仓库上就有 4–25 倍的差距。公司机器上单进程更贵、服务器调用还要连网与认证，实际收益要按计划 P5 的方法在那里录；这里的数字只说明进程数确实降下来了。
+- 开发机上每起一个 svn 进程也要几十毫秒，所以 `file://` 仓库上就有 4–25 倍的差距。用户机器上单进程更贵、服务器调用还要连网与认证，实际收益要按计划 P5 的方法在那里录；这里的数字只说明进程数确实降下来了。
 
 #### 为什么这么改是安全的
 

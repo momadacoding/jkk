@@ -7,8 +7,8 @@
 
 ## 1. 背景与目标
 
-公司的 Unity 游戏项目用 SVN 管理，同一个仓库里既有代码也有几十 GB 美术资产。
-SVN 对美术、策划职能足够好用，不可能整体迁移到 git；但对程序来说缺了太多东西：
+用户的 Unity 项目用 SVN 管理，同一个仓库里既有代码也有几十 GB 二进制资源。
+SVN 对非程序职能足够好用，不可能整体迁移到 git；但对程序来说缺了太多东西：
 没有本地暂存区、没有廉价分支、没有 stash、无法把一堆改动拆成几次干净的提交。
 
 本项目要做的是：**让程序同学在不改变团队 SVN 工作流的前提下，本地获得完整的
@@ -33,7 +33,7 @@ git 管白名单内的代码文件，负责暂存、分支、stash、本地提�
 **不成立**：`svn:externals` 会把工作目录拼成**多个互相独立的嵌套工作副本**，每个有
 自己的 `.svn`、自己的 URL、自己的 revision，跨仓库时还有自己的 UUID（§6.6.4 实测）。
 
-Unity 工程常见的拼法就是这样——项目根之下 `Assets/`、`Code/`、`Documents/` 各是一条
+Unity 工程常见的拼法就是这样——项目根之下 `Assets/`、`Code/`、`Extra/` 各是一条
 external，指向不同位置。**代码很可能根本不在项目根那个工作副本里。**
 
 所以准确的表述是：
@@ -49,7 +49,7 @@ external 不得被 `-r` 钉死。两条都有实测支撑（§6.6.5）。
 
 明确排除，不要顺手实现：
 
-- 给美术、策划使用。本客户端的 SVN 模式只服务程序职能
+- 给非程序职能使用。本客户端的 SVN 模式只服务程序职能
 - SVN 分支管理（`svn switch`、`svn merge`、分支创建）
 - SVN 文件锁（`svn lock` / `unlock`）；externals 的**管理**（创建 / 修改 / 删除
   `svn:externals` 定义）。⚠️ 但 externals 本身**必须被正确处理**，不能无视：真实
@@ -136,8 +136,8 @@ SVN 工作副本。于是同一批代码文件会被 `.svn` 和 `git svn` 同时
 
 ##### ⚠️ 2026-09-13 补：上面这条 depth-exclude 论证在真实布局下已被削弱
 
-用户随后指出：公司 Unity 工程**本来就是用 externals 拼起来的**，项目根之下 `Assets/`、
-`Code/`、`Documents/` 各指向不同位置。也就是说，**代码与美术的目录边界是团队早就画好
+用户随后指出：用户的 Unity 工程**本来就是用 externals 拼起来的**，项目根之下 `Assets/`、
+`Code/`、`Extra/` 各指向不同位置。也就是说，**代码与美术的目录边界是团队早就画好
 的**，根本不需要 `--set-depth=exclude` 去人为切分——上面那个核心反对理由
 （「`Assets/Scripts/` 下的 `.psd` 会两边都不认领、直接从磁盘消失」）在这种布局下
 **不成立**。
@@ -223,8 +223,8 @@ D:\Game\trunk\                    ← SVN 工作副本根，同时是 git 仓库
 │   ├── mygitclient-svnlog.json   ← SVN 历史缓存
 │   └── mygitclient-sync.json     ← 同步中断状态（流程完成后删除）
 ├── Assets\
-│   ├── Scripts\Player.cs         ← svn 和 git 都管
-│   └── Art\boss.fbx              ← 只有 svn 管
+│   ├── Scripts\Thing.cs         ← svn 和 git 都管
+│   └── Art\big.fbx              ← 只有 svn 管
 └── ProjectSettings\
 ```
 
@@ -291,7 +291,7 @@ impl Vcs for SvnGitBackend {
 | **更新** | `svn update` + 前后的 git 编排 | ✅ |
 | **交付** | `svn commit <显式路径>` | ✅ |
 
-日常操作全程不跑任何 svn 命令，不需要连公司网络。
+日常操作全程不跑任何 svn 命令，不需要连用户的网络。
 
 ### 4.3 不进抽象层的东西
 
@@ -583,12 +583,12 @@ UUID**（`svn info --xml` 的 `<uuid>`）。UUID 才是仓库身份，URL 可能
 #### 为什么 `!/Assets/Scripts/**/` 这一行不能省
 
 git 的硬规则：**父目录被排除后，其中的文件无法再被重新纳入**。`/Assets/Scripts/**`
-会把 `Assets/Scripts/Player/` 这个**目录**一起排除掉，git 就不再往里递归，后面的
+会把 `Assets/Scripts/Thing/` 这个**目录**一起排除掉，git 就不再往里递归，后面的
 `!/Assets/Scripts/**/*.cs` 对深层文件永远不会生效。
 
 2026-09-12 在临时 fixture 上实测（三层嵌套 + 干扰文件）：
 
-| 规则 | `Scripts/Top.cs` | `Scripts/Player/Mid.cs` | `Scripts/Player/Deep/Low.cs` | `Player/Junk.psd` | `Art/boss.fbx` |
+| 规则 | `Scripts/Top.cs` | `Scripts/Thing/Mid.cs` | `Scripts/Thing/Deep/Low.cs` | `Thing/Junk.psd` | `Art/big.fbx` |
 |---|---|---|---|---|---|
 | 缺 `!**/` | ✅ | ❌ **静默丢失** | ❌ **静默丢失** | 排除 ✓ | 排除 ✓ |
 | 补上 `!**/` | ✅ | ✅ | ✅ | 排除 ✓ | 排除 ✓ |
@@ -597,7 +597,7 @@ git 的硬规则：**父目录被排除后，其中的文件无法再被重新�
 丢改动、stash 存不进去、交付清单里不出现。Unity 工程的 `Assets/Scripts/` 底下必然
 有多层子目录，所以这条一定会被踩到。
 
-补上之后剪枝仍然有效：`Assets/Art/boss.fbx` 在 `/Assets/*` 这一层就被挡住，git
+补上之后剪枝仍然有效：`Assets/Art/big.fbx` 在 `/Assets/*` 这一层就被挡住，git
 根本不会递归进美术目录（`git check-ignore -v` 实测命中的是第 3 行）。被重新纳入的
 只有白名单**内部**的子目录，那里都是代码，递归代价可忽略。
 
@@ -1034,7 +1034,7 @@ update，那会把代码回退到 peg，而且工作副本看起来干净（测�
 每个人的代码提交在下一次 update 后从工作副本消失，团队第一天就会发现。所以 pinned
 模式大概率只会作用在美术 / 文档那类 external 上，而本设计从不往那些地方写。
 
-**2026-09-13 用户确认：公司项目的 `code` / `script` 等目录确实没有被钉住**（理由正是
+**2026-09-13 用户确认：用户项目的 `code` / `script` 等目录确实没有被钉住**（理由正是
 上面这条——开发时要不停改代码）。所以 pinned 模式对该项目**不会触发**，它在本设计里的
 定位是**防御性路径**：检测保留、诊断保留（§6.6.2 那条「`N` 恰等于 peg」），但正常流程
 一步都不走它。
@@ -1090,12 +1090,12 @@ svn status -v --ignore-externals -- Code
 这是 SVN 与 git 最容易被忽略的差异，也是本节设计的全部理由。
 
 `svn commit` **只推进被提交节点的 revision**，工作副本里其余节点（包括根目录）留在
-原 revision。所以一次「提交了 `Assets/Scripts/Player.cs`」之后，工作副本是这样的：
+原 revision。所以一次「提交了 `Assets/Scripts/Thing.cs`」之后，工作副本是这样的：
 
 ```text
 根目录 .              r12345      ← 没动
-Assets/Scripts/Player.cs  r12346  ← 只有它前进了
-Assets/Art/boss.fbx       r12345
+Assets/Scripts/Thing.cs  r12346  ← 只有它前进了
+Assets/Art/big.fbx       r12345
 ```
 
 **因此读工作副本根的单个 `<entry revision>` 不能证明任何事。** 外部只提交一个深层
@@ -1263,7 +1263,7 @@ svn status -v --xml --ignore-externals . → entry 10940 个
 
 §6.6.4 得出的对策是「统一加 `--ignore-externals`」，那条**只对「白名单不在 external
 里」的情形成立**。真实 Unity 工程常见的拼法恰恰相反：项目根之下 `Assets/`、`Code/`、
-`Documents/` 各是一条 external，**代码根本不在项目根那个工作副本里**。此时
+`Extra/` 各是一条 external，**代码根本不在项目根那个工作副本里**。此时
 `--ignore-externals` 会把白名单整个排除掉，比污染更糟。
 
 **实测**（2026-09-13，临时 SVN fixture：项目根 + `code` 同仓库 external + `asset`
@@ -1449,7 +1449,7 @@ URL 与工作副本目录比对时不会走进 externals。
 ⚠️ 当时由此得出的「所以这条只约束 `status` / `info` / `update`」**把 `info` 算错了**：
 `svn info` 和 `diff` 一样会拒绝这个参数，同样也不需要它。正确的子命令表见 §4.4。
 
-三条的耗时都在 3 秒级，与 §6.8.5 末尾「成本是 MB 级而非 GB 级」的判断一致；公司服务器
+三条的耗时都在 3 秒级，与 §6.8.5 末尾「成本是 MB 级而非 GB 级」的判断一致；用户的 SVN 服务器
 在内网，只会更快。
 
 #### 6.8.3 这条检查证明不了什么
@@ -1913,7 +1913,7 @@ S2–S7 之间工作目录会短暂回到基线状态，Unity 会多触发一次
   "stashRefBefore": "9c1e4b2…",
   "stashOid": "f2208125aad7d35d63ee9495ad0a6cc3c1ce21be",
   "baselineRevBefore": 12345,
-  "svnAdded": ["Assets/Scripts/JumpConfig.cs"],
+  "svnAdded": ["Assets/Scripts/Config2.cs"],
   "svnDeleted": ["Assets/Scripts/Old.cs"],
   "svnStatusBefore": [{"path": "…", "status": "…"}],
   "svnDelta": [{"path": "…", "status": "A"}],
@@ -2209,7 +2209,7 @@ D10  收尾：先跑成功路径自己的断言，再复用 §8.2.4 的 ③ 和 
 > - **D2 不过滤，拒绝**（计划 B9，更严）：清单里出现白名单外的路径就报 `sync_out_outside_whitelist`。
 >   D8d 之后分支会快进到新基线，被过滤掉的改动会从分支上静默消失。
 > - **D5 的提交信息走 `-F` 文件**：`svn commit -F .git/mygitclient-commit-msg.txt --encoding UTF-8
->   --force-log`。实测 svn.exe 按系统 ANSI 代码页解码命令行，ACP 1252 上 `-m 修复跳跃` 存成了别的
+>   --force-log`。实测 svn.exe 按系统 ANSI 代码页解码命令行，ACP 1252 上 `-m 修复排版` 存成了别的
 >   字节；`--force-log` 防用户把 `.git` 登记成受控之后 svn 拒绝受控文件当 `-F`。
 > - D5 的 target 带 `--depth=empty`，D4 新增的父目录按「磁盘上是目录」判定（`svn status --xml` 不给
 >   `kind`，实测）。
@@ -2734,7 +2734,7 @@ D5 失败且错误属网络类（连接重置 / 超时 / 回执缺失）
 **查证的 URL 必须是 `Repository Root`，不能用 `svnUrl`**
 
 `svn log <URL>` 只返回**该 URL 子树**的历史，它不跟随 externals。而 §6.2.1 的 `svnUrl`
-是一个**工作副本 URL**，§16.0 已经确认公司项目的代码分布在 `code` / `script` 两条
+是一个**工作副本 URL**，§16.0 已经确认用户项目的代码分布在 `code` / `script` 两条
 不同 URL 的 external 里（§6.6.5）。于是：本次交付只碰了另一个 WC 的文件时，那个**真的
 成功了**的 revision 根本不会出现在 `svn log <svnUrl>` 的结果里。
 
@@ -2805,7 +2805,7 @@ svn propset --revprop -r 1 mygitclient:opid xyz <URL>
 所以 §8.6 的设计前提成立：`pre-revprop-change` 管的是**事后修改**，提交时携带 revprop
 不受它限制。
 
-**但公司服务器仍可能另有限制**（自定义 `pre-commit` 钩子拒绝未知 revprop、或走某种
+**但用户的 SVN 服务器仍可能另有限制**（自定义 `pre-commit` 钩子拒绝未知 revprop、或走某种
 代理）。这里有两种完全不同的失败形态，必须分开处理：
 
 **形态 A：提交成功，但 revprop 被悄悄丢掉。** 开仓自检能抓到：
@@ -2859,9 +2859,9 @@ commit、1 个新增文件、1 个未提交改动。
 TortoiseSVN 的提交对话框会显示：
 
 ```text
-M  Assets/Scripts/Player.cs        ← 3 个 commit 叠加后的最终内容
-M  Assets/Scripts/PlayerState.cs   ← 没写完的改动
-?  Assets/Scripts/JumpConfig.cs    ← 未版本控制，默认不勾选
+M  Assets/Scripts/Thing.cs        ← 3 个 commit 叠加后的最终内容
+M  Assets/Scripts/ThingState.cs   ← 没写完的改动
+?  Assets/Scripts/Config2.cs    ← 未版本控制，默认不勾选
 ?  .git                            ← 未版本控制，默认不勾选
 ```
 
@@ -3145,7 +3145,7 @@ journal / stash，停止录制基线，指出受影响的 WC / 文件，交由 T
    │                    │
    ● svn:12347          │
    │                    │
-   ● svn:12346 ─────────●  加跳跃
+   ● svn:12346 ─────────●  加排版
    │
    ● svn:12345
 ```
@@ -3499,7 +3499,7 @@ exclude 生成与图合成都在 Rust 侧，由 cargo test 覆盖。
     只能覆盖其中一个，另一个继续走 TortoiseSVN——或者为它单独再开一套（两个独立的
     `.git` + 两份配置），但那超出本设计范围
 23. **白名单所在的 external 被 `-r` 钉死时，客户端挡不住外部工具的递归 update**
-    （§6.5.3）。⚠️ 该情形对当前公司项目**不触发**（§16.0 已确认代码 external 未被
+    （§6.5.3）。⚠️ 该情形对当前用户的项目**不触发**（§16.0 已确认代码 external 未被
     钉住），这一条是防御性路径的已知边界，不是当前的实际限制。客户端自己的 update 会绕开 peg（显式指名目录即可，实测不认 peg），
     但 TortoiseSVN 的「SVN Update」在项目根跑递归 update 会把代码退回 peg，且工作
     副本看起来干净。**可检测**（`nodeRevs` 掉回 peg，且 git 侧磁盘与基线不符）、
@@ -3538,7 +3538,7 @@ exclude 生成与图合成都在 Rust 侧，由 cargo test 覆盖。
 ### 16.0 开工前要在真实项目上核对的事实（**已确认通过**）
 
 §6.5 的 P4（白名单不得跨仓库）与 P5（所在 external 是否被 `-r` 钉死）决定本方案在
-公司这个 Unity 工程上能不能用。**2026-09-13 由用户确认，两条都通过。**
+用户这个 Unity 工程上能不能用。**2026-09-13 由用户确认，两条都通过。**
 
 | 条目 | 结论 | 依据与强度 |
 |---|---|---|
@@ -3551,7 +3551,7 @@ exclude 生成与图合成都在 Rust 侧，由 cargo test 覆盖。
 正是为这种形态准备的。
 
 仍然**建议在 Phase 1 开工时机械地跑一次**下面的命令。不是因为上面的结论可疑，而是
-成本近乎为零，且能顺带抓到三件本文档没问过的事：`documents` 之类非代码 external 有没有
+成本近乎为零，且能顺带抓到三件本文档没问过的事：`extra` 之类非代码 external 有没有
 被钉住、白名单目录底下有没有嵌套的第三方 external、以及此后**新增**的 external。
 
 只读命令：
@@ -3559,7 +3559,7 @@ exclude 生成与图合成都在 Rust 侧，由 cargo test 覆盖。
 ```powershell
 cd <项目根>
 svn propget svn:externals -R .
-foreach ($d in 'Assets','Code','Script','Documents') {   # 换成实际的顶层目录名
+foreach ($d in 'Assets','Code','Script','Extra') {   # 换成实际的顶层目录名
   "--- $d"; svn info $d | Select-String 'Repository UUID|^URL|^Revision'
 }
 ```
@@ -4164,8 +4164,8 @@ git 2.51.2 临时仓库，跑完即删。
 
 ### 2026-09-13（六）· 核心命题被推翻：代码本来就在 external 里
 
-用户指出：**公司的 Unity 工程整个就是用 externals 拼的**——项目根之下 `Assets/`、
-`Code/`、`Script/`、`Documents/` 各是一条 external，指向不同位置。
+用户指出：**真实的 Unity 工程整个就是用 externals 拼的**——项目根之下 `Assets/`、
+`Code/`、`Script/`、`Extra/` 各是一条 external，指向不同位置。
 
 这一条直接打穿了 §1.1 的核心命题（「工作目录**同时是一个** SVN 工作副本」），也当场
 作废了上一轮（五）刚加进去的 §6.5 P4「白名单不得落在 externals 内」——**那条规则会把

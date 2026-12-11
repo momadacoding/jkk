@@ -438,7 +438,7 @@ pub const MAX_OVERLAY_TARGETS: usize = 8;
 
 /// `svn blame` 的超时。它要从 r1 起取这个文件的每一个版本，长历史的文件在远端服务器上正常
 /// 就要几十秒，与 `log` / `cat` 共用 15 秒的话这类文件永远映射不上（ultrareview 第 3 条）。
-/// 60 秒是取值，未在公司服务器上实测。
+/// 60 秒是取值，未在用户的 SVN 服务器上实测。
 pub const SVN_BLAME_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Blame 里归到某条基线、某个路径的那些行，要去 SVN 查出处。

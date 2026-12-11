@@ -440,7 +440,7 @@ pub fn chunk_targets<'a>(head: &[&str], targets: &'a [String], max: usize) -> Ve
 ///
 /// # 为什么
 ///
-/// 跟进与后台检查原来每个白名单目录起一个 svn 进程。公司机器上起一个进程（打开 117 MB
+/// 跟进与后台检查原来每个白名单目录起一个 svn 进程。用户机器上起一个进程（打开 117 MB
 /// 的 wc.db、过四层文件过滤驱动）就要几十到上百毫秒，23 个目录一次传：`info` 1251 → 82 ms、
 /// `status` 8126 → 4139 ms（2026-11-07 报告 3.4 节）。
 ///
@@ -473,7 +473,7 @@ pub fn run_svn_targets(path: &str, head: &[&str], targets: &[String]) -> Result<
 ///
 /// [`with_scan_cache`] 按「工作目录 + 全部参数」认同一条命令。原来三处各带各的参数
 /// （`status`、`status -v --ignore-externals`、`status -v --no-ignore --ignore-externals`），同一片
-/// 白名单每个范围里要遍历三遍；一遍在公司机器上约 4 秒（2026-11-07 报告 3.4 节），一次自动跟进
+/// 白名单每个范围里要遍历三遍；一遍在用户机器上约 4 秒（2026-11-07 报告 3.4 节），一次自动跟进
 /// 连同前后的检测一共十遍。参数取三者的并集之后，白名单底下没有嵌套 external 时三处发的是同一条
 /// 命令，一个范围里只遍历一遍（`tests/svn_follow_scan_budget.rs` 钉住遍数）。有嵌套 external 时
 /// 枚举按层发、另两处一次传全部 target，命令不同，多遍历一遍，不比原来多。
@@ -524,7 +524,7 @@ fn next_scan_generation() {
 ///
 /// 跟进的准备阶段里，失同步判定、R1 前置校验、R3b 体检各自调 `enumerate_wcs` 与
 /// `read_node_status`，同一片白名单被 `svn status` 全量扫了约 10 遍。2026-11-01 实测一万五千个
-/// 文件每遍约 0.2 秒（开发机）；公司机器上 git 同类操作约慢 7～10 倍（stage-refresh-perf 日志）。
+/// 文件每遍约 0.2 秒（开发机）；用户机器上 git 同类操作约慢 7～10 倍（stage-refresh-perf 日志）。
 ///
 /// # 为什么是安全的
 ///

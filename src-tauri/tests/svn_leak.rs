@@ -791,10 +791,10 @@ fn disk_previews(b: &str, l: &str, disk: &str) -> Vec<Option<String>> {
 #[test]
 fn preview_skips_indentation_and_blank_added_lines() {
     let b = ten();
-    let l = b.replace("l4\n", "l4\n\n    \t---@class Avatar\nmore\n");
+    let l = b.replace("l4\n", "l4\n\n    \t---@class Klass\nmore\n");
     assert_eq!(
         disk_previews(&b, &l, &l),
-        vec![Some("+---@class Avatar".to_string())]
+        vec![Some("+---@class Klass".to_string())]
     );
 }
 

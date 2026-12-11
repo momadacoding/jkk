@@ -992,7 +992,7 @@ fn the_journal_stays_at_prepare_index_until_the_baseline_is_published() {
 
 // —— 使用报告 2026-11-12：提交 SVN 前去掉 Local-Only 补丁（计划 2026-11-12-auto-restore-local-only） ——
 
-const PATCH: &str = "---@class Avatar\n";
+const PATCH: &str = "---@class Klass\n";
 
 fn lines8(last: &str) -> String {
     format!("1\n2\n3\n4\n5\n6\n7\n{last}\n")

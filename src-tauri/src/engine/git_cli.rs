@@ -29,7 +29,7 @@ impl fmt::Display for GitVersion {
 /// | 2.31 | `rev-parse --path-format=absolute` | 新建 worktree | 这里 |
 /// | 2.26 | `rm --pathspec-from-file`（`add` / `reset` / `checkout` 是 2.25） | Stage / Unstage / Discard | 这里 |
 ///
-/// 上面三行 SVN 的功能本来就按功能降级（设计见 `docs/superpowers/plans/2026-10-07-svn-phase3a-sync-out.md`
+/// 上面三行 SVN 的功能本来就按功能降级（设计见 `docs/superpowers/plans/2026-10-07-svn-phase3a-sync-out-decisions.md`
 /// B2、`2026-10-31-svn-mixed-baseline-c1a-decisions.md` D9）：git 不够新只是那一个功能不能用，
 /// 交付的快路径照常。所以这里的全局下限取**其余**功能里最新的那个，不把它们一起抬到 2.43；
 /// 否则 2.36–2.42 上原本能用的看图、提交、Stage 也会被一起拒绝。
