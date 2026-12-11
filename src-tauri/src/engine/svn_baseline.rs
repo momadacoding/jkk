@@ -148,6 +148,17 @@ impl TempIndex {
             self.git(repo_root, &args)?;
             return Ok(());
         }
+        // 排除不只是「不收新文件」：`add -A` 也不会去摘被排除目录里**已在索引里**的条目。从旧基线
+        // 起步时，服务器上删掉了、本地因为留着未版本控制文件而变成 `?` 的目录，旧条目会留下来，
+        // 纳入集合核对随即失败、退回空索引全量重录（独立 review 第 1 条）。这些目录服务器 rN 上都没有，
+        // 先摘掉，与不排除时 `add -A` 的结果相同
+        let stale: Vec<IndexEdit> = self
+            .stage_modes(repo_root)?
+            .into_keys()
+            .filter(|p| nested.is_unmanaged(p))
+            .map(|path| IndexEdit::Remove { path })
+            .collect();
+        self.apply_edits(repo_root, &stale)?;
         let seeds = self.seed_nested(repo_root, nested)?;
         let mut input = Vec::new();
         let excludes = nested.exclude_pathspecs(repo_root)?;
@@ -174,8 +185,11 @@ impl TempIndex {
         if seeds.is_empty() {
             return Ok(seeds);
         }
-        // 只算 OID、不写对象：`--index-info` 不要求对象存在（git 2.51 实测），预检也就一个对象都不写
-        let empty = hash_blob_dry(repo_root, &seeds[0], b"")?;
+        // 只算 OID、不写对象：`--index-info` 不要求对象存在（git 2.51 实测），预检也就一个对象都不写。
+        // 不带 `--path`：占位路径不该跑 clean 过滤器（lfs、required 的自定义 filter 只会多一个失败点）
+        let empty = run_git_stdin(repo_root, &["hash-object", "--stdin"], b"")?
+            .trim()
+            .to_string();
         let mut input = Vec::new();
         for p in &seeds {
             input.extend_from_slice(

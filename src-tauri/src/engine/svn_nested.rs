@@ -132,7 +132,12 @@ impl NestedGit {
         if self.unmanaged.is_empty() {
             return;
         }
-        set.retain(|p| !self.unmanaged.iter().any(|u| is_at_or_under(p, u)));
+        set.retain(|p| !self.is_unmanaged(p));
+    }
+
+    /// `path` 是某个 SVN 不管的目录本身或在它下面。
+    pub fn is_unmanaged(&self, path: &str) -> bool {
+        self.unmanaged.iter().any(|u| is_at_or_under(path, u))
     }
 }
 

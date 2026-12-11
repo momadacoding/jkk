@@ -13,11 +13,17 @@
 mod svn_fixtures;
 
 use app_lib::engine::git_cli::run_git;
+use app_lib::engine::svn_baseline::TempIndex;
+use app_lib::engine::svn_check_index::record_disk_tree;
+use app_lib::engine::svn_config::read_config;
+use app_lib::engine::svn_dirty::read_dirty;
 use app_lib::engine::svn_follow::{follow_auto, AutoFollowOutcome};
 use app_lib::engine::svn_health::Health;
 use app_lib::engine::svn_init::{
     check_current_baseline, init_hybrid, rebuild_baseline, InitRequest,
 };
+use app_lib::engine::svn_nested::NestedGit;
+use app_lib::engine::svn_scope::WScope;
 use app_lib::engine::svn_sync_check::preview_sync_in;
 use app_lib::engine::svn_sync_out_check::preview_sync_out;
 use std::path::Path;
@@ -161,10 +167,11 @@ fn auto_follow_passes_with_worktrees_and_a_changed_file_in_the_nested_repo() {
 }
 
 #[test]
-fn the_field_chain_worktrees_then_empty_index_then_a_changed_file_is_followed() {
-    // 现场原样：只有 worktree（都有提交，`git add -A` 不报错）。从旧基线录时它们被记成指针 →
-    // 纳入集合核对失败 → 退回空索引重录 → `Code/Nested` 整个被记成指针 → 换回 N.cs 的服务器内容
-    // 时撞上它，报「一个是文件、一个是目录」
+fn the_field_shape_worktrees_and_a_changed_file_in_the_nested_repo_is_followed() {
+    // 现场的形态：只有 worktree（都有提交，`git add -A` 不报错），嵌套仓库里一个本地改过的文件。
+    // 改动前：从旧基线录时 worktree 被记成指针 → 纳入集合核对失败 → 退回空索引重录 → `Code/Nested`
+    // 整个被记成指针 → 换回 N.cs 的服务器内容时撞上它，报「一个是文件、一个是目录」（改动前实测）。
+    // 改动后从旧基线一次录成，不再走空索引回退；空索引那条路由重建基线的用例覆盖
     let fx = fixture(false);
     make_nested_repo(&fx);
     let d = fx.wc().join(NESTED);
@@ -245,6 +252,73 @@ fn manual_check_is_not_fooled_by_nested_repos() {
             other => panic!("第 {round} 遍应当通过：{other:?}"),
         }
     }
+    // 第三遍直接录：必须真的用上了缓存（`reuse` 出错只记一行日志就回退，不断言就测不到它），
+    // 录出的树与基线相同（磁盘干净，嵌套仓库里的文件都在、SVN 不管的都不在）
+    let wc = fx.wc_str();
+    let dirty = read_dirty(&wc, &["Code".to_string()]).unwrap();
+    let nested = NestedGit::from_dirty(&wc, &dirty);
+    assert!(!nested.unmanaged().is_empty() && !nested.managed().is_empty());
+    let scope = WScope::for_repo(&wc, &read_config(&wc).unwrap()).unwrap();
+    let d = record_disk_tree(&wc, &scope, &nested)
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    assert!(d.reused, "第三遍应当用上体检缓存");
+    assert_eq!(d.tree, git(&fx, &["rev-parse", "svn/base^{tree}"]));
+}
+
+#[test]
+fn a_directory_deleted_on_the_server_but_kept_locally_is_followed_from_the_old_base() {
+    // 独立 review 第 1 条：同事删了 `Code/Old`，本地目录里还有未版本控制的文件，update 之后它是 `?`。
+    // 排除它时 `add -A` 也不会摘旧基线里 `Code/Old/O.cs` 那一条，要先摘掉
+    let fx = fixture(false);
+    make_nested_repo(&fx);
+    write(&fx, "Code/Old/O.cs", "o\n");
+    svn_cmd(&fx.wc(), &["add", "Code/Old", "--non-interactive"]);
+    svn_cmd(&fx.wc(), &["commit", "-m", "old", "--non-interactive"]);
+    svn_cmd(&fx.wc(), &["update", "--non-interactive"]);
+    rebuild_baseline(&fx.wc_str()).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    assert!(git(&fx, &["ls-tree", "-r", "--name-only", "svn/base"]).contains("Code/Old/O.cs"));
+
+    let wc2 = fx.wc2();
+    svn_cmd(&wc2, &["update", "--non-interactive"]);
+    svn_cmd(&wc2, &["delete", "Code/Old", "--non-interactive"]);
+    svn_cmd(&wc2, &["commit", "-m", "rm old", "--non-interactive"]);
+    write(&fx, "Code/Old/keep.tmp", "local\n");
+    svn_cmd(&fx.wc(), &["update", "--non-interactive"]);
+    assert!(fx.wc().join("Code/Old/keep.tmp").is_file());
+    assert!(!fx.wc().join("Code/Old/O.cs").exists());
+
+    match follow_auto(&fx.wc_str(), "auto1").unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+    {
+        AutoFollowOutcome::Done { .. } => {}
+        other => panic!("应当自动跟进完成：{other:?}"),
+    }
+    let tree = git(&fx, &["ls-tree", "-r", "--name-only", "svn/base"]);
+    assert!(!tree.contains("Code/Old"), "{tree}");
+}
+
+#[test]
+fn entries_already_in_the_index_under_an_unmanaged_directory_are_dropped() {
+    // 上一条的最小形态，直接钉在临时索引上：从旧基线起步时它们已经在索引里，排除不会摘
+    let fx = fixture(false);
+    let wc = fx.wc_str();
+    write(&fx, "Code/Old/O.cs", "o\n");
+    let idx = TempIndex::empty(&wc).unwrap();
+    idx.add_all(&wc, &["Code/".to_string()]).unwrap();
+    assert!(idx.ls_files(&wc).unwrap().contains("Code/Old/O.cs"));
+    std::fs::remove_file(fx.wc().join("Code/Old/O.cs")).unwrap();
+    write(&fx, "Code/Old/keep.tmp", "local\n");
+    let dirty = read_dirty(&wc, &["Code".to_string()]).unwrap();
+    let nested = NestedGit::from_dirty(&wc, &dirty);
+    assert_eq!(nested.unmanaged(), ["Code/Old"]);
+
+    idx.add_all_nested(&wc, &["Code/".to_string()], &nested)
+        .unwrap();
+    let files = idx.ls_files(&wc).unwrap();
+    assert!(
+        !files.iter().any(|f| f.starts_with("Code/Old")),
+        "{files:?}"
+    );
+    assert!(files.contains("Code/A.cs"));
 }
 
 #[test]

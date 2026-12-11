@@ -1,8 +1,8 @@
 # 白名单里有嵌套 git 仓库时的录基线与预检
 
 > 现场：2026-12-11 用户机器上一个混合仓库，自动跟进连续失败，手动跟进连撞 20 轮冲突。
-> 本文的路径、文件名一律是占位：`Tools/Nested` 是受 SVN 管、同时自己也是 git 仓库的目录，
-> `Tools/Nested-*` 是它的 git worktree（SVN 不管）。
+> 本文的路径、文件名一律是占位：`Code/Nested` 是受 SVN 管、同时自己也是 git 仓库的目录，
+> `Code/Nested-*` 是它的 git worktree（SVN 不管）。
 
 ## 1. 问题
 
@@ -17,9 +17,9 @@ git 遍历工作区时，遇到「索引里没有它下面的条目、里面又�
 ### 1.2 现场的失败链
 
 1. 从旧基线起步录：19 个 SVN 不管的 worktree 各被记成一条指针，纳入集合核对报「不该被跟踪、实际跟踪了」。
-2. 退回空索引重录（`svn_follow.rs` 的 `record_from_old_base`）：空索引里 `Tools/Nested` 下没有条目，
+2. 退回空索引重录（`svn_follow.rs` 的 `record_from_old_base`）：空索引里 `Code/Nested` 下没有条目，
    整个目录也被记成一条指针。
-3. 把本地改过的 `Tools/Nested/x.py` 换回服务器内容时撞上这条指针，整批拒绝（`svn_baseline.rs` 的
+3. 把本地改过的 `Code/Nested/N.cs` 换回服务器内容时撞上这条指针，整批拒绝（`svn_baseline.rs` 的
    `displaced_entry`），提示「一个是文件、一个是目录」，说法不准。
 
 ### 1.3 现有代码为什么没挡住

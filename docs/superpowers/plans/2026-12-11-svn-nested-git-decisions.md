@@ -65,3 +65,23 @@
   （预检在 `git add` 前拦下、失败后改名的 `.gitignore` 还原、错误里带各阶段耗时）不变。
 - **遗留**：`.git` 被提交进 SVN 的仓库仍被预检拦下，本 PR 不处理。UI 里对真实索引的「全部暂存」会不会把 SVN 不管的
   嵌套仓库记成子模块指针，本 PR 没查。
+
+### Task 8：独立 review 之后
+
+独立 review（opus subagent）结论：没有阻断问题，1 条建议修、6 条 nit。处理如下：
+
+- **计划的错误（本 PR 自己的论证漏洞，已修）**：Task 4 的等价论证漏了「已在起步索引里、磁盘上已删除」的条目。从旧基线
+  起步时，服务器删掉、本地因留着未版本控制文件而变成 `?` 的目录，其旧条目被 `:(exclude)` 挡在 `add -A` 之外、留在
+  索引里，纳入集合核对失败、退回空索引全量重录（结果仍正确，但多花一次全量哈希）。现在排除之前先把落在这些目录里的
+  现有条目摘掉：它们在服务器 rN 上都不存在，与不排除时 `add -A` 的结果相同。
+  `entries_already_in_the_index_under_an_unmanaged_directory_are_dropped` 钉住它（去掉修复时失败，已实测）；端到端的
+  `a_directory_deleted_on_the_server_but_kept_locally_is_followed_from_the_old_base` 去掉修复也能过（走回退），只证明结果正确。
+- 体检用例加了第三遍直接调 `record_disk_tree`，断言 `reused == true` 且录出的树等于基线树。
+- 现场形态那条跟进用例改名，不再声称走了空索引回退（修复后从旧基线一次录成）。
+- 占位条目的空 blob 改用不带 `--path` 的 `hash-object --stdin`，不跑 clean 过滤器。
+- spec 的占位从 `Tools/Nested`、`.py` 统一成与测试相同的 `Code/Nested`、`N.cs`，不保留现场的目录结构（AGENTS.md §11.1）。
+- **遗留（不在本 PR 处理）**：
+  - 嵌套仓库在白名单根的**祖先**上（白名单是 `Code/Sub`、`Code/.git` 存在）：只对白名单根跑的 `svn status` 列不出它，
+    `git add` 静默收 0 个文件，由纳入集合核对报缺文件，但不点原因。改动前就是这样。
+  - `git_dirty` 现在放过用户新建、还没进基线的嵌套仓库。它们本来就提交不进 git，交付也带不上；原来的「未提交改动」提示
+    同样不对。是否在交付结果里提示一句，留到有现场需要时再定。
