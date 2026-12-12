@@ -16,6 +16,7 @@ use crate::engine::svn_conflict::SvnConflict;
 use crate::engine::svn_dirty::{classify, explained_paths, read_dirty};
 use crate::engine::svn_externals::detect_pinned;
 use crate::engine::svn_include_check::dry_run_include_set_titled;
+use crate::engine::svn_nested::NestedGit;
 use crate::engine::svn_preflight::{
     check_targets, find_operation_in_progress, incomplete_in_scan, InProgress,
 };
@@ -528,7 +529,16 @@ pub(crate) fn precheck_include_set(
     dirty.retain(|e| e.item != "incomplete");
     let fixes = classify(&dirty)?;
     let touched = explained_paths(&fixes, scope)?;
-    dry_run_include_set_titled(repo_root, headline, versioned_tail, scope, &fixes, &touched)
+    let nested = NestedGit::from_dirty(repo_root, &dirty);
+    dry_run_include_set_titled(
+        repo_root,
+        headline,
+        versioned_tail,
+        scope,
+        &fixes,
+        &touched,
+        &nested,
+    )
 }
 
 /// 判定里的相对目录（`.` 是工作副本根）换成正斜杠绝对路径。

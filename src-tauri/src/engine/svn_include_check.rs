@@ -10,6 +10,7 @@
 use crate::engine::svn_baseline::TempIndex;
 use crate::engine::svn_dirty::Fix;
 use crate::engine::svn_gitignore::{display_path, is_versioned, query_verdicts, GitCtx};
+use crate::engine::svn_nested::NestedGit;
 use crate::engine::svn_scope::WScope;
 use crate::error::{GitError, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -433,6 +434,7 @@ pub fn dry_run_include_set(
     scope: &WScope,
     fixes: &BTreeMap<String, Fix>,
     touched: &BTreeSet<String>,
+    nested: &NestedGit,
 ) -> Result<()> {
     dry_run_include_set_titled(
         repo_root,
@@ -442,6 +444,7 @@ pub fn dry_run_include_set(
         scope,
         fixes,
         touched,
+        nested,
     )
 }
 
@@ -458,10 +461,12 @@ pub(crate) fn dry_run_include_set_titled(
     scope: &WScope,
     fixes: &BTreeMap<String, Fix>,
     touched: &BTreeSet<String>,
+    nested: &NestedGit,
 ) -> Result<()> {
     let expected = server_expected_set(repo_root, scope, fixes)?;
     let idx = TempIndex::empty(repo_root)?;
-    let mut actual = idx.ls_others(repo_root, scope.whitelist())?;
+    // 与录制同一口径处理嵌套 git 仓库（`TempIndex::add_all_nested`）
+    let mut actual = idx.ls_others_nested(repo_root, scope.whitelist(), nested)?;
     // 录制会把这些补进候选索引（`TempIndex::add_paths`），预言里也要有
     actual.extend(scope.hidden_tracked_on_disk()?);
     for (path, fix) in fixes {

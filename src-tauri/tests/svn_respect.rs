@@ -239,7 +239,12 @@ fn respect_repeated_health_checks_reuse_the_cache_and_keep_the_hidden_baseline_f
             .contains(&"Code/A.cs".to_string()),
         "前提：Code/A.cs 是被挡住的基线文件"
     );
-    let d = app_lib::engine::svn_check_index::record_disk_tree(&wc, &scope).unwrap();
+    let d = app_lib::engine::svn_check_index::record_disk_tree(
+        &wc,
+        &scope,
+        &app_lib::engine::svn_nested::NestedGit::default(),
+    )
+    .unwrap();
     assert!(d.reused, "尊重 .gitignore 的仓库也要用得上缓存");
     let listed = run_git(&wc, &["ls-tree", "-r", "--name-only", &d.tree]).unwrap();
     assert!(listed.lines().any(|l| l == "Code/A.cs"), "{listed}");

@@ -238,10 +238,15 @@ fn baseline_tree(fx: &SvnFixture) -> String {
     .unwrap()
 }
 
-/// `Code/Plugin` 是一个没有提交的嵌套 git 仓库：`git add -A` 会直接失败，
-/// 预检要在那之前把它点名（PR #90）。
-fn add_uncommitted_nested_repo(fx: &SvnFixture) {
-    let nested = fx.wc().join("Code/Plugin");
+/// `Code/Plugin` 是一个没有提交的嵌套 git 仓库，**连 `.git` 一起提交进了 SVN**：`git add -A` 会直接
+/// 失败，预检要在那之前把它点名（PR #90）。
+///
+/// 原来只是一个 SVN 不管的嵌套仓库。2026-12-11 起录制与预检会排除 SVN 不管的目录、给 SVN 管的嵌套
+/// 仓库放占位条目（spec 2026-12-11-svn-nested-git-design），那两种都不再失败；两种都认不出的只剩
+/// `.git` 本身受 SVN 管（`svn status` 不报它）。这些用例要的只是「预检失败」，换成这一种。
+fn add_nested_repo_with_git_dir_in_svn(fx: &SvnFixture) {
+    let wc = fx.wc();
+    let nested = wc.join("Code/Plugin");
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::write(nested.join("P.cs"), "x").unwrap();
     let ok = Command::new("git")
@@ -251,6 +256,9 @@ fn add_uncommitted_nested_repo(fx: &SvnFixture) {
         .unwrap()
         .success();
     assert!(ok);
+    svn(&wc, &["add", "Code/Plugin", "--non-interactive"]);
+    svn(&wc, &["commit", "-m", "plugin", "--non-interactive"]);
+    svn(&wc, &["update", "--non-interactive"]);
 }
 
 #[test]
@@ -282,7 +290,7 @@ fn a_nested_repo_is_still_caught_by_the_precheck() {
     // 预检原来靠「.gitignore 挡住 W-file」覆盖，那一类现在先被上面那道拦下；
     // 预检本身仍要在 `git add` 之前抓住别的不一致。
     let fx = svn_repo();
-    add_uncommitted_nested_repo(&fx);
+    add_nested_repo_with_git_dir_in_svn(&fx);
     let err = init_hybrid(&req(&fx)).expect_err("必须拦住");
     assert_eq!(err.code, "include_set_mismatch", "{}", err.message);
     assert!(err.message.contains("预检"), "实际：{}", err.message);
@@ -471,11 +479,11 @@ fn default_init_refuses_to_rename_a_versioned_gitignore() {
 #[test]
 fn a_failed_init_puts_the_renamed_gitignore_back() {
     // 反目标第 4 条：建库失败回退后，改了名的 .gitignore 必须改回来。
-    // 改名之后再让预检失败（没有提交的嵌套 git 仓库）。
+    // 改名之后再让预检失败（`.git` 也在 SVN 里的嵌套仓库）。
     let fx = svn_repo();
     let wc = fx.wc();
     std::fs::write(wc.join(".gitignore"), "*.cs\n").unwrap();
-    add_uncommitted_nested_repo(&fx);
+    add_nested_repo_with_git_dir_in_svn(&fx);
 
     let err = init_hybrid_with(&req(&fx), &choice(false, &[".gitignore"])).expect_err("必须失败");
     assert_eq!(err.code, "include_set_mismatch", "{}", err.message);
@@ -601,7 +609,7 @@ fn a_failed_init_reports_how_long_each_phase_took() {
     // 用户在自己机器的安装版上复现，而 Rust 日志插件只在 debug 构建启用——
     // 耗时只有放进错误正文，用户才看得到。
     let fx = svn_repo();
-    add_uncommitted_nested_repo(&fx);
+    add_nested_repo_with_git_dir_in_svn(&fx);
 
     let msg = init_hybrid(&req(&fx)).expect_err("必须拦住").message;
     let tail = msg
