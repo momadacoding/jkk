@@ -28,6 +28,7 @@ import {
   pinHeldBack,
   needsSvnUserPrompt,
   restorablePaths,
+  type DiskVerdict,
   type FollowOutcome,
   type FollowReport,
   type Leak,
@@ -1826,7 +1827,7 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
   const base = 'b'.repeat(40)
   const at = 'c'.repeat(40)
   const o = (
-    disk: { kind: 'usable' } | { kind: 'refused'; reason: string } | null,
+    disk: DiskVerdict | null,
     diskReady: boolean,
   ): Extract<FollowOutcome, { kind: 'needsManual' }> => ({
     kind: 'needsManual',
@@ -1873,6 +1874,34 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
     expect(f.diskLine).toBe('✗ 不能直接用磁盘上的内容：磁盘上还有冲突标记')
     expect(f.compare).toEqual({ kind: 'range', from: base, to: at, file: f.path, oldFile: null })
     expect(f.sides).toBe('左：SVN 新版本 r40177　右：你的提交')
+  })
+
+  it('磁盘上就是 SVN 新版本：能用，但写明提交里的改动会从分支上去掉，对比给出会去掉的是什么', () => {
+    const m = describeFollowConflictModel({
+      ...o({ kind: 'sameAsSvn' }, true),
+      details: [{ ...o({ kind: 'sameAsSvn' }, true).details![0], commit: at }],
+    })
+    expect(m.diskReady).toBe(true)
+    expect(m.warning).toBeNull()
+    const f = m.files[0]
+    expect(f.disk).toBe('sameAsSvn')
+    expect(f.diskLine).toBe(
+      '✓ 磁盘上就是 SVN 的新版本。用它跟进的话，你的提交对这个文件的改动会从分支上去掉。',
+    )
+    // 磁盘与左边相同，比它没意义：比你的提交，看清会去掉什么
+    expect(f.compare).toEqual({ kind: 'range', from: base, to: at, file: f.path, oldFile: null })
+    expect(f.sides).toBe('左：SVN 新版本 r40177　右：你的提交（这些改动会去掉）')
+    expect(m.action).toContain('不写工作区')
+    expect(m.action).toContain('1 个文件磁盘上就是 SVN 的新版本')
+    expect(m.action).toContain('reflog')
+    // 点按钮时交给后端核对：人看到的「会去掉」的文件
+    expect(m.sameAsSvn).toEqual([f.path])
+  })
+
+  it('只有合并结果能用时，按钮说明不提「从分支上去掉」', () => {
+    const m = describeFollowConflictModel(o({ kind: 'usable' }, true))
+    expect(m.action).not.toContain('去掉')
+    expect(m.sameAsSvn).toEqual([])
   })
 
   it('不内嵌冲突标记：预览只作为没有对比工具时的退路交给框', () => {
@@ -1934,6 +1963,24 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
     expect(s?.title).toBe('按磁盘内容解决的冲突')
     expect(s?.count).toBe(1)
     expect(describeFollowReport(report).sections.some((x) => x.id === 'diskResolved')).toBe(false)
+  })
+
+  it('按磁盘解决过时，丢弃的 commit 不再说「内容都已经在 SVN 上」（磁盘 = SVN 时提交里的改动是按选择去掉的）', () => {
+    const withDisk = describeFollowReport({
+      ...report,
+      dropped: [at],
+      diskResolved: [[at, ['Pkg/ProjA/Beta.lua']]],
+    })
+    const dropped = withDisk.sections.find((x) => x.id === 'dropped')
+    expect(dropped?.note).not.toContain('都已经在 SVN 上')
+    expect(dropped?.note).toContain('冲突框里的选择')
+    expect(dropped?.note).toContain('reflog')
+    const resolved = withDisk.sections.find((x) => x.id === 'diskResolved')
+    expect(resolved?.note).toContain('SVN 的新版本')
+    const plain = describeFollowReport({ ...report, dropped: [at] })
+    expect(plain.sections.find((x) => x.id === 'dropped')?.note).toBe(
+      '这些 commit 的内容都已经在 SVN 上，重放之后变空，不再保留。',
+    )
   })
 })
 

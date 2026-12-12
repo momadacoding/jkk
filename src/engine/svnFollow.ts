@@ -211,8 +211,14 @@ export interface ConflictDetail {
   commit?: string | null
 }
 
-/** 后端 `svn_follow::DiskVerdict`。 */
-export type DiskVerdict = { kind: 'usable' } | { kind: 'refused'; reason: string }
+/**
+ * 后端 `svn_follow::DiskVerdict`。`sameAsSvn`：磁盘上就是 SVN 的新版本，能用，但你的提交对这个文件的改动
+ * 会从分支上去掉（2026-12-12 决策日志）。
+ */
+export type DiskVerdict =
+  | { kind: 'usable' }
+  | { kind: 'sameAsSvn' }
+  | { kind: 'refused'; reason: string }
 
 /** 后端 `svn_follow::FollowOutcome`。 */
 export type FollowOutcome =
@@ -1100,7 +1106,7 @@ export function describeFollowReport(r: FollowReport): FollowReportModel {
       id: 'diskResolved',
       title: '按磁盘内容解决的冲突',
       level: 'info',
-      note: '这些文件重放时冲突，按你在冲突框里的选择直接用了磁盘上的内容（你在 SVN 里合并好的结果），commit 里就是磁盘上的样子。',
+      note: '这些文件重放时冲突，按你在冲突框里的选择直接用了磁盘上的内容（你在 SVN 里合并好的结果，或者就是 SVN 的新版本），commit 里就是磁盘上的样子。',
       groups: (r.diskResolved ?? []).map(([c, paths]) => ({
         label: commitLabel(c, r.commitSubjects),
         items: plain(paths),
@@ -1110,7 +1116,11 @@ export function describeFollowReport(r: FollowReport): FollowReportModel {
       id: 'dropped',
       title: '丢弃的 commit',
       level: 'info',
-      note: '这些 commit 的内容都已经在 SVN 上，重放之后变空，不再保留。',
+      // 磁盘 = SVN 时按冲突框的选择去掉的改动不一定在 SVN 上（2026-12-12 决策日志）
+      note:
+        (r.diskResolved ?? []).length > 0
+          ? '这些 commit 重放之后变空，不再保留：内容已经在 SVN 上，或者按你在冲突框里的选择用了磁盘上的内容。原来的提交还能在 reflog 里找到。'
+          : '这些 commit 的内容都已经在 SVN 上，重放之后变空，不再保留。',
       // 说明放主文字、hash 放灰色的 meta：`.follow-meta` 是 11px、最宽 45%，说明放进去照样难读
       groups: [{ label: '', items: r.dropped.map((c) => droppedItem(c, r.commitSubjects)) }],
     },
@@ -1303,7 +1313,7 @@ export interface FollowConflictFile {
   /** SVN 上是谁、在哪个 revision 改的。 */
   origin: string
   /** 能不能直接用磁盘上的内容；没探测过（旧后端）为 null。 */
-  disk: 'usable' | 'refused' | null
+  disk: DiskVerdict['kind'] | null
   /** ✓ / ✗ 那一行。`disk` 为 null 时没有。 */
   diskLine: string | null
   /** 「对比」打开的两侧；旧后端没给新基线时没有。 */
@@ -1329,6 +1339,11 @@ export interface FollowConflictModel {
   notes: string[]
   /** `files` 里所有的路径：点按钮时原样交给后端，作「冲突框列过的文件」。 */
   confirmed: string[]
+  /**
+   * 标成「磁盘上就是 SVN 的新版本」的文件：点按钮时交给后端核对，此刻的结论变了（人没看到「改动会去掉」）
+   * 就回到冲突框（独立 review 第 2 条）。
+   */
+  sameAsSvn: string[]
   /** 冲突框给人对比的新基线：点按钮时交给后端核对，SVN 又前进了就回到冲突框。旧后端没有。 */
   base: string | null
 }
@@ -1361,6 +1376,7 @@ export function describeFollowConflictModel(
     const d = byPath.get(path)
     const v = d?.disk ?? null
     const usable = v?.kind === 'usable'
+    // 磁盘与 SVN 新版本相同时比它没意义：比你的提交，看清点了按钮会去掉什么
     const compare: DiffTarget | null = !o.base
       ? null
       : usable
@@ -1375,14 +1391,19 @@ export function describeFollowConflictModel(
         ? null
         : v.kind === 'usable'
           ? '✓ 你已经在 SVN 里合并好了，磁盘上就是合并结果。'
-          : `✗ 不能直接用磁盘上的内容：${v.reason}`,
+          : v.kind === 'sameAsSvn'
+            ? '✓ 磁盘上就是 SVN 的新版本。用它跟进的话，你的提交对这个文件的改动会从分支上去掉。'
+            : `✗ 不能直接用磁盘上的内容：${v.reason}`,
       compare,
       sides: usable
         ? `左：SVN 新版本${rev(d)}　右：磁盘上的合并结果`
-        : `左：SVN 新版本${rev(d)}　右：你的提交`,
+        : v?.kind === 'sameAsSvn'
+          ? `左：SVN 新版本${rev(d)}　右：你的提交（这些改动会去掉）`
+          : `左：SVN 新版本${rev(d)}　右：你的提交`,
       preview: d?.preview ?? null,
     }
   })
+  const dropping = files.filter((f) => f.disk === 'sameAsSvn').length
   // 没有新基线（旧后端）就没法让后端核对冲突框对比的是哪个基线：不给磁盘按钮
   const diskReady = o.diskReady === true && !!o.base
   const n = o.files.length
@@ -1411,11 +1432,15 @@ export function describeFollowConflictModel(
     files,
     diskReady,
     action: diskReady
-      ? `点「${DISK_FOLLOW_LABEL}」：你的提交里${n > 1 ? '这些' : '这个'}文件会变成磁盘上的样子，不写工作区。`
+      ? `点「${DISK_FOLLOW_LABEL}」：你的提交里${n > 1 ? '这些' : '这个'}文件会变成磁盘上的样子，不写工作区。` +
+        (dropping > 0
+          ? `其中 ${dropping} 个文件磁盘上就是 SVN 的新版本：分支上的提交对它们的改动会去掉，只改了这些文件的提交会整个去掉（原来的提交还能在 reflog 里找到）。`
+          : '')
       : '这需要人来判断：点「手动跟进」，未提交的改动会先收起来，分支重放到新基线上，冲突由你解决，最后再把改动放回来。',
     warning: diskReady ? null : (describeManualFollow().warning ?? null),
     notes,
     confirmed: [...o.files],
+    sameAsSvn: files.filter((f) => f.disk === 'sameAsSvn').map((f) => f.path),
     base: o.base ?? null,
   }
 }

@@ -504,14 +504,16 @@ export function svnFollowAuto(path: string): Promise<Followed<AutoFollowOutcome>
 /**
  * 冲突框里的「用磁盘上的内容跟进」（设计 2026-11-25-follow-resolve-with-disk）：冲突文件直接用磁盘内容，
  * 不写工作区。`files` 是冲突框里列过的文件，`base` 是冲突框对比用的新基线；磁盘变了、不能用、或者 SVN
- * 又前进了时返回新的 `needsManual`，什么都不动。
+ * 又前进了时返回新的 `needsManual`，什么都不动。`sameAsSvn` 是冲突框里标成「磁盘上就是 SVN 的新版本」
+ * 的文件：此刻重探的结论与它不同（人没看到「改动会去掉」）也重画冲突框。
  */
 export function svnFollowWithDisk(
   path: string,
   files: string[],
   base: string,
+  sameAsSvn: string[],
 ): Promise<Followed<FollowOutcome>> {
-  return invoke<Followed<FollowOutcome>>('svn_follow_with_disk', { path, files, base })
+  return invoke<Followed<FollowOutcome>>('svn_follow_with_disk', { path, files, base, sameAsSvn })
 }
 
 /** 把崩溃留下的跟进走完，或回到一致状态后重新跟进。 */

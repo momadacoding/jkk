@@ -232,16 +232,18 @@ pub fn svn_follow(handle: AppHandle, path: String) -> Result<Followed<FollowOutc
 
 /// 冲突框里的「用磁盘上的内容跟进」（设计 2026-11-25-follow-resolve-with-disk）：冲突文件直接用
 /// 磁盘上的内容，不写工作区。`files` 是冲突框里列过的文件，`base` 是冲突框对比用的新基线。JS 侧：
-/// `invoke('svn_follow_with_disk', { path, files, base })`。与 [`svn_follow`] 一样带回发布之后的判定。
+/// `invoke('svn_follow_with_disk', { path, files, base, sameAsSvn })`；`same_as_svn` 是冲突框里标成
+/// 「磁盘上就是 SVN 的新版本」的文件。与 [`svn_follow`] 一样带回发布之后的判定。
 #[tauri::command(async)]
 pub fn svn_follow_with_disk(
     handle: AppHandle,
     path: String,
     files: Vec<String>,
     base: String,
+    same_as_svn: Vec<String>,
 ) -> Result<Followed<FollowOutcome>, GitError> {
     with_watch_suspended(&handle, &path, || {
-        follow_with_disk(&path, &new_opid(), &files, &base).map(Followed::from)
+        follow_with_disk(&path, &new_opid(), &files, &base, &same_as_svn).map(Followed::from)
     })
 }
 

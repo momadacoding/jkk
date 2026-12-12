@@ -15,7 +15,8 @@ use app_lib::engine::git_cli::run_git;
 use app_lib::engine::svn_config::{read_config, write_config};
 use app_lib::engine::svn_follow::fault;
 use app_lib::engine::svn_follow::{
-    follow, follow_auto, AutoFollowOutcome, Evidence, FollowOutcome, FollowReport,
+    follow, follow_auto, follow_with_disk, AutoFollowOutcome, ConflictDetail, DiskVerdict,
+    Evidence, FollowOutcome, FollowReport,
 };
 use app_lib::engine::svn_follow_index::StageDecision;
 use app_lib::engine::svn_follow_mark::{mark_path, write_mark};
@@ -23,6 +24,8 @@ use app_lib::engine::svn_leak::Leak;
 use app_lib::engine::tsvn_hook_cli::{parse_hook_args, run_hook};
 use app_lib::engine::tsvn_hooks::HookHealth;
 use app_lib::engine::tsvn_inbox::{inbox_dir, write_event, TsvnEvent, WarnedHunk};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::Command;
 use svn_fixtures::{hybrid_with_colleague, svn_cmd, SvnFixture};
 
@@ -1408,4 +1411,349 @@ fn a_whole_path_that_was_a_directory_earlier_does_not_break_the_follow() {
         FollowOutcome::Done { .. } | FollowOutcome::NeedsManual { .. } => {}
         other => panic!("不能是内部错误：{other:?}"),
     }
+}
+
+// —— 修法 C：跟进前磁盘已等于 SVN 的冲突文件，冲突框里「用磁盘上的内容跟进」能用
+// （决策日志 2026-12-12-follow-disk-equals-svn） ——
+
+const FINAL: &str = "1\n2\n3\n4\n5\n6\n7\nfinal\n";
+
+/// 工作区里除 `.git`、`.svn` 以外的每个文件：内容与修改时刻。跟进不写磁盘，前后必须完全相同。
+fn wc_files(fx: &SvnFixture) -> BTreeMap<String, (Vec<u8>, std::time::SystemTime)> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, (Vec<u8>, std::time::SystemTime)>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == ".git" || name == ".svn" {
+                continue;
+            }
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let mtime = e.metadata().unwrap().modified().unwrap();
+                out.insert(rel, (std::fs::read(&p).unwrap(), mtime));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(&fx.wc(), &fx.wc(), &mut out);
+    out
+}
+
+/// 现场的形状：work 上 A 只有两个落后的中间版本（C1 带调试行 B、最后一行 mid1；C2 删了调试行、
+/// 最后一行 mid2），另有一个别的本地提交；磁盘上是最终版（没提交给 git），用 TortoiseSVN 交了。
+/// 分支顶端 ≠ SVN，C1 单独核对不通过（调试行不在 SVN 上），重放在最后一行冲突，C2 接着也冲突。
+/// 返回 (C1, C2)。
+fn behind_with_final_on_disk(fx: &SvnFixture) -> (String, String) {
+    seed_lines(fx, A);
+    write(fx, A, "1\n2\nB\n3\n4\n5\n6\n7\nmid1\n");
+    let c1 = commit_all(fx, "中间版本一，带调试行");
+    write(fx, A, "1\n2\n3\n4\n5\n6\n7\nmid2\n");
+    let c2 = commit_all(fx, "中间版本二");
+    write(fx, B, "b-local\n");
+    commit_all(fx, "别的本地工作");
+    write(fx, A, FINAL);
+    mark_at(fx, 1_000);
+    hook_commit(fx, A, 2_000, 2_100);
+    (c1, c2)
+}
+
+fn porcelain(fx: &SvnFixture, rel: &str) -> String {
+    git(fx, &["status", "--porcelain", "--", rel])
+}
+
+/// 冲突框：(`files`, `details`, `disk_ready`)。不是冲突框就失败。
+fn dialog(o: FollowOutcome) -> (Vec<String>, Vec<ConflictDetail>, bool) {
+    match o {
+        FollowOutcome::NeedsManual {
+            files,
+            details,
+            disk_ready,
+            stale_disk,
+            ..
+        } => {
+            assert!(!stale_disk);
+            (files, details, disk_ready)
+        }
+        other => panic!("应当 NeedsManual：{other:?}"),
+    }
+}
+
+/// 冲突框里标成「磁盘上就是 SVN 的新版本」的文件，与前端 `FollowConflictModel.sameAsSvn` 同样取法。
+fn same_listed(details: &[ConflictDetail]) -> Vec<String> {
+    details
+        .iter()
+        .filter(|d| d.disk == Some(DiskVerdict::SameAsSvn))
+        .map(|d| d.path.clone())
+        .collect()
+}
+
+/// 冲突框里点「用磁盘上的内容跟进」：交回冲突框列过的文件、对比用的新基线、标成 SVN 版本的文件。
+fn click_disk_raw(fx: &SvnFixture, files: &[String], details: &[ConflictDetail]) -> FollowOutcome {
+    let base = oid(fx, "svn/base");
+    follow_with_disk(&fx.wc_str(), "op2", files, &base, &same_listed(details))
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+        .0
+}
+
+fn click_disk(fx: &SvnFixture, files: &[String], details: &[ConflictDetail]) -> FollowReport {
+    match click_disk_raw(fx, files, details) {
+        FollowOutcome::Done { report } => *report,
+        other => panic!("点了磁盘按钮应当 Done：{other:?}"),
+    }
+}
+
+#[test]
+fn intermediate_commits_can_follow_the_disk_when_it_equals_svn() {
+    // 现场：分支顶端 ≠ SVN、每个提交单独核对都不通过，重放冲突；磁盘内容判定原来以「分支上有 2 个提交
+    // 改过它」拒绝，只剩手动跟进（连撞 20 轮）。跟进前磁盘 = 新基线：冲突框给磁盘按钮，A 只列一次；
+    // 不点就什么都不换。点了之后不冲突，两个中间版本变空丢掉，磁盘一个字节、一个修改时刻都不变
+    let fx = hybrid_with_colleague();
+    let (c1, c2) = behind_with_final_on_disk(&fx);
+    let _h = healthy();
+    let before = wc_files(&fx);
+    let head = oid(&fx, "HEAD");
+
+    let (files, details, ready) = dialog(follow(&fx.wc_str(), "op1").unwrap());
+
+    assert!(ready, "{details:?}");
+    assert_eq!(files, vec![A.to_string()]);
+    assert_eq!(details.len(), 1, "{details:?}");
+    assert_eq!(details[0].disk, Some(DiskVerdict::SameAsSvn));
+    assert_eq!(details[0].commit.as_deref(), Some(c1.as_str()));
+    assert_eq!(oid(&fx, "HEAD"), head, "不点按钮，分支不动");
+
+    let rep = click_disk(&fx, &files, &details);
+
+    assert!(
+        rep.dropped.contains(&c1) && rep.dropped.contains(&c2),
+        "{:?}",
+        rep.dropped
+    );
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), FINAL.trim_end());
+    assert_eq!(show(&fx, "HEAD:Code/B.cs"), "b-local");
+    assert_eq!(wc_files(&fx), before, "跟进不能动磁盘");
+    assert_eq!(porcelain(&fx, A), "", "跟进之后 A 应当是干净的");
+}
+
+#[test]
+fn auto_follow_does_not_drop_commits_because_the_disk_equals_svn() {
+    // 冲突要人判断（设计 2026-11-25 方案 C 否决、条件 7）：自动跟进照旧停下，一个 ref 都不动
+    let fx = hybrid_with_colleague();
+    behind_with_final_on_disk(&fx);
+    let _h = healthy();
+    let head = oid(&fx, "HEAD");
+
+    match auto(&fx) {
+        AutoFollowOutcome::Skipped { conflict, .. } => assert!(conflict.is_some()),
+        other => panic!("应当停下：{other:?}"),
+    }
+    assert_eq!(oid(&fx, "HEAD"), head);
+}
+
+#[test]
+fn feature_reverted_and_rewritten_with_the_tip_equal_to_svn_follows_without_a_dialog() {
+    // 对照（0.10.8 已能处理）：加功能 → git revert → 重写，最终版交 SVN。分支顶端 = SVN，
+    // 走 F2 ① 的「顶端 = 新基线」整条换，不冲突，三个提交都换掉、变空丢掉
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nfeature\n");
+    let c1 = commit_all(&fx, "加功能");
+    git(&fx, &["revert", "--no-edit", &c1]);
+    let c2 = oid(&fx, "HEAD");
+    write(&fx, A, FINAL);
+    let c3 = commit_all(&fx, "重写");
+    write(&fx, B, "b-local\n");
+    commit_all(&fx, "别的本地工作");
+    mark_at(&fx, 1_000);
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+    let before = wc_files(&fx);
+
+    let rep = done(&fx);
+
+    assert!(rep.not_rewritten.is_empty(), "{:?}", rep.not_rewritten);
+    for c in [&c1, &c2, &c3] {
+        assert!(rep.dropped.contains(c), "{c} 应当丢掉：{:?}", rep.dropped);
+    }
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), FINAL.trim_end());
+    assert_eq!(wc_files(&fx), before);
+}
+
+#[test]
+fn the_disk_button_stays_off_when_the_disk_has_more_than_svn() {
+    // 反例：交完 SVN 之后磁盘上又改了（没交），磁盘 ≠ 新基线。与改动之前相同：两个提交改过它，
+    // 分不出磁盘内容该归到哪个，不给磁盘按钮
+    let fx = hybrid_with_colleague();
+    behind_with_final_on_disk(&fx);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nfinal\nlocal\n");
+    let _h = healthy();
+    let before = wc_files(&fx);
+
+    let (files, details, ready) = dialog(follow(&fx.wc_str(), "op1").unwrap());
+
+    assert!(!ready);
+    assert_eq!(files, vec![A.to_string()]);
+    match &details[0].disk {
+        Some(DiskVerdict::Refused { reason }) => {
+            assert!(reason.contains("2 个提交改过它"), "{reason}")
+        }
+        other => panic!("应当不能用：{other:?}"),
+    }
+    assert_eq!(wc_files(&fx), before);
+}
+
+#[test]
+fn a_change_undone_on_disk_leaves_the_history_only_after_the_click() {
+    // 语义代价（设计 2026-12-11 §6）：C1 在第一行加了 mine、最后一行改成 x；用户为了只提交最后一行，
+    // 临时把 mine 从磁盘上撤掉、最后一行改成 final 交了 TortoiseSVN（「部分提交」）。磁盘 = SVN，
+    // 和现场分不开。不点按钮时 mine 留在分支上；点了，C1 整个去掉，mine 只在原来的提交和 reflog 里
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "mine\n2\n3\n4\n5\n6\n7\nx\n");
+    let c1 = commit_all(&fx, "改了两处");
+    let branch = git(&fx, &["symbolic-ref", "--short", "HEAD"]);
+    write(&fx, A, FINAL);
+    mark_at(&fx, 1_000);
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+    let before = wc_files(&fx);
+
+    let (files, details, ready) = dialog(follow(&fx.wc_str(), "op1").unwrap());
+    assert!(ready, "{details:?}");
+    assert_eq!(details[0].disk, Some(DiskVerdict::SameAsSvn));
+    assert!(
+        show(&fx, "HEAD:Code/A.cs").starts_with("mine\n"),
+        "不点不换"
+    );
+
+    let rep = click_disk(&fx, &files, &details);
+
+    assert!(rep.dropped.contains(&c1), "{:?}", rep.dropped);
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), FINAL.trim_end());
+    assert_eq!(wc_files(&fx), before);
+    assert!(show(&fx, &format!("{c1}:Code/A.cs")).starts_with("mine\n"));
+    let reflog = git(&fx, &["reflog", "--format=%H", &branch]);
+    assert!(
+        reflog.lines().any(|l| l == c1),
+        "原来的分支顶端应当还在 reflog 里：{reflog}"
+    );
+}
+
+#[test]
+fn a_later_commit_touching_another_part_of_the_file_keeps_the_disk_button_off() {
+    // C1 改最后一行（冲突），C2 只改第一行（重放不冲突，叠在 SVN 版本上）。按 SVN 版本解决 C1 之后，
+    // 分支上的 A = SVN 版本 + C2 的第一行，不是磁盘上的样子；冲突框不能说「会变成磁盘上的样子、改动会
+    // 去掉」，所以不给按钮，硬点也什么都不动（2026-12-12 独立 review 第 1 条）
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    // 调试行 B 不在 SVN 上：C1 单独核对不通过，不会被整个换掉
+    write(&fx, A, "1\n2\n3\n4\nB\n5\n6\n7\nmid1\n");
+    commit_all(&fx, "中间版本一，带调试行");
+    write(&fx, A, "one\n2\n3\n4\nB\n5\n6\n7\nmid1\n");
+    commit_all(&fx, "只改第一行");
+    write(&fx, A, FINAL);
+    mark_at(&fx, 1_000);
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+    let head = oid(&fx, "HEAD");
+
+    let (files, details, ready) = dialog(follow(&fx.wc_str(), "op1").unwrap());
+    assert!(!ready, "{details:?}");
+    match &details[0].disk {
+        Some(DiskVerdict::Refused { reason }) => {
+            assert!(reason.contains("别的提交改过这个文件"), "{reason}")
+        }
+        other => panic!("应当不能用：{other:?}"),
+    }
+
+    let (_, again, ready) = dialog(click_disk_raw(&fx, &files, &details));
+    assert!(!ready, "{again:?}");
+    assert_eq!(oid(&fx, "HEAD"), head, "什么都没动");
+}
+
+#[test]
+fn a_local_only_commit_is_not_resolved_to_svn_by_the_disk() {
+    // Local-Only 提交冲突、磁盘 = SVN（磁盘上没有补丁）：用 SVN 那一边等于把补丁丢掉，不给磁盘按钮
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\npatch\n");
+    let l = commit_all(&fx, L_MSG);
+    write(&fx, A, FINAL);
+    mark_at(&fx, 1_000);
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+
+    let (_, details, ready) = dialog(follow(&fx.wc_str(), "op1").unwrap());
+
+    assert!(!ready);
+    assert_eq!(details[0].commit.as_deref(), Some(l.as_str()));
+    match &details[0].disk {
+        Some(DiskVerdict::Refused { reason }) => assert!(reason.contains("Local-Only"), "{reason}"),
+        other => panic!("应当不能用：{other:?}"),
+    }
+}
+
+#[test]
+fn a_branch_sharing_an_intermediate_commit_keeps_its_content_after_the_click() {
+    // 按磁盘解决的结果不进跨分支共享的重放结果（`ReplayOpts::resolved`）：side 从带调试行的 C1 分出去，
+    // 点了按钮之后 side 上的调试行还在
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "1\n2\nB\n3\n4\n5\n6\n7\nmid1\n");
+    commit_all(&fx, "中间版本一，带调试行");
+    git(&fx, &["branch", "side"]);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nmid2\n");
+    commit_all(&fx, "中间版本二");
+    write(&fx, A, FINAL);
+    mark_at(&fx, 1_000);
+    hook_commit(&fx, A, 2_000, 2_100);
+    let _h = healthy();
+
+    let (files, details, ready) = dialog(follow(&fx.wc_str(), "op1").unwrap());
+    assert!(ready);
+    click_disk(&fx, &files, &details);
+
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), FINAL.trim_end());
+    let side = show(&fx, "side:Code/A.cs");
+    assert!(side.contains("\nB\n"), "side 上的调试行不能丢：{side}");
+}
+
+#[test]
+fn a_file_deleted_on_disk_and_in_svn_still_follows() {
+    // 两边都没有这个文件：work 上改过 D 的中间版本，磁盘上删掉并用 TortoiseSVN 提交了删除。改动之前
+    // 就能跟（逐个核对把删除当整个文件的操作放行），修法 C 不另开分支；钉住它不退化（决策日志）
+    const D: &str = "Code/D.cs";
+    let fx = hybrid_with_colleague();
+    write(&fx, D, "1\n2\n3\n4\n5\n6\n7\n8\n");
+    svn_cmd(&fx.wc(), &["add", "--non-interactive", "--", D]);
+    tortoise_commit(&fx, D);
+    {
+        let _h = healthy();
+        done(&fx);
+    }
+    write(&fx, D, "1\n2\n3\n4\n5\n6\n7\nmid\n");
+    let c1 = commit_all(&fx, "中间版本");
+    write(&fx, B, "b-local\n");
+    commit_all(&fx, "别的本地工作");
+    // 磁盘上还是中间版本，svn 要 --force 才肯删
+    svn_cmd(
+        &fx.wc(),
+        &["delete", "--force", "--non-interactive", "--", D],
+    );
+    mark_at(&fx, 1_000);
+    hook_commit(&fx, D, 2_000, 2_100);
+    let _h = healthy();
+    let before = wc_files(&fx);
+
+    let rep = done(&fx);
+
+    assert!(rep.dropped.contains(&c1), "{:?}", rep.dropped);
+    assert_eq!(git(&fx, &["ls-tree", "HEAD", "--", D]), "");
+    assert_eq!(wc_files(&fx), before);
 }
