@@ -1,16 +1,17 @@
 import { useCallback, useState } from 'react'
 import { planCustomCommand, type CommandContext } from '../engine/customCommands'
 import { toErrorMessage } from '../engine/errors'
-import { useCustomCommands } from '../store/customCommandsStore'
+import type { CustomCommandsApi } from '../store/customCommandsStore'
 import { ContextMenu, useContextMenu } from './ContextMenu'
 
 /**
  * 工具栏右侧的自定义命令组。
  *
  * 命令是启动外部程序，毫秒级返回，所以不做 busy 态——那是留给 fetch/push 的。
+ * 命令列表由 RepoTab 读一份传进来（`custom`），与命令面板共用，两边不会不一致。
  */
-export function CustomCommandBar({ context }: { context: CommandContext }) {
-  const { commands, error, reload, run, openConfig } = useCustomCommands()
+export function CustomCommandBar({ context, custom }: { context: CommandContext; custom: CustomCommandsApi }) {
+  const { commands, error, reload, run, openConfig } = custom
   const { menu, open, close } = useContextMenu()
   const [failure, setFailure] = useState<string | null>(null)
 

@@ -9,7 +9,7 @@
 | 1 后端截断修复 + `list_head_files` | 完成 | `src-tauri/src/engine/tree.rs`、`commands/tree.rs`、`lib.rs`、`tests/tree.rs`、`src/engine/types.ts`、`src/store/repoStore.ts` | `cargo test --test tree --test commands_are_async` 9/9；fmt、clippy、`pnpm build` 通过 |
 | 2 匹配 / 排序 / 快捷键 | 完成 | `src/engine/commandPalette.ts`、`tests/vitest/commandPalette.test.ts` | vitest 27/27（20 万路径筛选含在内，整文件 81ms） |
 | 3 条目构造 | 完成 | `src/engine/paletteEntries.ts`、`tests/vitest/paletteEntries.test.ts` | vitest 24/24；`pnpm build` 通过 |
-| 4 工具栏执行器与自定义命令共用 | 未开始 | | |
+| 4 工具栏执行器与自定义命令共用 | 完成 | `Toolbar.tsx`、`CustomCommandBar.tsx`、`customCommandsStore.ts`、`RepoTab.tsx`、`tests/vitest/Toolbar.test.tsx` | Toolbar 14/14；全量 `pnpm test` 128 文件 2456 条通过；`pnpm build` 通过 |
 | 5 `CommandPalette` 组件 + 布局场景 | 未开始 | | |
 | 6 接入 App / RepoTab + 手工验证 | 未开始 | | |
 | 7 收尾（全量验证、README、独立 review、PR） | 未开始 | | |
@@ -33,3 +33,9 @@
 - **偏离计划**：`RepoHandlers.runCustom` 收下标而不是 id。自定义命令的 id 允许重复（`CustomCommandBar` 的 key 也因此带下标），按 id 找会总是执行第一条同名命令。
 - **计划没写的坑**：远程分支要排除 `*/HEAD`（`refs/remotes/origin/HEAD` 是指向默认分支的符号引用），否则「检出为本地分支」会建出叫 `HEAD` 的分支。已加测试。
 - **偏离计划**：条目的二级文字定为：标签「当前 / 已打开」、最近仓库「最近」、远程分支「远程」、worktree 显示其分支、自定义命令「自定义命令」（计划留给实现者）。
+
+### Task 4
+
+- **计划没写的坑**：`RepoTab` 在 1124 行附近有早退（`state.loading && commits.length === 0` 时返回 Loading）。新 hook 若放在 render 前（计划暗示的位置）就成了按条件调用，loading 切换时 React 的 hook 顺序会乱。改放到早退之前。
+- **偏离计划**：SVN 的 `handleSvnUpdate` / `handleSvnDeliver` 在早退之后才由 `createSvnSync*Flow` 建出来，执行器拿不到。用 `svnFlowRef` 在 render 末尾转交，执行器收两个稳定的包装函数。Task 6 的 provider 同理，必须放在早退之前。
+- **为什么这么改是安全的**：`useToolbarRunner` 的逻辑与原 `Toolbar.run` 逐行相同（确认 → busy → onRun → finally 复位）；SVN 两个按钮原来 `void onSvnUpdate().finally(...)`，现在 `try/finally` 包同一调用，失败时同样复位、同样把异常抛给调用方。`askConfirm(` 仍只出现在 `Toolbar.tsx`，守卫测试照常通过。

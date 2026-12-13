@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react'
 import { askConfirm } from '../engine/confirm'
 import type { CommandContext } from '../engine/customCommands'
+import type { CustomCommandsApi } from '../store/customCommandsStore'
 import type { UpstreamInfo } from '../engine/types'
 import {
   planToolbarAction,
@@ -43,6 +44,78 @@ interface ToolbarProps {
    * （`svnBlockedReason` 非空）置灰：纳入会移动基线，与「更新」「交付」同一道门。
    */
   onOpenExtensions?: () => void
+  /**
+   * 外部的执行器（RepoTab 里调一次 `useToolbarRunner`，同时交给命令面板）。传了就用它：
+   * 面板里执行 Push 时按钮同样显示执行中、同样置灰，两边不会并发。没传就用组件自己的。
+   */
+  runner?: ToolbarRunner
+  /** 自定义命令（RepoTab 里只读一份，同时交给命令面板，两边列表一致）。 */
+  customCommands: CustomCommandsApi
+}
+
+/** 工具栏动作的执行器：确认框、执行中状态、真正的调用。 */
+export interface ToolbarRunner {
+  busy: ToolbarAction | null
+  updating: boolean
+  delivering: boolean
+  /** 含 Force push 的确认框；不同意就什么都不做。 */
+  run: (action: ToolbarAction, ctrl: boolean) => Promise<void>
+  svnUpdate: () => Promise<void>
+  svnDeliver: () => Promise<void>
+}
+
+/**
+ * 工具栏按钮和命令面板共用的执行器。定义在这个文件里是有意的：原生确认框 `askConfirm`
+ * 只许出现在 `Toolbar.tsx`（`dialogGuards.test.ts`），面板经由这里执行 Force push 才会照样被问一句。
+ */
+export function useToolbarRunner(opts: {
+  branch: string
+  onRun: (command: string, args: Record<string, unknown>) => Promise<void>
+  onSvnUpdate?: () => Promise<void>
+  onSvnDeliver?: () => Promise<void>
+}): ToolbarRunner {
+  const { branch, onRun, onSvnUpdate, onSvnDeliver } = opts
+  const [busy, setBusy] = useState<ToolbarAction | null>(null)
+  const [updating, setUpdating] = useState(false)
+  const [delivering, setDelivering] = useState(false)
+
+  /**
+   * 变体只看触发那一下有没有按着 Ctrl（`e.ctrlKey`），不另记「Ctrl 按下了」的状态：
+   * 按钮上看不出 Ctrl 状态，记下的状态一旦因为 keyup 丢失而卡住（按着 Ctrl 切走窗口、
+   * keyup 被原生确认框吃掉），普通点击就会在毫不知情的情况下跑成变体。
+   */
+  const run = useCallback(async (action: ToolbarAction, ctrl: boolean) => {
+    const plan = planToolbarAction(action, ctrl, branch)
+    if (plan.confirm && !(await askConfirm(plan.confirm, 'Force push'))) return
+    setBusy(action)
+    try {
+      await onRun(plan.command, plan.args)
+    } finally {
+      setBusy(null)
+    }
+  }, [branch, onRun])
+
+  const svnUpdate = useCallback(async () => {
+    if (!onSvnUpdate) return
+    setUpdating(true)
+    try {
+      await onSvnUpdate()
+    } finally {
+      setUpdating(false)
+    }
+  }, [onSvnUpdate])
+
+  const svnDeliver = useCallback(async () => {
+    if (!onSvnDeliver) return
+    setDelivering(true)
+    try {
+      await onSvnDeliver()
+    } finally {
+      setDelivering(false)
+    }
+  }, [onSvnDeliver])
+
+  return { busy, updating, delivering, run, svnUpdate, svnDeliver }
 }
 
 export function Toolbar({
@@ -58,7 +131,12 @@ export function Toolbar({
   checkBlockedReason = null,
   onOpenHooks,
   onOpenExtensions,
+  runner,
+  customCommands,
 }: ToolbarProps) {
+  // 两个都无条件调用（hook 不能按条件调）；传了外部执行器就只用外部那个
+  const own = useToolbarRunner({ branch, onRun, onSvnUpdate, onSvnDeliver })
+  const { busy, updating, delivering, run, svnUpdate, svnDeliver } = runner ?? own
   const { menu: svnMenu, openAt: openSvnMenu, close: closeSvnMenu } = useContextMenu()
   const svnMenuItems: MenuItem[] = [
     ...(onCheckBaseline
@@ -79,27 +157,8 @@ export function Toolbar({
         }]
       : []),
   ]
-  const [busy, setBusy] = useState<ToolbarAction | null>(null)
-  const [updating, setUpdating] = useState(false)
-  const [delivering, setDelivering] = useState(false)
   // 更新与交付同一时间只走一个（流程层的 running 也拦着，这里让按钮看得出来）
   const svnBusy = updating || delivering
-
-  /**
-   * 变体只看点击那一下有没有按着 Ctrl（`e.ctrlKey`），不另记「Ctrl 按下了」的状态：
-   * 按钮上看不出 Ctrl 状态，记下的状态一旦因为 keyup 丢失而卡住（按着 Ctrl 切走窗口、
-   * keyup 被原生确认框吃掉），普通点击就会在毫不知情的情况下跑成变体。
-   */
-  const run = useCallback(async (action: ToolbarAction, ctrl: boolean) => {
-    const plan = planToolbarAction(action, ctrl, branch)
-    if (plan.confirm && !(await askConfirm(plan.confirm, 'Force push'))) return
-    setBusy(action)
-    try {
-      await onRun(plan.command, plan.args)
-    } finally {
-      setBusy(null)
-    }
-  }, [branch, onRun])
 
   /** Pull 显示落后数、Push 显示领先数；没有上游就不显示。 */
   const badge = (action: ToolbarAction): number => {
@@ -120,10 +179,7 @@ export function Toolbar({
           className="toolbar-button"
           disabled={busy !== null || svnBusy || svnBlockedReason !== null}
           title={svnBlockedReason ?? undefined}
-          onClick={() => {
-            setUpdating(true)
-            void onSvnUpdate().finally(() => setUpdating(false))
-          }}
+          onClick={() => void svnUpdate()}
           data-action="svn-update"
         >
           {updating ? '…' : '更新'}
@@ -134,10 +190,7 @@ export function Toolbar({
           className="toolbar-button"
           disabled={busy !== null || svnBusy || svnBlockedReason !== null}
           title={svnBlockedReason ?? undefined}
-          onClick={() => {
-            setDelivering(true)
-            void onSvnDeliver().finally(() => setDelivering(false))
-          }}
+          onClick={() => void svnDeliver()}
           data-action="svn-deliver"
         >
           {delivering ? '…' : '交付'}
@@ -194,7 +247,7 @@ export function Toolbar({
         )
       })}
       <span className="toolbar-spacer" />
-      <CustomCommandBar context={commandContext} />
+      <CustomCommandBar context={commandContext} custom={customCommands} />
     </div>
   )
 }

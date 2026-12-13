@@ -17,7 +17,8 @@ import { CommitDetailView } from './CommitDetailView'
 import { LocalChangesView } from './LocalChangesView'
 import { FileHistoryView } from './FileHistoryView'
 import { graphSelectionFor, type FileHistoryTarget } from '@/engine/fileHistory'
-import { Toolbar } from './Toolbar'
+import { Toolbar, useToolbarRunner } from './Toolbar'
+import { useCustomCommands } from '../store/customCommandsStore'
 import { runGitOp } from './gitOpRunner'
 import { StashView } from './StashView'
 import {
@@ -1120,6 +1121,19 @@ export function RepoTab({
     }
   }
 
+  // 工具栏与命令面板共用：同一份执行中状态（不并发、两边都置灰）、同一份自定义命令列表。
+  // 必须放在下面的早退之前（hook 不能按条件调用）；SVN 两个流程在早退之后才建出来，经 ref 转交
+  const svnFlowRef = useRef<{ update?: () => Promise<void>; deliver?: () => Promise<void> }>({})
+  const runSvnUpdate = useCallback(async () => { await svnFlowRef.current.update?.() }, [])
+  const runSvnDeliver = useCallback(async () => { await svnFlowRef.current.deliver?.() }, [])
+  const toolbarRunner = useToolbarRunner({
+    branch: state.head,
+    onRun: runToolbar,
+    onSvnUpdate: runSvnUpdate,
+    onSvnDeliver: runSvnDeliver,
+  })
+  const customCommands = useCustomCommands()
+
   if (state.loading && state.commits.length === 0) return <div style={{ padding: 16 }}>Loading...</div>
 
   // 「有 `.svn` 无 `.git`」不是错误，是一个还没走的流程（spec §6.1）。
@@ -1527,6 +1541,9 @@ export function RepoTab({
       }
     : null
 
+  // 交给上面（早退之前）的执行器：这两个流程在早退之后才建出来
+  svnFlowRef.current = { update: handleSvnUpdate, deliver: handleSvnDeliver }
+
   return (
     <div className="repo-tab">
       {stateBanner && (
@@ -1615,6 +1632,8 @@ export function RepoTab({
         )}
         onOpenHooks={() => void openHooks()}
         onOpenExtensions={openExtensions}
+        runner={toolbarRunner}
+        customCommands={customCommands}
       />
       {extensionsDialog && (
         <SvnExtensionsDialog
