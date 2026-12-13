@@ -8,7 +8,7 @@
 |---|---|---|---|
 | 1 后端截断修复 + `list_head_files` | 完成 | `src-tauri/src/engine/tree.rs`、`commands/tree.rs`、`lib.rs`、`tests/tree.rs`、`src/engine/types.ts`、`src/store/repoStore.ts` | `cargo test --test tree --test commands_are_async` 9/9；fmt、clippy、`pnpm build` 通过 |
 | 2 匹配 / 排序 / 快捷键 | 完成 | `src/engine/commandPalette.ts`、`tests/vitest/commandPalette.test.ts` | vitest 27/27（20 万路径筛选含在内，整文件 81ms） |
-| 3 条目构造 | 未开始 | | |
+| 3 条目构造 | 完成 | `src/engine/paletteEntries.ts`、`tests/vitest/paletteEntries.test.ts` | vitest 24/24；`pnpm build` 通过 |
 | 4 工具栏执行器与自定义命令共用 | 未开始 | | |
 | 5 `CommandPalette` 组件 + 布局场景 | 未开始 | | |
 | 6 接入 App / RepoTab + 手工验证 | 未开始 | | |
@@ -27,3 +27,9 @@
 - **计划的错误**：计划里「连续命中比分散命中分高」用 `l_o_g` 作分散样本，但 `_` 之后算单词开头会加分，`l_o_g` 反而比 `login` 分高，用例与打分规则矛盾。改用 `lxoxg`。
 - **偏离计划**：查询里的空白一律忽略（计划没写）。不这样的话输入 `feat login` 匹配不到 `feat/login`；「分支 log」仍能按组名命中，因为组名匹配对的是「组名 label」整串。
 - **偏离计划**：`rankFiles` 同分时短路径在前（计划没写排序的次级键）。
+
+### Task 3
+
+- **偏离计划**：`RepoHandlers.runCustom` 收下标而不是 id。自定义命令的 id 允许重复（`CustomCommandBar` 的 key 也因此带下标），按 id 找会总是执行第一条同名命令。
+- **计划没写的坑**：远程分支要排除 `*/HEAD`（`refs/remotes/origin/HEAD` 是指向默认分支的符号引用），否则「检出为本地分支」会建出叫 `HEAD` 的分支。已加测试。
+- **偏离计划**：条目的二级文字定为：标签「当前 / 已打开」、最近仓库「最近」、远程分支「远程」、worktree 显示其分支、自定义命令「自定义命令」（计划留给实现者）。
