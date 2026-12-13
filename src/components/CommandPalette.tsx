@@ -155,13 +155,21 @@ export function CommandPalette({ entries, recent, listFiles, onPickFile, onDone,
   }
 
   const execute = (index: number) => {
-    const row = rows[index]
-    if (!row || row.disabledReason !== null) return
     if (step.kind === 'files') {
-      onPickFile(row.key, step.tab)
+      // 防抖还没把输入同步到 fileQuery 时，rows 还是上一次的结果；
+      // 打完字立刻回车的人要的是刚输入的那个，就地算一次第一名
+      let path = rows[index]?.key
+      if (query !== fileQuery) {
+        if (files.kind !== 'loaded') return
+        path = rankFiles(files.listing.paths, query, 1)[0]?.path
+      }
+      if (path === undefined) return
+      onPickFile(path, step.tab)
       onDone(step.entryId)
       return
     }
+    const row = rows[index]
+    if (!row || row.disabledReason !== null) return
     const entry = entries.find((e) => e.id === row.key)
     if (!entry) return
     if (entry.action.kind === 'pick-file') {

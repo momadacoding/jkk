@@ -12,7 +12,7 @@
 | 4 工具栏执行器与自定义命令共用 | 完成 | `Toolbar.tsx`、`CustomCommandBar.tsx`、`customCommandsStore.ts`、`RepoTab.tsx`、`tests/vitest/Toolbar.test.tsx` | Toolbar 14/14；全量 `pnpm test` 128 文件 2456 条通过；`pnpm build` 通过 |
 | 5 `CommandPalette` 组件 + 布局场景 | 完成 | `src/components/CommandPalette.tsx`、`src/styles.css`、`tests/layout/{scenarios.ts,harness.tsx}`、`tests/vitest/CommandPalette.test.tsx`；顺带改 `commandPalette.ts`、`paletteEntries.ts`（keywords） | CommandPalette 19/19；全量 `pnpm test` 129 文件 2478 条；`pnpm build`；`pnpm test:layout` 277/277（含 palette-long 两种窗口尺寸 10 条） |
 | 6 接入 App / RepoTab + 手工验证 | 完成 | `src/App.tsx`、`src/components/RepoTab.tsx`、`src/components/useRegisterWhileActive.ts`、`src/engine/paletteEntries.ts`（`RepoPaletteProvider`）、`tests/vitest/useRegisterWhileActive.test.tsx` | 4/4；全量 `pnpm test` 2482 条、`pnpm build`；`pnpm tauri dev`（核对为本 worktree 的 app.exe）+ CDP 在 fixture 仓库上 19 项全过，见下 |
-| 7 收尾（全量验证、README、独立 review、PR） | 未开始 | | |
+| 7 收尾（全量验证、README、独立 review、PR） | 完成 | `README.md`；review 修复：`src/components/CommandPalette.tsx`、`tests/vitest/CommandPalette.test.tsx` | `pnpm build`；`pnpm test` 130 个文件 2484 条；`pnpm test:layout` 277 条；`cargo fmt --check`、`cargo clippy --all-targets` 无告警；`cargo test` 按二进制分批（`--lib`、`tree`、`commands_are_async`、`diff_large_commit`、`commit_paths`、`svn_git_only_commands`、`unborn_head`）全过，全量没跑（见下） |
 
 ## 决策条目
 
@@ -74,3 +74,32 @@
 - SVN 混合仓库的条目裁剪：由 `paletteEntries.test.ts` 覆盖。
 - WebView2 的打印框确实不出现：代码里始终 `preventDefault`，但 CDP 观察不到原生打印预览。
 - 从面板执行 Fetch 期间工具栏置灰：本地 bare 仓库的 fetch 太快，观察不到中间态，由 `Toolbar.test.tsx` 覆盖。
+
+### Task 7
+
+**独立 review**（opus，只读）：没有 Critical；1 条 Important，已修复：
+
+- **第二步打完字立刻回车，打开的是防抖前旧列表的第一条**。筛选有 150ms 防抖，`rows` 跟着 `fileQuery` 走，回车取 `rows[index]`。修法：回车时如果输入还没同步到 `fileQuery`，就用 `rankFiles(paths, query, 1)` 就地算出第一名；没命中就不执行。回归用例：「打完字立刻回车（防抖还没到）也打开刚输入的那个文件」「……什么都没命中时不执行」，修复前两条都 RED，修复后 GREEN，全量 2484 条通过。
+
+**reviewer 列为不评判的事项，我的裁定**：
+
+- SVN 更新期间工具栏 git 按钮不置灰：已有行为，不是本 PR 引入，不处理。
+- 最近使用不分仓库：只影响排序，不影响能否搜到，不处理。
+- 20 万文件没有做「在上次结果里继续筛」：防抖加全量筛选实测 43–60ms，可用。
+- 面板里的 worktree 路径可能已不存在：和 WorktreeView 的行为一致。
+- 空查询时列出「当前」标签，回车无动作：无害。
+- 最近列表自身大小写重复：属于最近列表的存储问题，不在本 PR 范围。
+- 提交详情现在会真的列出 2 万个文件：截断修复让原设计终于生效；渲染性能另议。
+- WebView2 打印框确实不弹：CDP 验不到，如实标「未验证」。
+
+**推迟的小问题**（未修，记录在案）：
+
+1. 条目在面板打开时定下来，开着期间 Fetch 结束了，Pull/Push 仍显示「正在执行」，要关掉重开。只会更保守，不会并发。
+2. `paletteImplRef` / `svnFlowRef` 在 render 里赋值，和 useFocusTrap.ts 的约定不一致；目前没有用并发特性，实际无害。
+3. 已读完的标签再走进早退分支（loading 且没有提交、或 svn_not_initialized）时不清空 `paletteImplRef`，面板会拿到旧条目。路径很窄。
+4. 右键菜单开着时按 Ctrl+P，面板照开，菜单留在下面；Esc 会把两者一起关掉。
+5. 文件列表读取失败后，同一次打开里不能重试，要关掉重开。
+6. CommandPalette.test.tsx 有 act() 警告，不影响结果。
+7. SVN 更新、交付执行中，面板把 Fetch、Stash 也置灰，比工具栏严。
+
+**`cargo test` 没跑全量**：已知后台跑会被内存回收，前台单条命令又有 10 分钟上限。所以只跑了碰到 `tree` 的测试二进制，以及 lib 单元测试。本 PR 的 Rust 改动只有 `tree.rs` 和新增的命令注册。

@@ -156,6 +156,27 @@ describe('CommandPalette：第二步选文件', () => {
     expect(props.onDone).toHaveBeenCalledWith('cmd:file-history')
   })
 
+  it('打完字立刻回车（防抖还没到）也打开刚输入的那个文件，不是旧列表的第一条', async () => {
+    const props = mount()
+    type('hist')
+    press('Enter')
+    await screen.findByText('README.md')
+    type('login.ts')
+    press('Enter') // 不等防抖：键盘快的人就是这么按的
+    expect(props.onPickFile).toHaveBeenCalledWith('src/auth/login.ts', 'history')
+  })
+
+  it('打完字立刻回车且什么都没命中时不执行', async () => {
+    const props = mount()
+    type('hist')
+    press('Enter')
+    await screen.findByText('README.md')
+    type('zzzz')
+    press('Enter')
+    expect(props.onPickFile).not.toHaveBeenCalled()
+    expect(props.onDone).not.toHaveBeenCalled()
+  })
+
   it('从 Blame… 进来的打开 Blame', async () => {
     const props = mount()
     type('blame')
