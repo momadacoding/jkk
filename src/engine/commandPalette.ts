@@ -31,6 +31,11 @@ export interface PaletteEntry {
   label: string
   /** 行尾的二级文字（「当前」「远程」之类）。 */
   detail?: string
+  /**
+   * 不显示、只参与匹配的英文别名。中文名的命令（「文件历史…」「更新」）没有它就只能打中文搜，
+   * 而打开面板时多半是英文输入状态。
+   */
+  keywords?: string
   /** 非空时置灰：照样能搜到，回车不执行，行尾显示这段原因。 */
   disabledReason: string | null
   action: PaletteAction
@@ -81,6 +86,8 @@ function matchLower(q: string, text: string, lower: string): Match | null {
   return { score: score - positions[0] * 0.1, positions }
 }
 
+/** 按关键词命中比按 label 命中低这么多分：真正显示出来的字优先。 */
+const KEYWORD_MATCH_PENALTY = 5
 /** 按组名命中（「分支 log」）比按 label 命中低这么多分：真正写在 label 里的优先。 */
 const GROUP_MATCH_PENALTY = 10
 
@@ -99,7 +106,8 @@ export interface RankedEntry {
 
 /**
  * 排序：分数高的在前；同分时本次运行里最近用过的在前；再按 `GROUP_ORDER`；再按传入顺序。
- * 先对 label 匹配，不中再对「组名 label」匹配（扣分、不高亮），这样输入组名能把结果缩到那一组。
+ * 先对 label 匹配，不中再对英文关键词匹配，再不中对「组名 label」匹配（后两种扣分、不高亮），
+ * 这样输入组名能把结果缩到那一组。
  */
 export function rankEntries(
   entries: readonly PaletteEntry[],
@@ -122,6 +130,12 @@ export function rankEntries(
     const direct = fuzzyMatch(query, entry.label)
     if (direct) {
       scored.push({ entry, match: direct, score: direct.score, index })
+      return
+    }
+    const viaKeyword = entry.keywords ? fuzzyMatch(query, entry.keywords) : null
+    if (viaKeyword) {
+      const match = { score: viaKeyword.score - KEYWORD_MATCH_PENALTY, positions: [] }
+      scored.push({ entry, match, score: match.score, index })
       return
     }
     const viaGroup = fuzzyMatch(query, `${GROUP_LABEL[entry.group]} ${entry.label}`)

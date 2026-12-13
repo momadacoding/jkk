@@ -20,6 +20,9 @@ import SyncRecoveryDialog from '@/components/SyncRecoveryDialog'
 import SvnInitWizard from '@/components/SvnInitWizard'
 import { TabBar } from '@/components/TabBar'
 import { Toolbar } from '@/components/Toolbar'
+import { CommandPalette } from '@/components/CommandPalette'
+import type { PaletteEntry } from '@/engine/commandPalette'
+import type { CustomCommandsApi } from '@/store/customCommandsStore'
 import { SvnExtensionsDialog } from '@/components/SvnExtensionsDialog'
 import { TsvnHooksDialog } from '@/components/TsvnHooksDialog'
 import type { ExtensionsPreview } from '@/engine/svnExtensions'
@@ -54,6 +57,26 @@ const extensionsPreview = (blocked: boolean): ExtensionsPreview => {
 
 // 名字在框里单行省略，不会撑高；长名字只是确认省略之后说明文字照样排得下
 const LONG_NAME = `feat/${'very-long-branch-name-'.repeat(6)}end`
+
+/** 复现页不读真实配置：工具栏右侧只剩那个齿轮按钮。 */
+const NO_CUSTOM_COMMANDS: CustomCommandsApi = {
+  commands: [],
+  error: null,
+  reload: async () => {},
+  run: async () => {},
+  openConfig: async () => {},
+}
+
+/** 命令面板撑满：几十个超长分支名，夹着带长原因的置灰条目。 */
+const paletteEntries = (): PaletteEntry[] =>
+  Array.from({ length: 60 }, (_, i) => ({
+    id: `branch:${i}`,
+    group: i % 3 === 0 ? 'command' : 'branch',
+    label: `${LONG_NAME}-${'x'.repeat(i * 4)}${i}`,
+    detail: i % 3 === 1 ? '远程' : undefined,
+    disabledReason: i % 3 === 0 ? `上次交付没有收尾：${LONG_NAME} 停在冲突上，先在恢复框里处理` : null,
+    action: { kind: 'run', run: noop },
+  }))
 
 // 占着 worktree 的进程：名字和路径都长，夹一个不给结束的（本应用自己）
 const BUSY_WT = 'C:/r/.worktrees/wt'
@@ -466,6 +489,7 @@ const SCENES: Record<string, () => ReactNode> = {
         ;(w.__toolbarRuns ??= []).push({ command, args })
       }}
       commandContext={{ worktree: 'C:/repo', branch: 'main', headHash: 'abc1234' }}
+      customCommands={NO_CUSTOM_COMMANDS}
       capabilities={ALL_CAPABILITIES}
     />
   ),
@@ -591,6 +615,16 @@ const SCENES: Record<string, () => ReactNode> = {
       onChoose={async () => {
         throw { code: 'sync_in_update_conflict', message: LONG_ERROR }
       }}
+    />
+  ),
+  'palette-long': () => (
+    <CommandPalette
+      entries={paletteEntries()}
+      recent={[]}
+      listFiles={async () => ({ paths: paths(300), truncated: true })}
+      onPickFile={noop}
+      onDone={noop}
+      onClose={noop}
     />
   ),
   'settings-load-failed': () => (

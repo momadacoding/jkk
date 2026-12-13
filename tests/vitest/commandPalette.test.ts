@@ -79,6 +79,19 @@ describe('rankEntries', () => {
     expect(ranked).not.toContain(repo)
   })
 
+  it('label 是中文的条目可以按英文关键词搜到：hist 命中「文件历史…」', () => {
+    const history = entry('command', '文件历史…', { keywords: 'file history log' })
+    const ranked = rankEntries([history, pull], 'hist', []).map((r) => r.entry)
+    expect(ranked).toEqual([history])
+  })
+
+  it('按关键词命中排在按 label 命中之后', () => {
+    const viaKeyword = entry('command', '设置', { keywords: 'settings' })
+    const viaLabel = entry('branch', 'settings-page')
+    const ranked = rankEntries([viaKeyword, viaLabel], 'settings', []).map((r) => r.entry)
+    expect(ranked).toEqual([viaLabel, viaKeyword])
+  })
+
   it('同分时最近用过的靠前', () => {
     const a = entry('branch', 'alpha')
     const b = entry('branch', 'alpha', { id: 'branch:alpha-2' })

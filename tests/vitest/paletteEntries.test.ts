@@ -270,6 +270,21 @@ describe('repoScopeEntries：自定义命令与文件历史', () => {
     expect(find(entries, '文件历史…').id).toBe('cmd:file-history')
   })
 
+  it('中文名的命令都带英文关键词，能用英文搜到', () => {
+    const entries = [
+      ...repoScopeEntries(scope({ capabilities: NO_GIT_ONLY_CAPABILITIES, hasHooks: true, hasExtensions: true }), handlers()),
+      ...appCommandEntries({ openRepo: vi.fn(), openSettings: vi.fn() }),
+    ]
+    const keywordsOf = (label: string) => find(entries, label).keywords ?? ''
+    expect(keywordsOf('文件历史…')).toContain('history')
+    expect(keywordsOf('更新')).toContain('update')
+    expect(keywordsOf('交付')).toContain('deliver')
+    expect(keywordsOf('体检基线…')).toContain('baseline')
+    expect(keywordsOf('纳入更多扩展名…')).toContain('extension')
+    expect(keywordsOf('设置')).toContain('settings')
+    expect(keywordsOf('打开仓库…')).toContain('open')
+  })
+
   it('还没有提交时两项置灰', () => {
     const entries = repoScopeEntries(scope({ hasHead: false }), handlers())
     expect(find(entries, '文件历史…').disabledReason).toBe('还没有提交')

@@ -53,8 +53,8 @@ export function repoEntries(
 
 export function appCommandEntries(h: { openRepo: () => void; openSettings: () => void }): PaletteEntry[] {
   return [
-    { id: 'cmd:open-repo', group: 'command', label: '打开仓库…', disabledReason: null, action: run(h.openRepo) },
-    { id: 'cmd:settings', group: 'command', label: '设置', disabledReason: null, action: run(h.openSettings) },
+    { id: 'cmd:open-repo', group: 'command', label: '打开仓库…', keywords: 'open repository', disabledReason: null, action: run(h.openRepo) },
+    { id: 'cmd:settings', group: 'command', label: '设置', keywords: 'settings preferences', disabledReason: null, action: run(h.openSettings) },
   ]
 }
 
@@ -145,28 +145,30 @@ export function repoScopeEntries(s: RepoScope, h: RepoHandlers): PaletteEntry[] 
 
   if (showsSvnUpdate(s.capabilities)) {
     const syncReason = s.toolbarBusy ? BUSY : s.svnBlockedReason
-    out.push({ id: 'cmd:svn-update', group: 'command', label: '更新', disabledReason: syncReason, action: run(h.svnUpdate) })
+    out.push({ id: 'cmd:svn-update', group: 'command', label: '更新', keywords: 'svn update', disabledReason: syncReason, action: run(h.svnUpdate) })
   }
   if (showsSvnDeliver(s.capabilities)) {
     const syncReason = s.toolbarBusy ? BUSY : s.svnBlockedReason
-    out.push({ id: 'cmd:svn-deliver', group: 'command', label: '交付', disabledReason: syncReason, action: run(h.svnDeliver) })
+    out.push({ id: 'cmd:svn-deliver', group: 'command', label: '交付', keywords: 'svn deliver commit', disabledReason: syncReason, action: run(h.svnDeliver) })
   }
   if (showsSvnUpdate(s.capabilities)) {
     out.push({
       id: 'cmd:svn-check',
       group: 'command',
       label: '体检基线…',
+      keywords: 'svn check baseline',
       disabledReason: s.checkBlockedReason,
       action: run(h.checkBaseline),
     })
     if (s.hasHooks) {
-      out.push({ id: 'cmd:svn-hooks', group: 'command', label: 'TortoiseSVN 钩子…', disabledReason: null, action: run(h.openHooks) })
+      out.push({ id: 'cmd:svn-hooks', group: 'command', label: 'TortoiseSVN 钩子…', keywords: 'hooks', disabledReason: null, action: run(h.openHooks) })
     }
     if (s.hasExtensions) {
       out.push({
         id: 'cmd:svn-extensions',
         group: 'command',
         label: '纳入更多扩展名…',
+        keywords: 'svn extensions',
         disabledReason: s.svnBlockedReason,
         action: run(h.openExtensions),
       })
@@ -199,8 +201,8 @@ export function repoScopeEntries(s: RepoScope, h: RepoHandlers): PaletteEntry[] 
 
   const noCommit = s.hasHead ? null : NO_COMMIT
   out.push(
-    { id: 'cmd:file-history', group: 'command', label: '文件历史…', disabledReason: noCommit, action: { kind: 'pick-file', tab: 'history' } },
-    { id: 'cmd:blame', group: 'command', label: 'Blame…', disabledReason: noCommit, action: { kind: 'pick-file', tab: 'blame' } },
+    { id: 'cmd:file-history', group: 'command', label: '文件历史…', keywords: 'file history log', disabledReason: noCommit, action: { kind: 'pick-file', tab: 'history' } },
+    { id: 'cmd:blame', group: 'command', label: 'Blame…', keywords: 'annotate', disabledReason: noCommit, action: { kind: 'pick-file', tab: 'blame' } },
   )
   return out
 }
