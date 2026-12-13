@@ -1400,7 +1400,13 @@ describe('跟进冲突框：用磁盘上的内容跟进（设计 2026-11-25-foll
     await createSvnSyncFlow(d).handleFollow()
 
     // 带上冲突框对比用的新基线：SVN 又前进了的话后端回到冲突框（独立 review 低 5）
-    expect(store.svnFollowWithDisk).toHaveBeenCalledWith('C:/wc1', ['Code/A.cs'], 'b'.repeat(40))
+    // 再带上标成「磁盘上就是 SVN 的新版本」的文件（这里没有），结论变了后端也回到冲突框
+    expect(store.svnFollowWithDisk).toHaveBeenCalledWith(
+      'C:/wc1',
+      ['Code/A.cs'],
+      'b'.repeat(40),
+      [],
+    )
     expect(store.svnFollowManual).not.toHaveBeenCalled()
     // 命令之后再刷新一轮（第一轮是「跟进」本身的），然后弹报告；新的一次跟进清掉旧提示
     expect(log.lastIndexOf('refreshAfterFollow')).toBeGreaterThan(log.indexOf('svnFollowWithDisk'))

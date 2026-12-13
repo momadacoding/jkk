@@ -446,7 +446,12 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
         if (!model.base) return
         // 与「跟进」同一套：命令前取号，带回的判定直接写回，不再为它扫一遍 svn status
         const since = d.svnSyncMark()
-        const run = await svnFollowWithDisk(d.repoPath, model.confirmed, model.base)
+        const run = await svnFollowWithDisk(
+          d.repoPath,
+          model.confirmed,
+          model.base,
+          model.sameAsSvn,
+        )
         box.disk = run
         await afterFollow(run.sync, since)
       } else {

@@ -82,7 +82,7 @@ fn run(fx: &SvnFixture) -> FollowOutcome {
 }
 fn with_disk(fx: &SvnFixture, files: &[&str]) -> FollowOutcome {
     let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
-    follow_with_disk(&fx.wc_str(), "op2", &files, &oid(fx, "svn/base"))
+    follow_with_disk(&fx.wc_str(), "op2", &files, &oid(fx, "svn/base"), &[])
         .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
         .0
 }

@@ -140,7 +140,7 @@ fn with_disk(fx: &SvnFixture, files: &[&str]) -> FollowOutcome {
 }
 fn with_disk_on(fx: &SvnFixture, files: &[&str], base: &str) -> FollowOutcome {
     let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
-    follow_with_disk(&fx.wc_str(), "op2", &files, base)
+    follow_with_disk(&fx.wc_str(), "op2", &files, base, &[])
         .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
         .0
 }
@@ -244,6 +244,28 @@ fn disk_edited_after_the_dialog_is_checked_again() {
     let (ready, details, _) = manual(with_disk(&fx, &[A]));
     assert!(!ready);
     assert!(reason(&details[0]).contains("冲突处以外"), "{details:?}");
+    assert_eq!(oid(&fx, "HEAD"), c, "什么都没动");
+    assert_no_residue(&fx);
+}
+
+#[test]
+fn a_merge_result_reverted_to_svn_after_the_dialog_redraws_the_dialog() {
+    // 冲突框里 A 是「合并结果能用」，没有「改动会去掉」的说明；框开着时把磁盘 revert 成了 SVN 的版本。
+    // 此刻重探的结论变成「磁盘上就是 SVN 的新版本」，点下去会把提交对 A 的改动去掉——人没看到这句，
+    // 回到冲突框重画，什么都不动（2026-12-12 独立 review 第 2 条）
+    let (fx, c) = conflicted();
+    resolve_in_svn(&fx, Some(&merged()));
+    let (ready, details, _) = manual(run(&fx));
+    assert!(ready);
+    assert_eq!(details[0].disk, Some(DiskVerdict::Usable));
+
+    write(&fx, A, &lines(&[(2, "two-svn"), (8, "eight-svn")]));
+    let (_, details, _) = manual(with_disk(&fx, &[A]));
+    assert_eq!(
+        details[0].disk,
+        Some(DiskVerdict::SameAsSvn),
+        "重画的框说清楚"
+    );
     assert_eq!(oid(&fx, "HEAD"), c, "什么都没动");
     assert_no_residue(&fx);
 }

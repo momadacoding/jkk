@@ -353,20 +353,26 @@ pub fn follow_with_sync(
 /// 不能用、要替换的文件不在 `files` 里、或者新基线已经不是 `base`（点击之前 SVN 又前进了，用户对比
 /// 时看的左边是旧的），什么都不替换，返回新的 `NeedsManual` 让冲突框重画（设计 §11 第 6 条）。
 ///
+/// `same_as_svn` 是冲突框里标成「磁盘上就是 SVN 的新版本」的文件（[`DiskVerdict::SameAsSvn`]）；此刻
+/// 重探的结论与它不一致时同样重画冲突框（见 [`DiskUse::Apply`]）。
+///
 /// 与 [`follow_with_sync`] 一样带回发布之后的判定：完成之后横幅照样不用再扫一遍 `svn status`。
 pub fn follow_with_disk(
     repo: &str,
     opid: &str,
     files: &[String],
     base: &str,
+    same_as_svn: &[String],
 ) -> Result<(FollowOutcome, Option<SyncAfterFollow>)> {
     let confirmed: BTreeSet<String> = files.iter().cloned().collect();
+    let same: BTreeSet<String> = same_as_svn.iter().cloned().collect();
     follow_carrying(
         repo,
         opid,
         DiskUse::Apply {
             files: &confirmed,
             base,
+            same: &same,
         },
         true,
     )
@@ -1480,7 +1486,12 @@ fn manual_subjects(
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DiskVerdict {
     Usable,
-    Refused { reason: String },
+    /// 磁盘上就是 SVN 的新版本（[`same_as_svn`]）：能用，但用了之后你的提交对这个文件的改动会从分支上
+    /// 去掉。冲突框要把这一点写给人看（2026-12-12 决策日志）。
+    SameAsSvn,
+    Refused {
+        reason: String,
+    },
 }
 
 /// 冲突框里一个冲突文件的上下文（事故分析 6.5）。11-05 那次要手工跑 git log / svn log / svn cat
@@ -1730,6 +1741,10 @@ enum DiskUse<'a> {
     Apply {
         files: &'a BTreeSet<String>,
         base: &'a str,
+        /// 冲突框里标成「磁盘上就是 SVN 的新版本」（[`DiskVerdict::SameAsSvn`]）的文件。此刻重探的结论
+        /// 与它不同（比如框开着时把一个合并结果 svn revert 成了 SVN 版本），什么都不换、重画冲突框：
+        /// 人没看到「提交里的改动会去掉」就不能去掉（独立 review 第 2 条）。
+        same: &'a BTreeSet<String>,
     },
 }
 
@@ -2800,10 +2815,11 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     };
     let mut disk_used = BTreeMap::new();
     let replayed = match (disk, probe.as_mut()) {
-        (DiskUse::Apply { files, base }, Some(p))
+        (DiskUse::Apply { files, base, same }, Some(p))
             if p.ready.is_some()
                 && new_base == base
-                && p.used.keys().all(|f| files.contains(f)) =>
+                && p.used.keys().all(|f| files.contains(f))
+                && p.same == *same =>
         {
             disk_used = std::mem::take(&mut p.used);
             p.ready.take().unwrap_or(first)
@@ -2986,6 +3002,7 @@ fn probe_failed(repo: &str, first: &Replayed, ext: &External, e: &GitError) -> D
         details,
         ready: None,
         used: BTreeMap::new(),
+        same: BTreeSet::new(),
     }
 }
 
@@ -3010,6 +3027,107 @@ struct DiskProbe {
     ready: Option<Replayed>,
     /// 替换的文件 → 磁盘 blob。
     used: BTreeMap<String, String>,
+    /// `used` 里按「磁盘上就是 SVN 的新版本」用的（[`DiskVerdict::SameAsSvn`]）。
+    same: BTreeSet<String>,
+}
+
+/// 试重放的结果里，按「磁盘上就是 SVN 的新版本」用过的文件（[`same_as_svn`]）是不是都还是新基线的样子。
+/// 后面的提交只改了这个文件的别处时重放不冲突，改动会留在分支上，这时为假。
+fn same_kept(repo: &str, new_base: &str, tip: &str, same: &BTreeSet<String>) -> Result<bool> {
+    if same.is_empty() {
+        return Ok(true);
+    }
+    Ok(entries_at(repo, tip, same, &FOLLOW_CODES)?
+        == entries_at(repo, new_base, same, &FOLLOW_CODES)?)
+}
+
+/// 冲突文件里，跟进前磁盘上的内容就是 SVN 新版本的那些，与各自的结果（取 SVN 那一边，即 stage 2）。
+///
+/// 2026-12-12 决策日志（修法 C）：work 上只有落后的中间版本、最终版在磁盘上直接交了 SVN 时，每个改过它的
+/// 提交单独重放都会冲突。磁盘 = 新基线时不需要把磁盘内容归到某个提交：每一轮都取 SVN 那一边，最后的
+/// 结果就是磁盘。所以不受「只有一个提交改过它」和逐行核对的限制（设计 2026-11-25 §10 问题 1、3 的特例）。
+///
+/// 只在冲突框里由人点按钮时用（不自动）：分不清「中间版本」和「为了只提交一部分，临时从磁盘上撤掉的
+/// 改动」，后者用了就从分支上没了（`a_partial_tortoise_commit_with_a_conflict_elsewhere_is_not_superseded`）。
+///
+/// 要求：stage 2 的 blob 就是新基线里这个文件的 blob（之前的轮次没把别的改动合进来）、两边都是普通文件、
+/// 磁盘上按 `git add` 的过滤规则算出的 blob 与它相同；`core.fileMode` 为真时可执行位也要相同。读不出来
+/// 一律不算，交给原来的判法。
+fn same_as_svn(
+    repo: &str,
+    new_base: &str,
+    files: &BTreeMap<String, Vec<ConflictStage>>,
+) -> BTreeMap<String, Resolution> {
+    let regular = |m: &str| m == "100644" || m == "100755";
+    let paths: BTreeSet<String> = files.keys().cloned().collect();
+    let Ok(at_base) = entries_at(repo, new_base, &paths, &FOLLOW_CODES) else {
+        return BTreeMap::new();
+    };
+    let file_mode = file_mode_tracked(repo);
+    let mut candidates: Vec<(&String, &ConflictStage)> = Vec::new();
+    for (path, stages) in files {
+        let Some(ours) = stages.iter().find(|s| s.stage == 2) else {
+            continue;
+        };
+        let Some((mode, oid)) = at_base.get(path) else {
+            continue;
+        };
+        if !regular(&ours.mode) || ours.mode != *mode || ours.oid != *oid {
+            continue;
+        }
+        let Ok(meta) = Path::new(repo).join(path).symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() || (file_mode && executable(&meta) != (ours.mode == "100755")) {
+            continue;
+        }
+        candidates.push((path, ours));
+    }
+    if candidates.is_empty() {
+        return BTreeMap::new();
+    }
+    let input: String = candidates.iter().map(|(p, _)| format!("{p}\n")).collect();
+    let Ok(out) = run_git_stdin(repo, &["hash-object", "--stdin-paths"], input.as_bytes()) else {
+        return BTreeMap::new();
+    };
+    let disk: Vec<&str> = out.lines().map(str::trim).collect();
+    if disk.len() != candidates.len() {
+        return BTreeMap::new();
+    }
+    candidates
+        .into_iter()
+        .zip(disk)
+        .filter(|((_, ours), d)| ours.oid == *d)
+        .map(|((p, ours), _)| {
+            (
+                p.clone(),
+                Resolution {
+                    mode: ours.mode.clone(),
+                    blob: ours.oid.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// `core.fileMode`：交给 git 做布尔解析（`1` / `yes` 之类，见 `svn_include_check`）。只有明确为真时才看
+/// 可执行位：Windows 上默认是假，git 不看它。
+fn file_mode_tracked(repo: &str) -> bool {
+    matches!(
+        run_git_code(repo, &["config", "--bool", "--get", "core.fileMode"]),
+        Ok((0, out)) if out.trim() == "true"
+    ) && cfg!(unix)
 }
 
 /// 冲突文件能不能用磁盘内容，能的话带着替换继续试重放（设计 2026-11-25 §11 第 5 条）：
@@ -3051,6 +3169,7 @@ fn probe_disk(
         details: Vec::new(),
         ready: None,
         used: BTreeMap::new(),
+        same: BTreeSet::new(),
     };
     // 每一轮至少解决一个 commit，轮数不会超过 commit 数
     for _ in 0..=commits.len() {
@@ -3060,15 +3179,54 @@ fn probe_disk(
             probe.used.clear();
             return Ok(probe);
         }
-        let wanted: BTreeMap<String, Vec<ConflictStage>> = files
+        let mut wanted: BTreeMap<String, Vec<ConflictStage>> = files
             .iter()
             .map(|f| (f.clone(), stages.get(f).cloned().unwrap_or_default()))
             .collect();
+        let local_only = commits.iter().any(|c| c.oid == at && c.local_only);
+        let same = same_as_svn(repo, new_base, &wanted);
+        wanted.retain(|f, _| !same.contains_key(f));
         let checks = check_disk(repo, scope, head, &wanted);
         let mut all_usable = true;
-        let mut details = conflict_details(repo, &files, &tree, ext);
+        // 同一个文件在后面的 commit 里又冲突（磁盘 = SVN 时会这样）：冲突框里只列一次
+        let fresh: Vec<String> = files
+            .iter()
+            .filter(|f| !probe.files.contains(f))
+            .cloned()
+            .collect();
+        let mut details = conflict_details(repo, &fresh, &tree, ext);
+        for f in files.iter().filter(|f| probe.files.contains(f)) {
+            if let Some(d) = probe.details.iter_mut().find(|d| &d.path == f) {
+                details.push(d.clone());
+            }
+        }
         for d in &mut details {
-            d.commit = Some(at.clone());
+            if d.commit.is_none() {
+                d.commit = Some(at.clone());
+            }
+            if let Some(r) = same.get(&d.path) {
+                d.disk = Some(if local_only {
+                    all_usable = false;
+                    DiskVerdict::Refused {
+                        reason: "这是 Local-Only 提交，磁盘上没有补丁：用 SVN 的版本会把补丁丢掉"
+                            .to_string(),
+                    }
+                } else if probe.used.get(&d.path).is_none_or(|b| *b == r.blob) {
+                    probe.used.insert(d.path.clone(), r.blob.clone());
+                    probe.same.insert(d.path.clone());
+                    given
+                        .entry(at.clone())
+                        .or_default()
+                        .insert(d.path.clone(), r.clone());
+                    DiskVerdict::SameAsSvn
+                } else {
+                    all_usable = false;
+                    DiskVerdict::Refused {
+                        reason: "核对时出错：替换之后这个文件又冲突了".to_string(),
+                    }
+                });
+                continue;
+            }
             match checks.get(&d.path) {
                 Some(DiskCheck::Usable(r)) if !probe.used.contains_key(&d.path) => {
                     d.disk = Some(DiskVerdict::Usable);
@@ -3094,8 +3252,15 @@ fn probe_disk(
                 }
             }
         }
-        probe.files.extend(files);
-        probe.details.extend(details);
+        for d in details {
+            match probe.details.iter_mut().find(|x| x.path == d.path) {
+                Some(x) => *x = d,
+                None => {
+                    probe.files.push(d.path.clone());
+                    probe.details.push(d);
+                }
+            }
+        }
         if !all_usable {
             probe.used.clear();
             return Ok(probe);
@@ -3106,6 +3271,21 @@ fn probe_disk(
             resolved: &resolved,
         };
         match replay_branch(repo, scope, head, new_base, commits, rules, memo)? {
+            Replayed::Moved { ref tip, .. } if !same_kept(repo, new_base, tip, &probe.same)? => {
+                // 冲突框说「这个文件会变成 SVN 的新版本、提交里的改动会去掉」，可后面有提交只改了这个
+                // 文件的别处、重放时没冲突，改动照样留在分支上（独立 review 第 1 条）。说到做不到，不用
+                for d in &mut probe.details {
+                    if probe.same.contains(&d.path) {
+                        d.disk = Some(DiskVerdict::Refused {
+                            reason: "分支上还有别的提交改过这个文件：用 SVN 的版本跟进之后，分支上的它也不会是磁盘上的样子"
+                                .to_string(),
+                        });
+                    }
+                }
+                probe.used.clear();
+                probe.same.clear();
+                return Ok(probe);
+            }
             moved @ Replayed::Moved { .. } => {
                 probe.ready = Some(moved);
                 return Ok(probe);

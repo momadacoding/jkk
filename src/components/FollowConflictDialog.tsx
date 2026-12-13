@@ -50,7 +50,7 @@ function FileRow({
       <div className="follow-path">{f.path}</div>
       <div className="conflict-origin">{f.origin}</div>
       {f.diskLine && (
-        <div className={f.disk === 'usable' ? 'conflict-disk ok' : 'conflict-disk bad'}>
+        <div className={f.disk === 'refused' ? 'conflict-disk bad' : 'conflict-disk ok'}>
           {f.diskLine}
         </div>
       )}

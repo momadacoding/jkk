@@ -1087,6 +1087,11 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
         serde_json::to_value(DiskVerdict::Usable).unwrap(),
         serde_json::json!({ "kind": "usable" })
     );
+    // 磁盘就是 SVN 新版本时读到 `{ kind: 'sameAsSvn' }`（2026-12-12 决策日志）
+    assert_eq!(
+        serde_json::to_value(DiskVerdict::SameAsSvn).unwrap(),
+        serde_json::json!({ "kind": "sameAsSvn" })
+    );
 
     let v = serde_json::to_value(FollowOutcome::Refused {
         code: "svn_follow_wc_locked".into(),

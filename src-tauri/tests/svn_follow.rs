@@ -21,7 +21,7 @@ use app_lib::engine::svn_config::{read_config, write_config};
 use app_lib::engine::svn_follow::fault::{self, Crashed, Point};
 use app_lib::engine::svn_follow::{
     follow, follow_auto, git_version_ok, manual_follow, resume_follow, AutoFollowOutcome,
-    FollowOutcome, FollowReport,
+    DiskVerdict, FollowOutcome, FollowReport,
 };
 use app_lib::engine::svn_follow_mark::{mark_path, read_mark, write_mark};
 use app_lib::engine::svn_init::{
@@ -1437,8 +1437,10 @@ fn follow_conflict_publishes_only_baseline() {
                     .collect::<BTreeMap<_, _>>()
             );
             assert_eq!(base, oid(&fx, "svn/base"));
-            // 磁盘上就是 SVN 的新版本（TortoiseSVN 提交的那一份）：第一版不给磁盘按钮（设计 2026-11-25 §10）
-            assert!(!disk_ready, "{details:?}");
+            // 磁盘上就是 SVN 的新版本（TortoiseSVN 提交的那一份）：设计 2026-11-25 §10 问题 1 第一版不给按钮，
+            // 2026-12-12 起给，冲突框写明提交里的改动会去掉（决策日志 2026-12-12-follow-disk-equals-svn）
+            assert!(disk_ready, "{details:?}");
+            assert_eq!(details[0].disk, Some(DiskVerdict::SameAsSvn));
             assert!(acknowledged_leaks.is_empty());
             assert!(snapshot.is_empty(), "没有快照内容：{snapshot:?}");
             assert_eq!(details.len(), files.len(), "每个冲突文件一条上下文");
