@@ -6,8 +6,8 @@
 
 | Task | 状态 | 产出文件 | 验证 |
 |---|---|---|---|
-| 1 后端截断修复 + `list_head_files` | 未开始 | | |
-| 2 匹配 / 排序 / 快捷键 | 未开始 | | |
+| 1 后端截断修复 + `list_head_files` | 完成 | `src-tauri/src/engine/tree.rs`、`commands/tree.rs`、`lib.rs`、`tests/tree.rs`、`src/engine/types.ts`、`src/store/repoStore.ts` | `cargo test --test tree --test commands_are_async` 9/9；fmt、clippy、`pnpm build` 通过 |
+| 2 匹配 / 排序 / 快捷键 | 完成 | `src/engine/commandPalette.ts`、`tests/vitest/commandPalette.test.ts` | vitest 27/27（20 万路径筛选含在内，整文件 81ms） |
 | 3 条目构造 | 未开始 | | |
 | 4 工具栏执行器与自定义命令共用 | 未开始 | | |
 | 5 `CommandPalette` 组件 + 布局场景 | 未开始 | | |
@@ -21,3 +21,9 @@
 - **计划没写的坑**：`list_tree` 超过 2 万个文件时，`TreeWalkResult::Abort`（`GIT_EUSER`）让 `walk` 返回 `Err`，整次调用失败，`truncated` 从来没有为真过（git2-0.20.4 `src/tree.rs:55`、`:614`，读源码确认）。`CommitDetailView` 的「文件太多」提示因此一直是死代码。Task 1 修。
 - **计划没写的坑**：Force push 的确认框和 `busy` 在 `Toolbar.tsx` 组件内部，`RepoTab.runToolbar` 不弹确认框；`askConfirm(` 只许出现在 `Toolbar.tsx`。所以执行器提成 `Toolbar.tsx` 导出的 hook（Task 4）。
 - **为什么这么改是安全的**：面板所有执行都调用原入口的处理函数（检出含 `handleCheckoutBehind` 分流、工具栏含确认框），不新增任何 git 写路径；后端只多一个只读命令。
+
+### Task 2
+
+- **计划的错误**：计划里「连续命中比分散命中分高」用 `l_o_g` 作分散样本，但 `_` 之后算单词开头会加分，`l_o_g` 反而比 `login` 分高，用例与打分规则矛盾。改用 `lxoxg`。
+- **偏离计划**：查询里的空白一律忽略（计划没写）。不这样的话输入 `feat login` 匹配不到 `feat/login`；「分支 log」仍能按组名命中，因为组名匹配对的是「组名 label」整串。
+- **偏离计划**：`rankFiles` 同分时短路径在前（计划没写排序的次级键）。
