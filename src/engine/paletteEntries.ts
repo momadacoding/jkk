@@ -16,7 +16,8 @@ import {
   visibleToolbarActions,
   type ToolbarAction,
 } from './toolbarActions'
-import type { RefPointer, Worktree } from './types'
+import type { FileHistoryTab } from './fileHistory'
+import type { RefPointer, TreeListing, Worktree } from './types'
 
 const BUSY = '正在执行'
 const NO_COMMIT = '还没有提交'
@@ -205,4 +206,17 @@ export function repoScopeEntries(s: RepoScope, h: RepoHandlers): PaletteEntry[] 
     { id: 'cmd:blame', group: 'command', label: 'Blame…', keywords: 'annotate', disabledReason: noCommit, action: { kind: 'pick-file', tab: 'blame' } },
   )
   return out
+}
+
+/**
+ * 当前活动的仓库标签交给命令面板的东西。三个函数都在调用时按标签的最新状态现算，
+ * 所以 App 拿着同一个对象，面板每次打开看到的都是新的分支和执行中状态。
+ */
+export interface RepoPaletteProvider {
+  /** 分支 / worktree / 命令（含「文件历史…」「Blame…」）。 */
+  entries: () => PaletteEntry[]
+  /** 第二步的文件列表（`list_head_files`）。 */
+  listFiles: () => Promise<TreeListing>
+  /** 第二步选中了文件：打开文件历史视图的对应页签。 */
+  openFile: (path: string, tab: FileHistoryTab) => void
 }

@@ -16,7 +16,16 @@ import { WorktreeView } from './WorktreeView'
 import { CommitDetailView } from './CommitDetailView'
 import { LocalChangesView } from './LocalChangesView'
 import { FileHistoryView } from './FileHistoryView'
-import { graphSelectionFor, type FileHistoryTarget } from '@/engine/fileHistory'
+import {
+  graphSelectionFor,
+  historyTargetForWorkdir,
+  workdirHistoryInfo,
+  type FileHistoryTab,
+  type FileHistoryTarget,
+} from '@/engine/fileHistory'
+import { repoScopeEntries, type RepoPaletteProvider } from '@/engine/paletteEntries'
+import { planCustomCommand } from '@/engine/customCommands'
+import { useRegisterWhileActive } from './useRegisterWhileActive'
 import { Toolbar, useToolbarRunner } from './Toolbar'
 import { useCustomCommands } from '../store/customCommandsStore'
 import { runGitOp } from './gitOpRunner'
@@ -48,6 +57,7 @@ import {
   tsvnHooksRegister,
   tsvnHooksStatus,
   tsvnHooksUnregister,
+  listHeadFiles,
 } from '../store/repoStore'
 import { useSvnConflictsDialog } from './SvnConflictsDialog'
 import type { SvnConflict } from '../engine/svnConflicts'
@@ -208,6 +218,8 @@ interface RepoTabProps {
    * App 来关。
    */
   onRepoRemoved: (path: string) => void
+  /** 活动时把命令面板要的条目和执行函数登记给 App；不活动或卸载时登记 null。 */
+  onPaletteProvider?: (provider: RepoPaletteProvider | null) => void
 }
 
 /**
@@ -217,7 +229,7 @@ interface RepoTabProps {
  * 互不影响；`repo-changed` 事件在 store 内按路径过滤。
  */
 export function RepoTab({
-  repoPath, active, openPaths, onOpenInNewTab, onRepoRemoved,
+  repoPath, active, openPaths, onOpenInNewTab, onRepoRemoved, onPaletteProvider,
 }: RepoTabProps) {
   const {
     state, openRepo, refreshHead, refreshHeadInfo, refreshGraph, refreshStatus, refreshWorktrees, refreshMergeDrivers,
@@ -1134,6 +1146,16 @@ export function RepoTab({
   })
   const customCommands = useCustomCommands()
 
+  // 命令面板（Ctrl+P）：App 拿着一个稳定的对象，三个函数每次调用都转给 render 末尾刚写进 ref 的实现，
+  // 所以拿到的总是最新的分支、执行中状态。同样必须在早退之前；仓库还没读完时实现为空，面板只有仓库组
+  const paletteImplRef = useRef<RepoPaletteProvider | null>(null)
+  const paletteProvider = useMemo<RepoPaletteProvider>(() => ({
+    entries: () => paletteImplRef.current?.entries() ?? [],
+    listFiles: () => paletteImplRef.current?.listFiles() ?? Promise.reject(new Error('仓库还没有读完')),
+    openFile: (path: string, tab: FileHistoryTab) => paletteImplRef.current?.openFile(path, tab),
+  }), [])
+  useRegisterWhileActive(active, onPaletteProvider, paletteProvider)
+
   if (state.loading && state.commits.length === 0) return <div style={{ padding: 16 }}>Loading...</div>
 
   // 「有 `.svn` 无 `.git`」不是错误，是一个还没走的流程（spec §6.1）。
@@ -1544,6 +1566,61 @@ export function RepoTab({
   // 交给上面（早退之前）的执行器：这两个流程在早退之后才建出来
   svnFlowRef.current = { update: handleSvnUpdate, deliver: handleSvnDeliver }
 
+  /** 检出本地分支：侧边栏双击和命令面板共用。落后于基线的分支先走提示（`handleCheckoutBehind`）。 */
+  const checkoutLocal = (name: string) => {
+    if (state.svnBranchesBehind.includes(name)) void handleCheckoutBehind(name)
+    else void runAndRefresh('checkout', { rev: name }, refreshAfterCheckout)
+  }
+
+  const commandContext = { worktree: state.path, branch: state.head, headHash: state.headHash }
+  paletteImplRef.current = {
+    entries: () =>
+      repoScopeEntries(
+        {
+          refs: state.refs,
+          head: state.head,
+          worktrees: state.worktrees,
+          currentPath: state.path ?? repoPath,
+          capabilities: state.capabilities,
+          hasHead: state.headHash !== '',
+          toolbarBusy: toolbarRunner.busy !== null || toolbarRunner.updating || toolbarRunner.delivering,
+          svnBlockedReason: svnSyncBlockedReason(state.svnSyncState),
+          checkBlockedReason: manualCheckBlockedReason(
+            state.svnSync,
+            state.svnEol,
+            state.svnBaselineMissing,
+            state.svnSyncState,
+          ),
+          // 与下面 <Toolbar> 传的一致：两个回调总是传，SVN 菜单里总有这两项
+          hasHooks: true,
+          hasExtensions: true,
+          customCommands: customCommands.commands,
+        },
+        {
+          checkout: checkoutLocal,
+          checkoutRemote: (name) => void handleCheckoutRemote(name),
+          openWorktree: onOpenInNewTab,
+          runToolbar: (action, ctrl) => void toolbarRunner.run(action, ctrl),
+          svnUpdate: () => void toolbarRunner.svnUpdate(),
+          svnDeliver: () => void toolbarRunner.svnDeliver(),
+          checkBaseline: () => void handleCheckBaseline(),
+          openHooks: () => void openHooks(),
+          openExtensions,
+          runCustom: (index) => {
+            const cmd = customCommands.commands[index]
+            const plan = cmd ? planCustomCommand(cmd, commandContext) : null
+            // 面板执行完已经关了，失败只能走仓库顶部的错误条
+            if (plan) customCommands.run(plan).catch(reportError)
+          },
+        },
+      ),
+    listFiles: () => listHeadFiles(state.path ?? repoPath),
+    openFile: (path, tab) => {
+      const info = workdirHistoryInfo(path, state.status, state.conflicts)
+      openFileHistory(historyTargetForWorkdir(path, info.blameRev, tab))
+    },
+  }
+
   return (
     <div className="repo-tab">
       {stateBanner && (
@@ -1663,11 +1740,7 @@ export function RepoTab({
                 head={state.head}
                 selectedBranch={selectedBranch}
                 onSelect={handleSelectBranch}
-                onCheckout={(name) =>
-                  state.svnBranchesBehind.includes(name)
-                    ? void handleCheckoutBehind(name)
-                    : runAndRefresh('checkout', { rev: name }, refreshAfterCheckout)
-                }
+                onCheckout={checkoutLocal}
                 onCreate={(name, start) => runAndRefresh('create_branch', { name, startPoint: start ?? null }, async () => await refreshGraph(state.path!))}
                 onRename={(oldName, newName) => runAndRefresh('rename_branch', { old: oldName, new: newName }, async () => {
                   await refreshHead(state.path!)
