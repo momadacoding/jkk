@@ -1,0 +1,23 @@
+# 命令面板（Ctrl+P）实现日志
+
+计划：`2026-12-13-command-palette.md` · 设计：`../specs/2026-12-13-command-palette-design.md`
+
+## 进度总账
+
+| Task | 状态 | 产出文件 | 验证 |
+|---|---|---|---|
+| 1 后端截断修复 + `list_head_files` | 未开始 | | |
+| 2 匹配 / 排序 / 快捷键 | 未开始 | | |
+| 3 条目构造 | 未开始 | | |
+| 4 工具栏执行器与自定义命令共用 | 未开始 | | |
+| 5 `CommandPalette` 组件 + 布局场景 | 未开始 | | |
+| 6 接入 App / RepoTab + 手工验证 | 未开始 | | |
+| 7 收尾（全量验证、README、独立 review、PR） | 未开始 | | |
+
+## 决策条目
+
+### 设计阶段（2026-12-13）
+
+- **计划没写的坑**：`list_tree` 超过 2 万个文件时，`TreeWalkResult::Abort`（`GIT_EUSER`）让 `walk` 返回 `Err`，整次调用失败，`truncated` 从来没有为真过（git2-0.20.4 `src/tree.rs:55`、`:614`，读源码确认）。`CommitDetailView` 的「文件太多」提示因此一直是死代码。Task 1 修。
+- **计划没写的坑**：Force push 的确认框和 `busy` 在 `Toolbar.tsx` 组件内部，`RepoTab.runToolbar` 不弹确认框；`askConfirm(` 只许出现在 `Toolbar.tsx`。所以执行器提成 `Toolbar.tsx` 导出的 hook（Task 4）。
+- **为什么这么改是安全的**：面板所有执行都调用原入口的处理函数（检出含 `handleCheckoutBehind` 分流、工具栏含确认框），不新增任何 git 写路径；后端只多一个只读命令。
