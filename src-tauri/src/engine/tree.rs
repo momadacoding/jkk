@@ -23,23 +23,38 @@ pub struct TreeListing {
 
 /// 列出某个提交的完整文件树（只列文件，目录由前端从路径里推出来）。
 pub fn list_tree(path: &str, rev: &str) -> Result<TreeListing> {
+    list_tree_with_limit(path, rev, MAX_ENTRIES)
+}
+
+/// 命令面板选文件用的上限。面板只渲染前几十条匹配结果，不受 DOM 规模限制；
+/// 而前序遍历截断会把排在后面的目录整个丢掉，对「找文件」很不利，所以比 `MAX_ENTRIES` 高得多。
+pub const MAX_HEAD_FILES: usize = 200_000;
+
+/// 同 `list_tree`，上限由调用方给。超过上限时返回前 `max` 个并置 `truncated`，不报错。
+pub fn list_tree_with_limit(path: &str, rev: &str, max: usize) -> Result<TreeListing> {
     let repo = Repository::open(path)?;
     let tree = repo.revparse_single(rev)?.peel_to_tree()?;
 
     let mut paths = Vec::new();
     let mut truncated = false;
-    tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
+    let walked = tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
         if entry.kind() != Some(git2::ObjectType::Blob) {
             return TreeWalkResult::Ok;
         }
-        if paths.len() >= MAX_ENTRIES {
+        if paths.len() >= max {
             truncated = true;
             return TreeWalkResult::Abort;
         }
         // walk 给的 dir 已经带尾部斜杠（根目录是空串），直接拼即可
         paths.push(format!("{dir}{}", entry.name().unwrap_or_default()));
         TreeWalkResult::Ok
-    })?;
+    });
+    // 回调返回 Abort（GIT_EUSER）时 walk 会把它当错误返回（git2 `tree.rs` 的 `try_call!`）。
+    // 那是我们自己喊停的，不是读树失败；不吞掉的话超过上限的仓库整次调用都会失败
+    match walked {
+        Err(e) if truncated && e.code() == git2::ErrorCode::User => {}
+        other => other?,
+    }
 
     Ok(TreeListing { paths, truncated })
 }

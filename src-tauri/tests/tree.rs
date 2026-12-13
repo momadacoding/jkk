@@ -120,3 +120,35 @@ fn read_blob_fails_for_a_path_not_in_that_commit() {
     let result = tree::read_blob(&p(&dir), &rev(dir.path(), "HEAD~1"), "src/deep/b.txt");
     assert!(result.is_err(), "旧提交里没有的文件不该读出内容");
 }
+
+// HEAD 有 3 个文件：README.md、src/a.txt、src/deep/b.txt
+#[test]
+fn list_tree_at_exact_limit_is_not_truncated() {
+    let dir = repo();
+    let l = tree::list_tree_with_limit(&p(&dir), "HEAD", 3).unwrap();
+    assert_eq!(
+        (l.paths.len(), l.truncated),
+        (3, false),
+        "恰好等于上限不算截断"
+    );
+}
+
+#[test]
+fn list_tree_over_limit_returns_first_n_and_marks_truncated() {
+    let dir = repo();
+    // 以前超过上限时 walk 把 Abort 当错误返回，整次调用失败，truncated 永远到不了前端
+    let l = tree::list_tree_with_limit(&p(&dir), "HEAD", 2).unwrap();
+    assert_eq!((l.paths.len(), l.truncated), (2, true));
+}
+
+#[test]
+fn list_tree_of_empty_tree_is_empty() {
+    let dir = TempDir::new().unwrap();
+    run_git(dir.path(), &["init"]);
+    run_git(dir.path(), &["config", "user.email", "test@test.com"]);
+    run_git(dir.path(), &["config", "user.name", "Test"]);
+    run_git(dir.path(), &["commit", "--allow-empty", "-m", "empty"]);
+    let l = tree::list_tree_with_limit(&p(&dir), "HEAD", 3).unwrap();
+    assert!(l.paths.is_empty());
+    assert!(!l.truncated);
+}

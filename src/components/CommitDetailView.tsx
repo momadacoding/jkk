@@ -6,7 +6,7 @@ import { backendDiffOptions } from '@/engine/diffPrefs'
 import { Panel, Group, Separator } from 'react-resizable-panels'
 import { PANEL_GROUP_IDS } from '@/engine/layoutMemory'
 import { usePanelLayout } from '@/store/layoutStore'
-import type { CommitNode, DiffData, FileStatus } from '../engine/types'
+import type { CommitNode, DiffData, FileStatus, TreeListing } from '../engine/types'
 import { historyTargetForCommit, type FileHistoryTarget } from '@/engine/fileHistory'
 import { fileHistoryItems } from './fileHistoryItems'
 import { buildFileTree } from '../engine/fileTree'
@@ -107,11 +107,6 @@ function BranchTag({ branch }: { branch: string | null | undefined }) {
       ⑂ {branch}
     </span>
   )
-}
-
-interface TreeListing {
-  paths: string[]
-  truncated: boolean
 }
 
 /** 头像里的字母。没有作者时用「?」：取「SVN 未返回」的「S」会像一个真实作者的首字母。 */

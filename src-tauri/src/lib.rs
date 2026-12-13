@@ -276,6 +276,7 @@ pub fn run() {
             commands::stash::stash_pop,
             commands::stash::stash_push,
             commands::tree::list_tree,
+            commands::tree::list_head_files,
             commands::tree::read_blob,
             commands::history::file_history,
             commands::history::blame_file,
