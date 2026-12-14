@@ -735,6 +735,36 @@ fn supersede_ok(
     })
 }
 
+/// 两端判定（`svn_follow_two_end`）读的三方合并：以 `base` 为合并基础合 `ours` 与 `theirs`，干净时给
+/// 结果，冲突时 `None`。与 [`supersede_safe`] 用同一个 [`remerge`]，两边对「干净」的理解不会分叉。
+pub fn merge_clean(repo: &str, ours: &str, base: &str, theirs: &str) -> Result<Option<Vec<u8>>> {
+    Ok(match remerge(repo, ours, base, theirs)? {
+        Remerged::Clean(b) => Some(b),
+        Remerged::Conflict(_) => None,
+    })
+}
+
+/// 两端判定能逐行看的 blob：不超过 [`MAX_BYTES`]、不是二进制、不带 UTF-16 / UTF-32 BOM（与
+/// [`supersede_ok`] 的门槛相同）。读不出来报错，调用方按「不能判定」处理。返回内容，按 `oids` 的顺序。
+pub fn line_checkable_blobs(repo: &str, oids: &[&str]) -> Result<Option<Vec<Vec<u8>>>> {
+    let sizes = batch_sizes(repo, oids)?;
+    if oids
+        .iter()
+        .any(|o| sizes.get(*o).is_none_or(|n| *n > MAX_BYTES))
+    {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(oids.len());
+    for o in oids {
+        let b = run_git_bytes(repo, &["cat-file", "blob", o])?;
+        if wide_bom(&b) || is_binary(&b) {
+            return Ok(None);
+        }
+        out.push(b);
+    }
+    Ok(Some(out))
+}
+
 /// 与 git 的 `buffer_is_binary` 相同：前 8000 字节里有 NUL。带 UTF-16 / UTF-32 BOM 的不算（那是文本）。
 fn is_binary(b: &[u8]) -> bool {
     !wide_bom(b) && b[..b.len().min(BINARY_PROBE)].contains(&0)

@@ -273,6 +273,11 @@ pub struct FollowReport {
     /// （设计 2026-11-25-follow-resolve-with-disk）。这些文件在提交里就是磁盘上的样子。
     #[serde(default)]
     pub disk_resolved: Vec<(String, Vec<String>)>,
+    /// 逐个重放冲突后，按两端判定认出「分支上的净改动已经全部在 SVN 上」的文件（档 1，设计
+    /// `2026-12-14-follow-two-end-design.md`）。改过它们的提交已在 `rewritten` 里换成 SVN 版本，这里
+    /// 单独列出，报告里说明它们是怎么认出来的。含其他分支的，按路径去重、排序。
+    #[serde(default)]
+    pub two_end: Vec<String>,
     /// 上面 `dropped` / `rewritten` / `snapshot` / `not_rewritten` / `disk_resolved` 里出现的 commit →
     /// 提交说明（`%s`），报告里在 hash 旁边写出是哪个提交（计划 2026-12-02-follow-speedup-2.md §3.3）。
     /// 说明为空的不列。旧 journal 里没有这个字段，前端照旧只显示 hash。
@@ -2780,18 +2785,36 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         })
         .filter(|(_, kept)| !kept.is_empty())
         .collect();
-    let first = replay_branch(
+    let (first, two_end) = replay_with_two_end(
         repo,
-        &scope,
-        &old_head,
-        &new_base,
-        &commits,
-        Rules {
-            superseded: &current,
-            resolved: &no_resolved,
+        &TwoEndCtx {
+            branch: &branch,
+            scope: &scope,
+            head: &old_head,
+            new_base: &new_base,
+            commits: &commits,
         },
+        &current,
         &mut memo,
     )?;
+    // 档 1 换掉的文件之后的每一步都要带上：冲突框的试重放、报告里按来源分开
+    let current = |c: &ReplayCommit| -> BTreeSet<String> {
+        let mut p = current(c);
+        p.extend(two_end.get(&c.oid).into_iter().flatten().cloned());
+        p
+    };
+    let own_rule = |c: &ReplayCommit| -> BTreeSet<String> {
+        let mut p = superseded(c);
+        p.extend(two_end.get(&c.oid).into_iter().flatten().cloned());
+        p
+    };
+    // F2 ① 核对没通过、档 1 又认出来换掉了的，不再列进「没换成 SVN 版本」：两节说法相反
+    for (oid, kept) in report.not_rewritten.iter_mut() {
+        if let Some(t) = two_end.get(oid) {
+            kept.retain(|p| !t.contains(p));
+        }
+    }
+    report.not_rewritten.retain(|(_, kept)| !kept.is_empty());
     // 设计 2026-11-25-follow-resolve-with-disk：冲突时看磁盘上的内容能不能直接用。替换后的重放
     // 结果不进 memo（`ReplayOpts::resolved`），其他分支照旧
     let mut probe = match (&first, disk) {
@@ -2900,9 +2923,10 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         } => {
             report.dropped = dropped;
             report.disk_resolved = resolved;
-            let (snap, own) = split_snapshot(rewritten, &commits, &superseded, &snapshot, &scope);
+            let (snap, own) = split_snapshot(rewritten, &commits, &own_rule, &snapshot, &scope);
             report.rewritten = own;
             report.snapshot = snap;
+            add_two_end(&mut report, &two_end);
             // `not_rewritten` 在重放之前就按同一份 `commits` 填好了，这里一并补说明
             note_subjects(&mut report, &commits);
             // 只是告警：核对本身出错（文件被独占锁住之类）不能让跟进失败（review 第 6 条）
@@ -3746,6 +3770,116 @@ fn replay_branch(
     })
 }
 
+/// 一条分支的逐个重放，带两端判定（[`replay_with_two_end`]）。
+struct TwoEndCtx<'a> {
+    branch: &'a str,
+    scope: &'a str,
+    head: &'a str,
+    new_base: &'a str,
+    commits: &'a [ReplayCommit],
+}
+
+/// 档 1 换掉的路径：原 commit → 路径。
+type TwoEnd = BTreeMap<String, BTreeSet<String>>;
+
+/// 逐个重放；冲突时对冲突文件做两端判定（档 1，[`crate::engine::svn_follow_two_end`]），认出的文件
+/// 换成 SVN 版本再重放一遍，直到不冲突、或者冲突文件里认不出新的为止。每一轮至少多认出一个文件，文件数
+/// 有限，一定会停。
+///
+/// 第一遍不冲突就原样返回，和没有这一层时逐字节相同。判定出错只记日志，照旧冲突。
+///
+/// # memo
+///
+/// 档 1 只换不与其他本地分支共享的提交，共享的那一段 memo 不受影响。不共享的提交从第一个被换的起，
+/// 上一遍的重放结果都作废（换了内容、或者父提交变了），从 memo 里去掉再重放：留着的话
+/// [`replay_onto`] 会拿旧结果接在新链上，报「不接在当前的重放链上」。
+fn replay_with_two_end(
+    repo: &str,
+    ctx: &TwoEndCtx,
+    base: &dyn Fn(&ReplayCommit) -> BTreeSet<String>,
+    memo: &mut BTreeMap<String, String>,
+) -> Result<(Replayed, TwoEnd)> {
+    let mut extra: TwoEnd = BTreeMap::new();
+    loop {
+        let sup = |c: &ReplayCommit| -> BTreeSet<String> {
+            let mut p = base(c);
+            p.extend(extra.get(&c.oid).into_iter().flatten().cloned());
+            p
+        };
+        let replayed = replay_branch(
+            repo,
+            ctx.scope,
+            ctx.head,
+            ctx.new_base,
+            ctx.commits,
+            Rules {
+                superseded: &sup,
+                resolved: &no_resolved,
+            },
+            memo,
+        )?;
+        let Replayed::Conflict { files, .. } = &replayed else {
+            return Ok((replayed, extra));
+        };
+        if fault::two_end_off() {
+            return Ok((replayed, extra));
+        }
+        let mut grew = false;
+        for (oid, paths) in two_end_paths(repo, ctx, files) {
+            let e = extra.entry(oid).or_default();
+            for p in paths {
+                grew |= e.insert(p);
+            }
+        }
+        if !grew {
+            return Ok((replayed, extra));
+        }
+        if let Some(first) = ctx.commits.iter().position(|c| extra.contains_key(&c.oid)) {
+            for c in &ctx.commits[first..] {
+                memo.remove(&c.oid);
+            }
+        }
+    }
+}
+
+/// [`replay_with_two_end`] 的一轮判定。判定出错不连累跟进：记日志，当作一个都没认出。
+fn two_end_paths(repo: &str, ctx: &TwoEndCtx, files: &[String]) -> TwoEnd {
+    let Some(shared_upto) = shared_with_others(repo, ctx.branch, ctx.commits) else {
+        return BTreeMap::new();
+    };
+    let b = crate::engine::svn_follow_two_end::TwoEndBranch {
+        scope: ctx.scope,
+        tip: ctx.head,
+        new_base: ctx.new_base,
+        commits: ctx.commits,
+        shared_upto,
+        codes: &FOLLOW_CODES,
+    };
+    match crate::engine::svn_follow_two_end::tier_one(repo, &b, files) {
+        Ok(found) => {
+            let paths: BTreeSet<&String> = found.values().flatten().collect();
+            for p in paths {
+                log::info!(
+                    "两端判定：{} 上 {p} 的净改动已经全部在 SVN 上，改过它的提交换成 SVN 版本",
+                    ctx.branch
+                );
+            }
+            found
+        }
+        Err(e) => {
+            log::warn!("两端判定出错，照旧冲突：{}", e.message);
+            BTreeMap::new()
+        }
+    }
+}
+
+/// 档 1 换掉的文件记进报告（按路径去重、排序）。
+fn add_two_end(report: &mut FollowReport, two_end: &TwoEnd) {
+    let mut all: BTreeSet<String> = report.two_end.iter().cloned().collect();
+    all.extend(two_end.values().flatten().cloned());
+    report.two_end = all.into_iter().collect();
+}
+
 struct LocalBranch {
     name: String,
     oid: String,
@@ -3962,33 +4096,43 @@ fn plan_other(
         p.extend(ctx.snapshot.paths(&own, c));
         p
     };
-    // 其他分支不用磁盘内容：磁盘只属于当前分支（设计 2026-11-25 §11 第 2 条）
-    let replayed = replay_branch(
+    // 其他分支不用磁盘内容：磁盘只属于当前分支（设计 2026-11-25 §11 第 2 条）。两端判定照样做，
+    // 按这条分支自己的基线与顶端算
+    let replayed = replay_with_two_end(
         repo,
-        &own,
-        &b.oid,
-        ctx.new_base,
-        &commits,
-        Rules {
-            superseded: &sup,
-            resolved: &no_resolved,
+        &TwoEndCtx {
+            branch: &b.name,
+            scope: &own,
+            head: &b.oid,
+            new_base: ctx.new_base,
+            commits: &commits,
         },
+        &sup,
         memo,
     );
     match replayed {
-        Ok(Replayed::Moved {
-            tip,
-            dropped,
-            rewritten,
-            ..
-        }) => {
+        Ok((
+            Replayed::Moved {
+                tip,
+                dropped,
+                rewritten,
+                ..
+            },
+            two_end,
+        )) => {
             for d in dropped {
                 if !report.dropped.contains(&d) {
                     report.dropped.push(d);
                 }
             }
+            let own_rule = |c: &ReplayCommit| -> BTreeSet<String> {
+                let mut p = (ctx.superseded)(c);
+                p.extend(two_end.get(&c.oid).into_iter().flatten().cloned());
+                p
+            };
+            add_two_end(report, &two_end);
             let (snap, own_rewritten) =
-                split_snapshot(rewritten, &commits, ctx.superseded, ctx.snapshot, &own);
+                split_snapshot(rewritten, &commits, &own_rule, ctx.snapshot, &own);
             for r in own_rewritten {
                 if !report.rewritten.contains(&r) {
                     report.rewritten.push(r);
@@ -4002,7 +4146,7 @@ fn plan_other(
             note_subjects(report, &commits);
             Ok(Ok(tip))
         }
-        Ok(Replayed::Conflict { at, files, .. }) => Ok(Err(format!(
+        Ok((Replayed::Conflict { at, files, .. }, _)) => Ok(Err(format!(
             "重放 {} 时冲突：{}",
             short(&at),
             files.join("、")
@@ -5082,6 +5226,18 @@ pub mod fault {
         static CALL: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static GIT_VERSION: RefCell<Option<String>> = const { RefCell::new(None) };
         static HOOK_HEALTH: RefCell<Option<HookHealth>> = const { RefCell::new(None) };
+        static NO_TWO_END: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// 本线程上跟进不做两端判定（档 1），和 0.11.0 及以前一样：测试要造出旧版本留下的现场
+    /// （冲突后只发布了基线、分支落后）。
+    pub fn without_two_end() -> Armed {
+        NO_TWO_END.with(|c| c.set(true));
+        Armed(())
+    }
+
+    pub(crate) fn two_end_off() -> bool {
+        NO_TWO_END.with(Cell::get)
     }
 
     /// 本线程上跟进读到的钩子健康状态换成 `h`：测试不读写注册表。
@@ -5122,6 +5278,7 @@ pub mod fault {
             CALL.with(|c| *c.borrow_mut() = None);
             GIT_VERSION.with(|g| *g.borrow_mut() = None);
             HOOK_HEALTH.with(|g| *g.borrow_mut() = None);
+            NO_TWO_END.with(|c| c.set(false));
         }
     }
 
