@@ -293,3 +293,11 @@ export interface ConflictInfo {
   /** 工作区（经过过滤器）与 HEAD 完全相同。 */
   sameAsHead: boolean
 }
+
+/** `list_tree` / `list_head_files` 的返回形状（`src-tauri/src/engine/tree.rs` 的 `TreeListing`）。 */
+export interface TreeListing {
+  /** 相对仓库根的文件路径，不含目录本身。 */
+  paths: string[]
+  /** 超过上限、只返回了前面一部分。 */
+  truncated: boolean
+}

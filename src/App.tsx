@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke } from '@/store/ipc'
 import { open } from '@tauri-apps/plugin-dialog'
+import { CommandPalette } from './components/CommandPalette'
 import { EmptyState } from './components/EmptyState'
+import { anyDialogOpen } from './components/useFocusTrap'
+import { paletteKey, touchRecent, type PaletteEntry } from './engine/commandPalette'
+import { appCommandEntries, repoEntries, type RepoPaletteProvider } from './engine/paletteEntries'
 import { RepoTab } from './components/RepoTab'
 import { SettingsDialog } from './components/SettingsDialog'
 import { TabBar } from './components/TabBar'
@@ -165,6 +169,48 @@ function App() {
   }, [])
   const closeSettings = useCallback(() => setSettings({ kind: 'closed' }), [])
 
+  // ---------- 命令面板（Ctrl+P） ----------
+  /** 当前活动标签登记的条目来源；没有标签、或标签还没读完时为 null / 空。 */
+  const paletteProvider = useRef<RepoPaletteProvider | null>(null)
+  const registerPaletteProvider = useCallback((p: RepoPaletteProvider | null) => {
+    paletteProvider.current = p
+  }, [])
+  /** 本次运行里用过的条目，新的在前；不落盘。 */
+  const paletteRecent = useRef<string[]>([])
+  const recentRef = useRef(recent)
+  recentRef.current = recent
+  /** 打开时把条目和条目来源一起定下来：面板开着期间切了标签也不会混进别的仓库的条目。 */
+  const [palette, setPalette] = useState<{ entries: PaletteEntry[]; provider: RepoPaletteProvider | null } | null>(null)
+
+  const openPalette = useCallback(() => {
+    const provider = paletteProvider.current
+    const entries = [
+      ...repoEntries(tabsRef.current, activeIdRef.current, recentRef.current, {
+        activate: setActiveId,
+        open: openInNewTab,
+      }),
+      ...(provider?.entries() ?? []),
+      ...appCommandEntries({ openRepo: () => void handleOpenRepo(), openSettings }),
+    ]
+    setPalette({ entries, provider })
+  }, [openInNewTab, handleOpenRepo, openSettings])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!paletteKey(e)) return
+      // 不管开不开面板都要拦：WebView2 把 Ctrl+P 当打印，别的弹框开着时按下去会弹出打印框
+      e.preventDefault()
+      // 别的弹框开着（含面板自己）时不开：面板会叠在确认框上面，抢走它的回车和 Esc
+      if (anyDialogOpen()) return
+      openPalette()
+    }
+    // 捕获阶段：输入框之类的控件自己处理按键、停止冒泡时，照样拦得住打印
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [openPalette])
+
+  const closePalette = useCallback(() => setPalette(null), [])
+
   const openPaths = tabs.map((t) => t.path)
 
   return (
@@ -191,6 +237,19 @@ function App() {
           onClose={closeSettings}
         />
       )}
+      {palette && (
+        <CommandPalette
+          entries={palette.entries}
+          recent={paletteRecent.current}
+          listFiles={palette.provider ? palette.provider.listFiles : null}
+          onPickFile={(path, tab) => palette.provider?.openFile(path, tab)}
+          onDone={(id) => {
+            paletteRecent.current = touchRecent(paletteRecent.current, id)
+            closePalette()
+          }}
+          onClose={closePalette}
+        />
+      )}
       {/* 还原完成前什么都不渲染：先闪一下空态页再跳出标签很难看 */}
       {restored && tabs.length === 0 && (
         <EmptyState
@@ -213,6 +272,7 @@ function App() {
             openPaths={openPaths}
             onOpenInNewTab={openInNewTab}
             onRepoRemoved={handleRepoRemoved}
+            onPaletteProvider={registerPaletteProvider}
           />
         </div>
       ))}

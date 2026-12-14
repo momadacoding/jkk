@@ -83,6 +83,8 @@ export const SCENARIOS: LayoutScenario[] = [
   },
   // 已保存的快捷键注册失败的说明 + 保存失败的错误同时在框里
   { id: 'settings-long-error', component: 'SettingsDialog', clickPrimary: true },
+  // 命令面板：几十个超长分支名、带长原因的置灰条目，列表自己滚、关闭按钮始终够得着
+  { id: 'palette-long', component: 'CommandPalette' },
   { id: 'settings-load-failed', component: 'SettingsDialog' },
   // 「更新」停在服务器原版上的恢复框：上次失败的原话很长，点「继续」又失败（主按钮是「继续」）
   { id: 'sync-recovery-long', component: 'SyncRecoveryDialog', clickPrimary: true },

@@ -43,3 +43,7 @@ export function useCustomCommands() {
 
   return { commands, error, reload, run, openConfig }
 }
+
+/** `useCustomCommands()` 的返回值：RepoTab 只建一份，交给工具栏和命令面板共用。 */
+export type CustomCommandsApi = ReturnType<typeof useCustomCommands>
+

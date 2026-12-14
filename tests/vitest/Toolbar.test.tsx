@@ -1,12 +1,25 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
 // 自定义命令栏挂载时异步读配置（invoke），与这里测的按钮无关，留着只会在测试结束后
 // 才 setState、刷出 act() 警告
 vi.mock('@/components/CustomCommandBar', () => ({ CustomCommandBar: () => null }))
-import { Toolbar } from '@/components/Toolbar'
+import { Toolbar, useToolbarRunner, type ToolbarRunner } from '@/components/Toolbar'
 import { ALL_CAPABILITIES, NO_GIT_ONLY_CAPABILITIES } from '@/engine/capabilities'
+import type { CustomCommandsApi } from '@/store/customCommandsStore'
+
+const askConfirm = vi.hoisted(() => vi.fn(async () => true))
+vi.mock('@/engine/confirm', () => ({ askConfirm }))
+
+/** 自定义命令栏已被 mock 掉，这里只占位。 */
+const CUSTOM: CustomCommandsApi = {
+  commands: [],
+  error: null,
+  reload: async () => {},
+  run: async () => {},
+  openConfig: async () => {},
+}
 
 function mount(svnBlockedReason: string | null) {
   render(
@@ -15,6 +28,7 @@ function mount(svnBlockedReason: string | null) {
       upstream={null}
       onRun={async () => {}}
       commandContext={{ worktree: 'C:/wc1', branch: 'work', headHash: null }}
+      customCommands={CUSTOM}
       capabilities={NO_GIT_ONLY_CAPABILITIES}
       onSvnUpdate={async () => {}}
       onSvnDeliver={async () => {}}
@@ -39,6 +53,7 @@ describe('Toolbar 的「SVN ▾」菜单（设计 2026-11-25 §7）', () => {
         upstream={null}
         onRun={async () => {}}
         commandContext={{ worktree: 'C:/wc1', branch: 'work', headHash: null }}
+        customCommands={CUSTOM}
         capabilities={NO_GIT_ONLY_CAPABILITIES}
         onSvnUpdate={async () => {}}
         onSvnDeliver={async () => {}}
@@ -99,6 +114,7 @@ describe('Toolbar 的「SVN ▾」菜单（设计 2026-11-25 §7）', () => {
         upstream={null}
         onRun={async () => {}}
         commandContext={{ worktree: 'C:/repo', branch: 'main', headHash: null }}
+        customCommands={CUSTOM}
         capabilities={ALL_CAPABILITIES}
         onCheckBaseline={() => {}}
         onOpenHooks={() => {}}
@@ -130,6 +146,7 @@ describe('Toolbar 的 Fetch / Pull / Push / Stash 按住 Ctrl 不变宽', () => 
         upstream={null}
         onRun={onRun}
         commandContext={{ worktree: 'C:/repo', branch: 'main', headHash: null }}
+        customCommands={CUSTOM}
         capabilities={ALL_CAPABILITIES}
       />,
     )
@@ -190,5 +207,88 @@ describe('Toolbar 的「更新」「交付」', () => {
       expect(svnButton(a).title, a).toBe('')
     }
     expect(screen.getByRole('button', { name: '更新' })).toBeTruthy()
+  })
+})
+
+describe('useToolbarRunner：工具栏和命令面板共用一个执行器', () => {
+  function runner(extra: Partial<ToolbarRunner> = {}): ToolbarRunner {
+    return {
+      busy: null,
+      updating: false,
+      delivering: false,
+      run: async () => {},
+      svnUpdate: async () => {},
+      svnDeliver: async () => {},
+      ...extra,
+    }
+  }
+
+  it('外部执行器在跑 Fetch 时，四个按钮全部禁用，Fetch 显示「…」', () => {
+    render(
+      <Toolbar
+        branch="main"
+        upstream={null}
+        onRun={async () => {}}
+        commandContext={{ worktree: 'C:/repo', branch: 'main', headHash: null }}
+        customCommands={CUSTOM}
+        capabilities={ALL_CAPABILITIES}
+        runner={runner({ busy: 'fetch' })}
+      />,
+    )
+    for (const a of ['fetch', 'pull', 'push', 'stash']) {
+      const el = document.querySelector(`[data-action="${a}"]`) as HTMLButtonElement
+      expect(el.disabled, a).toBe(true)
+    }
+    const fetch = document.querySelector('[data-action="fetch"] .toolbar-label > span:not(.toolbar-label-ghost)')
+    expect(fetch?.textContent).toBe('…')
+  })
+
+  it('点按钮走外部执行器的 run，不另起一份', async () => {
+    const run = vi.fn(async () => {})
+    render(
+      <Toolbar
+        branch="main"
+        upstream={null}
+        onRun={async () => {}}
+        commandContext={{ worktree: 'C:/repo', branch: 'main', headHash: null }}
+        customCommands={CUSTOM}
+        capabilities={ALL_CAPABILITIES}
+        runner={runner({ run })}
+      />,
+    )
+    fireEvent.click(document.querySelector('[data-action="push"]')!, { ctrlKey: true })
+    await waitFor(() => expect(run).toHaveBeenCalledWith('push', true))
+  })
+
+  it('Force push 先问；不同意就不执行', async () => {
+    askConfirm.mockResolvedValueOnce(false)
+    const onRun = vi.fn(async () => {})
+    const { result } = renderHook(() => useToolbarRunner({ branch: 'main', onRun }))
+    await act(() => result.current.run('push', true))
+    expect(askConfirm).toHaveBeenCalled()
+    expect(onRun).not.toHaveBeenCalled()
+    expect(result.current.busy).toBeNull()
+  })
+
+  it('执行期间 busy 是那个动作，结束后回到 null', async () => {
+    let finish: () => void = () => {}
+    const onRun = vi.fn(() => new Promise<void>((r) => { finish = r }))
+    const { result } = renderHook(() => useToolbarRunner({ branch: 'main', onRun }))
+    let pending: Promise<void> = Promise.resolve()
+    act(() => { pending = result.current.run('fetch', false) })
+    await waitFor(() => expect(result.current.busy).toBe('fetch'))
+    await act(async () => { finish(); await pending })
+    expect(result.current.busy).toBeNull()
+  })
+
+  it('SVN 更新期间 updating 为真，结束后回到假', async () => {
+    let finish: () => void = () => {}
+    const onSvnUpdate = vi.fn(() => new Promise<void>((r) => { finish = r }))
+    const { result } = renderHook(() => useToolbarRunner({ branch: 'w', onRun: async () => {}, onSvnUpdate }))
+    let pending: Promise<void> = Promise.resolve()
+    act(() => { pending = result.current.svnUpdate() })
+    await waitFor(() => expect(result.current.updating).toBe(true))
+    await act(async () => { finish(); await pending })
+    expect(result.current.updating).toBe(false)
   })
 })

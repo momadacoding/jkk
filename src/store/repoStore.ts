@@ -2,7 +2,7 @@ import { invoke } from '@/store/ipc'
 import { perfMark, perfSpan } from '@/store/perf'
 import { listen } from '@tauri-apps/api/event'
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
-import type { CommitNode, ConflictInfo, DiffData, GraphData, PullRequest, RefPointer, RepoInfo, StashEntry, StatusData, UpstreamInfo, Worktree } from '../engine/types'
+import type { CommitNode, ConflictInfo, DiffData, GraphData, PullRequest, RefPointer, RepoInfo, StashEntry, StatusData, TreeListing, UpstreamInfo, Worktree } from '../engine/types'
 import { ALL_CAPABILITIES, type Capabilities } from '../engine/capabilities'
 import type { WorktreeHolder } from '../engine/worktreeHolders'
 import {
@@ -2105,4 +2105,9 @@ export function useRepoEffects(
       void markSvnFollowOnBlur(state.path, 'tab')
     }
   }, [active])
+}
+
+/** 命令面板选文件：HEAD 里的全部文件（上限 20 万，超出置 `truncated`）。只读。 */
+export function listHeadFiles(path: string): Promise<TreeListing> {
+  return invoke<TreeListing>('list_head_files', { path })
 }

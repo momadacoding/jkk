@@ -3419,3 +3419,92 @@ body {
 
 /* 行号吸附在提交信息栏右边，而不是叠在它上面 */
 .fh-blame .fc-ln { left: 240px; }
+
+/* ---------- 命令面板（Ctrl+P，设计 2026-12-13） ---------- */
+
+/* 顶部居中，而不是像别的框那样垂直居中：结果条数一变，居中的框会上下跳 */
+.dialog.palette {
+  align-self: flex-start;
+  margin-top: 10vh;
+  width: min(640px, 90vw);
+  max-height: 80vh;
+}
+
+.palette-input {
+  flex: none;
+  font-size: 13px;
+}
+
+/* 列表自己滚：输入框和按钮条始终在原位 */
+.palette-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.palette-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.palette-item.active {
+  background: var(--selected-bg);
+}
+
+.palette-item.disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.palette-group {
+  flex: none;
+  width: 64px;
+  color: #888;
+  font-size: 11px;
+}
+
+/* 超长的分支名、路径从中间换行，不把框撑宽 */
+.palette-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.palette-label mark {
+  background: none;
+  color: #4fc3f7;
+  font-weight: bold;
+}
+
+.palette-detail,
+.palette-reason {
+  flex: none;
+  max-width: 40%;
+  color: #888;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.palette-reason {
+  color: #e5a573;
+}
+
+.palette-footer {
+  color: #888;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.palette-actions {
+  align-items: center;
+}
+
+.palette-hint {
+  margin-right: auto;
+  color: #777;
+  font-size: 11px;
+}
