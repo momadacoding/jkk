@@ -295,6 +295,70 @@ fn s7_a_deleted_line_next_to_a_colleague_change_is_caught_by_the_guard() {
 }
 
 #[test]
+fn a_deleted_line_inside_a_colleague_change_of_both_neighbours_is_caught() {
+    // 独立 review 高危：第 3、4 行之间加了 X 交上 SVN，之后在 git 里删掉（没交）；同事把第 3、4 行都改了。
+    // SVN 版本与分支顶端的差异是一整块（第 3–4 行），删掉 X 留下的间隙在块中间。守卫只看块两头时放行，
+    // 跟进悄悄把 X 带回分支
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "1\n2\n3\nX\n4\n5\n6\n7\n8\n");
+    commit_all(&fx, "加 X");
+    tortoise_commit(&fx, A);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\n8\n");
+    commit_all(&fx, "删 X");
+    write(&fx, B, "b-local\n");
+    commit_all(&fx, "别的本地工作");
+    svn_revert(&fx, A);
+    fx.colleague_commits(A, "1\n2\n3s\nX\n4s\n5\n6\n7\n8\n");
+    svn_update(&fx, A);
+    let _h = no_clue(&fx);
+
+    assert_eq!(conflict_files(&fx), vec![A.to_string()]);
+}
+
+#[test]
+fn a_second_file_is_recognised_in_a_later_round_after_a_clean_prefix() {
+    // 独立 review：memo 清理要从第一个被换的提交起（前面干净的那段留着），换完重放又在另一个文件上冲突时
+    // 再判一轮。分支：先是别的工作（干净、进 memo），再是 A 的中间版与最终版，再是 C 的中间版与最终版
+    let c = "Code/C.cs";
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    std::fs::write(fx.wc().join(c), "1\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+    svn_cmd(&fx.wc(), &["add", "--non-interactive", "--", c]);
+    tortoise_commit(&fx, c);
+    {
+        let _h = fault::pretend_hook_health(HookHealth::NotRegistered);
+        done(&fx);
+    }
+    write(&fx, B, "b-local\n");
+    let local = commit_all(&fx, "别的本地工作");
+    for f in [A, c] {
+        write(&fx, f, "1\n2\n3\n4\n5\n6\n7\nmid\n");
+        commit_all(&fx, "中间版本");
+        write(&fx, f, "final\n2\n3\n4\n5\n6\n7\nfinal\n");
+        commit_all(&fx, "最终版");
+        tortoise_commit(&fx, f);
+        fx.colleague_commits(f, "final\n2\n3\nsvn\n5\n6\n7\nfinal\n");
+        svn_update(&fx, f);
+    }
+    let _h = no_clue(&fx);
+
+    let rep = done(&fx);
+
+    assert_eq!(rep.two_end, vec![A.to_string(), c.to_string()]);
+    assert_eq!(rep.dropped.len(), 4, "{:?}", rep.dropped);
+    assert!(!rep.dropped.contains(&local));
+    assert_eq!(oid(&fx, "HEAD^"), oid(&fx, "svn/base"));
+    assert_eq!(show(&fx, "HEAD:Code/B.cs"), "b-local");
+    for f in [A, c] {
+        assert_eq!(
+            show(&fx, &format!("HEAD:{f}")),
+            "final\n2\n3\nsvn\n5\n6\n7\nfinal"
+        );
+    }
+}
+
+#[test]
 fn a_commit_shared_with_another_branch_keeps_the_conflict() {
     // 另一条分支从中间版本分出去：重放结果按 commit 跨分支共享，「净改动已在 SVN 上」只对当前分支成立
     let fx = hybrid_with_colleague();

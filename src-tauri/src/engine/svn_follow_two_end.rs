@@ -171,7 +171,7 @@ fn judge(repo: &str, e: &Ends) -> Result<bool> {
 /// 与间隙带着标记走；改动块里的新行标为碰过，改动块两侧的间隙也标为碰过（纯删除因此在原处留下一个碰过的
 /// 间隙：加了又删掉的那一行，在 `tip` 里已经不存在，blame 看不到，这里看得到）。
 ///
-/// 到 `tip` 后，`tip` → `new` 的每个改动块：块内的行、块两侧的间隙、紧挨着的上一行与下一行，有一个碰过就
+/// 到 `tip` 后，`tip` → `new` 的每个改动块：块内的行、块内与两侧的间隙、紧挨着的上一行与下一行，有一个碰过就
 /// 不过。紧挨着也算：两边改动挨在一起时，git 的三方合并本来也按冲突算，守卫不比它更宽。
 pub fn guard_passes(versions: &[&[u8]], new: &[u8]) -> Result<bool> {
     let Some((first, rest)) = versions.split_first() else {
@@ -186,7 +186,8 @@ pub fn guard_passes(versions: &[&[u8]], new: &[u8]) -> Result<bool> {
     for h in hunks(prev, new)? {
         let (from, to) = (h.old_start, h.old_start + h.old_lines);
         let lines = from.saturating_sub(1)..(to + 1).min(marks.lines.len());
-        if marks.gaps[from] || marks.gaps[to] || marks.lines[lines].iter().any(|t| *t) {
+        // 块内与两头的间隙都要看：多行的块会把中间删掉过一行留下的间隙整个盖住（独立 review 高危）
+        if marks.gaps[from..=to].iter().any(|g| *g) || marks.lines[lines].iter().any(|t| *t) {
             return Ok(false);
         }
     }
@@ -326,6 +327,16 @@ mod tests {
         assert!(!pass(&[BASE, c1, BASE], "1\n2\n3\n4\n5\nX\nsvn\n7\n8\n"));
         // 同事改的是不挨着的第 8 行：只有 X 那一处在间隙上，照样拦（X 本身就是 SVN 有、分支删掉的）
         assert!(!pass(&[BASE, c1, BASE], "1\n2\n3\n4\n5\nX\n6\n7\nsvn\n"));
+    }
+
+    #[test]
+    fn a_deletion_inside_a_multi_line_svn_hunk_blocks() {
+        // 独立 review 高危：第 3、4 行之间加了 X 又删掉；同事把第 3、4 行都改了。tip → NEW 的改动块覆盖
+        // 第 3–4 行，删掉 X 留下的间隙在块的**中间**，不在两头
+        let c1 = "1\n2\n3\nX\n4\n5\n6\n7\n8\n";
+        assert!(!pass(&[BASE, c1, BASE], "1\n2\n3s\nX\n4s\n5\n6\n7\n8\n"));
+        // 同事把这两行换成只剩 X
+        assert!(!pass(&[BASE, c1, BASE], "1\n2\nX\n5\n6\n7\n8\n"));
     }
 
     #[test]

@@ -121,7 +121,20 @@ fn healthy() -> fault::Armed {
     fault::pretend_hook_health(HookHealth::Healthy { block_leaks: true })
 }
 
+/// 本文件钉的是 F2 ① 本身（快照、钩子事件、reflog）。冲突后的两端判定（`svn_follow_two_end.rs`）也能
+/// 接住其中不少形状：F2 ① 坏了、改成冲突后由两端判定跟完，结果看着一样。所以这里要求两端判定没出手
+/// （独立 review）；要它出手的用例用 [`done_any`]。
 fn done(fx: &SvnFixture) -> FollowReport {
+    let rep = done_any(fx);
+    assert!(
+        rep.two_end.is_empty(),
+        "应当由 F2 ① 处理，不该走到两端判定：{:?}",
+        rep.two_end
+    );
+    rep
+}
+
+fn done_any(fx: &SvnFixture) -> FollowReport {
     match follow(&fx.wc_str(), "op1").unwrap_or_else(|e| panic!("{}: {}", e.code, e.message)) {
         FollowOutcome::Done { report } => *report,
         other => panic!("应当 Done：{other:?}"),
@@ -801,7 +814,7 @@ fn a_tortoise_commit_not_yet_in_the_new_baseline_is_not_used_by_reflog() {
     svn_update(&fx, A);
     let _h = healthy();
 
-    let rep = done(&fx);
+    let rep = done_any(&fx);
 
     assert_eq!(rep.two_end, vec![A.to_string()]);
     assert!(rep.not_rewritten.is_empty(), "{:?}", rep.not_rewritten);

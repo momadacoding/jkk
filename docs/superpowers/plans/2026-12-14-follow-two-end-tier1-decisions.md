@@ -7,11 +7,11 @@ Task 记进度与决策。
 
 | Task | 状态 | 产出文件 | 验证 |
 |---|---|---|---|
-| T1 失败用例 | 完成 | `src-tauri/tests/svn_follow_two_end.rs`（11 个） | 改动前 5 个档 1 用例失败（都是 `NeedsManual`），6 个「照旧冲突 / 不判定」的通过 |
+| T1 失败用例 | 完成 | `src-tauri/tests/svn_follow_two_end.rs`（11 个，review 后 13 个） | 改动前 5 个档 1 用例失败（都是 `NeedsManual`），6 个「照旧冲突 / 不判定」的通过 |
 | T2 位置守卫（纯函数） | 完成 | `src-tauri/src/engine/svn_follow_two_end.rs`（`guard_passes` + 9 个单元测试） | `cargo test --lib svn_follow_two_end` 9 过 |
 | T3 档 1 判定接入重放 | 完成 | `svn_follow_two_end.rs`（`tier_one`）、`svn_follow.rs`（`replay_with_two_end`，当前分支与其他分支）、`svn_follow_disk.rs`（两个公开的小函数） | 新用例 11 过；变异核对见 T3 |
 | T4 跟进报告 | 完成 | `FollowReport::two_end`、`src/engine/svnFollow.ts`「换成 SVN 版本的路径」一节的说明 | 新增 vitest 1 个（改前失败）；`svn_backend` 序列化断言 |
-| T5 验证、review、PR | 进行中 | | 见「验证」 |
+| T5 验证、review、PR | 完成 | | 见「验证」与「独立 review」 |
 
 ### 验证（2026-12-14，worktree `svn-follow-two-end-tier1`）
 
@@ -21,6 +21,11 @@ Task 记进度与决策。
   `svn_follow_index` 35、`svn_follow_mark` 52、`svn_follow_disk` 19 过，其余 `svn_follow_*` 预算类与杂项全过。
   全量 `cargo test` 会被内存回收，按测试二进制分批跑。
 - 前端：`pnpm build` 过；`pnpm test` 130 个文件 2488 过。没动弹框，不跑 `pnpm test:layout`。
+- 真实窗口（`pnpm tauri dev --config` 换 identifier 隔离，核对过运行的是本 worktree 的 `target\debug\app.exe`；
+  临时 SVN fixture，经 CDP 调 `svn_init_hybrid` 初始化）：造 S5 形状、没有线索（`svnUser` 设成别人，用 `svn` 命令行
+  提交，没有钩子事件）。窗口重新加载后**自动跟进直接完成**（2.1 秒），横幅「已自动跟进 SVN 侧的新内容」；详情里
+  「换成 SVN 版本的路径」列出两个提交，说明写着 `Code/A.cs` 是按两端合并认出的；两个中间提交丢弃，`work` 是
+  `svn/base` 加上「别的本地工作」，`HEAD:Code/A.cs` 是 SVN 版本，`git status` 干净。验完删掉了两个 identifier 目录。
 
 ## 动手之前：方向的核对
 
@@ -82,3 +87,17 @@ Task 记进度与决策。
 - 看的是分支顶端，不是磁盘：#246 放弃自动整条换的 3 个用例（部分提交时临时撤掉磁盘上的改动）全过。
 - 不写磁盘、不动 ref：判定只读对象，合并用 `git merge-file -p --object-id`（结果输出到 stdout，不写对象），重放仍是
   对象层，发布与崩溃恢复沿用原流程。
+
+## 独立 review（2026-12-14，独立 Opus agent，按 AGENTS.md §13）
+
+| # | 级别 | 发现 | 处理 |
+|---|---|---|---|
+| 1 | 高危（已复现） | 守卫只看改动块两头的间隙。同事把「加了又删掉的那一行」上下两行都改了时，SVN 与顶端的差异是一整块，删除留下的间隙在块中间，守卫放行，跟进（含自动跟进）把用户在 git 里删掉的行悄悄带回来 | 改成看块内与两头的全部间隙。先补单元测试 `a_deletion_inside_a_multi_line_svn_hunk_blocks` 与集成测试 `a_deleted_line_inside_a_colleague_change_of_both_neighbours_is_caught`，改前都失败（集成测试改前是 `Done`），改后通过 |
+| 2 | 重要 | F2 ① 的用例只断言结果，档 1 能接住同样的形状：F2 ① 坏了也照样通过；`a_branch_left_behind…` 第二次跟进就是这样 | `svn_follow_hooks.rs` 与 `svn_follow.rs` 的 `done` 都断言 `two_end` 为空；要档 1 出手的那一个用例改用 `done_any`。两个文件全过，说明现有 F2 ① 用例确实由 F2 ① 处理 |
+| 3 | 小 | memo 清理与多轮判定没有真实形状的用例（S1、S5 第一个被换的提交都在下标 0，只有一轮） | 补 `a_second_file_is_recognised_in_a_later_round_after_a_clean_prefix`：干净的提交在前（进 memo），A 第一轮认出、C 第二轮认出 |
+| 4 | 小 | 性能：每个 blob 起一个 `cat-file blob`；每轮重算 `shared_with_others` | 不改。只在逐个重放已经冲突时才走，冲突文件通常个位数；记作后续优化 |
+
+**计划的错误（我自己的）**：T2 里写「S7 靠改动块的起点正是这个间隙」只对单行块或纯插入成立，多行块就是第 1 条的漏洞。
+
+修复后重跑：`cargo fmt --check`、`cargo clippy --all-targets` 干净；`cargo test --lib svn_follow_two_end` 10 过；
+`svn_follow_two_end` 13 过；`svn_follow_hooks` 57 过；`svn_follow` 155 过。守卫改动不涉及前端与报告字段，前端与真实窗口没有重跑。
