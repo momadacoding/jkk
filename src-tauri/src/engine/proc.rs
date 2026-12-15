@@ -171,11 +171,10 @@ pub fn output_watched(
         }
     };
     // git 自己退出之后，还占着管道的只可能是它留下的孙进程。只等 READER_GRACE，不去结束它们：
-    // 正常跑完的路上不杀任何东西。等不到就交空输出，读线程在管道关掉时自己结束
-    let collect = |r: Option<Reader>| {
-        r.and_then(|r| r.recv_timeout(READER_GRACE).ok())
-            .unwrap_or_default()
-    };
+    // 正常跑完的路上不杀任何东西。等不到 EOF 也交出**已经读到的全部**：git 已经退出，它写的
+    // 都在管道里、读线程早读走了，缺的只是那个孙进程以后可能再写的东西（独立 review 第 3 条：
+    // 原来等不到就交空输出，ls-remote 成功却拿到空 stdout，会被当成「远程上没有这条分支」）
+    let collect = |r: Option<Reader>| r.map(Reader::finish).unwrap_or_default();
     let out = std::process::Output {
         status,
         stdout: collect(stdout),
@@ -188,25 +187,42 @@ pub fn output_watched(
     })
 }
 
-/// 读线程交回整段输出的那一头。
-type Reader = std::sync::mpsc::Receiver<Vec<u8>>;
+/// 一条管道的读线程：边读边追加到共享的缓冲里，读到 EOF 时发 `done`。
+struct Reader {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
 
-/// 在单独的线程里把一条管道读到 EOF，每读到字节就刷新 `last`。整段在 EOF 时一次交回；
-/// 调用方等不及时可以不收，线程在管道关掉时自己结束。
+impl Reader {
+    /// 等读线程读到 EOF，最多 [`READER_GRACE`]；然后交出已经读到的全部（等到了就是完整的）。
+    fn finish(self) -> Vec<u8> {
+        if self.done.recv_timeout(READER_GRACE).is_err() {
+            log::debug!("还有进程占着 git 的输出管道，只交出已经读到的部分");
+        }
+        let mut buf = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *buf)
+    }
+}
+
+/// 在单独的线程里把一条管道读到 EOF，每读到字节就追加进缓冲、刷新 `last`。
+/// 调用方不等它时线程在管道关掉时自己结束。
 fn drain(
     mut pipe: impl std::io::Read + Send + 'static,
     start: std::time::Instant,
     last: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Reader {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (tx, done) = std::sync::mpsc::channel();
+    let sink = buf.clone();
     std::thread::spawn(move || {
-        let mut all = Vec::new();
-        let mut buf = [0u8; 8192];
+        let mut chunk = [0u8; 8192];
         loop {
-            match pipe.read(&mut buf) {
+            match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    all.extend_from_slice(&buf[..n]);
+                    sink.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&chunk[..n]);
                     last.store(
                         start.elapsed().as_millis() as u64,
                         std::sync::atomic::Ordering::Relaxed,
@@ -214,14 +230,50 @@ fn drain(
                 }
             }
         }
-        let _ = tx.send(all);
+        let _ = tx.send(());
     });
-    rx
+    Reader { buf, done }
+}
+
+#[cfg(windows)]
+/// PE 头里 Subsystem 字段的「控制台程序」（`IMAGE_SUBSYSTEM_WINDOWS_CUI`）。图形程序是 2。
+const SUBSYSTEM_CONSOLE: u16 = 3;
+
+/// exe 文件的开头 4 KB，PE 头都在里面；读不出为 `None`。
+#[cfg(windows)]
+fn read_head(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut head)
+        .ok()?;
+    Some(head)
+}
+
+/// 从一个 exe 文件的开头字节里读出 PE 的 Subsystem 字段；不是 PE 文件为 `None`。
+///
+/// DOS 头 0x3C 处是 PE 头的偏移；PE 头是 4 字节签名 + 20 字节 COFF 头，之后是可选头，
+/// Subsystem 在可选头第 68 字节，PE32 与 PE32+ 相同。
+#[cfg(windows)]
+fn pe_subsystem(bytes: &[u8]) -> Option<u16> {
+    let at = |i: usize, n: usize| bytes.get(i..i + n);
+    if at(0, 2)? != b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes(at(0x3C, 4)?.try_into().ok()?) as usize;
+    if at(pe, 4)? != b"PE\0\0" {
+        return None;
+    }
+    let sub = at(pe + 24 + 68, 2)?;
+    Some(u16::from_le_bytes([sub[0], sub[1]]))
 }
 
 /// 一个子进程连同它之后起的所有子孙进程，能一次结束掉。
 ///
-/// Windows：放进一个**单独的** Job，`terminate` 时 `TerminateJobObject`。不设 kill-on-close：
+/// Windows：放进一个**单独的** Job，`terminate` 时结束其中的控制台程序（见 `tree_job::Job::terminate`
+/// 为什么不用 `TerminateJobObject`）。不设 kill-on-close：
 /// 正常跑完时 git 可能留下有意脱离的后台进程（`gc --auto --detach`），关句柄不能把它们一起杀了。
 /// 与 [`end_with_app`] 的全局 Job 是两回事：那个管「jkk 退出时」，这个管「这一条超时 / 取消时」。
 ///
@@ -259,7 +311,12 @@ mod tree_job {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
+        QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
 
     /// 被 Job 结束的进程的退出码。随便取一个非 0，调用方不看它（看的是 [`super::Watched`]）。
@@ -301,11 +358,82 @@ mod tree_job {
             Some(job)
         }
 
+        /// 结束 Job 里的**控制台程序**：git、ssh、sh、git-remote-https、凭据助手的命令行部分。
+        /// 图形程序留着（独立 review 第 5 条）：GCM 用浏览器登录时，浏览器如果原本没开，新起的浏览器
+        /// 进程就是 GCM 的子进程、也在这个 Job 里；`TerminateJobObject` 会把用户整个浏览器连同所有
+        /// 标签页一起关掉。认不出类型的也留着：宁可漏掉一个，也不误杀用户的程序。
+        ///
+        /// 一轮里刚被结束的进程可能已经起了新的子进程，所以多扫几轮，直到没有可结束的为止。
         pub fn terminate(&self) {
-            if let Err(e) = unsafe { TerminateJobObject(self.0, TERMINATED) } {
-                log::warn!("结束进程树失败：{e}");
+            for _ in 0..5 {
+                let mut ended = 0;
+                for pid in self.pids() {
+                    if end_if_console(pid) {
+                        ended += 1;
+                    }
+                }
+                if ended == 0 {
+                    break;
+                }
             }
         }
+
+        /// Job 里现有进程的 pid。查不到时为空。
+        fn pids(&self) -> Vec<u32> {
+            const MAX: usize = 1024;
+            // 表头两个 u32，后面是 pid 数组；按 usize 对齐分配，表头占的格数从字段偏移算
+            let head = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+                / std::mem::size_of::<usize>();
+            let mut buf = vec![0usize; head + MAX];
+            let bytes = std::mem::size_of_val(buf.as_slice()) as u32;
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    Some(self.0),
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr().cast(),
+                    bytes,
+                    None,
+                )
+            };
+            if let Err(e) = ok {
+                log::warn!("列不出进程树 Job 里的进程：{e}");
+                return Vec::new();
+            }
+            let list = unsafe { &*(buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
+            let n = (list.NumberOfProcessIdsInList as usize).min(MAX);
+            buf[head..head + n].iter().map(|&p| p as u32).collect()
+        }
+    }
+
+    /// 是控制台程序就结束它，返回结束了没有。打不开、读不出映像、不是控制台程序都不动。
+    fn end_if_console(pid: u32) -> bool {
+        let Ok(handle) = (unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                false,
+                pid,
+            )
+        }) else {
+            return false;
+        };
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let image = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(name.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .ok()
+        .map(|_| std::path::PathBuf::from(String::from_utf16_lossy(&name[..len as usize])));
+        let console = image
+            .and_then(|p| super::read_head(&p))
+            .is_some_and(|bytes| super::pe_subsystem(&bytes) == Some(super::SUBSYSTEM_CONSOLE));
+        let ended = console && unsafe { TerminateProcess(handle, TERMINATED) }.is_ok();
+        let _ = unsafe { CloseHandle(handle) };
+        ended
     }
 
     impl Drop for Job {
@@ -407,4 +535,37 @@ mod app_job {
     }
 
     static FIRST_FAILURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// 结束进程树时只结束控制台程序、放过浏览器这类图形程序（独立 review 第 5 条），
+    /// 靠的就是这个判断：认错了要么漏杀 git，要么误杀用户的浏览器。
+    #[test]
+    fn pe_subsystem_tells_console_from_gui() {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        let read = |p: std::path::PathBuf| read_head(&p).unwrap_or_else(|| panic!("读不出 {p:?}"));
+        let sys = std::path::Path::new(&windir).join("System32");
+        assert_eq!(
+            pe_subsystem(&read(sys.join("cmd.exe"))),
+            Some(SUBSYSTEM_CONSOLE)
+        );
+        assert_eq!(
+            pe_subsystem(&read(sys.join("notepad.exe"))),
+            Some(2),
+            "图形程序"
+        );
+        assert_eq!(
+            pe_subsystem(&read(std::env::current_exe().unwrap())),
+            Some(SUBSYSTEM_CONSOLE)
+        );
+        assert_eq!(pe_subsystem(b"not a pe"), None);
+        assert_eq!(pe_subsystem(b""), None);
+        let mut fake = b"MZ".to_vec();
+        fake.resize(0x40, 0);
+        fake[0x3C] = 0xF0; // PE 头偏移指到文件外
+        assert_eq!(pe_subsystem(&fake), None, "截断的头不能越界");
+    }
 }

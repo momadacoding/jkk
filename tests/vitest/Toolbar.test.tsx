@@ -282,7 +282,7 @@ describe('useToolbarRunner：工具栏和命令面板共用一个执行器', () 
   })
 
   describe('远程命令执行中的「停止」', () => {
-    function mountBusy(busy: ToolbarRunner['busy'], onCancel?: () => void) {
+    function mountBusy(busy: ToolbarRunner['busy'], onCancel?: () => Promise<number>) {
       return render(
         <Toolbar
           branch="main"
@@ -299,7 +299,7 @@ describe('useToolbarRunner：工具栏和命令面板共用一个执行器', () 
     const stop = () => document.querySelector('[data-action="cancel-remote"]') as HTMLButtonElement | null
 
     it.each(['fetch', 'pull', 'push'] as const)('%s 执行中出现，点了停止；点过之后置灰，不再重复发', (busy) => {
-      const onCancel = vi.fn()
+      const onCancel = vi.fn(async () => 1)
       mountBusy(busy, onCancel)
       const el = stop()
       expect(el).not.toBeNull()
@@ -311,8 +311,34 @@ describe('useToolbarRunner：工具栏和命令面板共用一个执行器', () 
       expect(onCancel).toHaveBeenCalledTimes(1)
     })
 
+    // 独立 review 第 1 条：点得太早（pull 还在做合并前检查、命令没到后端），后端一个都没停到。
+    // 这时不能一直置灰成「停止中…」，否则命令真跑起来卡住时用户再也停不了
+    it('后端一个都没停到时，按钮重新可点', async () => {
+      const onCancel = vi.fn(async () => 0)
+      mountBusy('pull', onCancel)
+      await act(async () => { fireEvent.click(stop()!) })
+      expect(onCancel).toHaveBeenCalledTimes(1)
+      expect(stop()!.disabled).toBe(false)
+      expect(stop()!.textContent).toBe('■ 停止')
+    })
+
+    it('停止请求失败时，按钮重新可点', async () => {
+      const onCancel = vi.fn(async () => { throw new Error('boom') })
+      mountBusy('fetch', onCancel)
+      await act(async () => { fireEvent.click(stop()!) })
+      expect(stop()!.disabled).toBe(false)
+    })
+
+    it('停到了就保持「停止中…」，直到这次执行结束', async () => {
+      const onCancel = vi.fn(async () => 1)
+      mountBusy('push', onCancel)
+      await act(async () => { fireEvent.click(stop()!) })
+      expect(stop()!.disabled).toBe(true)
+      expect(stop()!.textContent).toBe('停止中…')
+    })
+
     it('空闲时、stash 执行中、没给 onCancel 时都没有', () => {
-      const onCancel = vi.fn()
+      const onCancel = vi.fn(async () => 1)
       const { unmount } = mountBusy(null, onCancel)
       expect(stop()).toBeNull()
       unmount()
@@ -324,7 +350,7 @@ describe('useToolbarRunner：工具栏和命令面板共用一个执行器', () 
     })
 
     it('执行结束再开始下一次，按钮重新可点', () => {
-      const onCancel = vi.fn()
+      const onCancel = vi.fn(async () => 1)
       const r = mountBusy('push', onCancel)
       fireEvent.click(stop()!)
       const rerender = (busy: ToolbarRunner['busy']) =>

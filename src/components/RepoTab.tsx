@@ -1148,11 +1148,17 @@ export function RepoTab({
   /**
    * 工具栏「停止」：后端按仓库路径停掉正在跑的 fetch / pull / push。被停的那次 `runToolbar` 自己以
    * `git_cancelled` 结束，报错、刷新都在那边（`runGitOp`），这里只发请求。
+   * 返回停到了几个，工具栏据此决定「停止」要不要恢复可点。
    */
-  const cancelRemote = useCallback(() => {
+  const cancelRemote = useCallback(async (): Promise<number> => {
     const path = state.path
-    if (!path) return
-    invoke('cancel_remote_ops', { path }).catch(reportError)
+    if (!path) return 0
+    try {
+      return await invoke<number>('cancel_remote_ops', { path })
+    } catch (e) {
+      reportError(e)
+      return 0
+    }
   }, [state.path, reportError])
 
   // 命令面板（Ctrl+P）：App 拿着一个稳定的对象，三个函数每次调用都转给 render 末尾刚写进 ref 的实现，

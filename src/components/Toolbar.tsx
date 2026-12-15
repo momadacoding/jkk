@@ -55,7 +55,8 @@ interface ToolbarProps {
    * 停掉本仓库正在跑的远程命令（后端 `cancel_remote_ops`）。传了才在 Fetch / Pull / Push
    * 执行中显示「停止」。停下之后那次执行照常以错误结束，由执行它的一方报错、刷新。
    */
-  onCancel?: () => void
+  /** 返回后端停到了几个；0 表示点得太早，命令还没到后端（见 `cancel_remote_ops`） */
+  onCancel?: () => Promise<number>
 }
 
 /** 会连远程、能被「停止」的动作。stash 是本地操作，不在其列。 */
@@ -269,8 +270,13 @@ export function Toolbar({
           disabled={stopping}
           title={'结束正在跑的 git。已经完成的部分不会撤销：\npush 可能已经到了远程，pull 可能已经取回'}
           onClick={() => {
+            if (!onCancel) return
             setStopping(true)
-            onCancel?.()
+            // 一个都没停到（点得太早，或请求失败）就恢复可点：不然命令真跑起来卡住时再也停不了
+            onCancel().then(
+              (n) => { if (n === 0) setStopping(false) },
+              () => setStopping(false),
+            )
           }}
           data-action="cancel-remote"
         >

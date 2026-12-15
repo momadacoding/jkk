@@ -1,4 +1,4 @@
-//! 连远程的 git 命令：没动静太久就结束，用户也可以随时停。
+//! 连远程的 git 命令：没动静太久就结束，工具栏的 Fetch / Pull / Push 还能随时停。
 //!
 //! `run_git` 没有超时。网络卡在半开的 TCP 上、凭据窗口没人理、pre-push hook 卡住时，git 一个字节
 //! 都不输出，也永远不退出：工具栏的按钮一直转圈，Tauri 的线程被占着，只能杀掉整个客户端。
@@ -8,8 +8,12 @@
 //! 没有输出才结束，大仓库 fetch 只要还在报进度就跑多久都行。调用方要给 fetch / pull / push 加
 //! `--progress`，否则 stderr 不是终端时 git 不报进度，长时间的传输会被误判成卡住。
 //!
-//! 取消按仓库登记：同一个仓库正在跑的远程命令，[`cancel`] 一次全停。不改 fetch / pull / push
-//! 这些 Tauri 命令的参数，前端拿已有的 `path` 就能停。
+//! 两种入口：
+//! - [`run_git_remote`]：只有超时，**停不掉**。删分支前的护栏（ls-remote）、删远程分支、推 tag 走这里：
+//!   护栏的查询被「停止」打断会让它退回本地信息、放松把关（独立 review 第 2 条），所以不让工具栏的
+//!   停止波及它们。
+//! - [`RemoteOp`]：一次工具栏操作（一个 Tauri 命令）登记一个停止标志，命令里跑的每条 git 都认它。
+//!   [`cancel`] 按仓库路径停。不改 fetch / pull / push 这些 Tauri 命令的参数，前端拿已有的 `path` 就能停。
 
 use crate::engine::git_cli::git_command;
 use crate::engine::proc::{self, Watched};
@@ -25,7 +29,7 @@ use std::time::Duration;
 /// 服务器打包大仓库时进度也会停一阵。
 pub const REMOTE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// 正在跑的远程命令：仓库路径 → 各条命令的取消标志。
+/// 正在跑的工具栏操作：仓库路径 → 各个操作的停止标志。
 type Registry = Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>;
 
 fn registry() -> &'static Registry {
@@ -33,14 +37,20 @@ fn registry() -> &'static Registry {
     REG.get_or_init(Default::default)
 }
 
-/// 一条登记中的远程命令。drop 时注销：不论成败、不论哪条 `?` 早退。
-struct Running {
+/// 一次能被「停止」的远程操作，对应一个 Tauri 命令（fetch / pull / push）。
+///
+/// **在命令一进来就登记**，而不是每条 git 起之前：命令在真正起 git 之前还要做能力检查、读 HEAD，
+/// pull 失败后还可能自动再拉一次。按每条 git 登记的话，这些空档里点的「停止」找不到登记、悄悄丢掉，
+/// 再拉的那一次也换了新标志（独立 review 第 1 条）。一个操作一个标志，停过就一直是停的。
+///
+/// drop 时注销：不论成败、不论哪条 `?` 早退。
+pub struct RemoteOp {
     path: String,
     flag: Arc<AtomicBool>,
 }
 
-impl Running {
-    fn register(path: &str) -> Self {
+impl RemoteOp {
+    pub fn begin(path: &str) -> Self {
         let flag = Arc::new(AtomicBool::new(false));
         lock()
             .entry(path.to_string())
@@ -51,9 +61,15 @@ impl Running {
             flag,
         }
     }
+
+    /// 在这个操作里跑一条连远程的 git：同 [`run_git_remote`]，另外被 [`cancel`] 停下报 `git_cancelled`。
+    /// 操作已经被停过时不再起进程，直接报 `git_cancelled`。
+    pub fn run(&self, args: &[&str]) -> Result<String> {
+        run_watched(&self.path, args, &[], REMOTE_IDLE_TIMEOUT, &self.flag)
+    }
 }
 
-impl Drop for Running {
+impl Drop for RemoteOp {
     fn drop(&mut self) {
         let mut reg = lock();
         if let Some(list) = reg.get_mut(&self.path) {
@@ -70,7 +86,8 @@ fn lock() -> std::sync::MutexGuard<'static, HashMap<String, Vec<Arc<AtomicBool>>
     registry().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 停掉 `path` 上正在跑的所有远程命令，返回停了几条。没有在跑的就是 0，不算错。
+/// 停掉 `path` 上正在进行的工具栏远程操作，返回停了几个。没有在进行的就是 0，不算错：
+/// 前端据此把「停止」重新变成可点（点得太早，命令还没到后端）。
 ///
 /// 路径按原样比：前端发起命令和点「停止」用的是同一个 `state.path`。
 pub fn cancel(path: &str) -> usize {
@@ -93,34 +110,36 @@ pub fn was_ended(err: &GitError) -> bool {
 
 /// 跑一条连远程的 git 命令：成功返回 stdout，失败把 stderr 包成 GitError。
 ///
-/// 与 [`crate::engine::git_cli::run_git`] 的区别只有两点：沉默超过 [`REMOTE_IDLE_TIMEOUT`] 报
-/// `git_timeout`，被 [`cancel`] 停下报 `git_cancelled`；两种都已结束整棵进程树。
+/// 与 [`crate::engine::git_cli::run_git`] 的区别只有一点：沉默超过 [`REMOTE_IDLE_TIMEOUT`] 就结束
+/// 整棵进程树，报 `git_timeout`。**停不掉**，要能停的走 [`RemoteOp`]。
 pub fn run_git_remote(path: &str, args: &[&str]) -> Result<String> {
-    run_git_remote_idle(path, args, &[], REMOTE_IDLE_TIMEOUT)
+    run_git_remote_env(path, args, &[])
 }
 
 /// 同 [`run_git_remote`]，额外注入一组环境变量（理由同 [`crate::engine::git_cli::run_git_env`]）。
 pub fn run_git_remote_env(path: &str, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
-    run_git_remote_idle(path, args, envs, REMOTE_IDLE_TIMEOUT)
+    let never = AtomicBool::new(false);
+    run_watched(path, args, envs, REMOTE_IDLE_TIMEOUT, &never)
 }
 
-/// [`run_git_remote`] 的本体，沉默上限由参数给：测试不能等 5 分钟。
-fn run_git_remote_idle(
+/// 本体。沉默上限由参数给：测试不能等 5 分钟。
+fn run_watched(
     path: &str,
     args: &[&str],
     envs: &[(&str, &str)],
     idle: Duration,
+    cancel: &AtomicBool,
 ) -> Result<String> {
+    let what = describe(args);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GitError::new("git_cancelled", cancelled_lead(&what)));
+    }
     let mut cmd = git_command(path)?;
     cmd.args(args);
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let running = Running::register(path);
-    let watched = proc::output_watched(&mut cmd, idle, &running.flag)?;
-    drop(running);
-    let what = describe(args);
-    match watched {
+    match proc::output_watched(&mut cmd, idle, cancel)? {
         Watched::Exited(out) if out.status.success() => {
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         }
@@ -130,26 +149,68 @@ fn run_git_remote_idle(
         )),
         Watched::IdleTimeout(out) => Err(GitError::new(
             "git_timeout",
-            with_output(
+            ended_message(
                 format!(
                     "{what} 连续 {} 秒没有任何输出，已经结束。常见原因：网络卡住、凭据窗口没有处理、\
                      hook 卡住。已经完成的部分不会撤销，继续之前先看一眼仓库的状态。",
                     idle.as_secs()
                 ),
+                path,
                 &out.stderr,
             ),
         )),
         Watched::Cancelled(out) => Err(GitError::new(
             "git_cancelled",
-            with_output(
-                format!(
-                    "{what} 已停止。已经完成的部分不会撤销（push 可能已经到了远程，pull 可能已经取回），\
-                     继续之前先看一眼仓库的状态。"
-                ),
-                &out.stderr,
-            ),
+            ended_message(cancelled_lead(&what), path, &out.stderr),
         )),
     }
+}
+
+fn cancelled_lead(what: &str) -> String {
+    format!(
+        "{what} 已停止。已经完成的部分不会撤销（push 可能已经到了远程，pull 可能已经取回），\
+         继续之前先看一眼仓库的状态。"
+    )
+}
+
+/// 被结束的命令可能留下的痕迹，找到就写进报错（独立 review 第 4 条）：pull 在合并、检出途中被结束，
+/// 会留下 `index.lock`，或者停在 merge / rebase 中途。之后 Stage、提交都会报 index.lock 存在，
+/// 不写明的话用户不知道是这一次留下的。**只报告，不替用户删**：别的 git 进程也可能正持有这把锁。
+fn leftovers(path: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Ok(repo) = git2::Repository::open(path) {
+        // linked worktree 的 index 在它自己的 gitdir 里，`path()` 给的正是那里
+        let lock = repo.path().join("index.lock");
+        if lock.exists() {
+            notes.push(format!(
+                "仓库里留着 {}（被结束的 git 没来得及删）。确认没有别的 git 在运行之后，手动删掉它才能继续 Stage、提交。",
+                lock.display()
+            ));
+        }
+    }
+    if let Ok(state) = crate::engine::repo::state(path) {
+        if state != "normal" {
+            notes.push(format!(
+                "仓库停在 {state} 中途，可以在顶部横幅里继续或放弃。"
+            ));
+        }
+    }
+    notes
+}
+
+/// 被结束时的报错：说明、留下的痕迹、git 已经说过的话（卡在哪一步常常就写在里面）。
+fn ended_message(lead: String, path: &str, stderr: &[u8]) -> String {
+    let mut msg = lead;
+    for note in leftovers(path) {
+        msg.push_str("\n\n注意：");
+        msg.push_str(&note);
+    }
+    let said = strip_progress(&String::from_utf8_lossy(stderr));
+    if !said.is_empty() {
+        msg.push_str("\n\ngit 已经输出的内容：\n");
+        msg.push_str(&said);
+    }
+    msg
 }
 
 /// 报错里怎么称呼这条命令：`git fetch`、`git push`。跳过开头的 `-c k=v` 之类全局选项。
@@ -165,16 +226,6 @@ fn describe(args: &[&str]) -> String {
         }
     }
     "git".to_string()
-}
-
-/// 被结束时 git 已经说过的话接在说明后面：卡在哪一步常常就写在里面。
-fn with_output(lead: String, stderr: &[u8]) -> String {
-    let said = strip_progress(&String::from_utf8_lossy(stderr));
-    if said.is_empty() {
-        lead
-    } else {
-        format!("{lead}\n\ngit 已经输出的内容：\n{said}")
-    }
 }
 
 /// 去掉 `--progress` 刷出来的进度行，只留真正的消息。
@@ -301,22 +352,34 @@ mod tests {
         format!("core.sshCommand={script}; :")
     }
 
+    /// 只有超时、停不掉的那条路（[`run_git_remote`] 用的），沉默上限换成测试用的短值。
+    fn idle_run(path: &str, args: &[&str], idle: Duration) -> Result<String> {
+        run_watched(path, args, &[], idle, &AtomicBool::new(false))
+    }
+
+    const FETCH: [&str; 3] = ["fetch", "--progress", "origin"];
+
+    fn fetch_with(cfg: &str) -> Vec<&str> {
+        let mut args = vec!["-c", cfg];
+        args.extend(FETCH);
+        args
+    }
+
     #[test]
     fn a_silent_transport_is_ended_after_the_idle_limit() {
         let f = fx();
         let started = Instant::now();
         let cfg = ssh("sleep 60");
-        let err = run_git_remote_idle(
-            &f.repo,
-            &["-c", &cfg, "fetch", "--progress", "origin"],
-            &[],
-            Duration::from_millis(1500),
-        )
-        .unwrap_err();
+        let err = idle_run(&f.repo, &fetch_with(&cfg), Duration::from_millis(1500)).unwrap_err();
         let took = started.elapsed();
         assert_eq!(err.code, "git_timeout", "{}", err.message);
         assert!(err.message.contains("git fetch"), "{}", err.message);
         assert!(err.message.contains("1 秒"), "{}", err.message);
+        assert!(
+            !err.message.contains("注意："),
+            "干净的仓库不该报残留：{}",
+            err.message
+        );
         assert!(
             took >= Duration::from_millis(1500) && took < Duration::from_secs(15),
             "沉默 1.5 秒就该结束，实际 {took:?}"
@@ -341,13 +404,7 @@ mod tests {
             sh_path(&started),
             sh_path(&mark)
         ));
-        let err = run_git_remote_idle(
-            &f.repo,
-            &["-c", &cfg, "fetch", "--progress", "origin"],
-            &[],
-            Duration::from_millis(1500),
-        )
-        .unwrap_err();
+        let err = idle_run(&f.repo, &fetch_with(&cfg), Duration::from_millis(1500)).unwrap_err();
         assert_eq!(err.code, "git_timeout", "{}", err.message);
         assert!(started.exists(), "sh 没在沉默上限内起来，测试没测到东西");
         std::thread::sleep(Duration::from_secs(4));
@@ -362,45 +419,69 @@ mod tests {
         let cfg = ssh("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo tick >&2; sleep 0.4; done; exit 1");
         let idle = Duration::from_secs(2);
         let started = Instant::now();
-        let err = run_git_remote_idle(
-            &f.repo,
-            &["-c", &cfg, "fetch", "--progress", "origin"],
-            &[],
-            idle,
-        )
-        .unwrap_err();
+        let err = idle_run(&f.repo, &fetch_with(&cfg), idle).unwrap_err();
         assert_eq!(err.code, "git_cli", "有输出就不算卡住：{}", err.message);
         assert_eq!(err.message.matches("tick").count(), 16, "{}", err.message);
         assert!(started.elapsed() > idle, "总时长要超过沉默上限才测得到");
     }
 
+    /// 独立 review 第 3 条：git 成功退出、它留下的进程还占着 stdout 时，不能交回空输出。
+    /// 用 `!` 别名起一个后台 sleep 占住管道：git 打印完就退出，sleep 还要活 6 秒。
     #[test]
-    fn cancel_stops_the_running_command_of_that_repo_only() {
+    fn output_survives_a_leftover_process_holding_the_pipe() {
         let f = fx();
-        let other = fx();
-        let (repo, other_repo) = (f.repo.clone(), other.repo.clone());
-        let run = |repo: String| {
-            std::thread::spawn(move || {
-                let cfg = ssh("sleep 60");
-                let started = Instant::now();
-                let r = run_git_remote_idle(
-                    &repo,
-                    &["-c", &cfg, "fetch", "--progress", "origin"],
-                    &[],
-                    Duration::from_secs(4),
-                );
-                (r, started.elapsed())
-            })
-        };
-        let mine = run(repo.clone());
-        let theirs = run(other_repo.clone());
-        // 等两条都登记上
+        let started = Instant::now();
+        let out = run_git_remote(
+            &f.repo,
+            &["-c", "alias.lingerer=!echo out-line; sleep 6 &", "lingerer"],
+        )
+        .unwrap();
+        assert_eq!(out.trim(), "out-line");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "不该等占着管道的进程结束：{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 在另一个线程里开一个工具栏操作，跑一条卡住的 fetch，沉默上限 4 秒。
+    fn spawn_op(repo: String) -> std::thread::JoinHandle<(Result<String>, Duration)> {
+        std::thread::spawn(move || {
+            let op = RemoteOp::begin(&repo);
+            let cfg = ssh("sleep 60");
+            let started = Instant::now();
+            let r = run_watched(
+                &repo,
+                &fetch_with(&cfg),
+                &[],
+                Duration::from_secs(4),
+                &op.flag,
+            );
+            (r, started.elapsed())
+        })
+    }
+
+    fn wait_registered(repos: &[&str]) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while lock().get(&repo).is_none() || lock().get(&other_repo).is_none() {
-            assert!(Instant::now() < deadline, "命令没有登记");
+        while repos.iter().any(|r| lock().get(*r).is_none()) {
+            assert!(Instant::now() < deadline, "操作没有登记");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(cancel(&repo), 1);
+    }
+
+    #[test]
+    fn cancel_stops_the_running_operation_of_that_repo_only() {
+        let f = fx();
+        let other = fx();
+        let mine = spawn_op(f.repo.clone());
+        let theirs = spawn_op(other.repo.clone());
+        wait_registered(&[&f.repo, &other.repo]);
+        // 等 git 真的起来再停，测的是「停掉正在跑的进程」
+        std::thread::sleep(Duration::from_millis(800));
+        // 被结束的 pull 可能留下 index.lock：报错里要点出来（独立 review 第 4 条）
+        let git_dir = std::path::Path::new(&f.repo).join(".git");
+        std::fs::write(git_dir.join("index.lock"), b"").unwrap();
+        assert_eq!(cancel(&f.repo), 1);
 
         let (r, took) = mine.join().unwrap();
         let err = r.unwrap_err();
@@ -409,15 +490,54 @@ mod tests {
             took < Duration::from_secs(3),
             "停止要立即生效，实际 {took:?}"
         );
+        assert!(err.message.contains("index.lock"), "{}", err.message);
+        assert!(git_dir.join("index.lock").exists(), "只报告，不替用户删锁");
 
         // 另一个仓库的不受影响，照常等到自己的沉默上限
         let (r, took) = theirs.join().unwrap();
         assert_eq!(r.unwrap_err().code, "git_timeout");
         assert!(took >= Duration::from_secs(4));
 
-        assert!(lock().get(&repo).is_none(), "结束后要注销");
-        assert!(lock().get(&other_repo).is_none());
-        assert_eq!(cancel(&repo), 0, "没有在跑的命令时停止是 no-op");
+        assert!(lock().get(&f.repo).is_none(), "结束后要注销");
+        assert!(lock().get(&other.repo).is_none());
+        assert_eq!(cancel(&f.repo), 0, "没有在进行的操作时停止是 no-op");
+    }
+
+    /// 独立 review 第 1 条：命令进来就登记，起 git 之前点的停止不丢；pull 的自动重拉也认同一个标志。
+    #[test]
+    fn a_stop_before_git_starts_still_counts_for_the_whole_operation() {
+        let f = fx();
+        let op = RemoteOp::begin(&f.repo);
+        assert_eq!(cancel(&f.repo), 1, "操作一开始就能被停");
+        let started = Instant::now();
+        for _ in 0..2 {
+            let err = op.run(&fetch_with(&ssh("sleep 60"))).unwrap_err();
+            assert_eq!(err.code, "git_cancelled", "{}", err.message);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "停过的操作不再起 git"
+        );
+        drop(op);
+        assert!(lock().get(&f.repo).is_none());
+    }
+
+    /// 独立 review 第 2 条：护栏的 ls-remote、删远程分支走的 [`run_git_remote`] 不受「停止」影响。
+    #[test]
+    fn the_stop_button_does_not_reach_plain_remote_commands() {
+        let f = fx();
+        let repo = f.repo.clone();
+        let cfg = ssh("sleep 2; exit 1");
+        let run = std::thread::spawn(move || {
+            run_git_remote(&repo, &fetch_with(&cfg)).map_err(|e| e.code)
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(cancel(&f.repo), 0, "没有登记，停止找不到它");
+        assert_eq!(
+            run.join().unwrap().unwrap_err(),
+            "git_cli",
+            "照常跑完，git 自己失败"
+        );
     }
 
     #[test]
@@ -426,7 +546,6 @@ mod tests {
         let err = run_git_remote(&f.repo, &["fetch", "--progress", "no-such-remote"]).unwrap_err();
         assert_eq!(err.code, "git_cli");
         assert!(err.message.contains("no-such-remote"), "{}", err.message);
-        assert!(lock().get(&f.repo).is_none());
     }
 
     #[test]
