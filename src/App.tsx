@@ -10,6 +10,7 @@ import { RepoTab } from './components/RepoTab'
 import { SettingsDialog } from './components/SettingsDialog'
 import { TabBar } from './components/TabBar'
 import type { AppSettingsView } from './engine/appSettings'
+import type { TabStatus } from './engine/autoFetch'
 import { toErrorMessage } from './engine/errors'
 import { samePath } from './engine/path'
 import {
@@ -36,6 +37,15 @@ function App() {
   const [tabs, setTabs] = useState<RepoTabInfo[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
   const [recent, setRecent] = useState<RecentRepo[]>([])
+  /** 按仓库路径的标签状态（落后数、上次自动 Fetch），由各 RepoTab 报上来，给标签栏画 ↓N。 */
+  const [tabStatuses, setTabStatuses] = useState<Record<string, TabStatus>>({})
+  const reportTabStatus = useCallback((path: string, status: TabStatus) => {
+    setTabStatuses((prev) =>
+      prev[path]?.upstream === status.upstream && prev[path]?.autoFetch === status.autoFetch
+        ? prev
+        : { ...prev, [path]: status },
+    )
+  }, [])
   /**
    * 会话还原完成前禁止落盘。
    *
@@ -224,14 +234,15 @@ function App() {
         onCloseOthers={closeOthers}
         onOpenRepo={handleOpenRepo}
         onOpenSettings={openSettings}
+        statuses={tabStatuses}
       />
       {settings.kind !== 'closed' && (
         <SettingsDialog
           initial={settings.kind === 'open' ? settings.view : null}
           loadError={settings.kind === 'failed' ? settings.message : null}
-          onSave={(closeToTray, showShortcut, svnAutoFollow) =>
+          onSave={(closeToTray, showShortcut, svnAutoFollow, autoFetch) =>
             settings.kind === 'open'
-              ? saveAllSettings(settings.view, closeToTray, showShortcut, svnAutoFollow)
+              ? saveAllSettings(settings.view, closeToTray, showShortcut, svnAutoFollow, autoFetch)
               : Promise.reject(new Error('设置还没读出来'))
           }
           onClose={closeSettings}
@@ -273,6 +284,7 @@ function App() {
             onOpenInNewTab={openInNewTab}
             onRepoRemoved={handleRepoRemoved}
             onPaletteProvider={registerPaletteProvider}
+            onTabStatus={reportTabStatus}
           />
         </div>
       ))}

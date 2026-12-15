@@ -259,3 +259,23 @@ pub fn push_tag(path: String, name: String) -> Result<()> {
 pub fn cancel_remote_ops(path: String) -> usize {
     crate::engine::git_remote::cancel(&path)
 }
+
+/// 后台自动 Fetch 的一次检查（前端每个标签每分钟调一次）。到期就在这里跑完一次 fetch 再返回，
+/// 否则马上返回原因，见 `engine::auto_fetch`。
+///
+/// SVN 混合仓库没有 git 远程能力，回 `noRemote` 而不是报错：前端每分钟都会问，报错会刷屏。
+#[tauri::command(async)]
+pub fn auto_fetch(
+    state: tauri::State<'_, crate::desktop::DesktopState>,
+    path: String,
+) -> Result<crate::engine::auto_fetch::AutoFetchStatus> {
+    use crate::engine::auto_fetch::{global, AutoFetchStatus, Outcome};
+    if crate::vcs::require_capability(&path, "git 远程", |c| c.remotes).is_err() {
+        return Ok(AutoFetchStatus {
+            outcome: Outcome::NoRemote,
+            last_success: None,
+            last_error: None,
+        });
+    }
+    global().check(&path, state.auto_fetch_interval())
+}

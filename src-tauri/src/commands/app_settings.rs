@@ -38,3 +38,14 @@ pub fn set_svn_auto_follow(
 ) -> Result<AppSettingsView> {
     state.set_svn_auto_follow(enabled)
 }
+
+/// 打开 / 关掉后台自动 Fetch、改间隔（分钟，夹进 5..=1440）。
+/// JS 侧是 `invoke('set_auto_fetch', { enabled, minutes })`。
+#[tauri::command(async)]
+pub fn set_auto_fetch(
+    state: State<'_, DesktopState>,
+    enabled: bool,
+    minutes: u32,
+) -> Result<AppSettingsView> {
+    state.set_auto_fetch(enabled, minutes)
+}

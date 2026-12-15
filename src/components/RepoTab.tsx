@@ -139,6 +139,8 @@ import { describeDiscard } from '../engine/discardConfirm'
 import { countConflicts, operationControls, repoStateBanner, type OperationControls } from '../engine/conflicts'
 import { usePrompt } from './PromptDialog'
 import { MergeDriverBanner } from './MergeDriverBanner'
+import { useAutoFetch } from './useAutoFetch'
+import type { TabStatus } from '../engine/autoFetch'
 import { mergeRiskConfirm, triggersMerge } from '@/engine/mergeDrivers'
 import { useConfirm } from './ConfirmDialog'
 import { save } from '@tauri-apps/plugin-dialog'
@@ -220,6 +222,8 @@ interface RepoTabProps {
   onRepoRemoved: (path: string) => void
   /** 活动时把命令面板要的条目和执行函数登记给 App；不活动或卸载时登记 null。 */
   onPaletteProvider?: (provider: RepoPaletteProvider | null) => void
+  /** 把标签栏要显示的状态（落后数、上次自动 Fetch）按 `repoPath` 报给 App；没显示的标签也报。 */
+  onTabStatus?: (path: string, status: TabStatus) => void
 }
 
 /**
@@ -229,7 +233,7 @@ interface RepoTabProps {
  * 互不影响；`repo-changed` 事件在 store 内按路径过滤。
  */
 export function RepoTab({
-  repoPath, active, openPaths, onOpenInNewTab, onRepoRemoved, onPaletteProvider,
+  repoPath, active, openPaths, onOpenInNewTab, onRepoRemoved, onPaletteProvider, onTabStatus,
 }: RepoTabProps) {
   const {
     state, openRepo, refreshHead, refreshHeadInfo, refreshGraph, refreshStatus, refreshWorktrees, refreshMergeDrivers,
@@ -1145,6 +1149,15 @@ export function RepoTab({
     onSvnDeliver: runSvnDeliver,
   })
   const customCommands = useCustomCommands()
+  // 后台自动 Fetch：fetch 改了 .git/ 之后 watcher 会刷新 upstream，落后数就跟着更新
+  const autoFetch = useAutoFetch(
+    state.path,
+    state.capabilities.vcs === 'git' && state.capabilities.remotes,
+    toolbarRunner.busy !== null,
+  )
+  useEffect(() => {
+    onTabStatus?.(repoPath, { upstream: state.upstream, autoFetch })
+  }, [onTabStatus, repoPath, state.upstream, autoFetch])
   /**
    * 工具栏「停止」：后端按仓库路径停掉正在跑的 fetch / pull / push。被停的那次 `runToolbar` 自己以
    * `git_cancelled` 结束，报错、刷新都在那边（`runGitOp`），这里只发请求。

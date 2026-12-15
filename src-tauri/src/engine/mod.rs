@@ -1,4 +1,5 @@
 pub mod app_settings;
+pub mod auto_fetch;
 pub mod blob_export;
 pub mod branch;
 pub mod commit_paths;
