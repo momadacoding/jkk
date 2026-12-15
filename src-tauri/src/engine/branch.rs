@@ -387,8 +387,11 @@ fn remote_default_branch(repo: &Repository, remote: &str) -> Option<String> {
 /// 问不到（断网、没权限、远程 URL 是坏的）就是 None——那种情况下紧接着的
 /// `push` 本来也发不出去。
 fn remote_default_branch_from_network(path: &str, ask: &str) -> Option<String> {
-    let out = crate::engine::git_cli::run_git(path, &["ls-remote", "--symref", "--", ask, "HEAD"])
-        .ok()?;
+    let out = crate::engine::git_remote::run_git_remote(
+        path,
+        &["ls-remote", "--symref", "--", ask, "HEAD"],
+    )
+    .ok()?;
     default_branch_in(&out)
 }
 
@@ -414,7 +417,8 @@ fn ref_in(ls_remote: &str, wanted: &str) -> bool {
 
 /// 只问 `wanted` 这条 ref 在不在。问不到为 None。
 fn ref_on_target(path: &str, ask: &str, wanted: &str) -> Option<bool> {
-    let out = crate::engine::git_cli::run_git(path, &["ls-remote", "--", ask, wanted]).ok()?;
+    let out =
+        crate::engine::git_remote::run_git_remote(path, &["ls-remote", "--", ask, wanted]).ok()?;
     Some(ref_in(&out, wanted))
 }
 
@@ -430,7 +434,7 @@ fn probe_target(path: &str, remote: &str, target: &PushTarget, wanted: &str) -> 
     let mut present = None;
     global().prefetch(&key, TTL, || {
         ran = true;
-        let out = crate::engine::git_cli::run_git(
+        let out = crate::engine::git_remote::run_git_remote(
             path,
             &["ls-remote", "--symref", "--", &target.ask, "HEAD", wanted],
         )
@@ -634,7 +638,7 @@ pub fn check_deletable_on_remote(path: &str, remote: &str, branch: &str) -> Resu
 pub fn push_delete(path: &str, remote: &str, branch: &str) -> Result<()> {
     // 要按 stderr 文本认「已经不在」，必须固定成英文：这条消息在 git 里是可翻译的，
     // 装了中文语言包的 git 会说别的话。代价是这条命令的其他报错也变成英文
-    let err = match crate::engine::git_cli::run_git_env(
+    let err = match crate::engine::git_remote::run_git_remote_env(
         path,
         &["push", remote, "--delete", branch],
         &[("LC_ALL", "C"), ("LANGUAGE", "C")],

@@ -212,6 +212,7 @@ pub fn run() {
             commands::ops::unstage,
             commands::perf::perf_append,
             commands::pr::list_pull_requests,
+            commands::remote::cancel_remote_ops,
             commands::remote::fetch,
             commands::remote::pull,
             commands::remote::push,

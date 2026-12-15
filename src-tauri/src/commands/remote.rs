@@ -1,4 +1,5 @@
 use crate::engine::git_cli::run_git;
+use crate::engine::git_remote::run_git_remote;
 use crate::error::{GitError, Result};
 
 /// 当前分支名。push 需要它来补 -u。
@@ -19,9 +20,12 @@ pub fn fetch(path: String, all: bool) -> Result<()> {
     crate::vcs::require_capability(&path, "git 远程", |c| c.remotes)?;
     // all 对应界面上按住 Ctrl 的变体
     if all {
-        run_git(&path, &["fetch", "--all", "--prune", "--tags"])?;
+        run_git_remote(
+            &path,
+            &["fetch", "--progress", "--all", "--prune", "--tags"],
+        )?;
     } else {
-        run_git(&path, &["fetch", "--prune"])?;
+        run_git_remote(&path, &["fetch", "--progress", "--prune"])?;
     }
     Ok(())
 }
@@ -32,17 +36,22 @@ pub fn pull(path: String, rebase: bool) -> Result<()> {
     // 默认不带参数，尊重用户自己的 pull.rebase 配置——
     // 这是 git 客户端最不意外的行为
     let args: &[&str] = if rebase {
-        &["pull", "--rebase"]
+        &["pull", "--progress", "--rebase"]
     } else {
-        &["pull"]
+        &["pull", "--progress"]
     };
     let Some((branch, before)) = head_position(&path) else {
-        return run_git(&path, args).map(|_| ());
+        return run_git_remote(&path, args).map(|_| ());
     };
-    let err = match run_git(&path, args) {
+    let err = match run_git_remote(&path, args) {
         Ok(_) => return Ok(()),
         Err(e) => e,
     };
+    // 用户点了停止、或卡住被结束：绝不能下面那样自动再拉一次。被结束的 pull 可能已经取回、
+    // 正在合并，分支挪动正是它自己做的一半
+    if crate::engine::git_remote::was_ended(&err) {
+        return Err(err);
+    }
     let Some(after) = moved_by_someone_else(&path, &branch, &before) else {
         return Err(err);
     };
@@ -56,7 +65,7 @@ pub fn pull(path: String, rebase: bool) -> Result<()> {
     // checkout）时，从现在的状态再拉一次就是用户要的那次拉取。没跟上（别的工具只挪了
     // ref）时绝不能重拉：重拉会因为「已是最新」报成功，把反向改动留在工作区里。
     if changed_paths_caught_up(&path, &before, &after) {
-        run_git(&path, args)?;
+        run_git_remote(&path, args)?;
         return Ok(());
     }
     Err(GitError::new(
@@ -166,7 +175,7 @@ pub fn push(path: String, force: bool) -> Result<()> {
     // 新分支没有上游，裸 push 会直接失败，自动补 -u 省掉一次无谓的报错
     let set_upstream = !has_upstream(&path);
 
-    let mut args: Vec<&str> = vec!["push"];
+    let mut args: Vec<&str> = vec!["push", "--progress"];
     // --force-with-lease 而不是 --force：远程有别人的新提交时会拒绝，
     // 不会把同事的工作覆盖掉
     if force {
@@ -177,7 +186,7 @@ pub fn push(path: String, force: bool) -> Result<()> {
         args.push("origin");
         args.push(&branch);
     }
-    run_git(&path, &args)?;
+    run_git_remote(&path, &args)?;
     Ok(())
 }
 
@@ -233,6 +242,15 @@ pub fn push_tag(path: String, name: String) -> Result<()> {
     // 和 create_tag 不带 -f 是同一个理由。
     let refspec = format!("refs/tags/{name}:refs/tags/{name}");
     let remote = tag_remote(&path)?;
-    run_git(&path, &["push", &remote, &refspec])?;
+    run_git_remote(&path, &["push", "--progress", &remote, &refspec])?;
     Ok(())
+}
+
+/// 停掉 `path` 上正在跑的远程命令（工具栏的「停止」）。返回停了几条；没有在跑的是 0，不算错。
+///
+/// 被停下的那条命令自己以 `git_cancelled` 结束，报错和刷新由发起它的一方做，这里只置标志。
+/// 不过能力检查：没有远程能力的仓库上本来就不会有登记的命令。
+#[tauri::command(async)]
+pub fn cancel_remote_ops(path: String) -> usize {
+    crate::engine::git_remote::cancel(&path)
 }

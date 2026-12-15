@@ -1145,6 +1145,15 @@ export function RepoTab({
     onSvnDeliver: runSvnDeliver,
   })
   const customCommands = useCustomCommands()
+  /**
+   * 工具栏「停止」：后端按仓库路径停掉正在跑的 fetch / pull / push。被停的那次 `runToolbar` 自己以
+   * `git_cancelled` 结束，报错、刷新都在那边（`runGitOp`），这里只发请求。
+   */
+  const cancelRemote = useCallback(() => {
+    const path = state.path
+    if (!path) return
+    invoke('cancel_remote_ops', { path }).catch(reportError)
+  }, [state.path, reportError])
 
   // 命令面板（Ctrl+P）：App 拿着一个稳定的对象，三个函数每次调用都转给 render 末尾刚写进 ref 的实现，
   // 所以拿到的总是最新的分支、执行中状态。同样必须在早退之前；仓库还没读完时实现为空，面板只有仓库组
@@ -1711,6 +1720,7 @@ export function RepoTab({
         onOpenExtensions={openExtensions}
         runner={toolbarRunner}
         customCommands={customCommands}
+        onCancel={cancelRemote}
       />
       {extensionsDialog && (
         <SvnExtensionsDialog

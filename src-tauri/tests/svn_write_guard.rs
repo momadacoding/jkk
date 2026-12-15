@@ -241,6 +241,11 @@ fn commands_moving_the_baseline_hold_the_lock_throughout() {
 /// 不走 `trait Vcs`、也不调 `require_capability`、但**可以**在 SVN 混合仓库上跑的命令。
 /// 每一条写明理由；新加的命令不在这里又没守卫，下面的测试就红（第 69 条）。
 const NOT_GIT_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "remote.rs",
+        "cancel_remote_ops",
+        "不碰仓库，只给本进程里正在跑的远程命令置停止标志；SVN 仓库上没有登记的命令，返回 0",
+    ),
     ("ops.rs", "branch_delete_info", "只读：删除对话框要先问"),
     (
         "ops.rs",

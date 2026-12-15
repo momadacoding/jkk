@@ -47,6 +47,28 @@ describe('runGitOp', () => {
     expect(calls).toEqual(['invoke', 'clearError', 'reportError:refresh broke'])
   })
 
+  it.each(['git_cancelled', 'git_timeout'])('被结束（%s）：报错，照样刷新——仓库可能停在一半', async (code) => {
+    const ended = { code, message: 'git pull 已停止' }
+    const { d, calls } = deps(async () => { throw ended })
+    const refresh = vi.fn(async () => { calls.push('refresh') })
+
+    await runGitOp(d, 'pull', { path: '/repo' }, refresh)
+
+    // pull 可能已经取回、合并了一半，push 可能已经到了远程：不刷新的话图和计数停在旧样子
+    expect(calls).toEqual(['invoke', 'reportError:[object Object]', 'refresh'])
+    expect(d.reportError).toHaveBeenCalledWith(ended)
+    expect(d.clearError).not.toHaveBeenCalled()
+  })
+
+  it('被结束后刷新也失败：两个错误都报', async () => {
+    const { d, calls } = deps(async () => { throw { code: 'git_timeout', message: 'x' } })
+    const refresh = vi.fn(async () => { throw 'refresh broke' })
+
+    await runGitOp(d, 'push', { path: '/repo' }, refresh)
+
+    expect(calls).toEqual(['invoke', 'reportError:[object Object]', 'reportError:refresh broke'])
+  })
+
   it('自己不抛：失败都交给 reportError', async () => {
     const { d } = deps(async () => { throw new Error('boom') })
     await expect(runGitOp(d, 'stash', { path: '/repo' }, async () => undefined)).resolves.toBeUndefined()

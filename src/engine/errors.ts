@@ -35,3 +35,15 @@ export function toErrorMessage(err: unknown): string {
   }
   return String(err)
 }
+
+/**
+ * 这次失败是不是「客户端把它结束的」：连远程的 git 连续 5 分钟没有输出（`git_timeout`），
+ * 或用户点了「停止」（`git_cancelled`）。代码来自后端 `engine::git_remote`。
+ *
+ * 与 git 自己失败不同，被结束的命令可能做了一半（pull 取回了、合并到一半；push 已经到了远程），
+ * 调用方据此照样刷新界面。
+ */
+export function wasEndedByUs(err: unknown): boolean {
+  const code = toErrorCode(err)
+  return code === 'git_timeout' || code === 'git_cancelled'
+}

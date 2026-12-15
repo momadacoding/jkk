@@ -52,3 +52,15 @@ describe('toErrorCode', () => {
     expect(toErrorCode({ code: 42 })).toBeNull()
   })
 })
+
+describe('wasEndedByUs', () => {
+  it('只有超时和用户停止算「我们结束的」', async () => {
+    const { wasEndedByUs } = await import('../../src/engine/errors')
+    expect(wasEndedByUs({ code: 'git_timeout', message: 'x' })).toBe(true)
+    expect(wasEndedByUs({ code: 'git_cancelled', message: 'x' })).toBe(true)
+    expect(wasEndedByUs({ code: 'git_cli', message: 'x' })).toBe(false)
+    expect(wasEndedByUs('git_timeout')).toBe(false)
+    expect(wasEndedByUs(null)).toBe(false)
+    expect(wasEndedByUs(undefined)).toBe(false)
+  })
+})
