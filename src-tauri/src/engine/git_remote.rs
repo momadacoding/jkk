@@ -59,7 +59,7 @@ impl RemoteOp {
             .or_default()
             .push(flag.clone());
         // 先登记停止标志再让路：等自动 fetch 结束的那几秒里点的「停止」也算数
-        let yielded = crate::engine::auto_fetch::global().yield_to_foreground(path);
+        let yielded = crate::engine::auto_fetch::global().yield_to_foreground(path, Some(&flag));
         Self {
             path: path.to_string(),
             flag,

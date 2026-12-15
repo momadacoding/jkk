@@ -667,11 +667,15 @@ node scripts/perf-summary.mjs <文件> --json           # 同上，JSON 输出
   凭据窗口弹出后 5 分钟没人处理也算卡住。实现与取舍见
   [`docs/superpowers/plans/2026-12-15-git-network-timeout-decisions.md`](docs/superpowers/plans/2026-12-15-git-network-timeout-decisions.md)。
 - 打开着的 git 仓库会在后台**自动 Fetch**（默认开，每 30 分钟一次；「设置 → 远程」里可关，间隔 5 到 1440 分钟），
-  没显示的标签也算。只更新远程分支（含清掉远程已删的，与工具栏 Fetch 相同），不合并、不改工作区。
+  没显示的标签也算。只 fetch 当前分支跟踪的远程，只更新远程分支（含清掉远程已删的）和带下来新 tag，不合并、不改工作区、
+  不删本地 tag。远程的 fetch 配置会直接改本地分支或 tag 的仓库（mirror 之类）不自动 Fetch，悬停里会说明。
   标签上的 `↓N` 是当前分支落后上游的提交数，悬停标签能看到精确数字和上次自动 Fetch 的结果。
-  要输入密码的远程不弹窗，直接算失败，原因也在悬停里；例外是自己配了 `core.askPass` 或 `GIT_ASKPASS` 图形程序的，git 仍会叫它。
-  打开客户端约一分钟后才有第一次；同一时刻只跑一个仓库；Fetch / Pull / Push 优先，会先等后台那次最多 10 秒，等不到就停掉它。
-  SVN 混合仓库不参与。实现与取舍见
+  要输入密码的远程不弹窗，直接算失败，原因也在悬停里。
+  打开客户端约一分钟后才有第一次；同一时刻只跑一个仓库；Fetch / Pull / Push、删远程分支、删 worktree 优先，
+  会先等后台那次最多 10 秒，等不到就停掉它。
+  SVN 混合仓库不参与。
+- **Force push** 用 `--force-with-lease --force-if-includes`：远程分支上有你本地没有合进来过的提交就拒绝，哪怕它们已经被
+  （自动）Fetch 下来了。先 Pull 合进来再推。改写自己推过的提交（amend、rebase）不受影响。自动 Fetch 的实现与取舍见
   [`docs/superpowers/plans/2026-12-16-background-fetch-decisions.md`](docs/superpowers/plans/2026-12-16-background-fetch-decisions.md)。
 
 ## 许可

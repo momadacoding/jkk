@@ -20,6 +20,7 @@ export type AutoFetchOutcome =
   | 'failed'
   | 'off'
   | 'noRemote'
+  | 'localRefspec'
   | 'notDue'
   | 'busy'
   | 'yielded'
@@ -76,8 +77,22 @@ export function tabTooltip(path: string, status: TabStatus | undefined): string 
   }
   const auto = status?.autoFetch
   if (auto && auto.outcome !== 'off') {
-    if (auto.lastError) lines.push(`自动 Fetch 失败：${firstLine(auto.lastError)}`)
+    if (auto.outcome === 'localRefspec') lines.push('没有自动 Fetch：这个远程的 fetch 配置会直接改本地分支或 tag')
+    else if (auto.lastError) lines.push(`自动 Fetch 失败：${firstLine(auto.lastError)}`)
     else if (auto.lastSuccess !== null) lines.push(`上次自动 Fetch：${clock(auto.lastSuccess)}`)
   }
   return lines.join('\n')
+}
+
+/**
+ * 两份状态在标签上看起来是不是一样（↓N 与悬停说明都相同）。App 据此跳过没必要的更新：每次刷新、每次问后端
+ * 拿到的都是新对象，按引用比几乎总是「变了」，所有标签（含没显示的大图）就每次都跟着重画。
+ */
+export function sameOnTab(a: TabStatus | undefined, b: TabStatus): boolean {
+  return a !== undefined && incomingBadge(a.upstream) === incomingBadge(b.upstream) && tabTooltip('', a) === tabTooltip('', b)
+}
+
+/** 后端两次答的内容是不是一样。 */
+export function sameAutoFetch(a: AutoFetchStatus | null, b: AutoFetchStatus): boolean {
+  return a !== null && a.outcome === b.outcome && a.lastSuccess === b.lastSuccess && a.lastError === b.lastError
 }

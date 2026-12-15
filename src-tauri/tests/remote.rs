@@ -417,14 +417,37 @@ fn push_tag_does_not_push_a_same_named_branch() {
     assert!(branch.is_empty(), "同名分支被一起推上去了：{branch:?}");
 }
 
+/// 后台自动 Fetch 会悄悄更新 `origin/*`，单靠 `--force-with-lease` 就挡不住了：它只比远程跟踪分支。
+/// 同事的提交只是被 fetch 下来、用户没有合进来过，强推必须拒绝（后台 Fetch 的独立 review 第 1 条）。
 #[test]
-fn force_push_overwrites_remote() {
+fn force_push_refuses_to_drop_commits_that_were_only_fetched() {
     let (_remote, a, b) = trio();
     commit(a.path(), "remote-side");
     run_git(a.path(), &["push"]);
     run_git(b.path(), &["fetch"]);
     commit(b.path(), "local-side");
-    run_git(b.path(), &["reset", "--hard", "HEAD"]);
+
+    let err = remote::push(b.path().to_str().unwrap().to_string(), true).unwrap_err();
+    assert!(err.message.contains("rejected"), "{}", err.message);
+    assert!(
+        err.message.contains("先 Pull"),
+        "要告诉用户怎么办：{}",
+        err.message
+    );
+    let theirs = git_out(a.path(), &["rev-parse", "HEAD"]);
+    let on_remote = git_out(a.path(), &["ls-remote", "origin", "HEAD"]);
+    assert!(
+        on_remote.starts_with(&theirs),
+        "同事的提交没了：{on_remote}"
+    );
+}
+
+#[test]
+fn force_push_overwrites_own_rewritten_commit() {
+    let (_remote, a, b) = trio();
+    commit(b.path(), "local-side");
+    run_git(b.path(), &["push"]);
+    run_git(b.path(), &["commit", "--amend", "-m", "reworded"]);
 
     remote::push(b.path().to_str().unwrap().to_string(), true).unwrap();
     let local = git_out(b.path(), &["rev-parse", "HEAD"]);

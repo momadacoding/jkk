@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { incomingBadge, tabTooltip, type AutoFetchStatus } from '@/engine/autoFetch'
+import { incomingBadge, sameOnTab, tabTooltip, type AutoFetchStatus } from '@/engine/autoFetch'
 import type { UpstreamInfo } from '@/engine/types'
 
 const up = (behind: number, upstream: string | null = 'origin/main', ahead = 0): UpstreamInfo => ({
@@ -76,5 +76,31 @@ describe('tabTooltip：悬停标签', () => {
     expect(
       tabTooltip('C:/r', { upstream: up(2), autoFetch: auto({ outcome: 'off', lastSuccess: at }) }),
     ).toBe('C:/r\nmain 落后 origin/main 2 个提交')
+  })
+
+  it('refspec 会改本地分支的仓库说明为什么没有自动 Fetch', () => {
+    expect(tabTooltip('C:/r', { upstream: null, autoFetch: auto({ outcome: 'localRefspec' }) })).toBe(
+      'C:/r\n没有自动 Fetch：这个远程的 fetch 配置会直接改本地分支或 tag',
+    )
+  })
+})
+
+// 独立 review 第 9 条：每次刷新、每次问后端拿到的都是新对象，按引用比的话所有标签每次都跟着重画
+describe('sameOnTab：标签上看得到的有没有变', () => {
+  it('内容一样的新对象算没变', () => {
+    expect(
+      sameOnTab({ upstream: up(3), autoFetch: auto({ lastSuccess: 1 }) }, { upstream: up(3), autoFetch: auto({ lastSuccess: 1 }) }),
+    ).toBe(true)
+    expect(sameOnTab({ upstream: up(3), autoFetch: auto() }, { upstream: up(3), autoFetch: auto({ outcome: 'busy' }) })).toBe(true)
+  })
+
+  it('落后数、分支、上次成功时刻、失败原因、第一次报都算变了', () => {
+    const base = { upstream: up(3), autoFetch: auto({ lastSuccess: 1 }) }
+    expect(sameOnTab(undefined, base)).toBe(false)
+    expect(sameOnTab(base, { ...base, upstream: up(4) })).toBe(false)
+    expect(sameOnTab({ ...base, upstream: up(100) }, { ...base, upstream: up(101) })).toBe(false)
+    expect(sameOnTab(base, { ...base, upstream: { ...up(3), branch: 'dev' } })).toBe(false)
+    expect(sameOnTab(base, { ...base, autoFetch: auto({ lastSuccess: 600_000 }) })).toBe(false)
+    expect(sameOnTab(base, { ...base, autoFetch: auto({ lastError: 'x' }) })).toBe(false)
   })
 })

@@ -11,6 +11,8 @@
 //!   让路（[`AutoFetcher::yield_to_foreground`]）。
 //!
 //! 同一仓库按 git common dir 认：linked worktree 与主工作区共用远程跟踪分支，一个 fetch 就够了。
+//! 间隔再按**远程**分开记：每次只 fetch 当前分支跟踪的那个远程（标签上的 ↓N 只看它），两个 worktree
+//! 的分支跟踪不同远程时，一个 fetch 过了不代表另一个也是新的。
 //!
 //! 不弹窗：[`NON_INTERACTIVE`] 让要凭据的 fetch 直接失败。后台没有人等着输密码，弹一个凭据窗口
 //! 每半小时冒一次比失败糟得多。失败原因记下来，悬停标签能看到。
@@ -37,13 +39,27 @@ const YIELD_KILL_WAIT: Duration = Duration::from_secs(5);
 
 const YIELD_POLL: Duration = Duration::from_millis(50);
 
-/// 后台 fetch 的参数：工具栏的 Fetch 再加 `--no-write-fetch-head`（git 2.29 起，本客户端要求 2.36）。
+/// 后台 fetch 的参数：工具栏的 Fetch 再加三个「没人在场时不许做」。后面跟着 `-- <远程名>`。
 ///
+/// `--no-prune-tags`：用户配了 `fetch.pruneTags` 时，`--prune` 会把远程上没有的 tag 全删掉，包括用户刚打、
+/// 还没推的（实测 git 2.51.2，2026-12-16）。自己点的 Fetch 照用户的配置来，后台不替人删。
+///
+/// `--no-auto-maintenance`：fetch 完 git 会顺带跑 `gc --auto`，在 Windows 上不脱离、就跑在这棵进程树里，
+/// 打包时长时间不出声，会被沉默上限或让路结束在半路，下个间隔再来一遍。回收留给用户自己的操作触发。
+///
+/// `--no-write-fetch-head`（git 2.29 起，本客户端要求 2.36）：
 /// git fetch 一开始就建立 / 清空 `FETCH_HEAD`，**失败的也一样**（实测 git 2.51.2，2026-12-16：
 /// 传输一失败就留下 0 字节的 `FETCH_HEAD`）。不加的话：后台失败一次就清掉用户上次 fetch 留下的
 /// `FETCH_HEAD`；被工具栏停掉的那次也会刷新它的修改时间，被当成「刚 fetch 过」一整个间隔不再试。
 /// 加了之后 `FETCH_HEAD` 只反映用户自己（命令行、工具栏）的 fetch，自动 fetch 的时刻记在本进程里。
-const FETCH_ARGS: [&str; 4] = ["fetch", "--progress", "--prune", "--no-write-fetch-head"];
+const FETCH_ARGS: [&str; 6] = [
+    "fetch",
+    "--progress",
+    "--prune",
+    "--no-prune-tags",
+    "--no-auto-maintenance",
+    "--no-write-fetch-head",
+];
 
 /// 不许 git 和它起的程序找用户要东西，要就失败：
 /// - `GIT_TERMINAL_PROMPT=0`：git 自己不在终端上问用户名密码（git 文档 `git(1)` 环境变量一节）。
@@ -51,9 +67,12 @@ const FETCH_ARGS: [&str; 4] = ["fetch", "--progress", "--prune", "--no-write-fet
 ///   `docs/environment.md`，2026-12-16 经 Context7 核对）。
 /// - `SSH_ASKPASS_REQUIRE=never`：OpenSSH 不用图形的口令框（OpenSSH 8.4 起的 `ssh(1)`，未逐版本核实）。
 ///
-/// 没管住的：用户自己配了 `core.askPass` / `GIT_ASKPASS` 指向图形程序时，git 仍会先问它。
-pub const NON_INTERACTIVE: [(&str, &str); 3] = [
+/// - `GIT_ASKPASS` 设成空：`GIT_TERMINAL_PROMPT` 只管终端，管不住图形的 askpass 程序。git 按
+///   `GIT_ASKPASS`、`core.askPass`、`SSH_ASKPASS` 的顺序找，找到空值就停、不再往下，等于三个都关掉
+///   （实测 git 2.51.2，2026-12-16）。
+pub const NON_INTERACTIVE: [(&str, &str); 4] = [
     ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ASKPASS", ""),
     ("GCM_INTERACTIVE", "false"),
     ("SSH_ASKPASS_REQUIRE", "never"),
 ];
@@ -70,6 +89,8 @@ pub enum Outcome {
     Off,
     /// 没有远程
     NoRemote,
+    /// 远程的 fetch refspec 会直接改本地分支或 tag（mirror 之类），后台不碰，见 [`writes_local_refs`]
+    LocalRefspec,
     /// 离上次 fetch 不到一个间隔
     NotDue,
     /// 别的仓库的自动 fetch 正在跑，或者这个仓库有工具栏操作在跑；下一分钟再来
@@ -89,12 +110,19 @@ pub struct AutoFetchStatus {
     pub last_error: Option<String>,
 }
 
-/// 一个仓库（git common dir）的状态。
+/// 一个仓库里一个远程的间隔与最近结果。
 #[derive(Default)]
-struct RepoState {
+struct Schedule {
     last_attempt: Option<SystemTime>,
     last_success: Option<SystemTime>,
     last_error: Option<String>,
+}
+
+/// 一个仓库（git common dir）的状态。
+#[derive(Default)]
+struct RepoState {
+    /// 远程名 → 间隔与结果
+    remotes: HashMap<String, Schedule>,
     /// 正在跑的自动 fetch 的停止标志
     running: Option<Arc<AtomicBool>>,
     /// 正在进行的工具栏远程操作有几个
@@ -122,18 +150,53 @@ fn repo_key(path: &str) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(common).unwrap_or_else(|_| common.to_path_buf()))
 }
 
-/// 本仓库上一次 fetch 写 `FETCH_HEAD` 的时刻：本 worktree 自己的和主工作区的，取较晚的。
-/// 读不到（从没 fetch 过）为 `None`。
+/// 这个 worktree 里用户上一次 fetch 写 `FETCH_HEAD` 的时刻；从没 fetch 过为 `None`。
+///
+/// 只看本 worktree 自己的（`FETCH_HEAD` 每个 worktree 一份）：别的 worktree 跟踪的可能是另一个远程。
 fn fetch_head_time(repo: &git2::Repository) -> Option<SystemTime> {
-    [repo.path(), repo.commondir()]
-        .iter()
-        .filter_map(|dir| {
-            std::fs::metadata(dir.join("FETCH_HEAD"))
-                .ok()?
-                .modified()
-                .ok()
-        })
-        .max()
+    std::fs::metadata(repo.path().join("FETCH_HEAD"))
+        .ok()?
+        .modified()
+        .ok()
+}
+
+/// 当前分支该 fetch 哪个远程，与不带参数的 `git fetch` 同一个答案：分支跟踪的远程，没有就 `origin`，
+/// 再没有而远程只有一个就是它。都不是（含 `branch.<名>.remote` 写成 URL、写成 `.`）为 `None`。
+fn remote_to_fetch(repo: &git2::Repository) -> Option<String> {
+    let names = repo.remotes().ok()?;
+    let names: Vec<&str> = names.iter().flatten().collect();
+    let tracked = repo
+        .find_reference("HEAD")
+        .ok()
+        .and_then(|head| head.symbolic_target().map(String::from))
+        .and_then(|branch| repo.branch_upstream_remote(&branch).ok())
+        .and_then(|name| name.as_str().map(String::from));
+    if let Some(name) = tracked.filter(|t| names.contains(&t.as_str())) {
+        return Some(name);
+    }
+    if names.contains(&"origin") {
+        return Some("origin".to_string());
+    }
+    match names.as_slice() {
+        [only] => Some((*only).to_string()),
+        _ => None,
+    }
+}
+
+/// 这个远程的 fetch refspec 会不会写到 `refs/remotes/` 以外：`+refs/*:refs/*`（mirror）、
+/// `+refs/tags/*:refs/tags/*` 之类。配上 `--prune` 会删掉、强推地改掉用户自己的分支和 tag。
+/// 没有目标的（`refs/heads/main`）只进 `FETCH_HEAD`，`^` 开头的是排除，都不写本地。读不出按会写算。
+fn writes_local_refs(repo: &git2::Repository, remote: &str) -> bool {
+    let Ok(specs) = repo.find_remote(remote).and_then(|r| r.fetch_refspecs()) else {
+        return true;
+    };
+    specs.iter().any(|spec| match spec {
+        Some(spec) if spec.starts_with('^') => false,
+        Some(spec) => spec
+            .split_once(':')
+            .is_some_and(|(_, dst)| !dst.is_empty() && !dst.starts_with("refs/remotes/")),
+        None => true,
+    })
 }
 
 fn millis(t: SystemTime) -> u64 {
@@ -165,9 +228,9 @@ impl AutoFetcher {
         self.repos.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn status(&self, key: &PathBuf, outcome: Outcome) -> AutoFetchStatus {
+    fn status(&self, key: &PathBuf, remote: &str, outcome: Outcome) -> AutoFetchStatus {
         let repos = self.lock();
-        let state = repos.get(key);
+        let state = repos.get(key).and_then(|r| r.remotes.get(remote));
         AutoFetchStatus {
             outcome,
             last_success: state.and_then(|s| s.last_success).map(millis),
@@ -190,11 +253,19 @@ impl AutoFetcher {
     ) -> Result<AutoFetchStatus> {
         let repo = git2::Repository::open(path)?;
         let key = repo_key(path)?;
-        let Some(interval) = interval else {
-            return Ok(self.status(&key, Outcome::Off));
+        let nothing = |outcome| AutoFetchStatus {
+            outcome,
+            last_success: None,
+            last_error: None,
         };
-        if repo.remotes()?.is_empty() {
-            return Ok(self.status(&key, Outcome::NoRemote));
+        let Some(interval) = interval else {
+            return Ok(nothing(Outcome::Off));
+        };
+        let Some(remote) = remote_to_fetch(&repo) else {
+            return Ok(nothing(Outcome::NoRemote));
+        };
+        if writes_local_refs(&repo, &remote) {
+            return Ok(nothing(Outcome::LocalRefspec));
         }
         let fetched_at = fetch_head_time(&repo);
         drop(repo);
@@ -204,16 +275,17 @@ impl AutoFetcher {
         let (_slot, flag, previous_attempt) = {
             let mut repos = self.lock();
             let state = repos.entry(key.clone()).or_default();
-            let last = state.last_attempt.max(fetched_at);
+            let schedule = state.remotes.entry(remote.clone()).or_default();
+            let last = schedule.last_attempt.max(fetched_at);
             // 时钟被往回拨时 duration_since 出错，当作「刚 fetch 过」，等时钟追上来
             let due = last.is_none_or(|t| now.duration_since(t).is_ok_and(|d| d >= interval));
             if !due {
                 drop(repos);
-                return Ok(self.status(&key, Outcome::NotDue));
+                return Ok(self.status(&key, &remote, Outcome::NotDue));
             }
             if state.foreground > 0 {
                 drop(repos);
-                return Ok(self.status(&key, Outcome::Busy));
+                return Ok(self.status(&key, &remote, Outcome::Busy));
             }
             // 确定要跑了才拿全局名额：没到期的检查也去拿的话，一排标签同一秒来问时会把到期的那个挤掉。
             // 拿不到说明别的仓库的自动 fetch 在跑，这次不等。上次 panic 留下的中毒锁照用，
@@ -223,49 +295,64 @@ impl AutoFetcher {
                 Err(TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(TryLockError::WouldBlock) => {
                     drop(repos);
-                    return Ok(self.status(&key, Outcome::Busy));
+                    return Ok(self.status(&key, &remote, Outcome::Busy));
                 }
             };
             let flag = Arc::new(AtomicBool::new(false));
             state.running = Some(flag.clone());
-            (slot, flag, state.last_attempt.replace(now))
+            (slot, flag, schedule.last_attempt.replace(now))
         };
 
-        let result = git_remote::run_watched(path, &FETCH_ARGS, &NON_INTERACTIVE, idle, &flag);
+        let mut args = FETCH_ARGS.to_vec();
+        args.extend(["--", remote.as_str()]);
+        let result = git_remote::run_watched(path, &args, &NON_INTERACTIVE, idle, &flag);
         let outcome = {
             let mut repos = self.lock();
             let state = repos.entry(key.clone()).or_default();
             state.running = None;
+            let schedule = state.remotes.entry(remote.clone()).or_default();
             match result {
                 Ok(_) => {
-                    state.last_success = Some(SystemTime::now());
-                    state.last_error = None;
+                    schedule.last_success = Some(SystemTime::now());
+                    schedule.last_error = None;
                     Outcome::Fetched
                 }
                 // 是工具栏让它停的：不算一次尝试，下一分钟照常再来
                 Err(e) if e.code == "git_cancelled" => {
-                    state.last_attempt = previous_attempt;
+                    schedule.last_attempt = previous_attempt;
                     Outcome::Yielded
                 }
                 Err(e) => {
                     log::info!("自动 fetch 失败（{path}）：{}", e.message);
-                    state.last_error = Some(e.message);
+                    schedule.last_error = Some(e.message);
                     Outcome::Failed
                 }
             }
         };
-        Ok(self.status(&key, outcome))
+        Ok(self.status(&key, &remote, outcome))
     }
 
-    /// 工具栏的远程操作开始了：同一仓库之后的自动 fetch 一律跳过；正在跑的那个先等它最多
-    /// [`YIELD_WAIT`]，等不到就停掉它。返回的凭证 drop 时恢复。
+    /// 用户的操作开始了（工具栏的 Fetch / Pull / Push、删远程分支、删 worktree）：同一仓库之后的自动
+    /// fetch 一律跳过；正在跑的那个先等它最多 [`YIELD_WAIT`]，等不到就停掉它。返回的凭证 drop 时恢复。
+    ///
+    /// `stop` 是这个操作自己的停止标志：等的时候被置上就马上返回，操作反正不做了，不必再等、也不必停掉
+    /// 后台那个。
     ///
     /// 打不开仓库（还没校验过的路径、SVN 仓库）时什么都不做：那里也不会有自动 fetch。
-    pub fn yield_to_foreground(&'static self, path: &str) -> ForegroundGuard {
-        self.yield_with(path, YIELD_WAIT)
+    pub fn yield_to_foreground(
+        &'static self,
+        path: &str,
+        stop: Option<&AtomicBool>,
+    ) -> ForegroundGuard {
+        self.yield_with(path, YIELD_WAIT, stop)
     }
 
-    fn yield_with(&'static self, path: &str, wait: Duration) -> ForegroundGuard {
+    fn yield_with(
+        &'static self,
+        path: &str,
+        wait: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> ForegroundGuard {
         let Ok(key) = repo_key(path) else {
             return ForegroundGuard {
                 fetcher: self,
@@ -279,10 +366,11 @@ impl AutoFetcher {
             state.running.clone()
         };
         if let Some(flag) = running {
-            if !self.wait_until_idle(&key, wait) {
-                log::info!("工具栏操作要用 {path}，停掉还在跑的自动 fetch");
+            let stopped = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
+            if !self.wait_until_idle(&key, wait, &stopped) && !stopped() {
+                log::info!("用户的操作要用 {path}，停掉还在跑的自动 fetch");
                 flag.store(true, Ordering::Relaxed);
-                self.wait_until_idle(&key, YIELD_KILL_WAIT);
+                self.wait_until_idle(&key, YIELD_KILL_WAIT, &stopped);
             }
         }
         ForegroundGuard {
@@ -291,14 +379,14 @@ impl AutoFetcher {
         }
     }
 
-    /// 等这个仓库的自动 fetch 结束，最多 `wait`。结束了返回 `true`。
-    fn wait_until_idle(&self, key: &PathBuf, wait: Duration) -> bool {
+    /// 等这个仓库的自动 fetch 结束，最多 `wait`，`stopped` 成立时不再等。结束了返回 `true`。
+    fn wait_until_idle(&self, key: &PathBuf, wait: Duration, stopped: &dyn Fn() -> bool) -> bool {
         let deadline = std::time::Instant::now() + wait;
         loop {
             if self.lock().get(key).is_none_or(|s| s.running.is_none()) {
                 return true;
             }
-            if std::time::Instant::now() >= deadline {
+            if stopped() || std::time::Instant::now() >= deadline {
                 return false;
             }
             std::thread::sleep(YIELD_POLL);
@@ -530,7 +618,7 @@ mod tests {
     fn a_running_toolbar_operation_makes_it_skip() {
         let f = fx();
         let fe = fetcher();
-        let guard = fe.yield_with(&f.repo, Duration::from_secs(1));
+        let guard = fe.yield_with(&f.repo, Duration::from_secs(1), None);
         assert_eq!(fe.check(&f.repo, NOW).unwrap().outcome, Outcome::Busy);
         drop(guard);
         assert_eq!(fe.check(&f.repo, NOW).unwrap().outcome, Outcome::Fetched);
@@ -561,7 +649,7 @@ mod tests {
         let fe = fetcher();
         let run = start_check(fe, &f.repo);
         wait_running(fe, &f.repo);
-        let guard = fe.yield_with(&f.repo, Duration::from_secs(8));
+        let guard = fe.yield_with(&f.repo, Duration::from_secs(8), None);
         let s = run.join().unwrap();
         assert_eq!(s.outcome, Outcome::Failed, "跑完了，不是被停的：{s:?}");
         assert!(s.last_error.as_deref().unwrap().contains("short-one"));
@@ -577,7 +665,7 @@ mod tests {
         let run = start_check(fe, &f.repo);
         wait_running(fe, &f.repo);
         let started = Instant::now();
-        let guard = fe.yield_with(&f.repo, Duration::from_millis(300));
+        let guard = fe.yield_with(&f.repo, Duration::from_millis(300), None);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "让路要快：{:?}",
@@ -593,5 +681,170 @@ mod tests {
             Outcome::Failed,
             "被停的那次不算尝试，一小时的间隔也照样到期"
         );
+    }
+
+    /// 独立 review 第 6 条：等自动 fetch 让路的那几秒里点了「停止」，马上返回，不等满 10 秒。
+    #[test]
+    fn stop_cuts_the_wait_short() {
+        let f = fx();
+        ssh_origin(&f.repo, "sleep 60");
+        let fe = fetcher();
+        let run = start_check(fe, &f.repo);
+        wait_running(fe, &f.repo);
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        let guard = fe.yield_with(&f.repo, Duration::from_secs(8), Some(&stop));
+        let took = started.elapsed();
+        drop(guard);
+        // 收尾：把还挂着的那个停掉，不留进程
+        drop(fe.yield_with(&f.repo, Duration::ZERO, None));
+        assert_eq!(run.join().unwrap().outcome, Outcome::Yielded);
+        assert!(took < Duration::from_secs(2), "点了停止还等了 {took:?}");
+    }
+
+    /// 独立 review 第 2 条：用户没推过的 tag 不能被后台 fetch 删掉，哪怕配了 pruneTags。
+    #[test]
+    fn unpushed_tags_survive_prune_tags_config() {
+        for key in ["fetch.pruneTags", "remote.origin.pruneTags"] {
+            let f = fx();
+            run_git(&f.repo, &["config", key, "true"]).unwrap();
+            run_git(&f.repo, &["tag", "local-only"]).unwrap();
+            assert_eq!(
+                fetcher().check(&f.repo, NOW).unwrap().outcome,
+                Outcome::Fetched
+            );
+            assert_eq!(
+                run_git(&f.repo, &["tag"]).unwrap().trim(),
+                "local-only",
+                "{key}"
+            );
+        }
+    }
+
+    /// 独立 review 第 2 条：refspec 直接写进本地分支或 tag 的仓库，后台不碰。
+    #[test]
+    fn refspecs_that_write_local_refs_are_left_alone() {
+        for spec in [
+            "+refs/*:refs/*",
+            "+refs/heads/*:refs/heads/*",
+            "+refs/tags/*:refs/tags/*",
+        ] {
+            let f = fx();
+            run_git(&f.repo, &["config", "--add", "remote.origin.fetch", spec]).unwrap();
+            run_git(&f.repo, &["branch", "mine"]).unwrap();
+            run_git(&f.repo, &["tag", "local-only"]).unwrap();
+            assert_eq!(
+                fetcher().check(&f.repo, NOW).unwrap().outcome,
+                Outcome::LocalRefspec,
+                "{spec}"
+            );
+            run_git(&f.repo, &["rev-parse", "--verify", "refs/heads/mine"]).expect(spec);
+            run_git(&f.repo, &["rev-parse", "--verify", "refs/tags/local-only"]).expect(spec);
+        }
+    }
+
+    /// 独立 review 第 3 条：两个 worktree 的分支跟踪不同的远程，各有各的间隔，谁也不能替谁「刚 fetch 过」。
+    #[test]
+    fn worktrees_tracking_different_remotes_are_both_fetched() {
+        let f = fx();
+        let origin = f.root.join("origin.git");
+        run_git(
+            &f.repo,
+            &["remote", "add", "second", origin.to_str().unwrap()],
+        )
+        .unwrap();
+        let wt = f.root.join("wt");
+        let wt = wt.to_str().unwrap();
+        run_git(&f.repo, &["worktree", "add", "-q", "-b", "side", wt]).unwrap();
+        run_git(&f.repo, &["config", "branch.side.remote", "second"]).unwrap();
+        run_git(&f.repo, &["config", "branch.side.merge", "refs/heads/main"]).unwrap();
+        let fe = fetcher();
+        assert_eq!(fe.check(&f.repo, HOUR).unwrap().outcome, Outcome::Fetched);
+        assert!(run_git(&f.repo, &["rev-parse", "--verify", "second/main"]).is_err());
+        assert_eq!(fe.check(wt, HOUR).unwrap().outcome, Outcome::Fetched);
+        run_git(&f.repo, &["rev-parse", "--verify", "second/main"]).unwrap();
+        assert_eq!(fe.check(wt, HOUR).unwrap().outcome, Outcome::NotDue);
+    }
+
+    /// 独立 review 第 4 条：后台 fetch 不触发 `git gc --auto`。`pre-auto-gc` hook 只在 git 判定该回收时跑。
+    #[test]
+    fn no_garbage_collection_in_the_background() {
+        let f = fx();
+        for m in ["b", "c", "d"] {
+            run_git(
+                &f.repo,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    m,
+                ],
+            )
+            .unwrap();
+            run_git(&f.repo, &["repack", "-q", "-d"]).unwrap();
+        }
+        run_git(&f.repo, &["config", "gc.autoPackLimit", "1"]).unwrap();
+        let mark = f.root.join("gc-ran");
+        let hook = Path::new(&f.repo).join(".git/hooks/pre-auto-gc");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let mark_sh = mark.to_str().unwrap().replace('\\', "/");
+        std::fs::write(&hook, format!("#!/bin/sh\necho x > '{mark_sh}'\nexit 1\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            fetcher().check(&f.repo, NOW).unwrap().outcome,
+            Outcome::Fetched
+        );
+        assert!(!mark.exists(), "后台 fetch 触发了垃圾回收");
+        // 对照：普通 fetch 在同一个仓库里确实会触发，否则上面什么也没测到
+        run_git(&f.repo, &["fetch", "-q"]).unwrap();
+        assert!(mark.exists(), "对照组没有触发，测试没测到东西");
+    }
+
+    /// 独立 review 第 5 条：要密码的 https / http 远程不去叫用户配的图形 askpass 程序。
+    #[test]
+    fn configured_askpass_programs_are_not_called() {
+        use std::io::{Read, Write};
+        let f = fx();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x.git", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for conn in server.incoming() {
+                let Ok(mut c) = conn else { return };
+                let _ = c.read(&mut [0u8; 4096]);
+                let _ = c.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let mark = f.root.join("asked");
+        let ask = f.root.join("ask.sh");
+        let mark_sh = mark.to_str().unwrap().replace('\\', "/");
+        std::fs::write(&ask, format!("#!/bin/sh\necho x > '{mark_sh}'\nexit 1\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ask, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ask = ask.to_str().unwrap().replace('\\', "/");
+        run_git(&f.repo, &["remote", "set-url", "origin", &url]).unwrap();
+        run_git(&f.repo, &["config", "credential.helper", ""]).unwrap();
+        run_git(&f.repo, &["config", "core.askPass", &ask]).unwrap();
+        let s = fetcher().check(&f.repo, NOW).unwrap();
+        assert_eq!(s.outcome, Outcome::Failed, "{s:?}");
+        assert!(
+            s.last_error
+                .as_deref()
+                .unwrap()
+                .contains("could not read Username"),
+            "{s:?}"
+        );
+        assert!(!mark.exists(), "后台 fetch 叫起了 askpass 程序");
     }
 }

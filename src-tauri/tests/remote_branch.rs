@@ -997,3 +997,42 @@ fn the_probe_command_answers_through_the_command_entry() {
 
     assert_eq!(got, Some(false));
 }
+
+/// 删远程分支之前，同一仓库正在跑的后台自动 Fetch 要先停下：它可能早就读好了远程的分支清单，
+/// 删完之后再把 `origin/feat/x` 写回来（后台 Fetch 的独立 review 第 7 条）。
+#[test]
+fn deleting_a_remote_branch_first_stops_a_background_fetch() {
+    use app_lib::engine::auto_fetch::{global, Outcome};
+    let (_remote, work) = cloned_repo();
+    // 后台 fetch 走当前分支的远程：另加一个连不上的，让它卡着，删除走好的 origin
+    let branch = git_out(work.path(), &["branch", "--show-current"]);
+    for args in [
+        vec!["remote", "add", "slow", "ssh://example.invalid/x.git"],
+        vec!["config", "ssh.variant", "ssh"],
+        vec![
+            "config",
+            "core.sshCommand",
+            "echo up > .git/ssh-started; sleep 60; :",
+        ],
+        vec!["config", &format!("branch.{branch}.remote"), "slow"],
+    ] {
+        run_git(work.path(), &args);
+    }
+    let path = work.path().to_str().unwrap().to_string();
+    let fetch = std::thread::spawn(move || {
+        global()
+            .check(&path, Some(std::time::Duration::ZERO))
+            .unwrap()
+    });
+    let started = work.path().join(".git/ssh-started");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !started.exists() {
+        assert!(std::time::Instant::now() < deadline, "后台 fetch 没有开始");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    branch::push_delete(work.path().to_str().unwrap(), "origin", "feat/x").unwrap();
+    // 留一点余量给线程收尾；没让路的话它还要卡几十秒
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(fetch.is_finished(), "删完了后台 fetch 还在跑");
+    assert_eq!(fetch.join().unwrap().outcome, Outcome::Yielded);
+}

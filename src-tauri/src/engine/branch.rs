@@ -636,6 +636,9 @@ pub fn check_deletable_on_remote(path: &str, remote: &str, branch: &str) -> Resu
 /// 跟踪 ref 删的是本地的、fetch 侧的镜像。pushurl 和 fetch URL 不同时，它和 git 自己
 /// 在 `push --delete` 成功后的做法一致（git 也会删跟踪 ref，不管 fetch 侧还有没有）。
 pub fn push_delete(path: &str, remote: &str, branch: &str) -> Result<()> {
+    // 后台自动 fetch 让路，直到跟踪 ref 也清完：它可能早就读好了远程的分支清单，会把刚删的
+    // `<remote>/<branch>` 再写回来
+    let _quiet = crate::engine::auto_fetch::global().yield_to_foreground(path, None);
     // 要按 stderr 文本认「已经不在」，必须固定成英文：这条消息在 git 里是可翻译的，
     // 装了中文语言包的 git 会说别的话。代价是这条命令的其他报错也变成英文
     let err = match crate::engine::git_remote::run_git_remote_env(

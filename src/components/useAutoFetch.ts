@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { AUTO_FETCH_BUSY_RETRY_MS, AUTO_FETCH_TICK_MS, type AutoFetchStatus } from '../engine/autoFetch'
+import { AUTO_FETCH_BUSY_RETRY_MS, AUTO_FETCH_TICK_MS, sameAutoFetch, type AutoFetchStatus } from '../engine/autoFetch'
 import { checkAutoFetch } from '../store/autoFetchStore'
 
 /**
@@ -33,7 +33,8 @@ export function useAutoFetch(path: string | null, isGit: boolean, busy: boolean)
         try {
           const s = await checkAutoFetch(path)
           if (s.outcome === 'busy') next = AUTO_FETCH_BUSY_RETRY_MS
-          if (!disposed) setStatus(s)
+          // 内容没变就留着原来的对象：多数时候答的都一样，不必每分钟重画一次整个标签
+          if (!disposed) setStatus((prev) => (sameAutoFetch(prev, s) ? prev : s))
         } catch (err) {
           console.warn('自动 Fetch 检查失败', err)
         }

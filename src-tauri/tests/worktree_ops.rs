@@ -1151,3 +1151,37 @@ fn holders_are_only_looked_up_for_registered_linked_worktrees() {
         assert_eq!(err.code, "worktree_not_registered", "{target}");
     }
 }
+
+/// 后台自动 Fetch 正好在这个 worktree 里跑着（卡在连不上的远程）时，删除要先让它停下：它的工作目录就是
+/// 这个 worktree，Windows 上占着就移不走（后台 Fetch 的独立 review 第 8 条）。
+#[test]
+fn a_background_fetch_inside_the_worktree_does_not_block_deletion() {
+    use app_lib::engine::auto_fetch::{global, Outcome};
+    let (_dir, wt) = repo_with_worktree("feat-x");
+    for args in [
+        ["remote", "add", "origin", "ssh://example.invalid/x.git"].as_slice(),
+        &["config", "ssh.variant", "ssh"],
+        &[
+            "config",
+            "core.sshCommand",
+            "echo up > ../ssh-started; sleep 60; :",
+        ],
+    ] {
+        run_git(&main_of(&wt), args);
+    }
+    let started = wt.parent().unwrap().join("ssh-started");
+    let path = wt.to_str().unwrap().to_string();
+    let fetch = std::thread::spawn(move || {
+        global()
+            .check(&path, Some(std::time::Duration::ZERO))
+            .unwrap()
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !started.exists() {
+        assert!(std::time::Instant::now() < deadline, "后台 fetch 没有开始");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    delete(&main_of(&wt), &wt, false);
+    assert!(!wt.exists());
+    assert_eq!(fetch.join().unwrap().outcome, Outcome::Yielded);
+}

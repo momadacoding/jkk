@@ -89,6 +89,16 @@ describe('useAutoFetch', () => {
     expect(checkAutoFetch).toHaveBeenCalledTimes(4)
   })
 
+  it('答的内容没变时状态还是同一个对象，不引起重画', async () => {
+    vi.mocked(checkAutoFetch).mockImplementation(async () => ({ ...ok }))
+    const { result } = renderHook(() => useAutoFetch('C:/r', true, false))
+    await tick()
+    const first = result.current
+    await tick()
+    expect(checkAutoFetch).toHaveBeenCalledTimes(2)
+    expect(result.current).toBe(first)
+  })
+
   it('问失败（命令报错）不抛、不改上次的状态，下一分钟再问', async () => {
     const { result } = renderHook(() => useAutoFetch('C:/r', true, false))
     await tick()

@@ -180,15 +180,28 @@ pub fn push(path: String, force: bool) -> Result<()> {
     let mut args: Vec<&str> = vec!["push", "--progress"];
     // --force-with-lease 而不是 --force：远程有别人的新提交时会拒绝，
     // 不会把同事的工作覆盖掉
+    //
+    // 它只拿远程跟踪分支去比，而后台自动 Fetch 会悄悄把跟踪分支更新到同事的新提交上，单用它就
+    // 等于 --force（实测 git 2.51.2，2026-12-16）。--force-if-includes 再要求跟踪分支上的提交
+    // 在本地分支里待过：只是被 fetch 下来、没合进来过的会拒绝
     if force {
         args.push("--force-with-lease");
+        args.push("--force-if-includes");
     }
     if set_upstream {
         args.push("-u");
         args.push("origin");
         args.push(&branch);
     }
-    op.run(&args)?;
+    op.run(&args).map_err(|mut err| {
+        if force && err.message.contains("remote ref updated since checkout") {
+            err.message.push_str(
+                "\n\n远程分支上有你本地没有合进来过的提交，强推会把它们丢掉，所以没有推。\
+                 先 Pull 把它们合进来，再推。",
+            );
+        }
+        err
+    })?;
     Ok(())
 }
 

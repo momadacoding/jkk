@@ -807,6 +807,9 @@ pub fn delete_worktree(
 ) -> Result<DeletedWorktree> {
     // 排在一切检查之前（第 69 条）：删除对话框在 SVN 模式下调到过这里
     crate::vcs::require_capability(&path, "worktree", |c| c.worktrees)?;
+    // 后台自动 fetch 让路：它的工作目录可能就是这个 worktree，Windows 上占着就搬不走，
+    // 用户会看到「被 git.exe 占用」，而那是客户端自己起的
+    let _quiet = crate::engine::auto_fetch::global().yield_to_foreground(&path, None);
     // 目录在不在必须用严格探测：`Path::exists` 把 I/O 错误（网络盘断连、未挂载、
     // 无权限）折叠成 false，那种情况下走「目录已丢」分支会跳过脏检查、只搬登记，
     // 仍真实存在的工作树和里面的未提交内容就成了无主数据。
