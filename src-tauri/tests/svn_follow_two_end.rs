@@ -13,8 +13,9 @@ use app_lib::engine::git_cli::run_git;
 use app_lib::engine::svn_config::{read_config, write_config};
 use app_lib::engine::svn_follow::fault;
 use app_lib::engine::svn_follow::{
-    follow, follow_auto, AutoFollowOutcome, FollowOutcome, FollowReport,
+    follow, follow_auto, manual_follow, AutoFollowOutcome, FollowOutcome, FollowReport,
 };
+use app_lib::engine::svn_sync_in::SyncInOutcome;
 use app_lib::engine::tsvn_hooks::HookHealth;
 use std::process::Command;
 use svn_fixtures::{hybrid_with_colleague, svn_cmd, SvnFixture};
@@ -355,6 +356,33 @@ fn a_second_file_is_recognised_in_a_later_round_after_a_clean_prefix() {
             show(&fx, &format!("HEAD:{f}")),
             "final\n2\n3\nsvn\n5\n6\n7\nfinal"
         );
+    }
+}
+
+#[test]
+fn manual_follow_stops_on_the_same_file_as_the_conflict_box() {
+    // review 第 1 条：A 是档 1，后面 B 与同事真冲突。对象层换掉 A、在 B 上冲突，冲突框只列 B；
+    // 手动跟进的 rebase 也要换掉 A，停在 B 上，不能先在 A 上停住
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    seed_lines(&fx, B);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nmid\n");
+    commit_all(&fx, "中间版本");
+    write(&fx, A, "final\n2\n3\n4\n5\n6\n7\nfinal\n");
+    commit_all(&fx, "最终版");
+    tortoise_commit(&fx, A);
+    write(&fx, B, "mine\n2\n3\n4\n5\n6\n7\n8\n");
+    commit_all(&fx, "改 B");
+    svn_revert(&fx, B);
+    fx.colleague_commits(A, "final\n2\n3\nsvn\n5\n6\n7\nfinal\n");
+    fx.colleague_commits(B, "svn\n2\n3\n4\n5\n6\n7\n8\n");
+    svn_cmd(&fx.wc(), &["update", "--non-interactive"]);
+    let _h = no_clue(&fx);
+
+    assert_eq!(conflict_files(&fx), vec![B.to_string()]);
+    match manual_follow(&fx.wc_str(), "mf1").unwrap() {
+        SyncInOutcome::RebaseConflict { files } => assert_eq!(files, vec![B.to_string()]),
+        other => panic!("手动跟进的 rebase 应当停在 B：{other:?}"),
     }
 }
 

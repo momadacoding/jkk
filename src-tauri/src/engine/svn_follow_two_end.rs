@@ -144,10 +144,9 @@ fn judge(repo: &str, e: &Ends) -> Result<bool> {
     let Some(blobs) = line_checkable_blobs(repo, &oids)? else {
         return Ok(false);
     };
-    let by_oid: BTreeMap<&str, &[u8]> = oids
+    let by_oid: BTreeMap<&str, &[u8]> = blobs
         .iter()
-        .copied()
-        .zip(blobs.iter().map(Vec::as_slice))
+        .map(|(o, b)| (o.as_str(), b.as_slice()))
         .collect();
     let Some(merged) = merge_clean(repo, &new.1, &scope.1, &tip.1)? else {
         return Ok(false);

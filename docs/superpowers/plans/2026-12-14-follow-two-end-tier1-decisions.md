@@ -101,3 +101,21 @@ Task 记进度与决策。
 
 修复后重跑：`cargo fmt --check`、`cargo clippy --all-targets` 干净；`cargo test --lib svn_follow_two_end` 10 过；
 `svn_follow_two_end` 13 过；`svn_follow_hooks` 57 过；`svn_follow` 155 过。守卫改动不涉及前端与报告字段，前端与真实窗口没有重跑。
+
+## 第二轮 review（2026-12-15，用户贴来的 review 意见）
+
+| # | 级别 | 发现 | 处理 |
+|---|---|---|---|
+| 1 | 中 | 档 1 换掉 A、之后在 B 上冲突时，冲突框只列 B；手动跟进的 rebase 原样 pick，先在 A 上停住。冲突清单与手动跟进不一致（不丢数据） | 修。`manual_follow` 开始前用 `manual_two_end` 在对象层按 rebase 会用的规则（只有快照规则）重放一遍并做两端判定，认出的路径并进 `snapshot_todo` 造 C'。新用例 `manual_follow_stops_on_the_same_file_as_the_conflict_box` 改前 rebase 停在 A，改后停在 B |
+| 2 | 低 | `line_checkable_blobs` 把文件的每个版本整个读进内存，重复 OID 也重复读，内存按「提交数 × 文件大小」涨 | 修。按 OID 去重，各版本合计超过 64 MB 不判（`TWO_END_MAX_TOTAL_BYTES`），照旧冲突；单元测试钉住门槛 |
+
+- **偏离之前的决定**：第一轮定的是「手动跟进不接档 1」（设计 §7）。这条 review 说明不接会让冲突框和手动跟进对不上，
+  用户在对话里同意修，设计改为 §4.4「手动跟进接档 1」，F2 ① 仍然不接（与改动前相同）。
+- **为什么手动跟进只按快照规则判**：rebase 只会套快照规则（`snapshot_todo`），判定要在同一个基础上做，认出的才是
+  rebase 真会撞上的。对象层跟进时 F2 ① 换掉、手动跟进里又冲突的文件，档 1 按内容判也可能认出来，算顺带的好处。
+- **安全性**：`manual_two_end` 只读对象、用自己的 memo，不写磁盘、不动 ref；出错只记日志，退回只按快照规则，
+  rebase 照旧在这些文件上停住，和改动前一样。
+
+修复后重跑：`cargo fmt --check`、`cargo clippy --all-targets` 干净；`cargo test --lib` 277 过；`svn_follow_two_end` 14、
+`svn_follow` 155、`svn_follow_hooks` 57、`svn_follow_snapshot` 12、`svn_follow_auto` 44、`svn_follow_resolve_with_disk` 10、
+`svn_follow_squash_with_disk` 3、`svn_follow_manual_scan_budget` 1、`svn_backend` 37 及其余 `svn_follow_*` 全过。没动前端。

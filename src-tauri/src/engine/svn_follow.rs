@@ -1574,7 +1574,8 @@ pub fn manual_follow(repo: &str, opid: &str) -> Result<SyncInOutcome> {
     })?;
 
     let floor = read_base_map(repo, &scope)?.floor;
-    let rebase_todo = snapshot_todo(repo, &scope, &head, &base)?;
+    let two_end = manual_two_end(repo, &branch, &scope, &head, &base);
+    let rebase_todo = snapshot_todo(repo, &scope, &head, &base, &two_end)?;
     let mut j = Journal {
         opid: opid.to_string(),
         flow: Flow::FollowManual,
@@ -1609,7 +1610,15 @@ pub fn manual_follow(repo: &str, opid: &str) -> Result<SyncInOutcome> {
 ///
 /// 列表放在环境变量里交给 rebase（见 `svn_sync_in::rebase_with_todo`）。放不下时（[`too_many_for_todo`]）
 /// 退回原样 rebase，并记日志（独立 review 第 9 条）。
-fn snapshot_todo(repo: &str, scope: &str, head: &str, new: &str) -> Result<Vec<String>> {
+///
+/// `two_end`：两端判定（档 1）认出的路径（[`manual_two_end`]），与快照规则命中的一起换掉。
+fn snapshot_todo(
+    repo: &str,
+    scope: &str,
+    head: &str,
+    new: &str,
+    two_end: &TwoEnd,
+) -> Result<Vec<String>> {
     let commits = commits_between(repo, scope, head, &FOLLOW_CODES)?;
     if too_many_for_todo(commits.len()) {
         log::warn!(
@@ -1622,7 +1631,8 @@ fn snapshot_todo(repo: &str, scope: &str, head: &str, new: &str) -> Result<Vec<S
     let mut any = false;
     let mut todo = Vec::with_capacity(commits.len());
     for c in &commits {
-        let hits = rule.paths(scope, c);
+        let mut hits = rule.paths(scope, c);
+        hits.extend(two_end.get(&c.oid).into_iter().flatten().cloned());
         let oid = commit_without(repo, c, &hits, &FOLLOW_CODES)?;
         if oid == c.oid {
             todo.push(oid);
@@ -1650,6 +1660,47 @@ fn snapshot_todo(repo: &str, scope: &str, head: &str, new: &str) -> Result<Vec<S
         return Ok(vec![NOOP.to_string()]);
     }
     Ok(todo)
+}
+
+/// 手动跟进的 rebase 要换掉的档 1 路径（第二轮 review 第 1 条）。
+///
+/// 对象层跟进冲突时，档 1 已经把认出的文件换掉，冲突框只列剩下的；rebase 原样 pick 的话会先在那些
+/// 文件上停住，冲突框说 B、合并工具里打开的却是 A。这里在对象层按 rebase 会用的规则（只有快照规则，
+/// 手动跟进不走 F2 ①）重放一遍并做两端判定，认出的路径交给 [`snapshot_todo`] 造 C'。
+///
+/// 只读对象，不写磁盘、不动 ref；重放用自己的 memo。出错只记日志，退回原来的做法（只按快照规则）：
+/// rebase 照样会在这些文件上停住，和改动前一样，不会多丢东西。
+fn manual_two_end(repo: &str, branch: &str, scope: &str, head: &str, new: &str) -> TwoEnd {
+    if fault::two_end_off() {
+        return BTreeMap::new();
+    }
+    let commits = match commits_between(repo, scope, head, &FOLLOW_CODES) {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("手动跟进：列不出分支上的提交，不做两端判定：{}", e.message);
+            return BTreeMap::new();
+        }
+    };
+    // 放不进待重放列表时 rebase 原样 pick，判了也用不上
+    if too_many_for_todo(commits.len()) {
+        return BTreeMap::new();
+    }
+    let rule = SnapshotRule::new(repo, new);
+    let sup = |c: &ReplayCommit| rule.paths(scope, c);
+    let ctx = TwoEndCtx {
+        branch,
+        scope,
+        head,
+        new_base: new,
+        commits: &commits,
+    };
+    match replay_with_two_end(repo, &ctx, &sup, &mut BTreeMap::new()) {
+        Ok((_, two_end)) => two_end,
+        Err(e) => {
+            log::warn!("手动跟进：对象层重放出错，不做两端判定：{}", e.message);
+            BTreeMap::new()
+        }
+    }
 }
 
 /// 待重放列表里「什么都不 pick」的那一行：分支上的 commit 全是快照内容。
