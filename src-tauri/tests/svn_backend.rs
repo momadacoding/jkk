@@ -1224,6 +1224,7 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
             behind_branches: vec![("old".into(), "冲突".into())],
             pinned_ref: Some("refs/mygitclient/follow/x".into()),
             disk_resolved: vec![("c4".into(), vec!["Code/K.cs".into()])],
+            two_end: vec!["Code/L.cs".into()],
             commit_subjects: [("c1".to_string(), "中间版本".to_string())]
                 .into_iter()
                 .collect(),
@@ -1322,6 +1323,7 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
         serde_json::json!([["c4", ["Code/K.cs"]]]),
         "实际 {v}"
     );
+    assert_eq!(r["twoEnd"], serde_json::json!(["Code/L.cs"]), "实际 {v}");
     assert_eq!(r["evidence"], "hooks", "实际 {v}");
     assert_eq!(r["evidenceCutoffMs"], 42, "实际 {v}");
     assert_eq!(r["acknowledgedLeaks"][0]["path"], "Code/J.cs", "实际 {v}");

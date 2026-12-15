@@ -149,9 +149,18 @@ fn i_commit(fx: &SvnFixture) -> String {
 fn run(fx: &SvnFixture) -> FollowOutcome {
     follow(&fx.wc_str(), "op1").unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
 }
+/// 本文件的用例都早于冲突后的两端判定（`svn_follow_two_end.rs`）：要求它没出手，免得 F2 ① 或快照规则
+/// 坏了、改由两端判定跟完时，结果看着一样（独立 review）。
 fn done(o: FollowOutcome) -> FollowReport {
     match o {
-        FollowOutcome::Done { report } => *report,
+        FollowOutcome::Done { report } => {
+            assert!(
+                report.two_end.is_empty(),
+                "不该走到两端判定：{:?}",
+                report.two_end
+            );
+            *report
+        }
         other => panic!("应当 Done：{other:?}"),
     }
 }

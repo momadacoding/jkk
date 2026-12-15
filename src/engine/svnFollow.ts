@@ -173,6 +173,11 @@ export interface FollowReport {
    */
   diskResolved?: [string, string[]][]
   /**
+   * 逐个重放冲突后，按两端判定认出「分支上的净改动已经全部在 SVN 上」的文件（设计
+   * 2026-12-14-follow-two-end-design）。改过它们的提交已列在 `rewritten` 里。旧后端没有。
+   */
+  twoEnd?: string[]
+  /**
    * 上面几个列表里出现的 commit → 提交说明（计划 2026-12-02-follow-speedup-2 §3.3）。说明为空的不列；
    * 旧后端、旧 journal 没有，照旧只显示 hash。
    */
@@ -1096,7 +1101,12 @@ export function describeFollowReport(r: FollowReport): FollowReportModel {
       id: 'rewritten',
       title: '换成 SVN 版本的路径',
       level: 'info',
-      note: '这些路径你已经提交到了 SVN，commit 里的版本让位给 SVN 的版本。',
+      note:
+        '这些路径你已经提交到了 SVN，commit 里的版本让位给 SVN 的版本。' +
+        ((r.twoEnd ?? []).length > 0
+          ? `其中 ${r.twoEnd!.join('、')} 是重放冲突后按两端合并认出的：` +
+            '分支上对它们的净改动已经全部在 SVN 上，SVN 版本里别的改动也没碰到你改过的地方。'
+          : ''),
       groups: r.rewritten.map(([c, paths]) => ({
         label: commitLabel(c, r.commitSubjects),
         items: plain(paths),

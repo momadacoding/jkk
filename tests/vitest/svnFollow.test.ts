@@ -567,6 +567,29 @@ describe('describeFollowReport', () => {
     expect(describeFollowReport(r).tone).toBe('ok')
   })
 
+  it('设计 2026-12-14：两端判定认出的文件在「换成 SVN 版本」一节里说明怎么认出来的', () => {
+    const plain = section({ ...report, rewritten: [['e'.repeat(40), ['Code/A.cs']]] }, 'rewritten')!
+    expect(plain.note).not.toContain('两端')
+    // 旧后端没有 twoEnd，与空数组一样
+    const empty = section(
+      { ...report, rewritten: [['e'.repeat(40), ['Code/A.cs']]], twoEnd: [] },
+      'rewritten',
+    )!
+    expect(empty.note).toBe(plain.note)
+
+    const r: FollowReport = {
+      ...report,
+      rewritten: [['e'.repeat(40), ['Code/A.cs', 'Code/B.cs']]],
+      twoEnd: ['Code/A.cs'],
+    }
+    const s = section(r, 'rewritten')!
+    expect(s.note).toContain('Code/A.cs')
+    expect(s.note).toContain('净改动已经全部在 SVN 上')
+    expect(s.note).not.toContain('Code/B.cs')
+    // 只是告知
+    expect(describeFollowReport(r).tone).toBe('ok')
+  })
+
   it('计划 2026-12-02：丢弃的 commit 与各节的组名写出提交说明，不只是 hash', () => {
     const d = 'd'.repeat(40)
     const e = 'e'.repeat(40)

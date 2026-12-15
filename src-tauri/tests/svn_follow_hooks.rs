@@ -121,7 +121,20 @@ fn healthy() -> fault::Armed {
     fault::pretend_hook_health(HookHealth::Healthy { block_leaks: true })
 }
 
+/// 本文件钉的是 F2 ① 本身（快照、钩子事件、reflog）。冲突后的两端判定（`svn_follow_two_end.rs`）也能
+/// 接住其中不少形状：F2 ① 坏了、改成冲突后由两端判定跟完，结果看着一样。所以这里要求两端判定没出手
+/// （独立 review）；要它出手的用例用 [`done_any`]。
 fn done(fx: &SvnFixture) -> FollowReport {
+    let rep = done_any(fx);
+    assert!(
+        rep.two_end.is_empty(),
+        "应当由 F2 ① 处理，不该走到两端判定：{:?}",
+        rep.two_end
+    );
+    rep
+}
+
+fn done_any(fx: &SvnFixture) -> FollowReport {
     match follow(&fx.wc_str(), "op1").unwrap_or_else(|e| panic!("{}: {}", e.code, e.message)) {
         FollowOutcome::Done { report } => *report,
         other => panic!("应当 Done：{other:?}"),
@@ -748,8 +761,10 @@ fn a_branch_left_behind_by_the_earlier_conflict_is_followed_once_the_commits_are
     let t = now_ms() + 1_000;
     hook_commit(&fx, A, t, t + 100);
     {
-        // 钩子没注册时认不出，冲突，只发布基线；事件留在收件箱里
+        // 钩子没注册时认不出，冲突，只发布基线；事件留在收件箱里。现在的版本冲突后还会做两端判定、
+        // 直接跟进完（`svn_follow_two_end.rs`），这里关掉它，造出旧版本留下的现场
         let _h = fault::pretend_hook_health(HookHealth::NotRegistered);
+        let _old = fault::without_two_end();
         match follow(&fx.wc_str(), "op1").unwrap() {
             FollowOutcome::NeedsManual {
                 baseline_published, ..
@@ -785,6 +800,9 @@ fn a_tortoise_commit_not_yet_in_the_new_baseline_is_not_used_by_reflog() {
     // 独立 review：路径因为别的改动进了这次跟进，我的提交却不在新基线里（工作副本里这个文件还停在
     // 更早的 revision）。换成新基线的版本会丢掉提交之前的改动，不认。事件的 revision 比工作副本里
     // 这个文件的最后修改 revision 新，就是这个形状
+    //
+    // reflog 不认，照常重放、冲突。之后两端判定按内容认出分支的净改动都在 SVN 上，跟进完成：
+    // `two_end` 有它，就说明 F2 ① 没在重放之前换掉它（换了就不会冲突，走不到两端判定）
     let fx = hybrid_with_colleague();
     set_me(&fx, "somebody-else");
     intermediate_then_final(&fx);
@@ -796,22 +814,25 @@ fn a_tortoise_commit_not_yet_in_the_new_baseline_is_not_used_by_reflog() {
     svn_update(&fx, A);
     let _h = healthy();
 
-    match follow(&fx.wc_str(), "op1").unwrap() {
-        FollowOutcome::NeedsManual { files, .. } => assert_eq!(files, vec![A.to_string()]),
-        other => panic!("应当照常重放、冲突：{other:?}"),
-    }
+    let rep = done_any(&fx);
+
+    assert_eq!(rep.two_end, vec![A.to_string()]);
+    assert!(rep.not_rewritten.is_empty(), "{:?}", rep.not_rewritten);
 }
 
 #[test]
 fn the_auto_conflict_names_my_own_tortoise_commit_on_the_file() {
     // 现场横幅只写了「r40208 heidi」，冲突来自自己的 r40198。Post 没配上 Pre（提交开始时刻不知道）
     // 时 reflog 帮不上，照样冲突，但横幅要点出自己的那次提交
+    //
+    // 同事改的是紧挨着我第 1 行的第 2 行：两端判定的位置守卫不放行，冲突留着（改在不挨着的地方时，
+    // 两端判定会直接跟进完，见 `svn_follow_two_end.rs`）
     let fx = hybrid_with_colleague();
     set_me(&fx, "somebody-else");
     intermediate_then_final(&fx);
     let mine = tortoise_commit(&fx, A);
     event(&fx, "post_commit", now_ms(), &[A], Some(mine));
-    fx.colleague_commits(A, "final\n2\n3\nsvn\n5\n6\n7\nfinal\n");
+    fx.colleague_commits(A, "final\nsvn\n3\n4\n5\n6\n7\nfinal\n");
     svn_update(&fx, A);
     let _h = healthy();
 

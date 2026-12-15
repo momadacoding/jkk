@@ -735,6 +735,60 @@ fn supersede_ok(
     })
 }
 
+/// 两端判定（`svn_follow_two_end`）读的三方合并：以 `base` 为合并基础合 `ours` 与 `theirs`，干净时给
+/// 结果，冲突时 `None`。与 [`supersede_safe`] 用同一个 [`remerge`]，两边对「干净」的理解不会分叉。
+pub fn merge_clean(repo: &str, ours: &str, base: &str, theirs: &str) -> Result<Option<Vec<u8>>> {
+    Ok(match remerge(repo, ours, base, theirs)? {
+        Remerged::Clean(b) => Some(b),
+        Remerged::Conflict(_) => None,
+    })
+}
+
+/// 两端判定一个文件最多读进内存的字节数（各版本去重后加起来）。版本数随分支长度增长，长分支上反复改
+/// 一个几 MB 的文件时不设上限会按「提交数 × 文件大小」涨（第二轮 review 第 2 条）。超过就不判，照旧冲突。
+pub const TWO_END_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 两端判定能逐行看的 blob：每个不超过 [`MAX_BYTES`]、去重后合计不超过 [`TWO_END_MAX_TOTAL_BYTES`]、
+/// 不是二进制、不带 UTF-16 / UTF-32 BOM（与 [`supersede_ok`] 的门槛相同）。读不出来报错，调用方按「不能
+/// 判定」处理。返回 OID → 内容，同一个 OID 只读一次。
+pub fn line_checkable_blobs(
+    repo: &str,
+    oids: &[&str],
+) -> Result<Option<BTreeMap<String, Vec<u8>>>> {
+    let unique: Vec<&str> = oids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let sizes = batch_sizes(repo, &unique)?;
+    if !within_two_end_budget(&unique, &sizes) {
+        return Ok(None);
+    }
+    let mut out = BTreeMap::new();
+    for o in unique {
+        let b = run_git_bytes(repo, &["cat-file", "blob", o])?;
+        if wide_bom(&b) || is_binary(&b) {
+            return Ok(None);
+        }
+        out.insert(o.to_string(), b);
+    }
+    Ok(Some(out))
+}
+
+/// [`line_checkable_blobs`] 的大小门槛：每个都量得到、不超过 [`MAX_BYTES`]，合计不超过
+/// [`TWO_END_MAX_TOTAL_BYTES`]。`oids` 已去重。
+fn within_two_end_budget(oids: &[&str], sizes: &BTreeMap<String, u64>) -> bool {
+    let mut total: u64 = 0;
+    for o in oids {
+        match sizes.get(*o) {
+            Some(n) if *n <= MAX_BYTES => total = total.saturating_add(*n),
+            _ => return false,
+        }
+    }
+    total <= TWO_END_MAX_TOTAL_BYTES
+}
+
 /// 与 git 的 `buffer_is_binary` 相同：前 8000 字节里有 NUL。带 UTF-16 / UTF-32 BOM 的不算（那是文本）。
 fn is_binary(b: &[u8]) -> bool {
     !wide_bom(b) && b[..b.len().min(BINARY_PROBE)].contains(&0)
@@ -830,4 +884,35 @@ pub fn has_conflict_markers(bytes: &[u8]) -> bool {
                 && (line.len() == 7 || line[7] == b' ')
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sizes(v: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        v.iter().map(|(o, n)| (o.to_string(), *n)).collect()
+    }
+
+    #[test]
+    fn the_two_end_budget_counts_each_version_once_and_caps_the_total() {
+        let mb = 1024 * 1024;
+        // 9 个 7 MB 的不同版本：每个都在单文件上限内，合计 63 MB，不超
+        let ids: Vec<String> = (0..9).map(|i| format!("o{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let s: BTreeMap<String, u64> = ids.iter().map(|o| (o.clone(), 7 * mb)).collect();
+        assert!(within_two_end_budget(&refs, &s));
+        // 再多一个就超过 64 MB
+        let mut more = s.clone();
+        more.insert("o9".into(), 7 * mb);
+        let mut refs_more = refs.clone();
+        refs_more.push("o9");
+        assert!(!within_two_end_budget(&refs_more, &more));
+        // 单个超过 MAX_BYTES、量不到大小，都不判
+        assert!(!within_two_end_budget(
+            &["a"],
+            &sizes(&[("a", MAX_BYTES + 1)])
+        ));
+        assert!(!within_two_end_budget(&["a"], &sizes(&[])));
+    }
 }
