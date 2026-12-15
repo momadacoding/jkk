@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { askConfirm } from '../engine/confirm'
 import type { CommandContext } from '../engine/customCommands'
 import type { CustomCommandsApi } from '../store/customCommandsStore'
@@ -51,7 +51,16 @@ interface ToolbarProps {
   runner?: ToolbarRunner
   /** 自定义命令（RepoTab 里只读一份，同时交给命令面板，两边列表一致）。 */
   customCommands: CustomCommandsApi
+  /**
+   * 停掉本仓库正在跑的远程命令（后端 `cancel_remote_ops`）。传了才在 Fetch / Pull / Push
+   * 执行中显示「停止」。停下之后那次执行照常以错误结束，由执行它的一方报错、刷新。
+   */
+  /** 返回后端停到了几个；0 表示点得太早，命令还没到后端（见 `cancel_remote_ops`） */
+  onCancel?: () => Promise<number>
 }
+
+/** 会连远程、能被「停止」的动作。stash 是本地操作，不在其列。 */
+const REMOTE_ACTIONS: ReadonlySet<ToolbarAction> = new Set(['fetch', 'pull', 'push'])
 
 /** 工具栏动作的执行器：确认框、执行中状态、真正的调用。 */
 export interface ToolbarRunner {
@@ -133,10 +142,17 @@ export function Toolbar({
   onOpenExtensions,
   runner,
   customCommands,
+  onCancel,
 }: ToolbarProps) {
   // 两个都无条件调用（hook 不能按条件调）；传了外部执行器就只用外部那个
   const own = useToolbarRunner({ branch, onRun, onSvnUpdate, onSvnDeliver })
   const { busy, updating, delivering, run, svnUpdate, svnDeliver } = runner ?? own
+  // 这一次执行已经点过「停止」：按钮置灰，不重复发。执行一结束就复位，下一次重新可点
+  const [stopping, setStopping] = useState(false)
+  useEffect(() => {
+    if (busy === null) setStopping(false)
+  }, [busy])
+  const stoppable = busy !== null && REMOTE_ACTIONS.has(busy) && onCancel !== undefined
   const { menu: svnMenu, openAt: openSvnMenu, close: closeSvnMenu } = useContextMenu()
   const svnMenuItems: MenuItem[] = [
     ...(onCheckBaseline
@@ -247,6 +263,26 @@ export function Toolbar({
         )
       })}
       <span className="toolbar-spacer" />
+      {/* 放在弹性空白之后：出现、消失都不会挪动左边任何按钮；离执行中的按钮远，双击不会误点 */}
+      {stoppable && (
+        <button
+          className="toolbar-button toolbar-stop"
+          disabled={stopping}
+          title={'结束正在跑的 git。已经完成的部分不会撤销：\npush 可能已经到了远程，pull 可能已经取回'}
+          onClick={() => {
+            if (!onCancel) return
+            setStopping(true)
+            // 一个都没停到（点得太早，或请求失败）就恢复可点：不然命令真跑起来卡住时再也停不了
+            onCancel().then(
+              (n) => { if (n === 0) setStopping(false) },
+              () => setStopping(false),
+            )
+          }}
+          data-action="cancel-remote"
+        >
+          {stopping ? '停止中…' : '■ 停止'}
+        </button>
+      )}
       <CustomCommandBar context={commandContext} custom={customCommands} />
     </div>
   )

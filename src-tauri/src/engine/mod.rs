@@ -14,6 +14,7 @@ pub mod file_lock;
 pub mod git_cli;
 pub mod git_program;
 pub mod git_read;
+pub mod git_remote;
 pub mod github;
 pub mod graph;
 pub mod launcher;

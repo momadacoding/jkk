@@ -657,6 +657,15 @@ node scripts/perf-summary.mjs <文件> --json           # 同上，JSON 输出
 
 - 写入操作均通过 git CLI 执行，因此要求工作目录在有效的 git 仓库内。
 - 自动刷新监听整个工作区，但只响应 `.git/` 下的变更事件。
+- 连远程的 git 命令（Fetch、Pull、Push、推 tag、删远程分支、删分支前对远程的查询）**连续 5 分钟没有任何输出**
+  会被结束，报 `git_timeout`。只看有没有输出、不看总时长：大仓库传输只要还在报进度就不会被打断。
+  Fetch / Pull / Push 执行中，工具栏右侧有「■ 停止」，点了立即结束，报 `git_cancelled`；
+  推 tag、删远程分支和删分支前的查询只有超时、停不掉（停止不能打断删分支的安全检查）。
+  两种情况都连同 git 起的 ssh、凭据助手的命令行部分一起结束（Windows），浏览器等图形程序不动，
+  但**已经完成的部分不会撤销**：push 可能已经到了远程，pull 可能已经取回或合并了一半，界面会照常刷新，
+  继续之前先看一眼仓库状态；留下了 `index.lock` 或停在合并中途时，报错里会写明。
+  凭据窗口弹出后 5 分钟没人处理也算卡住。实现与取舍见
+  [`docs/superpowers/plans/2026-12-15-git-network-timeout-decisions.md`](docs/superpowers/plans/2026-12-15-git-network-timeout-decisions.md)。
 
 ## 许可
 

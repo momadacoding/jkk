@@ -4,6 +4,8 @@
  * 抽出来是为了能单测：两处原来都写在 `RepoTab` 的 `useCallback` 里，组件太大没法直接测。
  */
 
+import { wasEndedByUs } from '../engine/errors'
+
 export interface GitOpDeps {
   invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown>
   clearError: () => void
@@ -29,6 +31,13 @@ export async function runGitOp(
     await d.invoke(cmd, args)
   } catch (err) {
     d.reportError(err)
+    // 超时或用户停止时命令可能做了一半，照样刷新。不清错误：横幅要留着说明发生了什么
+    if (!wasEndedByUs(err)) return
+    try {
+      await refresh()
+    } catch (refreshErr) {
+      d.reportError(refreshErr)
+    }
     return
   }
   d.clearError()

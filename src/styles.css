@@ -2943,6 +2943,12 @@ body {
   min-width: 12px;
 }
 
+/* 远程命令执行中的「停止」。悬停变红而不是蓝：它结束的是正在跑的 git */
+.toolbar-stop:hover:not(:disabled) {
+  background: #7a2e2e;
+  border-color: #e57373;
+}
+
 .toolbar-badge {
   /* 数字前留出空隙，否则挨着的箭头会被当成一个数字：↑10 读成 110 */
   padding: 0 5px 0 4px;
