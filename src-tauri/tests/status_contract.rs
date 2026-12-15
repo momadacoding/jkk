@@ -261,6 +261,49 @@ fn a_file_replaced_by_a_directory_matches_the_original_listing() {
     );
 }
 
+/// 忽略目录下的 Windows junction（pnpm 在多包仓库里就是这么链依赖的）不能当成
+/// 未跟踪项列出来。libgit2 的 diff 把它当成一个未跟踪的链接项报成 `added`，而
+/// git CLI 的 `ls-files --others --exclude-standard` 按 `node_modules/` 把它当目录
+/// 忽略——两边不一致，界面上多出一条、Discard 时还会把它塞给 `git checkout` 失败。
+#[cfg(windows)]
+#[test]
+fn an_ignored_directory_junction_is_not_listed() {
+    let dir = init_repo();
+    let d = dir.path();
+    write(d, ".gitignore", "node_modules/\n");
+    write(d, "a.txt", "a\n");
+    run_git(d, &["add", "."]);
+    run_git(d, &["commit", "-qm", "base"]);
+    write(d, "a.txt", "b\n");
+
+    let outside = TempDir::new().unwrap();
+    write(outside.path(), "pkg/index.js", "x\n");
+    let pkg = d.join("pkg/a");
+    fs::create_dir_all(&pkg).unwrap();
+    let link = pkg.join("node_modules");
+    if !make_junction(&link, outside.path()) {
+        panic!("建 junction 失败——本条测试的前提没成立，不能当成通过");
+    }
+
+    let (staged, unstaged) = read(d);
+    // 拆掉 junction 再让 TempDir 清理，否则 remove_dir_all 可能顺着它删掉 outside 里的内容
+    fs::remove_dir(&link).unwrap();
+
+    assert_eq!(staged, Vec::<String>::new());
+    assert_eq!(unstaged, ["modified a.txt +1 -1"]);
+}
+
+/// 建一个 Windows 目录 junction。成功返回 true。
+#[cfg(windows)]
+fn make_junction(link: &Path, target: &Path) -> bool {
+    let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
+    Command::new("cmd")
+        .args(["/c", "mklink", "/J", &win(link), &win(target)])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 /// 「链接还在、目标已被删」的悬空状态。与 `fixtures.rs` 同款。
 #[cfg(windows)]
 fn make_dangling_link(link: &Path) -> bool {

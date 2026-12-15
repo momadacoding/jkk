@@ -311,6 +311,36 @@ fn is_readable(repo: &Repository, rel: &str) -> bool {
     }
 }
 
+/// 被忽略规则挡住的目录链接（Windows 上的 junction，pnpm 在多包仓库里常拿它链依赖）。
+///
+/// libgit2 的 diff 把 junction 当成一个未跟踪的链接节点列出来，不套用只匹配目录的
+/// 忽略规则（`node_modules/`）；但 `repo.is_path_ignored` 按目录查到它被忽略，与
+/// git CLI 的 `ls-files --others --exclude-standard` 一致。不滤掉的话界面会多出
+/// 一条，点 Discard 还会把它塞给 `git checkout` 报 pathspec 错误。
+///
+/// 只对链接项多做这一次判断；普通未跟踪文件的忽略过滤 libgit2 的 diff 已经做了。
+fn is_ignored_directory_link(repo: &Repository, rel: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(wd) = repo.workdir() else {
+            return false;
+        };
+        let path = wd.join(rel);
+        let is_dir_link = std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+            && std::fs::metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+        is_dir_link && repo.is_path_ignored(rel).unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (repo, rel);
+        false
+    }
+}
+
 /// 「本地改动」两个列表与各自的增删行数。
 ///
 /// **只扫一遍工作区。** `statuses()` 内部就是 `diff_tree_to_index` + `diff_index_to_workdir`
@@ -446,6 +476,10 @@ fn unstaged_list(
         // 只对新增项做可读性检查（与原来的 WT_NEW 同一范围）。已跟踪文件被删掉走的是
         // Deleted，那是真实变更，即使工作区里已经没有这个路径也必须保留。
         if kind == "added" && !is_readable(repo, &path_str) {
+            continue;
+        }
+        // 同一范围：libgit2 把被忽略目录的 junction 误报成未跟踪项
+        if kind == "added" && is_ignored_directory_link(repo, &path_str) {
             continue;
         }
         unstaged.push(change(path_str, kind, &unstaged_stats));
