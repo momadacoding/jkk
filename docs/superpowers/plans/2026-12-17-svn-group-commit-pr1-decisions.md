@@ -8,8 +8,8 @@
 | Task | 内容 | 状态 | 产出文件 | 验证 |
 |---|---|---|---|---|
 | T0 | 实测 | 完成 | `src-tauri/tests/svn_group_commit_probe.rs`；`src-tauri/src/attention.rs`（Linux 编译） | `cargo test --test svn_group_commit_probe` 8/8；基线 `svn_follow_hooks` 57/57；`cargo fmt --check` 过；`cargo clippy --lib --test svn_group_commit_probe` 无告警 |
-| T1 | 候选提交与 T / F | 未开始 | | |
-| T2 | 预检 | 未开始 | | |
+| T1 | 候选提交与 T / F | 完成 | `src-tauri/src/engine/svn_group_commit.rs`；`src-tauri/tests/svn_group_commit.rs` | 14 个用例通过 |
+| T2 | 预检 | 完成 | 同上 + `svn_xml::parse_out_of_date`、`commands/svn_sync.rs` 两个只读命令 | `svn_group_commit` 31/31（另有 1 个 Windows 专用）；`out_of_date` 单测 2/2；`commands_are_async` 过；fmt、clippy（lib + 本计划测试）无告警 |
 | T3 | 提交流程 G1–G5、恢复 | 未开始 | | |
 | T3b | 跟进读按组提交记录（Task 0 新增） | 未开始 | | |
 | T4 | 其他流程对 `GroupCommit` journal 的处理 | 未开始 | | |
@@ -59,3 +59,20 @@
   上编译的 fixture `svn_repo_interrupted_update`（`#[cfg(windows)]`），另有 `git_remote.rs` 两处 Linux 上的 dead_code 警告。容器里
   clippy 只跑 `--lib` 加本计划的测试目标；完整的 `cargo clippy --all-targets` 留到用户的 Windows 机器上跑（Task 7）。
 - **为什么安全**：Task 0 只加测试文件与一处 `cfg`；fixture 全在 `TempDir`，没碰任何真实仓库。
+
+### Task 1–2（2026-12-17）
+
+- **偏离计划**：`GroupFile` 的变化字段叫 `status`（`A` / `M`），不是计划里的 `change: FileChange` 枚举：与 `DeliverChange.status` 同一写法，前端少一层映射。
+- **偏离计划**：`compute_target` 与 `Target` 是 `pub`（计划写 `pub(crate)`）：集成测试在 crate 外，仓库里同类函数也是这样开的。
+- **偏离计划**：不复用 `svn_sync_out_check::changed_files`。它在第一个问题上就报错、文案是「交付」；按组提交要把所有问题列成阻断项一次给出，
+  所以自己 `git diff --name-status`，白名单判断复用 `WScope::filter`。另加两种阻断：`OutsideWhitelist`（`git add -f` 进来的白名单外文件）、
+  S 改过而 U 之后删掉的文件（HEAD 里没有，写回无从写起）并入 `Unsupported`。
+- **计划没写的坑**：
+  - `svn status` 不带 `-v` 时，没改过的受控文件**不出现在输出里**。查「新增文件在工作副本里是否已经受控」时漏了 `-v`，已受控的文件被当成
+    未受控放行（用例 `baseline_behind_when_the_added_file_is_already_versioned` 抓到，已修）。
+  - 同步锁在非 Windows 上没有跨进程语义，`svn_lock::probe` 恒为 `Free`（模块文档已写）。「持锁时拒绝」的用例因此只在 Windows 上编译
+    （`#[cfg(windows)]`），容器里没跑，留到用户机器。
+  - 设计 §10 用例 14（revision 相同、内容不同）没有写成 fixture：要伪造一个与工作副本 revision 相同、内容不同的基线提交，代价大。内容比对
+    这条代码在每个「可以提交」的用例里都走到了（必须判成相同）；判成不同的分支没有用例覆盖，独立 review 时请留意。
+- **为什么安全**：预检只读。`svn status -u` 只读服务器；所有 svn 调用经 `run_svn_targets`（空 target 不起进程）并加 `@` peg 后缀；
+  `blobs_at` 空路径不起 git（空 pathspec 等于全部），路径按字面匹配（`--literal-pathspecs`）。

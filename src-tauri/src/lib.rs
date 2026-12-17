@@ -256,6 +256,8 @@ pub fn run() {
             commands::svn_sync::svn_sync_out,
             commands::svn_sync::svn_sync_out_continue,
             commands::svn_sync::svn_sync_out_abort,
+            commands::svn_sync::svn_group_commit_candidates,
+            commands::svn_sync::svn_group_commit_preview,
             commands::svn_sync::svn_follow,
             commands::svn_sync::svn_follow_continue,
             commands::svn_sync::svn_follow_auto,

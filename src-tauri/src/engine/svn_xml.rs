@@ -1319,6 +1319,29 @@ fn joined_child_text(node: &Node, tag: &str) -> String {
 }
 
 /// svn 在 Windows 上返回反斜杠，比较路径前统一成正斜杠。
+/// `svn status -u --xml` 里服务器上有更新的文件（过期）。按 target 的 entry 读 `<repos-status item>`，
+/// 不是 `none` 就算过期；路径统一成正斜杠，按字典序。
+///
+/// 没过期的文件在 `--depth=empty` 下**根本没有 `<entry>`**（`<target>` 里只有 `<against>`），属性顺序
+/// 也不固定（2026-12-17 实测，svn 1.14，`tests/svn_group_commit_probe.rs` Step 3）。
+pub fn parse_out_of_date(xml: &str) -> Result<Vec<String>> {
+    let doc = parse_doc(xml)?;
+    let mut out = Vec::new();
+    for entry in doc.descendants().filter(|n| n.has_tag_name("entry")) {
+        let Some(repos) = entry.children().find(|n| n.has_tag_name("repos-status")) else {
+            continue;
+        };
+        let item = attr(&repos, "item")?;
+        let props = repos.attribute("props").unwrap_or("none");
+        if item != "none" || props != "none" {
+            out.push(norm_sep(&attr(&entry, "path")?));
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 fn norm_sep(p: &str) -> String {
     p.replace('\\', "/")
 }
@@ -1382,6 +1405,27 @@ mod blame_tests {
         let first = lines[0].as_ref().unwrap();
         assert_eq!(first.author, "ken");
         assert_eq!(first.date, "2026-11-27T16:01:47.309689Z");
+    }
+
+    #[test]
+    fn out_of_date_reads_repos_status_and_skips_targets_without_entries() {
+        // 2026-12-17 实测的形状：A 过期，B 没过期（target 里没有 entry），属性顺序各不相同
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<status>
+<target path="Code/A.cs"><entry path="Code/A.cs"><wc-status item="normal" revision="2" props="none"></wc-status><repos-status item="modified" props="none"></repos-status></entry><against revision="4"/></target>
+<target path="Code/B.cs"><against revision="4"/></target>
+<target path="Code\C.cs"><entry path="Code\C.cs"><wc-status props="none" item="normal" revision="4"></wc-status><repos-status props="modified" item="none"></repos-status></entry></target>
+</status>"#;
+        assert_eq!(
+            parse_out_of_date(xml).unwrap(),
+            vec!["Code/A.cs".to_string(), "Code/C.cs".to_string()]
+        );
+    }
+
+    #[test]
+    fn out_of_date_is_empty_when_nothing_changed_on_the_server() {
+        let xml = r#"<status><target path="Code/B.cs"><against revision="4"/></target></status>"#;
+        assert!(parse_out_of_date(xml).unwrap().is_empty());
     }
 
     #[test]

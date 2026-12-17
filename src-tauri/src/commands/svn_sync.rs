@@ -17,6 +17,9 @@ use crate::engine::svn_follow::{
     follow_auto_with_sync, follow_with_disk, follow_with_sync, manual_follow, resume_follow,
     AutoFollowOutcome, FollowOutcome, Followed,
 };
+use crate::engine::svn_group_commit::{
+    group_candidates, preview_group_commit, GroupCandidate, GroupCommitPreview,
+};
 use crate::engine::svn_local_only_edit::{
     local_only_files, set_local_only, split_local_only, EditOutcome,
 };
@@ -154,6 +157,23 @@ pub fn svn_sync_out_continue(handle: AppHandle, path: String) -> Result<SyncOutO
 #[tauri::command(async)]
 pub fn svn_sync_out_abort(handle: AppHandle, path: String) -> Result<SyncOutOutcome, GitError> {
     with_watch_suspended(&handle, &path, || abort_sync_out(&path))
+}
+
+/// 按组提交：`svn/base..HEAD` 的提交（从旧到新），前端按说明前缀分组。只读。
+/// JS 侧：`invoke('svn_group_commit_candidates', { path })`。
+#[tauri::command(async)]
+pub fn svn_group_commit_candidates(path: String) -> Result<Vec<GroupCandidate>, GitError> {
+    group_candidates(&path)
+}
+
+/// 按组提交的预检（设计 2026-12-17 §4.2）：算 T 与 F，列出拦住提交的原因。只读，会连服务器
+/// （`svn status -u`）。JS 侧：`invoke('svn_group_commit_preview', { path, commits })`。
+#[tauri::command(async)]
+pub fn svn_group_commit_preview(
+    path: String,
+    commits: Vec<String>,
+) -> Result<GroupCommitPreview, GitError> {
+    preview_group_commit(&path, &commits)
 }
 
 /// graph 右键菜单的「取消仅本地」/「标为仅本地」（使用报告 9.2）：改写当前分支上 `commit` 及之后的
