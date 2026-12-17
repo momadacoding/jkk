@@ -2479,6 +2479,9 @@ fn take_over(repo: &str) -> Result<(svn_lock::SyncLock, Journal)> {
         Flow::SyncIn | Flow::FollowManual => {}
         Flow::SyncOut => return Err(sync_out_unsupported()),
         Flow::Follow => return Err(follow_unsupported()),
+        Flow::GroupCommit => {
+            return Err(crate::engine::svn_group_commit::group_commit_unsupported())
+        }
     }
     let lock = svn_lock::acquire(repo, &first.opid)?;
     // 拿锁之前那份只用来取 opid；两次读之间可能被另一个进程推进过

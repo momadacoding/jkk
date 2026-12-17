@@ -11,14 +11,17 @@ use app_lib::engine::git_cli::run_git;
 use app_lib::engine::svn_follow::fault;
 use app_lib::engine::svn_follow::{follow, FollowOutcome};
 use app_lib::engine::svn_group_commit::{
-    compute_target, group_candidates, preview_group_commit, Blocker, Change, GroupCommitPreview,
-    Target,
+    compute_target, group_candidates, preview_group_commit, resume_group_commit, run_group_commit,
+    run_group_commit_probed, Blocker, Change, GroupCommitExpect, GroupCommitOutcome,
+    GroupCommitPreview, GroupStep, Target,
 };
-use app_lib::engine::svn_journal::{self, Journal};
-#[cfg(windows)]
+use app_lib::engine::svn_group_record::read_records;
+use app_lib::engine::svn_journal::{self, Flow, Journal, Phase};
 use app_lib::engine::svn_lock;
 use app_lib::engine::tsvn_hooks::HookHealth;
-use svn_fixtures::{hybrid_with_colleague, svn_cmd, SvnFixture};
+use app_lib::engine::tsvn_inbox::inbox_dir;
+use std::process::Command;
+use svn_fixtures::{file_url, hybrid_with_colleague, svn_cmd, SvnFixture};
 
 const F: &str = "Code/A.cs";
 
@@ -570,4 +573,537 @@ fn blocked_on_detached_head() {
     let (fx, _, ca, _) = two_groups();
     git(&fx, &["checkout", "-q", "--detach"]);
     assert!(preview_group_commit(&fx.wc_str(), &[ca]).is_err());
+}
+
+// —— 提交（Task 3：G0–G5、恢复）——
+
+fn svn_out(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("svn")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "svn {args:?}：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+fn server_head(fx: &SvnFixture) -> u64 {
+    svn_out(
+        fx.path(),
+        &["info", "--show-item", "revision", &file_url(&fx.repo())],
+    )
+    .trim()
+    .parse()
+    .unwrap()
+}
+fn server_cat(fx: &SvnFixture, rel: &str) -> String {
+    svn_out(
+        fx.path(),
+        &["cat", &format!("{}/{rel}", file_url(&fx.repo()))],
+    )
+}
+/// 第 `rev` 个 revision 改到的路径（仓库内路径，`/` 开头）。
+fn changed_paths(fx: &SvnFixture, rev: u64) -> Vec<String> {
+    let out = svn_out(
+        fx.path(),
+        &[
+            "log",
+            "-v",
+            "-q",
+            "-r",
+            &rev.to_string(),
+            &file_url(&fx.repo()),
+        ],
+    );
+    let mut v: Vec<String> = out
+        .lines()
+        .filter_map(|l| l.trim().split_once(' ').map(|(_, p)| p.trim().to_string()))
+        .filter(|p| p.starts_with('/'))
+        .collect();
+    v.sort();
+    v
+}
+fn disk(fx: &SvnFixture, rel: &str) -> String {
+    std::fs::read_to_string(fx.wc().join(rel)).unwrap()
+}
+fn svn_item(fx: &SvnFixture, rel: &str) -> String {
+    let xml = svn_out(&fx.wc(), &["status", "-v", "--xml", "--depth=empty", rel]);
+    let at = xml.find("item=\"").map(|i| i + 6).unwrap();
+    xml[at..at + xml[at..].find('"').unwrap()].to_string()
+}
+fn expect_from(p: &GroupCommitPreview, sel: &[&str], msg: &str) -> GroupCommitExpect {
+    GroupCommitExpect {
+        commits: sel.iter().map(|s| s.to_string()).collect(),
+        head: p.head.clone(),
+        baseline_oid: p.baseline_oid.clone(),
+        target_tree: p.target_tree.clone().unwrap_or_default(),
+        files: p.files.iter().map(|f| f.path.clone()).collect(),
+        message: msg.into(),
+    }
+}
+fn commit_group(fx: &SvnFixture, sel: &[&str]) -> GroupCommitOutcome {
+    let p = preview(fx, sel);
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    run_group_commit(&fx.wc_str(), &expect_from(&p, sel, "featureA 做完了"))
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+}
+fn committed_rev(o: &GroupCommitOutcome) -> u64 {
+    match o {
+        GroupCommitOutcome::Committed { rev, .. } => *rev,
+        other => panic!("应当已提交：{other:?}"),
+    }
+}
+/// `svn/base..HEAD` 的提交说明，从旧到新。
+fn branch_subjects(fx: &SvnFixture) -> Vec<String> {
+    let out = git(fx, &["log", "--reverse", "--format=%s", "svn/base..HEAD"]);
+    out.lines().map(str::to_string).collect()
+}
+fn tree(fx: &SvnFixture, rev: &str) -> String {
+    git(fx, &["rev-parse", &format!("{rev}^{{tree}}")])
+}
+fn journal(fx: &SvnFixture) -> Option<Journal> {
+    svn_journal::read(&fx.wc_str()).unwrap()
+}
+fn install_rejecting_pre_commit_hook(fx: &SvnFixture) {
+    let hooks = fx.repo().join("hooks");
+    if cfg!(windows) {
+        std::fs::write(
+            hooks.join("pre-commit.bat"),
+            "@echo off\r\necho rejected by hook 1>&2\r\nexit 1\r\n",
+        )
+        .unwrap();
+    } else {
+        let p = hooks.join("pre-commit");
+        std::fs::write(&p, "#!/bin/sh\necho rejected by hook >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+/// 在 `step` 处模拟崩溃：panic 展开时锁的 Drop 照常释放（等同进程死后操作系统放锁）。
+fn crash_at(fx: &SvnFixture, sel: &[&str], step: GroupStep) {
+    let p = preview(fx, sel);
+    let e = expect_from(&p, sel, "crash");
+    let wc = fx.wc_str();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_group_commit_probed(&wc, &e, &move |s: GroupStep, _: &str| {
+            if s == step {
+                panic!("模拟崩溃于 {s:?}");
+            }
+        })
+    }));
+    assert!(r.is_err(), "应在 {step:?} 崩溃");
+    assert!(!svn_lock::is_held(&fx.wc_str()));
+}
+
+#[test]
+fn commits_only_group_a_and_keeps_b_on_disk() {
+    // 设计 §10 用例 1
+    let (fx, base, ca, cb) = two_groups();
+    let a = edit(&base, &[(2, "A2"), (3, "A3")]);
+    let full = text(&edit(&a, &[(25, "B25")]));
+    let head_before = head(&fx);
+    let server_before = server_head(&fx);
+
+    let o = commit_group(&fx, &[&ca]);
+    let rev = committed_rev(&o);
+    assert_eq!(rev, server_before + 1);
+    assert_eq!(server_cat(&fx, F), text(&a), "服务器上只有 A");
+    assert_eq!(disk(&fx, F), full, "磁盘仍是 A + B");
+    let changed = changed_paths(&fx, rev);
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(changed[0].ends_with(F), "{changed:?}");
+    assert!(journal(&fx).is_none());
+    assert!(!svn_lock::is_held(&fx.wc_str()));
+    if let GroupCommitOutcome::Committed {
+        files,
+        not_restored,
+        ..
+    } = &o
+    {
+        assert_eq!(files, &vec![F.to_string()]);
+        assert!(not_restored.is_empty(), "{not_restored:?}");
+    }
+    // 分支、索引都没动
+    assert_eq!(head(&fx), head_before);
+    assert_eq!(git(&fx, &["status", "--porcelain"]), "");
+
+    // 跟进之后分支只剩 B，末端树 == 提交前 HEAD
+    follow_now(&fx);
+    assert_eq!(branch_subjects(&fx), vec!["[featureB] b".to_string()]);
+    assert_eq!(tree(&fx, "HEAD"), tree(&fx, &head_before));
+    let _ = cb;
+}
+
+#[test]
+fn record_is_written_with_s_and_f_and_no_tortoise_events() {
+    let (fx, _, ca, _) = two_groups();
+    let head_before = head(&fx);
+    let rev = committed_rev(&commit_group(&fx, &[&ca]));
+    let records = read_records(&fx.wc_str());
+    assert_eq!(records.len(), 1, "{records:?}");
+    let r = &records[0];
+    assert_eq!(r.rev, rev);
+    assert_eq!(r.paths, vec![F.to_string()]);
+    assert_eq!(r.commits, vec![ca.clone()]);
+    assert_eq!(r.head, head_before);
+    // Task 0：不写 TortoiseSVN 事件
+    let events = std::fs::read_dir(inbox_dir(&fx.wc_str()))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(events, 0);
+}
+
+#[test]
+fn s1_u1_s2_on_one_file() {
+    // 设计 §10 用例 16 的「相隔较远」形态；相邻形态靠按组提交记录，在 Task 3b 测
+    let (fx, base) = seeded();
+    let s1 = edit(&base, &[(2, "S1")]);
+    write(&fx, F, &text(&s1));
+    let c1 = commit_all(&fx, "[featureA] s1");
+    let u1 = edit(&s1, &[(15, "U1")]);
+    write(&fx, F, &text(&u1));
+    commit_all(&fx, "[featureB] u1");
+    write(&fx, F, &text(&edit(&u1, &[(28, "S2")])));
+    let c2 = commit_all(&fx, "[featureA] s2");
+    let head_before = head(&fx);
+
+    committed_rev(&commit_group(&fx, &[&c1, &c2]));
+    assert_eq!(
+        server_cat(&fx, F),
+        text(&edit(&base, &[(2, "S1"), (28, "S2")]))
+    );
+    follow_now(&fx);
+    assert_eq!(branch_subjects(&fx), vec!["[featureB] u1".to_string()]);
+    assert_eq!(tree(&fx, "HEAD"), tree(&fx, &head_before));
+}
+
+#[test]
+fn external_edit_during_commit_is_not_overwritten() {
+    // 设计 §10 用例 6
+    let (fx, _, ca, _) = two_groups();
+    let p = preview(&fx, &[&ca]);
+    let wc = fx.wc();
+    let o = run_group_commit_probed(
+        &fx.wc_str(),
+        &expect_from(&p, &[&ca], "m"),
+        &move |s: GroupStep, _: &str| {
+            if s == GroupStep::Committed {
+                std::fs::write(wc.join(F), "external\n").unwrap();
+            }
+        },
+    )
+    .unwrap();
+    match o {
+        GroupCommitOutcome::Committed { not_restored, .. } => {
+            assert_eq!(not_restored.len(), 1);
+            assert_eq!(not_restored[0].path, F);
+            assert_eq!(not_restored[0].head_blob, p.files[0].head_blob);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(disk(&fx, F), "external\n");
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn rejected_commit_restores_disk_and_removes_journal() {
+    // 设计 §10 用例 7
+    let (fx, _, ca, _) = two_groups();
+    let before = disk(&fx, F);
+    let server = server_head(&fx);
+    install_rejecting_pre_commit_hook(&fx);
+    let p = preview(&fx, &[&ca]);
+    match run_group_commit(&fx.wc_str(), &expect_from(&p, &[&ca], "m")).unwrap() {
+        GroupCommitOutcome::Rejected {
+            message,
+            not_restored,
+        } => {
+            assert!(message.contains("rejected by hook"), "{message}");
+            assert!(not_restored.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(disk(&fx, F), before);
+    assert_eq!(server_head(&fx), server);
+    assert!(journal(&fx).is_none());
+    assert!(read_records(&fx.wc_str()).is_empty());
+    assert_eq!(git(&fx, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn write_back_is_byte_identical_with_crlf_and_trailing_blanks() {
+    // 换行规则是 `* -text`：CRLF、行尾空格都按字节原样，写 T 与写回都不能改掉它们
+    let (fx, base) = seeded();
+    let crlf = |v: &[String]| -> String { v.iter().map(|l| format!("{l}\r\n")).collect() };
+    write(&fx, F, &crlf(&base));
+    let c0 = commit_all(&fx, "[featureA] 换成 CRLF");
+    let a = edit(&base, &[(2, "A2")]);
+    write(&fx, F, &crlf(&a));
+    let ca = commit_all(&fx, "[featureA] a");
+    write(&fx, F, &crlf(&edit(&a, &[(25, "B25   ")])));
+    commit_all(&fx, "[featureB] b");
+    let before = std::fs::read(fx.wc().join(F)).unwrap();
+    committed_rev(&commit_group(&fx, &[&c0, &ca]));
+    assert_eq!(std::fs::read(fx.wc().join(F)).unwrap(), before);
+    assert_eq!(server_cat(&fx, F), crlf(&a));
+}
+
+#[test]
+fn checkout_filter_that_does_not_round_trip_is_refused_before_touching_disk() {
+    // `ident`：磁盘上是 SVN 里的 `$Id$`，git 检出会展开成 `$Id: <oid> $`。照样写 T 交上去，
+    // SVN 收到的就是展开过的文本
+    let (fx, base) = seeded();
+    let attrs = fx.wc().join(".git/info/attributes");
+    let mut a = std::fs::read_to_string(&attrs).unwrap();
+    a.push_str("*.cs ident\n");
+    std::fs::write(&attrs, a).unwrap();
+    let mut v = edit(&base, &[(2, "A2")]);
+    v[0] = "$Id$".into();
+    write(&fx, F, &text(&v));
+    let ca = commit_all(&fx, "[featureA] a");
+    let p = preview(&fx, &[&ca]);
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    let before = disk(&fx, F);
+    let server = server_head(&fx);
+    let e = run_group_commit(&fx.wc_str(), &expect_from(&p, &[&ca], "m")).unwrap_err();
+    assert_eq!(e.code, "svn_group_checkout_mismatch", "{}", e.message);
+    assert_eq!(disk(&fx, F), before);
+    assert_eq!(server_head(&fx), server);
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn crash_after_writing_restores_on_resume() {
+    // 设计 §10 用例 8 前半：G2 之后崩溃，服务器确定没变
+    let (fx, base, ca, _) = two_groups();
+    let before = disk(&fx, F);
+    let server = server_head(&fx);
+    crash_at(&fx, &[&ca], GroupStep::Written);
+    let j = journal(&fx).expect("journal 保留");
+    assert_eq!((j.flow, j.phase), (Flow::GroupCommit, Phase::GroupWriting));
+    assert_eq!(
+        disk(&fx, F),
+        text(&edit(&base, &[(2, "A2"), (3, "A3")])),
+        "磁盘停在 T"
+    );
+    match resume_group_commit(&fx.wc_str()).unwrap() {
+        GroupCommitOutcome::Rejected { not_restored, .. } => assert!(not_restored.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(disk(&fx, F), before);
+    assert_eq!(server_head(&fx), server);
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn crash_after_commit_writes_the_record_on_resume() {
+    // 设计 §10 用例 8 后半：提交之后、写回之前崩溃
+    let (fx, _, ca, _) = two_groups();
+    let before = disk(&fx, F);
+    let server = server_head(&fx);
+    crash_at(&fx, &[&ca], GroupStep::Committed);
+    let j = journal(&fx).expect("journal 保留");
+    assert_eq!(j.phase, Phase::GroupRestoring);
+    assert_eq!(j.committed_rev, Some(server + 1));
+    let rev = committed_rev(&resume_group_commit(&fx.wc_str()).unwrap());
+    assert_eq!(rev, server + 1);
+    assert_eq!(disk(&fx, F), before);
+    assert_eq!(read_records(&fx.wc_str()).len(), 1);
+    assert!(journal(&fx).is_none());
+    assert_eq!(server_head(&fx), server + 1, "恢复不会再提交一次");
+}
+
+#[test]
+fn crash_before_svn_commit_is_settled_by_asking_the_server() {
+    // phase 已是 group-committing、svn 还没起：服务器上找不到 opid → 当作没提交
+    let (fx, _, ca, _) = two_groups();
+    let before = disk(&fx, F);
+    let server = server_head(&fx);
+    crash_at(&fx, &[&ca], GroupStep::Committing);
+    assert_eq!(journal(&fx).unwrap().phase, Phase::GroupCommitting);
+    assert!(matches!(
+        resume_group_commit(&fx.wc_str()).unwrap(),
+        GroupCommitOutcome::Rejected { .. }
+    ));
+    assert_eq!(disk(&fx, F), before);
+    assert_eq!(server_head(&fx), server);
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn commit_whose_answer_was_lost_is_found_by_its_opid() {
+    // 提交落地了、但 journal 里没来得及记 revision（停在 group-committing）：靠 revprop 找到它
+    let (fx, _, ca, _) = two_groups();
+    let server = server_head(&fx);
+    crash_at(&fx, &[&ca], GroupStep::Committed);
+    let mut j = journal(&fx).unwrap();
+    j.committed_rev = None;
+    j.phase = Phase::GroupCommitting;
+    svn_journal::write(&fx.wc_str(), &j).unwrap();
+    let rev = committed_rev(&resume_group_commit(&fx.wc_str()).unwrap());
+    assert_eq!(rev, server + 1);
+    assert_eq!(read_records(&fx.wc_str())[0].rev, rev);
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn unknown_result_keeps_the_journal_until_the_server_answers() {
+    // 提交时仓库不可达（E170013 之类）：拿不准，journal 留着；能连上之后「恢复」查证收尾
+    let (fx, _, ca, _) = two_groups();
+    let before = disk(&fx, F);
+    let p = preview(&fx, &[&ca]);
+    let away = fx.path().join("repo-away");
+    let repo = fx.repo();
+    let away2 = away.clone();
+    let o = run_group_commit_probed(
+        &fx.wc_str(),
+        &expect_from(&p, &[&ca], "m"),
+        &move |s: GroupStep, _: &str| {
+            if s == GroupStep::Committing {
+                std::fs::rename(&repo, &away2).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    match &o {
+        GroupCommitOutcome::Unknown {
+            message,
+            not_restored,
+        } => {
+            assert!(message.contains("mygitclient:opid="), "{message}");
+            assert!(not_restored.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(disk(&fx, F), before, "拿不准时磁盘也写回");
+    let j = journal(&fx).expect("journal 保留");
+    assert_eq!(j.phase, Phase::GroupRestoring);
+    assert!(j.group.as_ref().unwrap().commit_unknown);
+
+    // 仍连不上：还是拿不准
+    assert!(matches!(
+        resume_group_commit(&fx.wc_str()).unwrap(),
+        GroupCommitOutcome::Unknown { .. }
+    ));
+    assert!(journal(&fx).is_some());
+
+    std::fs::rename(&away, fx.repo()).unwrap();
+    assert!(matches!(
+        resume_group_commit(&fx.wc_str()).unwrap(),
+        GroupCommitOutcome::Rejected { .. }
+    ));
+    assert!(journal(&fx).is_none());
+    assert!(read_records(&fx.wc_str()).is_empty());
+}
+
+#[test]
+fn no_svn_commit_when_the_group_has_no_changes() {
+    // 设计 §10 用例 9：F 为空时拒绝，journal 都不建
+    let (fx, base) = seeded();
+    write(&fx, F, &text(&edit(&base, &[(2, "x")])));
+    let c1 = commit_all(&fx, "[featureA] 改");
+    write(&fx, F, &text(&base));
+    let c2 = commit_all(&fx, "[featureA] 改回来");
+    let p = preview(&fx, &[&c1, &c2]);
+    assert_eq!(kinds(&p), vec!["noChanges"]);
+    let server = server_head(&fx);
+    let e = run_group_commit(&fx.wc_str(), &expect_from(&p, &[&c1, &c2], "m")).unwrap_err();
+    assert_eq!(e.code, "svn_group_blocked", "{}", e.message);
+    assert_eq!(server_head(&fx), server);
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn commit_targets_refuse_an_empty_list() {
+    // 「空目标 = 整个工作副本」：目标只经 `commit_targets` 产生，它对空清单报错
+    let e = app_lib::engine::svn_sync_out::commit_targets(&[], &[]).unwrap_err();
+    assert_eq!(e.code, "sync_out_empty_targets");
+}
+
+#[test]
+fn added_file_is_committed_with_its_new_parent() {
+    // 设计 §10 用例 10
+    let (fx, base) = seeded();
+    write(&fx, "Code/Sub/New.cs", "new\n");
+    let ca = commit_all(&fx, "[featureA] 新文件");
+    write(&fx, F, &text(&edit(&base, &[(5, "B5")])));
+    commit_all(&fx, "[featureB] b");
+    let rev = committed_rev(&commit_group(&fx, &[&ca]));
+    assert_eq!(server_cat(&fx, "Code/Sub/New.cs"), "new\n");
+    let changed = changed_paths(&fx, rev);
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert!(
+        changed.iter().any(|p| p.ends_with("Code/Sub")),
+        "{changed:?}"
+    );
+    assert_eq!(server_cat(&fx, F), text(&base), "B 没交上去");
+    assert_eq!(svn_item(&fx, "Code/Sub/New.cs"), "normal");
+}
+
+#[test]
+fn added_file_is_unscheduled_when_the_commit_is_rejected() {
+    let (fx, _) = seeded();
+    write(&fx, "Code/Sub/New.cs", "new\n");
+    let ca = commit_all(&fx, "[featureA] 新文件");
+    install_rejecting_pre_commit_hook(&fx);
+    let p = preview(&fx, &[&ca]);
+    assert!(matches!(
+        run_group_commit(&fx.wc_str(), &expect_from(&p, &[&ca], "m")).unwrap(),
+        GroupCommitOutcome::Rejected { .. }
+    ));
+    assert_eq!(svn_item(&fx, "Code/Sub"), "unversioned");
+    assert_eq!(disk(&fx, "Code/Sub/New.cs"), "new\n");
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn expect_mismatch_refuses_before_touching_disk() {
+    let (fx, _, ca, _) = two_groups();
+    let p = preview(&fx, &[&ca]);
+    let before = disk(&fx, F);
+
+    let mut e = expect_from(&p, &[&ca], "m");
+    e.target_tree = "0".repeat(40);
+    let err = run_group_commit(&fx.wc_str(), &e).unwrap_err();
+    assert_eq!(err.code, "svn_group_needs_reconfirm");
+
+    // 确认之后又提交了一次
+    write(&fx, "Code/Other.cs", "x\n");
+    commit_all(&fx, "[featureB] other");
+    let err = run_group_commit(&fx.wc_str(), &expect_from(&p, &[&ca], "m")).unwrap_err();
+    assert_eq!(err.code, "svn_group_state_changed");
+
+    assert_eq!(disk(&fx, F), before);
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn empty_message_is_refused() {
+    let (fx, _, ca, _) = two_groups();
+    let p = preview(&fx, &[&ca]);
+    let err = run_group_commit(&fx.wc_str(), &expect_from(&p, &[&ca], "  ")).unwrap_err();
+    assert_eq!(err.code, "svn_group_empty_message");
+}
+
+#[test]
+fn resume_without_a_journal_is_an_error() {
+    let (fx, _) = seeded();
+    let e = resume_group_commit(&fx.wc_str()).unwrap_err();
+    assert_eq!(e.code, "svn_group_nothing_to_resume");
+}
+
+#[test]
+fn other_flows_refuse_a_group_commit_journal() {
+    // Task 4 的一部分：更新的继续 / 放弃不能套用到按组提交的记录上
+    let (fx, _, ca, _) = two_groups();
+    crash_at(&fx, &[&ca], GroupStep::Written);
+    let e = app_lib::engine::svn_sync_in::continue_sync(&fx.wc_str()).unwrap_err();
+    assert_eq!(e.code, "svn_group_commit_unfinished", "{}", e.message);
+    assert_eq!(journal(&fx).unwrap().phase, Phase::GroupWriting);
 }

@@ -55,6 +55,7 @@ pub mod svn_follow_mark;
 pub mod svn_follow_two_end;
 pub mod svn_gitignore;
 pub mod svn_group_commit;
+pub mod svn_group_record;
 pub mod svn_health;
 pub mod svn_include_check;
 pub mod svn_init;

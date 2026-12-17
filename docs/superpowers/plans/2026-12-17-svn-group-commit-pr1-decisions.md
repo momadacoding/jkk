@@ -10,7 +10,7 @@
 | T0 | 实测 | 完成 | `src-tauri/tests/svn_group_commit_probe.rs`；`src-tauri/src/attention.rs`（Linux 编译） | `cargo test --test svn_group_commit_probe` 8/8；基线 `svn_follow_hooks` 57/57；`cargo fmt --check` 过；`cargo clippy --lib --test svn_group_commit_probe` 无告警 |
 | T1 | 候选提交与 T / F | 完成 | `src-tauri/src/engine/svn_group_commit.rs`；`src-tauri/tests/svn_group_commit.rs` | 14 个用例通过 |
 | T2 | 预检 | 完成 | 同上 + `svn_xml::parse_out_of_date`、`commands/svn_sync.rs` 两个只读命令 | `svn_group_commit` 31/31（另有 1 个 Windows 专用）；`out_of_date` 单测 2/2；`commands_are_async` 过；fmt、clippy（lib + 本计划测试）无告警 |
-| T3 | 提交流程 G1–G5、恢复 | 未开始 | | |
+| T3 | 提交流程 G1–G5、恢复 | 完成 | `svn_group_commit.rs`（提交、恢复）；新建 `svn_group_record.rs`；`svn_journal.rs`（flow、三个 phase、`GroupJournal`）；`svn_xml::parse_revprop_revs`；`blob_export::filtered_bytes`；`svn_restore_local_only::disk_hashes` 改 `pub(crate)`；`svn_sync_in::take_over` 加 `GroupCommit` 分支；`commands/svn_sync.rs` 两个写命令 | `svn_group_commit` 51/51；`svn_journal` 18/18；`svn_group_commit_probe` 8/8；`svn_follow_hooks` 57/57；`svn_restore_local_only` 19/19；`commands_are_async` 过；`svn_xml` 单测 6/6；fmt 过；clippy（lib + 本计划测试 + `svn_journal`）无告警。另跑 `svn_sync_in` / `svn_sync_out` / `svn_follow` / `external_diff`，失败 8 个，逐个看过都是本容器的环境问题，见 Task 3 一节 |
 | T3b | 跟进读按组提交记录（Task 0 新增） | 未开始 | | |
 | T4 | 其他流程对 `GroupCommit` journal 的处理 | 未开始 | | |
 | T5 | 前端纯逻辑 | 未开始 | | |
@@ -76,3 +76,62 @@
     这条代码在每个「可以提交」的用例里都走到了（必须判成相同）；判成不同的分支没有用例覆盖，独立 review 时请留意。
 - **为什么安全**：预检只读。`svn status -u` 只读服务器；所有 svn 调用经 `run_svn_targets`（空 target 不起进程）并加 `@` peg 后缀；
   `blobs_at` 空路径不起 git（空 pathspec 等于全部），路径按字面匹配（`--literal-pathspecs`）。
+
+### Task 3（2026-12-17）
+
+- **偏离计划：写回用写 T 之前的原始字节，不用 HEAD blob 过一遍过滤器。** journal 每个文件多记一个 `rawBlob`
+  （`hash-object -w --no-filters`），G4 与恢复都写它。磁盘回到提交前的字节，一个不差（spec §8 第 6 条「回到提交前的状态」）。
+- **偏离计划：G0 加一条「检出能还原磁盘」核对**（`save_raw`）：HEAD blob 按检出的过滤器还原出的字节必须与磁盘字节完全相同，
+  否则报 `svn_group_checkout_mismatch`、什么都不动。理由：T 是按检出的过滤器写到磁盘的，过滤器不能往返时交上去的不是磁盘形态。
+  换行规则是 `* -text`（`svn_attributes::EOL_RULE`），换行本身不会触发；会触发的是用户自己配的 `ident`、LFS、`working-tree-encoding`。
+  用例 `checkout_filter_that_does_not_round_trip_is_refused_before_touching_disk` 用 `ident` 实测。
+  有了这条，「原始字节」与「HEAD 过过滤器」在写回时等价；保留原始字节只是少一次过滤器调用、少一个假设。
+- **偏离计划：`GroupJournal` 不记 `wc_revs`，改记 `logPath` / `logRev`，「提交发生了没有」只问服务器。** 计划写的是
+  「`svn info` 看 F 的 revision 是否超过 `wc_revs`，或 `svn log` 找 opid」。工作副本 revision 变大不能证明是我们提交的：崩溃之后、
+  点「恢复」之前，用户可能用 TortoiseSVN 更新过。错认成「已提交」会写出一条按组提交记录，Task 3b 的跟进据此用 SVN 版本换掉 S，
+  而 SVN 里根本没有 S 的改动。所以恢复时只认两样证据：`svn commit` 自己打印的 `Committed revision N`（已写进 journal 的
+  `committedRev`），或 `svn log -r HEAD:<logRev> --with-revprop mygitclient:opid -- <logPath>` 里带本次 opid 的 revision。
+  `logPath` 是 F 里第一个修改的文件；F 只有新增文件时是它最近的受控祖先目录（自己 `svn add` 过、没提交的目录跳过），都没有时是 `.`。
+  实测（svn 1.14.3）：对工作副本路径 `svn log -r HEAD:N` 能列出 BASE 之后的 revision，用例 `commit_whose_answer_was_lost_is_found_by_its_opid` 钉着。
+- **偏离计划：结局 `Rejected` 也带 `notRestored`**；另加 `reason` 字段给前端显示。被拒时磁盘同样要写回，G3 期间同样可能被外部改过。
+- **偏离计划：退出 0 但读不出 `Committed revision` 按「拿不准」处理**（不当成没提交）。不该发生，发生了也不能撤登记。
+- **偏离计划：`svn commit` 前没有「拿不准」时立即用 revprop 查证。** 运行中拿不准多半是网络断了，立刻查也查不到；journal 留着
+  （`commitUnknown`），磁盘照样写回，横幅「恢复」再查。用例 `unknown_result_keeps_the_journal_until_the_server_answers`：
+  仓库搬走时两次恢复都是 `Unknown`、journal 留着；搬回来后恢复查到没有这次提交，撤销、删 journal。
+- **计划的错误**：计划用例名 `crash_after_commit_writes_post_event_on_resume`、`no_tortoise_events_are_written` 还是事件的说法。
+  实际名 `crash_after_commit_writes_the_record_on_resume`、`record_is_written_with_s_and_f_and_no_tortoise_events`。
+- **计划的错误**：计划用例 `no_svn_process_when_target_list_is_empty` 写「绕过预检直接喂空 F」。实际做不到绕过：锁内重算预检后
+  空 F 带着 `NoChanges` 阻断，`verify_expect` 先报 `svn_group_blocked`，journal 都不建。拆成两条：
+  `no_svn_commit_when_the_group_has_no_changes`（流程层：报错、服务器 revision 不变、没有 journal）与
+  `commit_targets_refuse_an_empty_list`（目标只经 `commit_targets` 产生，空清单报错）。「没起 svn 进程」没有直接观测手段，
+  以服务器 revision 不变、journal 不存在为准。
+- **计划没写的坑**：`preview_group_commit` 开头 `assert_not_syncing`，锁内调用会被自己挡回。拆出 `preview_inner`，G0 走它。
+- **计划没写的坑**：`svn_sync_in::take_over` 对 `Flow` 是穷举 `match`，加了 flow 就编不过；先加了 `GroupCommit` 分支（报
+  `svn_group_commit_unfinished`，用例 `other_flows_refuse_a_group_commit_journal`）。其余入口（`_ =>` 落进「更新流程」文案的那些）留给 Task 4。
+- **计划没写的坑**：本容器里另外 8 个失败用例与本次改动无关，逐个看过：
+  - `svn_sync_in` 的 `a_second_sync_while_one_is_running_is_refused`、`nothing_is_reported_while_an_abort_is_half_done_or_a_sync_is_running`，
+    `svn_sync_out::a_held_lock_refuses_the_delivery_and_leaves_no_journal`，`svn_follow::follow_refuses_an_unfinished_journal_and_a_held_lock`：
+    同步锁只在 Windows 上有跨进程语义，别的平台恒为 Free；
+  - `svn_sync_in::a_property_conflict_above_the_whitelist_still_rolls_back`：svn 1.14.3 自己断言崩溃（`svn_path_compare_paths: Assertion is_canonical`）；
+  - `svn_follow::changed_files_with_spaces_and_chinese_names_are_recognised`：容器 locale 不是 UTF-8，`svn add` 转不了中文文件名；
+  - `svn_follow::refresh_round_while_stopped_on_a_rebase_conflict_writes_nothing_the_watcher_cares_about`：按 mtime 判断，容器文件系统上不成立；
+  - `external_diff::path_escaping_worktree_is_refused`：用例里的 `C:/Windows/win.ini` 在 Linux 上不是绝对路径。
+  它们要在用户的 Windows 机器上跑全量确认（Task 7）。
+- **计划没写的坑**：改 `blob_export`：把 `export_filtered` 拆出不落盘的 `filtered_bytes`，行为不变（`external_diff` 其余 25 个用例过）。
+
+**为什么这么改是安全的：**
+
+1. **不多交**：G0 在锁内重算整套预检（含 `svn status -u` 与逐文件基线核对），与确认框看到的 HEAD、基线、T 树、F 逐项比，
+   任何一项不同或出现阻断都在写 journal 之前拒绝（`expect_mismatch_refuses_before_touching_disk`）。
+2. **空目标**：目标只经 `commit_targets` 产生（空清单报错），参数固定 `--depth=empty`、`--` 之后接路径。
+   `svn log -v` 断言提交的路径集合恰好是 F（新增文件时加它的新父目录）。
+3. **只写 F、不覆盖外部修改**：写 T 前要求检出能还原磁盘字节；写后逐个核对 == T；写回前核对 == T，不等就列进 `notRestored`
+   （`external_edit_during_commit_is_not_overwritten`）。所有写入都是同目录临时文件 + 改名，保留权限位。
+4. **写前日志**：journal 在第一条 `svn add` 与第一次写文件之前落盘；`svn commit` 之前 phase 推进到 `group-committing`；
+   被拒时先退回 `group-writing` 再撤销，撤到一半崩溃重开时走撤销而不是查证。
+5. **不误认已提交**：只认 `Committed revision` 与服务器上的 opid revprop（见上面偏离计划第三条）。查不到时 journal 留着，
+   不写按组提交记录，跟进照旧按自己的线索走。
+6. **崩溃恢复**：G2 之后、`svn commit` 之前、提交之后三个点都模拟过崩溃，恢复后磁盘回到提交前、服务器不会被提交第二次
+   （`crash_*` 三条、`commit_whose_answer_was_lost_is_found_by_its_opid`）。
+7. **变异检查**：把「写回前核对 == T」去掉、把「按 opid 找提交」改成永远找不到，对应用例都失败，改回后通过。
+
