@@ -11,7 +11,7 @@
 | T1 | 候选提交与 T / F | 完成 | `src-tauri/src/engine/svn_group_commit.rs`；`src-tauri/tests/svn_group_commit.rs` | 14 个用例通过 |
 | T2 | 预检 | 完成 | 同上 + `svn_xml::parse_out_of_date`、`commands/svn_sync.rs` 两个只读命令 | `svn_group_commit` 31/31（另有 1 个 Windows 专用）；`out_of_date` 单测 2/2；`commands_are_async` 过；fmt、clippy（lib + 本计划测试）无告警 |
 | T3 | 提交流程 G1–G5、恢复 | 完成 | `svn_group_commit.rs`（提交、恢复）；新建 `svn_group_record.rs`；`svn_journal.rs`（flow、三个 phase、`GroupJournal`）；`svn_xml::parse_revprop_revs`；`blob_export::filtered_bytes`；`svn_restore_local_only::disk_hashes` 改 `pub(crate)`；`svn_sync_in::take_over` 加 `GroupCommit` 分支；`commands/svn_sync.rs` 两个写命令 | `svn_group_commit` 51/51；`svn_journal` 18/18；`svn_group_commit_probe` 8/8；`svn_follow_hooks` 57/57；`svn_restore_local_only` 19/19；`commands_are_async` 过；`svn_xml` 单测 6/6；fmt 过；clippy（lib + 本计划测试 + `svn_journal`）无告警。另跑 `svn_sync_in` / `svn_sync_out` / `svn_follow` / `external_diff`，失败 8 个，逐个看过都是本容器的环境问题，见 Task 3 一节 |
-| T3b | 跟进读按组提交记录（Task 0 新增） | 未开始 | | |
+| T3b | 跟进读按组提交记录（Task 0 新增） | 完成 | `svn_follow.rs`（`group_record_sources`、`supersede_plan` 的 `only`、`finish` 里清记录）；新建 `src-tauri/tests/svn_group_commit_follow.rs` | `svn_group_commit_follow` 8/8；`svn_follow_hooks` 57/57；`svn_group_commit` 51/51；`svn_follow` 146/150，失败的 4 个都是本容器的环境问题（Task 3 一节的 3 个，加 `stat_refresh_after_the_lock_was_deleted_does_not_look_like_a_rename`，见下）；fmt 过；clippy（lib + 本计划测试）无告警 |
 | T4 | 其他流程对 `GroupCommit` journal 的处理 | 未开始 | | |
 | T5 | 前端纯逻辑 | 未开始 | | |
 | T6 | store 与弹框 | 未开始 | | |
@@ -134,4 +134,33 @@
 6. **崩溃恢复**：G2 之后、`svn commit` 之前、提交之后三个点都模拟过崩溃，恢复后磁盘回到提交前、服务器不会被提交第二次
    （`crash_*` 三条、`commit_whose_answer_was_lost_is_found_by_its_opid`）。
 7. **变异检查**：把「写回前核对 == T」去掉、把「按 opid 找提交」改成永远找不到，对应用例都失败，改回后通过。
+
+### Task 3b（2026-12-17）
+
+- **计划的错误：相邻的 S1 → U1 → S2 跟进不会 `Done`。** 计划要求「有钩子、无钩子都 `Done`，分支只剩 U1」。做不到：S 换掉之后
+  U1 要重放到「基线 + S1 + S2」上，U1 与 S2 相邻，这是真冲突，任何「不丢改动」的做法都要停下来。实际断言改为：两种都停在冲突框
+  （`NeedsManual`）、分支一动不动、U1 还在、记录留着。
+- **计划没写的坑：jkk 自己提交不出相邻的形状。** 预检的 L0 把 S2 单独放到基线上就冲突（相邻对 git 来说两个方向都冲突），
+  `svn_group_commit.rs::target_conflict_when_s_and_u_touch_adjacent_lines` 已经钉着。所以按组提交之后，U 在 F 上只会是可以干净
+  重放的形状；跟进那一侧的 `only` 是兜底：L0 用 merge-tree、F2 ① 核对用 merge-file，两边划冲突块的算法不保证一致。
+  相邻的用例因此绕过 L0 手工提交、手写一条记录（与 Task 0 丢改动时的形状一样）。
+- **为什么安全（变异检查，强证据）**：把 `only` 换成空表、记录线索照留，两个相邻用例都失败，跟进 `Done` 并把 S1、U1、S2 三个
+  都丢了。**连没有钩子的那一例也丢**：记录本身就是一路「早于我的 SVN 提交」的线索，没有 `only` 时它把 U1 也放进了候选。
+  所以记录线索与 `only` 必须一起上，不能只加线索。改回后通过。
+- **偏离计划：清记录不看「新基线里 revision 是否不早于 rev」，看「还有没有本地分支含着 S 的提交」。** 计划的条件在分支冲突、
+  只发布了基线时会把记录清掉，下一次分支跟进就没有它了。改为：跟进收尾时，S 的提交都不在任何本地分支上（被换掉或改写了）的
+  记录删掉；还有分支含着（冲突没跟进、在别的 worktree 里检出没移动）的留着；另有 14 天上限（`tsvn_inbox::EVENT_TTL_MS`）。
+  查不出来（`for-each-ref --contains` 出错，比如提交已被 gc）按「还含着」，靠上限清。
+  用例：`far_apart_*` 清掉、`adjacent_with_hooks_and_events_never_drops_u1` 留着、`record_is_kept_while_another_branch_still_holds_s`
+  （`keep` 检出在另一个 worktree，跟进不移动它）留着、`records_older_than_the_ttl_are_pruned_and_unreadable_ones_are_skipped`。
+- **计划没写的坑：过期记录不能加限制。** 记录的公共祖先已经在新基线的历史里时（S 早被改写或跟进掉了），这一路跳过，`only` 也不加。
+  否则一条过期记录会在之后的跟进里挡住 TortoiseSVN 在同一路径上的正常替换（方向是少换，不丢改动，但会多出冲突）。
+  用例 `rewritten_s_is_replayed_not_superseded_and_nothing_is_lost`：提交后 `rebase --force-rebase` 改写分支，跟进照常重放、末端树不变。
+- **偏离计划：Local-Only 提交改过记录路径时也挡住之后的提交。** 原设计 Local-Only 不挡（为了「删补丁行再用 TortoiseSVN 提交」），
+  但在按组提交的路径上，S 不会动 Local-Only 的补丁行；让之后的 S 照常重放比换掉更稳。
+- **为什么没有记录时行为不变**：`only` 为空时 `deny` 为空，`forced`、`blocked` 与原来逐字节相同；`group_record_sources` 没有记录时
+  返回空。`svn_follow_hooks` 57/57、`svn_follow` 其余用例照旧通过。
+- **环境**：`svn_follow::stat_refresh_after_the_lock_was_deleted_does_not_look_like_a_rename` 本次失败在用例自己的前提断言上
+  （「前提：字节变了」，第 2311 行，还没调到跟进）：容器里改写同一文件的 mtime 没变，`update-index --really-refresh` 不改写索引。
+  Task 3 跑的那次它是通过的，属时间精度相关的环境问题，留给 Windows 全量确认（Task 7）。
 
