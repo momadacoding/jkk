@@ -52,6 +52,50 @@ fn a_settings_file_from_before_auto_follow_turns_it_on() {
 }
 
 #[test]
+fn auto_fetch_defaults_on_every_30_minutes_and_old_files_get_it() {
+    assert!(AppSettings::default().auto_fetch);
+    assert_eq!(AppSettings::default().auto_fetch_minutes, 30);
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("settings.json");
+    // 0.11 写的文件没有这两项
+    fs::write(&path, r#"{ "closeToTray": true, "svnAutoFollow": false }"#).unwrap();
+    let s = app_settings::load_from(&path);
+    assert!(s.auto_fetch);
+    assert_eq!(s.auto_fetch_minutes, 30);
+    assert!(!s.svn_auto_follow, "别的字段照旧");
+
+    fs::write(&path, r#"{ "autoFetch": false, "autoFetchMinutes": 45 }"#).unwrap();
+    let s = app_settings::load_from(&path);
+    assert!(!s.auto_fetch, "关掉的要留着关");
+    assert_eq!(s.auto_fetch_minutes, 45, "关掉时也记得间隔");
+}
+
+#[test]
+fn auto_fetch_interval_is_kept_within_5_to_1440_minutes() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("settings.json");
+    for (written, loaded) in [
+        (0, 5),
+        (1, 5),
+        (5, 5),
+        (60, 60),
+        (1440, 1440),
+        (100000, 1440),
+    ] {
+        fs::write(&path, format!(r#"{{ "autoFetchMinutes": {written} }}"#)).unwrap();
+        assert_eq!(
+            app_settings::load_from(&path).auto_fetch_minutes,
+            loaded,
+            "文件里写 {written}"
+        );
+        assert_eq!(app_settings::clamp_auto_fetch_minutes(written), loaded);
+    }
+    // 负数、小数不是合法的 u32：整份文件按坏文件处理之前，先确认不会 panic
+    fs::write(&path, r#"{ "autoFetchMinutes": -3 }"#).unwrap();
+    assert_eq!(app_settings::load_from(&path), AppSettings::default());
+}
+
+#[test]
 fn explicit_null_shortcut_stays_disabled() {
     // 用户主动关掉快捷键后，下次启动不能被默认值「复活」
     let dir = TempDir::new().unwrap();
@@ -68,6 +112,8 @@ fn save_then_load_round_trips_and_overwrites() {
         close_to_tray: false,
         show_shortcut: None,
         svn_auto_follow: false,
+        auto_fetch: false,
+        auto_fetch_minutes: 7,
     };
     app_settings::save_to(&path, &first).unwrap();
     assert_eq!(app_settings::load_from(&path), first);
@@ -76,6 +122,8 @@ fn save_then_load_round_trips_and_overwrites() {
         close_to_tray: true,
         show_shortcut: Some("Ctrl+Shift+F12".into()),
         svn_auto_follow: true,
+        auto_fetch: true,
+        auto_fetch_minutes: 1440,
     };
     app_settings::save_to(&path, &second).unwrap();
     assert_eq!(app_settings::load_from(&path), second);

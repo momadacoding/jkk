@@ -47,6 +47,8 @@ fn registry() -> &'static Registry {
 pub struct RemoteOp {
     path: String,
     flag: Arc<AtomicBool>,
+    /// 这个操作进行期间，同一仓库的后台自动 fetch 让路（`auto_fetch`）
+    _yielded: crate::engine::auto_fetch::ForegroundGuard,
 }
 
 impl RemoteOp {
@@ -56,9 +58,12 @@ impl RemoteOp {
             .entry(path.to_string())
             .or_default()
             .push(flag.clone());
+        // 先登记停止标志再让路：等自动 fetch 结束的那几秒里点的「停止」也算数
+        let yielded = crate::engine::auto_fetch::global().yield_to_foreground(path, Some(&flag));
         Self {
             path: path.to_string(),
             flag,
+            _yielded: yielded,
         }
     }
 
@@ -122,8 +127,8 @@ pub fn run_git_remote_env(path: &str, args: &[&str], envs: &[(&str, &str)]) -> R
     run_watched(path, args, envs, REMOTE_IDLE_TIMEOUT, &never)
 }
 
-/// 本体。沉默上限由参数给：测试不能等 5 分钟。
-fn run_watched(
+/// 本体。沉默上限由参数给：测试不能等 5 分钟。后台自动 fetch 也走这里（它有自己的沉默上限与停止标志）。
+pub(crate) fn run_watched(
     path: &str,
     args: &[&str],
     envs: &[(&str, &str)],

@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { captureShortcut, displayShortcut, type AppSettingsView } from '../engine/appSettings'
+import {
+  AUTO_FETCH_MAX_MINUTES,
+  AUTO_FETCH_MIN_MINUTES,
+  captureShortcut,
+  displayShortcut,
+  parseAutoFetchMinutes,
+  type AppSettingsView,
+  type AutoFetchChoice,
+} from '../engine/appSettings'
 import { toErrorMessage } from '../engine/errors'
 import { setShortcutRecording } from '@/store/appSettingsStore'
 import { Reveal } from './Reveal'
@@ -14,12 +22,13 @@ interface SettingsDialogProps {
     closeToTray: boolean,
     showShortcut: string | null,
     svnAutoFollow: boolean,
+    autoFetch: AutoFetchChoice,
   ) => Promise<unknown>
   onClose: () => void
 }
 
 /**
- * 应用设置：关窗进托盘、全局快捷键、SVN 自动跟进。
+ * 应用设置：关窗进托盘、全局快捷键、SVN 自动跟进、后台自动 Fetch。
  *
  * 快捷键靠按键录制而不是手填：手填要用户自己知道 `Backquote` 这种键名，
  * 录制直接取 `KeyboardEvent.code`，规则与后端校验共用一份（`engine/appSettings.ts`）。
@@ -31,6 +40,11 @@ export function SettingsDialog({ initial, loadError = null, onSave, onClose }: S
     initial?.showShortcut ?? initial?.defaultShortcut ?? '',
   )
   const [autoFollow, setAutoFollow] = useState(initial?.svnAutoFollow ?? true)
+  const [autoFetch, setAutoFetch] = useState(initial?.autoFetch ?? true)
+  const [fetchMinutes, setFetchMinutes] = useState(String(initial?.autoFetchMinutes ?? 30))
+  // 关着时不校验：不用的值不该拦住别的设置。关着时存回原来的间隔，再打开时还是它
+  const parsedMinutes = parseAutoFetchMinutes(fetchMinutes)
+  const minutesInvalid = autoFetch && parsedMinutes === null
   const [recording, setRecording] = useState(false)
   const [hint, setHint] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -87,7 +101,10 @@ export function SettingsDialog({ initial, loadError = null, onSave, onClose }: S
     setBusy(true)
     setError(null)
     try {
-      await onSave(closeToTray, shortcutOn ? shortcut : null, autoFollow)
+      await onSave(closeToTray, shortcutOn ? shortcut : null, autoFollow, {
+        enabled: autoFetch,
+        minutes: parsedMinutes ?? initial?.autoFetchMinutes ?? 30,
+      })
       onClose()
     } catch (err) {
       setError(toErrorMessage(err))
@@ -205,6 +222,39 @@ export function SettingsDialog({ initial, loadError = null, onSave, onClose }: S
                   : '关掉后，SVN 侧有新内容时只挂横幅，点「跟进」才会跟上。'}
               </div>
             </div>
+            <div className="settings-section">
+              <div className="settings-heading">远程</div>
+              <label className="dlg-check">
+                <input
+                  type="checkbox"
+                  checked={autoFetch}
+                  onChange={(e) => setAutoFetch(e.target.checked)}
+                />{' '}
+                打开着的仓库在后台自动 Fetch
+              </label>
+              <div className="settings-row">
+                每
+                <input
+                  className="settings-number"
+                  type="text"
+                  inputMode="numeric"
+                  aria-label="自动 Fetch 间隔（分钟）"
+                  aria-invalid={minutesInvalid}
+                  value={fetchMinutes}
+                  disabled={!autoFetch || busy}
+                  onChange={(e) => setFetchMinutes(e.target.value)}
+                />
+                分钟一次
+              </div>
+              <div className={minutesInvalid ? 'dlg-warning' : 'settings-note'}>
+                {minutesInvalid
+                  ? `间隔要填 ${AUTO_FETCH_MIN_MINUTES} 到 ${AUTO_FETCH_MAX_MINUTES} 之间的整数（分钟）。`
+                  : autoFetch
+                    ? '只更新远程分支，不合并、不改工作区。要输入密码的远程不会弹窗，直接跳过，悬停标签能看到原因。' +
+                      '标签上的 ↓N 是当前分支落后上游的提交数。'
+                    : '关掉后只有点工具栏的 Fetch 才会更新远程分支，标签上的 ↓N 也只在那之后更新。'}
+              </div>
+            </div>
           </>
         )}
         {error && (
@@ -216,7 +266,7 @@ export function SettingsDialog({ initial, loadError = null, onSave, onClose }: S
           {initial && (
             <button
               className="primary"
-              disabled={busy || (shortcutOn && !shortcut)}
+              disabled={busy || (shortcutOn && !shortcut) || minutesInvalid}
               onClick={() => void save()}
             >
               保存

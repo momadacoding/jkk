@@ -24,7 +24,10 @@ const VIEW: AppSettingsView = {
   shortcutError: null,
   defaultShortcut: 'Ctrl+Alt+J',
   svnAutoFollow: true,
+  autoFetch: true,
+  autoFetchMinutes: 30,
 }
+const AUTO_ON = { enabled: true, minutes: 30 }
 
 function setup(view: AppSettingsView | null = VIEW, onSave = vi.fn(async () => {})) {
   const onClose = vi.fn()
@@ -44,7 +47,50 @@ describe('SettingsDialog', () => {
     fireEvent.click(box)
     expect(screen.getByText(/点「跟进」才会跟上/)).toBeTruthy()
     fireEvent.click(button('保存'))
-    await waitFor(() => expect(onSave).toHaveBeenCalledWith(true, 'Ctrl+Alt+J', false))
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(true, 'Ctrl+Alt+J', false, AUTO_ON))
+  })
+
+  describe('自动 Fetch', () => {
+    const toggle = () => screen.getByLabelText(/在后台自动 Fetch/) as HTMLInputElement
+    const minutes = () => screen.getByLabelText('自动 Fetch 间隔（分钟）') as HTMLInputElement
+
+    it('按已存的值打开；关掉后间隔置灰，保存时间隔照样带上（再打开时还是原来的值）', async () => {
+      const { onSave } = setup({ ...VIEW, autoFetchMinutes: 45 })
+      expect(toggle().checked).toBe(true)
+      expect(minutes().value).toBe('45')
+      fireEvent.click(toggle())
+      expect(minutes().disabled).toBe(true)
+      fireEvent.click(button('保存'))
+      await waitFor(() =>
+        expect(onSave).toHaveBeenCalledWith(true, 'Ctrl+Alt+J', true, { enabled: false, minutes: 45 }),
+      )
+    })
+
+    it('改间隔后保存传新值', async () => {
+      const { onSave } = setup()
+      fireEvent.change(minutes(), { target: { value: '15' } })
+      fireEvent.click(button('保存'))
+      await waitFor(() =>
+        expect(onSave).toHaveBeenCalledWith(true, 'Ctrl+Alt+J', true, { enabled: true, minutes: 15 }),
+      )
+    })
+
+    it.each(['', '4', '1441', '7.5', 'abc', '-10'])('间隔是 %j 时不能保存，并说明范围', (v) => {
+      setup()
+      fireEvent.change(minutes(), { target: { value: v } })
+      expect(button('保存').disabled).toBe(true)
+      expect(screen.getByText(/5 到 1440 之间的整数/)).toBeTruthy()
+    })
+
+    it('关着时间隔填错也不挡保存：不用的值不该拦住别的设置', async () => {
+      const { onSave } = setup({ ...VIEW, autoFetch: false })
+      fireEvent.change(minutes(), { target: { value: '' } })
+      expect(button('保存').disabled).toBe(false)
+      fireEvent.click(button('保存'))
+      await waitFor(() =>
+        expect(onSave).toHaveBeenCalledWith(true, 'Ctrl+Alt+J', true, { enabled: false, minutes: 30 }),
+      )
+    })
   })
 
   it('已关掉的自动跟进打开框时就是不勾的', () => {
@@ -62,7 +108,7 @@ describe('SettingsDialog', () => {
     expect(recorder().textContent).toBe('Ctrl+Alt+K')
     fireEvent.click(button('保存'))
     await waitFor(() => expect(onClose).toHaveBeenCalled())
-    expect(onSave).toHaveBeenCalledWith(true, 'Ctrl+Alt+K', true)
+    expect(onSave).toHaveBeenCalledWith(true, 'Ctrl+Alt+K', true, AUTO_ON)
   })
 
   it('录制开始 / 录完各通知后端一次：录制期间全局快捷键只呼出、不隐藏', async () => {
@@ -107,7 +153,7 @@ describe('SettingsDialog', () => {
     fireEvent.click(screen.getByLabelText(/呼出主界面/))
     expect(recorder().disabled).toBe(true)
     fireEvent.click(button('保存'))
-    await waitFor(() => expect(onSave).toHaveBeenCalledWith(false, null, true))
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(false, null, true, AUTO_ON))
   })
 
   it('保存失败时错误留在框里，不关框，可以再点', async () => {

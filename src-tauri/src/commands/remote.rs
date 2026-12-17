@@ -180,15 +180,28 @@ pub fn push(path: String, force: bool) -> Result<()> {
     let mut args: Vec<&str> = vec!["push", "--progress"];
     // --force-with-lease 而不是 --force：远程有别人的新提交时会拒绝，
     // 不会把同事的工作覆盖掉
+    //
+    // 它只拿远程跟踪分支去比，而后台自动 Fetch 会悄悄把跟踪分支更新到同事的新提交上，单用它就
+    // 等于 --force（实测 git 2.51.2，2026-12-16）。--force-if-includes 再要求跟踪分支上的提交
+    // 在本地分支里待过：只是被 fetch 下来、没合进来过的会拒绝
     if force {
         args.push("--force-with-lease");
+        args.push("--force-if-includes");
     }
     if set_upstream {
         args.push("-u");
         args.push("origin");
         args.push(&branch);
     }
-    op.run(&args)?;
+    op.run(&args).map_err(|mut err| {
+        if force && err.message.contains("remote ref updated since checkout") {
+            err.message.push_str(
+                "\n\n远程分支上有你本地没有合进来过的提交，强推会把它们丢掉，所以没有推。\
+                 先 Pull 把它们合进来，再推。",
+            );
+        }
+        err
+    })?;
     Ok(())
 }
 
@@ -258,4 +271,24 @@ pub fn push_tag(path: String, name: String) -> Result<()> {
 #[tauri::command(async)]
 pub fn cancel_remote_ops(path: String) -> usize {
     crate::engine::git_remote::cancel(&path)
+}
+
+/// 后台自动 Fetch 的一次检查（前端每个标签每分钟调一次）。到期就在这里跑完一次 fetch 再返回，
+/// 否则马上返回原因，见 `engine::auto_fetch`。
+///
+/// SVN 混合仓库没有 git 远程能力，回 `noRemote` 而不是报错：前端每分钟都会问，报错会刷屏。
+#[tauri::command(async)]
+pub fn auto_fetch(
+    state: tauri::State<'_, crate::desktop::DesktopState>,
+    path: String,
+) -> Result<crate::engine::auto_fetch::AutoFetchStatus> {
+    use crate::engine::auto_fetch::{global, AutoFetchStatus, Outcome};
+    if crate::vcs::require_capability(&path, "git 远程", |c| c.remotes).is_err() {
+        return Ok(AutoFetchStatus {
+            outcome: Outcome::NoRemote,
+            last_success: None,
+            last_error: None,
+        });
+    }
+    global().check(&path, state.auto_fetch_interval())
 }

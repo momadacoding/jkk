@@ -1,4 +1,4 @@
-//! 应用级设置（与仓库无关）：关窗是否进托盘、呼出主界面的全局快捷键、SVN 自动跟进。
+//! 应用级设置（与仓库无关）：关窗是否进托盘、呼出主界面的全局快捷键、SVN 自动跟进、后台自动 Fetch。
 //!
 //! 落在 `app_config_dir()/settings.json`，与 `session.json` 同目录。
 
@@ -30,6 +30,33 @@ pub struct AppSettings {
     /// 2026-10-30 选定）；关掉后回到横幅上的「跟进」按钮。所有混合仓库共用这一个开关。
     #[serde(default = "default_svn_auto_follow")]
     pub svn_auto_follow: bool,
+    /// 打开着的 git 仓库在后台定时 fetch（`git_remote::auto_fetch`）。默认开：用户点名要的功能
+    /// （2026-12-16），设置里可关。
+    #[serde(default = "default_auto_fetch")]
+    pub auto_fetch: bool,
+    /// 自动 Fetch 的间隔（分钟），[`AUTO_FETCH_MIN_MINUTES`]..=[`AUTO_FETCH_MAX_MINUTES`]。
+    /// 关掉自动 Fetch 时也留着，再打开时还是原来的值。
+    #[serde(default = "default_auto_fetch_minutes")]
+    pub auto_fetch_minutes: u32,
+}
+
+/// 自动 Fetch 间隔的下限：再短就是在频繁敲远程服务器的门。
+pub const AUTO_FETCH_MIN_MINUTES: u32 = 5;
+/// 自动 Fetch 间隔的上限：一天。
+pub const AUTO_FETCH_MAX_MINUTES: u32 = 1440;
+
+/// 把间隔夹进允许的范围。读文件和设置框保存都过这一道，手改文件写出界的值也不会生效。
+pub fn clamp_auto_fetch_minutes(minutes: u32) -> u32 {
+    minutes.clamp(AUTO_FETCH_MIN_MINUTES, AUTO_FETCH_MAX_MINUTES)
+}
+
+fn default_auto_fetch() -> bool {
+    true
+}
+
+/// 与 GitComet 的默认间隔相同。
+fn default_auto_fetch_minutes() -> u32 {
+    30
 }
 
 fn default_close_to_tray() -> bool {
@@ -50,6 +77,8 @@ impl Default for AppSettings {
             close_to_tray: default_close_to_tray(),
             show_shortcut: default_show_shortcut(),
             svn_auto_follow: default_svn_auto_follow(),
+            auto_fetch: default_auto_fetch(),
+            auto_fetch_minutes: default_auto_fetch_minutes(),
         }
     }
 }
@@ -62,7 +91,9 @@ pub fn load_from(path: &Path) -> AppSettings {
     let Ok(text) = std::fs::read_to_string(path) else {
         return AppSettings::default();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    let mut settings: AppSettings = serde_json::from_str(&text).unwrap_or_default();
+    settings.auto_fetch_minutes = clamp_auto_fetch_minutes(settings.auto_fetch_minutes);
+    settings
 }
 
 pub fn save_to(path: &Path, settings: &AppSettings) -> Result<()> {

@@ -1,5 +1,5 @@
 import { invoke } from '@/store/ipc'
-import type { AppSettingsView } from '@/engine/appSettings'
+import type { AppSettingsView, AutoFetchChoice } from '@/engine/appSettings'
 
 export function readAppSettings(): Promise<AppSettingsView> {
   return invoke<AppSettingsView>('read_app_settings')
@@ -22,20 +22,31 @@ export function setSvnAutoFollow(enabled: boolean): Promise<AppSettingsView> {
   return invoke<AppSettingsView>('set_svn_auto_follow', { enabled })
 }
 
+/** 打开 / 关掉后台自动 Fetch、改间隔。后端 `set_auto_fetch(enabled, minutes)`。 */
+export function setAutoFetch(choice: AutoFetchChoice): Promise<AppSettingsView> {
+  return invoke<AppSettingsView>('set_auto_fetch', { enabled: choice.enabled, minutes: choice.minutes })
+}
+
 /**
- * 设置框的「保存」：快捷键那一组走 `save_app_settings`，自动跟进单独一条命令，只在改了时发。
+ * 设置框的「保存」：快捷键那一组走 `save_app_settings`，自动跟进、自动 Fetch 各自一条命令，只在改了时发。
  *
- * 先存快捷键：它会失败（被别的程序占了），失败时自动跟进也不动，框里只有一条错误。
+ * 先存快捷键：它会失败（被别的程序占了），失败时后面几项也不动，框里只有一条错误。
+ *
+ * 「改了没有」和后端**此刻**的值比（前一条命令的返回值），不和打开框时的值比：上一次保存存到一半失败的话，
+ * 打开框时的值已经过时，会把该发的当成没改。
  */
 export async function saveAllSettings(
-  before: AppSettingsView,
   closeToTray: boolean,
   showShortcut: string | null,
   svnAutoFollow: boolean,
+  autoFetch: AutoFetchChoice,
 ): Promise<AppSettingsView> {
-  const view = await saveAppSettings(closeToTray, showShortcut)
-  if (svnAutoFollow === before.svnAutoFollow) return view
-  return setSvnAutoFollow(svnAutoFollow)
+  let view = await saveAppSettings(closeToTray, showShortcut)
+  if (svnAutoFollow !== view.svnAutoFollow) view = await setSvnAutoFollow(svnAutoFollow)
+  if (autoFetch.enabled !== view.autoFetch || autoFetch.minutes !== view.autoFetchMinutes) {
+    view = await setAutoFetch(autoFetch)
+  }
+  return view
 }
 
 /**

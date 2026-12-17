@@ -1,5 +1,5 @@
 /**
- * 应用级设置（关窗进托盘、全局快捷键、SVN 自动跟进）的类型，与设置框里录制快捷键的纯逻辑。
+ * 应用级设置（关窗进托盘、全局快捷键、SVN 自动跟进、后台自动 Fetch）的类型，与设置框里的纯逻辑。
  */
 
 /** 后端 `read_app_settings` / `save_app_settings` 的返回值。 */
@@ -14,6 +14,31 @@ export interface AppSettingsView {
   defaultShortcut: string
   /** SVN 混合仓库里自动跟进 TortoiseSVN 的提交 / 更新（事故分析 6.12）。 */
   svnAutoFollow: boolean
+  /** 打开着的 git 仓库在后台定时 fetch。 */
+  autoFetch: boolean
+  /** 自动 Fetch 的间隔（分钟），后端保证在 5..=1440 内。 */
+  autoFetchMinutes: number
+}
+
+/** 设置框里自动 Fetch 那一组的选择。 */
+export interface AutoFetchChoice {
+  enabled: boolean
+  minutes: number
+}
+
+/** 与后端 `AUTO_FETCH_MIN_MINUTES` / `AUTO_FETCH_MAX_MINUTES` 一致。 */
+export const AUTO_FETCH_MIN_MINUTES = 5
+export const AUTO_FETCH_MAX_MINUTES = 1440
+
+/**
+ * 设置框里填的间隔：5 到 1440 之间的整数才收，其余为 `null`（保存按钮置灰）。
+ * 不悄悄夹进范围：填 2 存成 5，用户会以为存的是 2。
+ */
+export function parseAutoFetchMinutes(text: string): number | null {
+  const t = text.trim()
+  if (!/^\d+$/.test(t)) return null
+  const n = Number(t)
+  return n >= AUTO_FETCH_MIN_MINUTES && n <= AUTO_FETCH_MAX_MINUTES ? n : null
 }
 
 /** 录制只用到 KeyboardEvent 的这几个字段，单测不必造真事件。 */

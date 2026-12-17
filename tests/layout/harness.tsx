@@ -552,6 +552,8 @@ const SCENES: Record<string, () => ReactNode> = {
         shortcutError: LONG_ERROR,
         defaultShortcut: 'Ctrl+Alt+J',
         svnAutoFollow: true,
+        autoFetch: true,
+        autoFetchMinutes: 1440,
       }}
       onSave={async () => {
         throw new Error(LONG_ERROR)

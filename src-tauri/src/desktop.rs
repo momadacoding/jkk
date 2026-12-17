@@ -84,6 +84,8 @@ pub struct AppSettingsView {
     pub shortcut_error: Option<String>,
     pub default_shortcut: String,
     pub svn_auto_follow: bool,
+    pub auto_fetch: bool,
+    pub auto_fetch_minutes: u32,
 }
 
 impl DesktopState {
@@ -145,8 +147,8 @@ impl DesktopState {
         let next = AppSettings {
             close_to_tray,
             show_shortcut,
-            // 设置框的「保存」不管这一项，它有自己的命令（`set_svn_auto_follow`）
-            svn_auto_follow: inner.settings.svn_auto_follow,
+            // 设置框的「保存」不管这几项，它们有自己的命令（`set_svn_auto_follow`、`set_auto_fetch`）
+            ..inner.settings.clone()
         };
         if let Err(e) = app_settings::save_to(&self.path, &next) {
             if changed {
@@ -185,6 +187,29 @@ impl DesktopState {
     }
 }
 
+impl DesktopState {
+    /// 自动 Fetch 的间隔；关着时为 `None`。`auto_fetch` 每次检查都读，改了下一次检查就生效。
+    pub fn auto_fetch_interval(&self) -> Option<std::time::Duration> {
+        let inner = self.lock();
+        inner.settings.auto_fetch.then(|| {
+            std::time::Duration::from_secs(u64::from(inner.settings.auto_fetch_minutes) * 60)
+        })
+    }
+
+    /// 打开 / 关掉自动 Fetch、改间隔并落盘。间隔夹进 5..=1440 分钟。写盘失败时内存里也不变，报错。
+    pub fn set_auto_fetch(&self, enabled: bool, minutes: u32) -> Result<AppSettingsView> {
+        let mut inner = self.lock();
+        let next = AppSettings {
+            auto_fetch: enabled,
+            auto_fetch_minutes: app_settings::clamp_auto_fetch_minutes(minutes),
+            ..inner.settings.clone()
+        };
+        app_settings::save_to(&self.path, &next)?;
+        inner.settings = next;
+        Ok(view_of(&inner))
+    }
+}
+
 /// 把改动前**真正注册着**的快捷键装回去。
 ///
 /// 启动时就没注册上的（`old` 为 None）不重试，原来的启动错误原样保留；
@@ -205,6 +230,8 @@ fn view_of(inner: &Inner) -> AppSettingsView {
         shortcut_error: inner.shortcut_error.clone(),
         default_shortcut: app_settings::DEFAULT_SHOW_SHORTCUT.to_string(),
         svn_auto_follow: inner.settings.svn_auto_follow,
+        auto_fetch: inner.settings.auto_fetch,
+        auto_fetch_minutes: inner.settings.auto_fetch_minutes,
     }
 }
 
