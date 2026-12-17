@@ -142,8 +142,11 @@ pub fn run_sync_out_probed(
     }
     let opid = new_opid();
     let _lock = svn_lock::acquire(repo, &opid)?;
-    if svn_journal::read(repo)?.is_some() {
-        return Err(unfinished_error());
+    if let Some(j) = svn_journal::read(repo)? {
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &j,
+            unfinished_error(),
+        ));
     }
     // 锁内复核：前置检查、D0.5、D1 / D2 全部重算。其中的服务器 revision 查询发生在
     // 用户确认之后，就是 D3.5（计划 B13）
@@ -1091,6 +1094,9 @@ fn wrong_flow(flow: Flow) -> GitError {
             Flow::Follow => "这条记录是「跟进」流程留下的，请用横幅上的「继续」把它走完。",
             Flow::FollowManual => {
                 "这条记录是「手动跟进」流程留下的，请用横幅上的「继续」或「放弃」处理。"
+            }
+            Flow::GroupCommit => {
+                return crate::engine::svn_group_commit::group_commit_unsupported();
             }
             _ => "这条记录是「更新」流程留下的，请用横幅上更新那一组按钮处理。",
         },

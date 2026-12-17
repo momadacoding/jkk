@@ -1098,12 +1098,54 @@ fn resume_without_a_journal_is_an_error() {
     assert_eq!(e.code, "svn_group_nothing_to_resume");
 }
 
+/// 错误码；`Ok` 时是结果的 Debug 文本（跟进把有些拒绝放在 `Ok(Refused { code, .. })` 里）。
+fn code_of<T: std::fmt::Debug>(r: app_lib::error::Result<T>) -> String {
+    match r {
+        Err(e) => e.code,
+        Ok(v) => format!("{v:?}"),
+    }
+}
+
 #[test]
 fn other_flows_refuse_a_group_commit_journal() {
-    // Task 4 的一部分：更新的继续 / 放弃不能套用到按组提交的记录上
+    // Task 4：更新、交付、跟进、手动跟进、基线移动的每个入口都认出按组提交的记录，指向「恢复」，
+    // 不套用自己的继续 / 放弃，记录原样留着
+    use app_lib::engine::svn_follow::{follow_auto, manual_follow, resume_follow};
+    use app_lib::engine::svn_sync_check::preview_sync_in;
+    use app_lib::engine::svn_sync_in::{abort_sync, continue_sync};
+    use app_lib::engine::svn_sync_out::{abort_sync_out, continue_sync_out};
+    use app_lib::engine::svn_sync_out_check::preview_sync_out;
     let (fx, _, ca, _) = two_groups();
     crash_at(&fx, &[&ca], GroupStep::Written);
-    let e = app_lib::engine::svn_sync_in::continue_sync(&fx.wc_str()).unwrap_err();
-    assert_eq!(e.code, "svn_group_commit_unfinished", "{}", e.message);
-    assert_eq!(journal(&fx).unwrap().phase, Phase::GroupWriting);
+    let before = journal(&fx).unwrap();
+    let wc = fx.wc_str();
+    let _h = fault::pretend_hook_health(HookHealth::NotRegistered);
+    let cases: Vec<(&str, String)> = vec![
+        ("preview_sync_in", code_of(preview_sync_in(&wc))),
+        ("continue_sync", code_of(continue_sync(&wc))),
+        ("abort_sync", code_of(abort_sync(&wc))),
+        ("preview_sync_out", code_of(preview_sync_out(&wc))),
+        ("continue_sync_out", code_of(continue_sync_out(&wc))),
+        ("abort_sync_out", code_of(abort_sync_out(&wc))),
+        ("follow", code_of(follow(&wc, "f"))),
+        ("follow_auto", code_of(follow_auto(&wc, "f"))),
+        ("manual_follow", code_of(manual_follow(&wc, "f"))),
+        ("resume_follow", code_of(resume_follow(&wc))),
+        (
+            "hold_for_baseline_move",
+            code_of(app_lib::commands::svn::hold_for_baseline_move(&wc).map(|_| ())),
+        ),
+    ];
+    for (name, got) in &cases {
+        assert!(
+            got.contains("svn_group_commit_unfinished"),
+            "{name} 应当指向按组提交的「恢复」：{got}"
+        );
+    }
+    assert_eq!(journal(&fx).unwrap(), before, "记录原样留着");
+    // 恢复照常可用
+    assert!(matches!(
+        resume_group_commit(&wc).unwrap(),
+        GroupCommitOutcome::Rejected { .. }
+    ));
 }

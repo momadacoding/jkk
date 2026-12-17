@@ -12,7 +12,7 @@
 | T2 | 预检 | 完成 | 同上 + `svn_xml::parse_out_of_date`、`commands/svn_sync.rs` 两个只读命令 | `svn_group_commit` 31/31（另有 1 个 Windows 专用）；`out_of_date` 单测 2/2；`commands_are_async` 过；fmt、clippy（lib + 本计划测试）无告警 |
 | T3 | 提交流程 G1–G5、恢复 | 完成 | `svn_group_commit.rs`（提交、恢复）；新建 `svn_group_record.rs`；`svn_journal.rs`（flow、三个 phase、`GroupJournal`）；`svn_xml::parse_revprop_revs`；`blob_export::filtered_bytes`；`svn_restore_local_only::disk_hashes` 改 `pub(crate)`；`svn_sync_in::take_over` 加 `GroupCommit` 分支；`commands/svn_sync.rs` 两个写命令 | `svn_group_commit` 51/51；`svn_journal` 18/18；`svn_group_commit_probe` 8/8；`svn_follow_hooks` 57/57；`svn_restore_local_only` 19/19；`commands_are_async` 过；`svn_xml` 单测 6/6；fmt 过；clippy（lib + 本计划测试 + `svn_journal`）无告警。另跑 `svn_sync_in` / `svn_sync_out` / `svn_follow` / `external_diff`，失败 8 个，逐个看过都是本容器的环境问题，见 Task 3 一节 |
 | T3b | 跟进读按组提交记录（Task 0 新增） | 完成 | `svn_follow.rs`（`group_record_sources`、`supersede_plan` 的 `only`、`finish` 里清记录）；新建 `src-tauri/tests/svn_group_commit_follow.rs` | `svn_group_commit_follow` 8/8；`svn_follow_hooks` 57/57；`svn_group_commit` 51/51；`svn_follow` 146/150，失败的 4 个都是本容器的环境问题（Task 3 一节的 3 个，加 `stat_refresh_after_the_lock_was_deleted_does_not_look_like_a_rename`，见下）；fmt 过；clippy（lib + 本计划测试）无告警 |
-| T4 | 其他流程对 `GroupCommit` journal 的处理 | 未开始 | | |
+| T4 | 其他流程对 `GroupCommit` journal 的处理 | 完成 | `svn_group_commit::unfinished_for`；`svn_sync_check`、`svn_sync_in`、`svn_sync_out`（含 `wrong_flow`）、`svn_sync_out_check`、`svn_follow`（跟进、手动跟进、`resume_follow`）、`commands/svn.rs::refuse_while_unfinished` | `other_flows_refuse_a_group_commit_journal`（11 个入口）过；变异检查失败后改回；`svn_group_commit` 51/51、`svn_group_commit_follow` 8/8、`svn_journal` 18/18、`svn_follow_hooks` 57/57、`svn_restore_local_only` 19/19；`svn_sync_in` / `svn_sync_out` / `svn_follow` 只剩 Task 3 一节列的环境失败；fmt 过；clippy（lib + 本计划测试）无告警 |
 | T5 | 前端纯逻辑 | 未开始 | | |
 | T6 | store 与弹框 | 未开始 | | |
 | T7 | 收尾、实机、独立 review | 未开始 | | |
@@ -163,4 +163,18 @@
 - **环境**：`svn_follow::stat_refresh_after_the_lock_was_deleted_does_not_look_like_a_rename` 本次失败在用例自己的前提断言上
   （「前提：字节变了」，第 2311 行，还没调到跟进）：容器里改写同一文件的 mtime 没变，`update-index --really-refresh` 不改写索引。
   Task 3 跑的那次它是通过的，属时间精度相关的环境问题，留给 Windows 全量确认（Task 7）。
+
+### Task 4（2026-12-17）
+
+- **偏离计划：不在每处 `match flow` 里各写一份文案，改为一个 `unfinished_for(journal, 原错误)`。** 入口处发现 journal 的地方大多
+  不 `match flow`，只是 `is_some()` 后报一句「请选择『继续』或『放弃』」（`sync_in_unfinished`），对按组提交是错的指引（它的横幅上
+  只有「恢复」）。这些地方改成读出 journal 交给 `unfinished_for`：按组提交的换成 `svn_group_commit_unfinished`，其余原样。
+  真正 `match flow` 的两处（`svn_sync_in::take_over`、`svn_sync_out::wrong_flow`）加了 `GroupCommit` 分支，不落进 `_ =>`。
+- **覆盖的入口**（用例逐个断言错误码，且 journal 一字不变、之后「恢复」照常可用）：`preview_sync_in`（`run_sync_in` 同一处）、
+  `continue_sync`、`abort_sync`、`preview_sync_out`（`run_sync_out` 同一句）、`continue_sync_out`、`abort_sync_out`、`follow`、`follow_auto`、
+  `manual_follow`、`resume_follow`、`hold_for_baseline_move`。
+- **没改的**：`svn_restore_local_only`、`svn_local_only_edit` 有 journal 时说「请先在顶部横幅上处理」，不点名按钮，对按组提交也对；
+  `svn_changelist::flow_in_progress` 对任何 journal 都跳过补挂，已覆盖。
+- **为什么安全**：只改报错文案与错误码，判断条件（有 journal 就拒绝）一处没放宽。变异检查：让 `unfinished_for` 永远返回原错误，
+  用例在第一个入口（`preview_sync_in`）就失败。
 

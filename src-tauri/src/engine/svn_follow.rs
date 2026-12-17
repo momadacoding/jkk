@@ -449,7 +449,10 @@ fn follow_carrying(
 pub fn resume_follow(repo: &str) -> Result<FollowOutcome> {
     let first = svn_journal::read(repo)?.ok_or_else(no_unfinished)?;
     if first.flow != Flow::Follow {
-        return Err(wrong_flow());
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &first,
+            wrong_flow(),
+        ));
     }
     let next = {
         let _lock = svn_lock::acquire(repo, &first.opid)?;
@@ -1544,8 +1547,11 @@ pub fn manual_follow(repo: &str, opid: &str) -> Result<SyncInOutcome> {
         return Err(not_hybrid());
     }
     let _lock = svn_lock::acquire(repo, opid)?;
-    if svn_journal::read(repo)?.is_some() {
-        return Err(unfinished());
+    if let Some(j) = svn_journal::read(repo)? {
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &j,
+            unfinished(),
+        ));
     }
     check_git_idle(repo, "svn_follow_git_busy", "手动跟进")?;
     require_index_free(repo)?;
@@ -2728,8 +2734,11 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     // 这次的基线不一定含它。部分跟进的第二遍复用第一遍的录制，截点也沿用第一遍的（2026-12-09 现场：
     // 第二遍重新取截点，录制之后提交的 r40269 被当成已处理清掉）
     let started_ms = partial.map_or_else(unix_now_ms, |p| p.started_ms);
-    if svn_journal::read(repo)?.is_some() {
-        return Err(unfinished());
+    if let Some(j) = svn_journal::read(repo)? {
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &j,
+            unfinished(),
+        ));
     }
     check_git_idle(repo, "svn_follow_git_busy", "跟进")?;
     require_index_free(repo)?;

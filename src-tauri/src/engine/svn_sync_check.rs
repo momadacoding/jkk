@@ -52,8 +52,11 @@ pub fn preview_sync_in(repo_root: &str) -> Result<SyncInPreview> {
     // 预览在锁外读 wc.db，期间开始的同步（自动跟进、另一个标签）拿锁后等它读完（第二轮独立
     // review 第 3 条）。随本函数返回注销，之后的执行自己拿锁
     let _read = svn_lock::background_read(repo_root)?;
-    if svn_journal::read(repo_root)?.is_some() {
-        return Err(unfinished_error());
+    if let Some(j) = svn_journal::read(repo_root)? {
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &j,
+            unfinished_error(),
+        ));
     }
     check_sync_in(repo_root)
 }

@@ -1252,3 +1252,13 @@ pub(crate) fn group_commit_unsupported() -> GitError {
          不要手工去动文件或分支。",
     )
 }
+
+/// 别的流程在入口处发现 journal 时报的错：按组提交留下的换成 [`group_commit_unsupported`]，其余照旧用
+/// 调用方给的 `otherwise`。那些流程原来的文案说「继续」或「放弃」，按组提交的横幅上只有「恢复」。
+pub(crate) fn unfinished_for(j: &Journal, otherwise: GitError) -> GitError {
+    if j.flow == Flow::GroupCommit {
+        group_commit_unsupported()
+    } else {
+        otherwise
+    }
+}
