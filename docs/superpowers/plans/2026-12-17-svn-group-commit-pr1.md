@@ -4,7 +4,7 @@
 
 **Goal:** 混合仓库里选一组本地提交（commit 说明前缀 `[组名]`），只把这一组改到的文件提交到 SVN；同一文件里别的组的改动留在磁盘和分支上。PR1 只含 L0 文本依赖检查，L1–L4 在 PR2、PR3。
 
-**Architecture:** 后端新模块 `svn_group_commit.rs` 做预检（只读）与提交（G1–G5），复用 `svn_replay`（算 T）、`svn_sync_out`（`commit_targets`、`classify_commit_failure`、svn 登记与撤销）、`svn_restore_local_only` 的写文件方式、`tsvn_inbox::write_event`。journal 加一个 flow `GroupCommit`，恢复走现有的未收尾横幅。前端分组、默认提交说明、视图状态是 `src/engine/svnGroupCommit.ts` 里的纯函数；`GroupCommitDialog.tsx` 一个弹框两个视图（确认 / 结果）。提交成功后由前端发起一次 `svn_follow`。
+**Architecture:** 后端新模块 `svn_group_commit.rs` 做预检（只读）与提交（G1–G5），复用 `svn_replay`（算 T）、`svn_sync_out`（`commit_targets`、`classify_commit_failure`）、`svn_stage`（svn 登记与撤销）、`svn_restore_local_only` 的写文件方式。提交后写一条按组提交记录，跟进据此只换 S 的提交（Task 3b；Task 0 实测决定不用 TortoiseSVN 事件）。journal 加一个 flow `GroupCommit`，恢复走现有的未收尾横幅。前端分组、默认提交说明、视图状态是 `src/engine/svnGroupCommit.ts` 里的纯函数；`GroupCommitDialog.tsx` 一个弹框两个视图（确认 / 结果）。提交成功后由前端发起一次 `svn_follow`。
 
 **Tech Stack:** Rust（git2 读、git CLI / svn CLI 写，cargo test + SVN fixture）、React 18 + TypeScript（vitest、@testing-library/react）、Playwright 布局测试。
 
@@ -18,7 +18,7 @@
 - 磁盘写入只发生在 F 上；写前核对 == HEAD blob，写回前核对 == T blob。任何一步不等就不写，列进报告。
 - journal「写前」：任何改动落地之前 journal 已落盘（`svn_journal.rs` 模块头）；拿到 `svn_lock` 才读写 journal。
 - 新 phase 的线序名写进 `tests/svn_journal.rs::every_phase_uses_the_exact_string_from_the_spec`。
-- `TsvnEvent` 只加可选字段（`serde(default, skip_serializing_if)`），`EVENT_VERSION` 不变。
+- 不写 TortoiseSVN 事件（Task 0：事件会让跟进在冲突时把 U 的提交也换掉）。跟进的改动只加「按组提交记录」这一路，不改其他线索的行为。
 - 文案：入口按钮 `按组提交…`；弹框标题 `按组提交到 SVN`；主按钮 `提交到 SVN`；未分组 `未分组`；仅本地 `仅本地，不参与`；基线落后 `先跟进`；结果标题 `已提交 r${rev}`。
 - `askConfirm(` 只能出现在 `src/components/Toolbar.tsx`（`dialogGuards.test.ts`）。弹框带 `dialog-overlay`，Esc 走 `useFocusTrap`；新弹框在 `tests/layout/scenarios.ts` 与 `tests/layout/harness.tsx` 加超长场景并跑 `pnpm test:layout`。
 - 新文件里 `src/` 内用相对路径导入，`tests/` 里用 `@/`；单引号、尾随逗号；注释中文、写为什么。
@@ -31,7 +31,7 @@
 2. **空目标与目标越界**：commit 目标恰好是 F（加新增文件的父目录），不多不少。→ Task 3 断言 `svn log -v` 里的路径集合。
 3. **写回覆盖外部修改**：G3 期间文件被改，G4 不能覆盖。→ Task 3 探针用例。
 4. **别的流程看到 `GroupCommit` journal**：更新、交付、跟进、基线重建必须拒绝并给出正确文案，不能套用「更新流程」的处理。→ Task 4 逐个入口测试。
-5. **跟进衔接**：提交后跟进的分支末端树 == 提交前 HEAD，S 的提交消失、U 的保留。→ Task 1、Task 3 用例。
+5. **跟进衔接**：提交后跟进的分支末端树 == 提交前 HEAD，S 的提交消失、U 的保留；U 与 S 相邻时 U 绝不能被换掉（Task 0 实测的丢改动）。→ Task 3b 用例，有钩子与没钩子两种都跑。
 6. **结果未知**（svn 退出非零但可能已提交）：不能当成被拒处理掉事件。→ Task 3、Task 4。
 7. **Windows 路径**：F 里的路径是仓库相对、正斜杠；写文件时拼接到 Windows 路径不出错，大小写只差的两个路径不能被当成同一个。→ Task 2 纯函数用例。
 
@@ -161,9 +161,10 @@ pub fn preview_group_commit(repo: &str, selected: &[String]) -> Result<GroupComm
 ### Task 3: 后端：提交流程 G1–G5
 
 **Files:**
-- Modify: `src-tauri/src/engine/svn_group_commit.rs`、`src-tauri/src/engine/svn_journal.rs`、`src-tauri/src/engine/tsvn_inbox.rs`
+- Create: `src-tauri/src/engine/svn_group_record.rs`
+- Modify: `src-tauri/src/engine/svn_group_commit.rs`、`src-tauri/src/engine/svn_journal.rs`
 - Modify: `src-tauri/src/commands/svn_sync.rs`、`src-tauri/src/lib.rs`
-- Test: `src-tauri/tests/svn_group_commit.rs`、`src-tauri/tests/svn_journal.rs`、`src-tauri/tests/tsvn_inbox.rs`
+- Test: `src-tauri/tests/svn_group_commit.rs`、`src-tauri/tests/svn_journal.rs`
 
 **Interfaces:**
 
@@ -184,11 +185,21 @@ pub struct GroupJournal {
     pub commit_unknown: bool,
 }
 
-// tsvn_inbox.rs
-pub struct TsvnEvent { /* … */
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,           // "group_commit"；钩子写的事件没有
+// svn_group_record.rs（新）：按组提交记录，跟进读（Task 3b）
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRecord {
+    pub version: u32,
+    pub opid: String,
+    pub rev: u64,
+    pub at_ms: i64,
+    pub head: String,            // 提交时的 HEAD
+    pub paths: Vec<String>,      // F
+    pub commits: Vec<String>,    // S：只有这些提交可以在 F 上换成 SVN 版本
 }
+pub fn write_record(repo: &str, r: &GroupRecord) -> Result<()>;   // .git/mygitclient/group-commits/<opid>.json，原子写
+pub fn read_records(repo: &str) -> Vec<GroupRecord>;               // 读不懂的跳过
+pub fn prune_records(repo: &str, done: &dyn Fn(&GroupRecord) -> bool, now_ms: i64);
 
 // svn_group_commit.rs
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -227,19 +238,40 @@ pub fn resume_group_commit(repo: &str) -> Result<GroupCommitOutcome>;
   - `added_file_is_committed_and_unscheduled_on_rejection`
   - `s1_u1_s2_on_one_file`（Task 0 Step 2 的结论落成断言）
   - `expect_mismatch_refuses_before_touching_disk`（HEAD、基线或 T 与确认框看到的不同）
-  - `events_carry_source_group_commit`、`old_event_without_source_still_parses`
+  - `record_is_written_with_s_and_f`、`no_tortoise_events_are_written`
   - `every_phase_uses_the_exact_string_from_the_spec` 补三条
 - [ ] **Step 2：实现** spec §4.3：
   - G0：重跑 `preview_group_commit`，与 `expect` 逐项比（同 `svn_sync_out::verify_expect` 的做法），有阻断或不一致就拒绝，什么都没动
   - G1：`svn_lock::acquire` → 写 journal（`GroupWriting`，含 F 的 blob 与 `wc_revs`）→ `svn_changelist::record`
   - G2：逐个文件核对磁盘 == `head_blob` → 写 `target_blob` 的内容（与 `restore_local_only` 同一写法：`checkout-index` 经换行规则输出，再原子替换）→ 写后核对 == `target_blob`
   - 新增文件：沿用 `svn_stage.rs` 的 `snapshot` / `stage` 登记（父目录一起），撤销沿用交付的回滚
-  - G3：写 `pre_commit` 事件（`source: "group_commit"`）→ phase `GroupCommitting` → `svn commit`，参数与 `svn_sync_out` D5 相同，目标来自 `commit_targets` → `classify_commit_failure`
+  - G3：phase `GroupCommitting` → `svn commit`，参数与 `svn_sync_out` D5 相同，目标来自 `commit_targets` → `classify_commit_failure`
   - G4：phase `GroupRestoring` → 每个文件磁盘 == `target_blob` 才写回 HEAD 内容，否则记入 `not_restored`
-  - G5：写 `post_commit` 事件（revision）→ 删 journal → 放锁
+  - G5：写按组提交记录（rev、F、HEAD、S）→ 删 journal → 放锁
   - 结果未知：G4 照做，journal 留着且 `commit_unknown = true`
-- [ ] **Step 3：恢复** `resume_group_commit`：磁盘按 spec §4.4 恢复；`svn info` 看 F 的 revision 是否超过 `wc_revs`，或 `svn log --with-revprop` 找 opid → 已提交补 `post_commit`，未提交只恢复磁盘，拿不准不写事件。
+- [ ] **Step 3：恢复** `resume_group_commit`：磁盘按 spec §4.4 恢复；`svn info` 看 F 的 revision 是否超过 `wc_revs`，或 `svn log --with-revprop` 找 opid → 已提交 → 补写按组提交记录，未提交只恢复磁盘，拿不准不写记录（跟进照旧按自己的线索推断，冲突时停在冲突框，不会丢改动）。
 - [ ] **Step 4：跑 `cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`，更新决策日志。**
+
+### Task 3b: 跟进读按组提交记录（Task 0 新增）
+
+**Files:**
+- Modify: `src-tauri/src/engine/svn_follow.rs`（`supersede_plan` 加参数、建线索处读记录、发布后清记录）
+- Test: `src-tauri/tests/svn_group_commit_follow.rs`
+
+**做法：**
+- 建 `sources` 的地方（`reflog_sources` 之后）：对每条记录，路径取 F ∩ 这次带进来的变化（新基线里该文件的 revision ≥ `rev`）。
+  非空时加一路 `SupersedeSource { from: "按组提交 r<rev>", head: merge_base(record.head, tip), paths }`，同时记
+  `only: path → S`（同一路径多条记录时取并集）。
+- `supersede_plan` 加参数 `only: &BTreeMap<String, BTreeSet<String>>`：对 chain 里每个提交 c，`deny = { p ∈ only : c ∉ only[p] 且 c 改过 p }`
+  （`touched_paths`）。`deny` 从整条换（`forced`）里去掉，并按 `blocked` 传给 `supersede_safe`（改过 → refused，之后的提交在 p 上也被挡）。
+  没有记录时 `only` 为空，行为与现在逐字节相同。
+- 记录的清理：跟进发布后，F 的每条路径在新基线里的 revision 都 ≥ `rev` 的记录删掉；另有 14 天上限（与收件箱同一个数）。
+
+- [ ] **Step 1：失败测试**：Task 0 Step 2 的相邻情形改用记录（不写事件），有钩子、无钩子都 `Done`，分支只剩 U1、末端树 == 提交前 HEAD；
+  记录里的 S 被改写过 OID（`svn_set_local_only` 改写分支）→ 不换、照常重放，没有丢改动；没有记录时 `svn_follow_hooks` 全部用例不变；
+  记录在跟进后被清掉、没跟进到的保留。
+- [ ] **Step 2：实现。**
+- [ ] **Step 3：跑 `cargo test --test svn_follow_hooks --test svn_follow --test svn_group_commit_follow`，更新决策日志。**
 
 ### Task 4: 后端：别的流程如何对待 `GroupCommit` journal
 

@@ -111,6 +111,8 @@ TortoiseSVN 只要求这次提交的那几个文件没过期。用户现在的�
 
 ### 4.5 和跟进的衔接
 
+> **实现时修订（PR1 Task 0 实测）**：不写 TortoiseSVN 事件，改为按组提交自己的记录，跟进据此只换 S 的提交、其余提交在 F 上一律不换。原因与细节见 `plans/2026-12-17-svn-group-commit-pr1-decisions.md` 的 Task 0 一节；本节下面关于事件来源的第 1 条作废。
+
 - **事件来源**：跟进按 Pre / Post 配对推断「本机在 t_commit 提交过哪些路径」（`tsvn_inbox.rs` `read_evidence`）。
   按组提交写的事件与钩子同格式，另加可选字段 `source: "group_commit"`（`serde(default)`，与 `warned` 同样做法，
   `EVENT_VERSION` 不变）。跟进照常当作本机提交处理，报告和诊断里能区分来源；旧版 jkk 读到时忽略该字段。
