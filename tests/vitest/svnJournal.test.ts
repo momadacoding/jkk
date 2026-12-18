@@ -561,3 +561,49 @@ describe('sinceText', () => {
     expect(s.title).toBe('这个工作副本正在进行一次同步')
   })
 })
+
+describe('按组提交留下的记录（计划 2026-12-17-svn-group-commit-pr1 Task 5）', () => {
+  const group = (phase: string): SyncState => ({
+    locked: false,
+    holder: null,
+    unfinished: {
+      flow: 'group_commit',
+      phase: phase as UnfinishedSync['phase'],
+      opid: 'op',
+      startedAt: 1757000000,
+    },
+  })
+
+  it.each(['group-writing', 'group-committing', 'group-restoring'])(
+    '%s：只给「恢复」，不给更新的继续 / 放弃',
+    (phase) => {
+      const b = describeUnfinishedSync(group(phase))!
+      expect(b.title).toBe('上次按组提交没有正常结束')
+      expect(b.actions).toEqual([{ id: 'groupCommitContinue', label: '恢复' }])
+      expect(b.detail).not.toBe('')
+      expect(b.note).toMatch(/不要改这些文件/)
+    },
+  )
+
+  it('提交已发出但结局未知时，说清楚「恢复」会去服务器上查', () => {
+    expect(describeUnfinishedSync(group('group-committing'))!.detail).toMatch(/服务器上查/)
+  })
+
+  it('认不出的阶段：没有按钮，说明认不出，不套用更新的文案', () => {
+    // 别的版本写的记录可能带着这一版不认识的阶段名；拿它去调「恢复」后端会以 unknown_phase 拒绝
+    const b = describeUnfinishedSync(group('rebase'))!
+    expect(b.title).toBe('上次按组提交没有正常结束')
+    expect(b.actions).toEqual([])
+    expect(b.detail).toContain('rebase')
+  })
+
+  it('工具栏的悬停说明点名按组提交', () => {
+    expect(svnSyncBlockedReason(group('group-writing'))).toBe(
+      '上次按组提交没有收尾，先用上方横幅里的按钮处理',
+    )
+  })
+
+  it('其余横幅让位', () => {
+    expect(otherBannersAreSuppressed(group('group-restoring'))).toBe(true)
+  })
+})

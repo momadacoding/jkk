@@ -10,6 +10,8 @@ import { DeleteBranchDialog } from '@/components/DeleteBranchDialog'
 import { SplitLocalOnlyDialog } from '@/components/SplitLocalOnlyDialog'
 import { DeleteWorktreeDialog } from '@/components/DeleteWorktreeDialog'
 import { useDeliverDialog } from '@/components/DeliverDialog'
+import { GroupCommitDialog, type GroupCommitRequest } from '@/components/GroupCommitDialog'
+import type { Blocker, GroupCandidate, GroupCommitOutcome } from '@/engine/svnGroupCommit'
 import { useFollowReportDialog } from '@/components/FollowReportDialog'
 import { useFollowConflictDialog } from '@/components/FollowConflictDialog'
 import { useSvnConflictsDialog } from '@/components/SvnConflictsDialog'
@@ -178,6 +180,57 @@ function Deliver({ fail = false }: { fail?: boolean }) {
       {dialog}
     </OpenOnMount>
   )
+}
+
+/**
+ * 按组提交框。30 个组（第一组名字超长、带仅本地与 merge 提交），第一组 12 个提交，预检回 200 个文件；
+ * `blocked` 时再挂几条各带上百个文件的阻断，`outcome` 时直接是结果视图。
+ */
+function GroupCommit({
+  blocked = false,
+  outcome,
+}: {
+  blocked?: boolean
+  outcome?: GroupCommitOutcome
+}) {
+  const long = `${'featureLongGroupName'.repeat(4)}End`
+  const candidates: GroupCandidate[] = Array.from({ length: 30 }, (_, g) =>
+    Array.from({ length: g === 29 ? 12 : 2 }, (_, i) => ({
+      oid: `${g}x${i}`.padEnd(40, '0'),
+      summary: `[${g === 29 ? long : `feature${g}`}] ${'调整入口按钮的位置与文案 '.repeat(i % 3 + 1)}${i}`,
+      localOnly: false,
+      merge: false,
+    })),
+  ).flat()
+  candidates.push(
+    { oid: 'l'.repeat(40), summary: `[${long}] 本地调试日志`, localOnly: true, merge: false },
+    { oid: 'm'.repeat(40), summary: `[${long}] Merge branch`, localOnly: false, merge: true },
+  )
+  const files = paths(200)
+  const blockers: Blocker[] = blocked
+    ? [
+        { kind: 'textConflict', commit: '1a2b3c4'.padEnd(40, '0'), files: files.slice(0, 40) },
+        { kind: 'baselineBehind', files: files.slice(40, 160) },
+        { kind: 'stale', files: files.slice(160) },
+      ]
+    : []
+  const request: GroupCommitRequest = {
+    outcome,
+    loadCandidates: () => Promise.resolve(candidates),
+    preview: (commits) =>
+      Promise.resolve({
+        baselineOid: 'b'.repeat(40),
+        head: 'h'.repeat(40),
+        branch: 'work',
+        targetTree: blocked ? null : `t${commits.length}`.padEnd(40, '0'),
+        files: files.map((path, i) => ({ path, status: i % 7 ? 'M' : 'A', headBlob: 'x', targetBlob: 'y' })),
+        blockers,
+      }),
+    commit: () => Promise.reject(new Error(LONG_ERROR)),
+    follow: () => Promise.resolve(),
+    compare: () => ({ label: 'Beyond Compare', open: () => Promise.resolve() }),
+  }
+  return <GroupCommitDialog request={request} onClose={noop} />
 }
 
 /** 跟进冲突框（设计 2026-11-25-follow-resolve-with-disk §5）：能用磁盘内容的状态，三个按钮都在。 */
@@ -495,6 +548,21 @@ const SCENES: Record<string, () => ReactNode> = {
   ),
   'deliver-long': () => <Deliver />,
   'deliver-short-error': () => <Deliver fail />,
+  'group-commit-long-error': () => <GroupCommit />,
+  'group-commit-blocked-long': () => <GroupCommit blocked />,
+  'group-commit-result-long': () => (
+    <GroupCommit
+      outcome={{
+        kind: 'unknown',
+        message: LONG_ERROR,
+        notRestored: paths(50).map((path) => ({
+          path,
+          headBlob: 'x',
+          reason: '提交期间被改过（磁盘上不是提交前的内容），没有写回',
+        })),
+      }}
+    />
+  ),
   'follow-report-long': () => <Follow />,
   'follow-conflict-long': () => <FollowConflict />,
   'follow-conflict-long-error': () => <FollowConflict />,

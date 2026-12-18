@@ -28,7 +28,12 @@ interface ToolbarProps {
   onSvnUpdate?: () => Promise<void>
   /** SVN 混合仓库的「交付」（sync_out）。同上，由 RepoTab 编排。 */
   onSvnDeliver?: () => Promise<void>
-  /** 非空时「更新」「交付」都禁用，值作悬停说明（`svnSyncBlockedReason`）。 */
+  /**
+   * SVN 混合仓库的「按组提交…」（计划 2026-12-17-svn-group-commit-pr1）。只打开框，预检、提交都在框里，
+   * 所以不进 `ToolbarRunner` 的执行中状态。
+   */
+  onSvnGroupCommit?: () => void
+  /** 非空时「更新」「交付」「按组提交…」都禁用，值作悬停说明（`svnSyncBlockedReason`）。 */
   svnBlockedReason?: string | null
   /**
    * 「SVN ▾」菜单里的「体检基线…」。原来是同步正常时常驻在顶部的一行，挪到这里：正常时界面上
@@ -135,6 +140,7 @@ export function Toolbar({
   capabilities,
   onSvnUpdate,
   onSvnDeliver,
+  onSvnGroupCommit,
   svnBlockedReason = null,
   onCheckBaseline,
   checkBlockedReason = null,
@@ -210,6 +216,17 @@ export function Toolbar({
           data-action="svn-deliver"
         >
           {delivering ? '…' : '交付'}
+        </button>
+      )}
+      {showsSvnDeliver(capabilities) && onSvnGroupCommit && (
+        <button
+          className="toolbar-button"
+          disabled={busy !== null || svnBusy || svnBlockedReason !== null}
+          title={svnBlockedReason ?? '只把一组本地提交（说明以 [组名] 开头）改到的内容提交到 SVN'}
+          onClick={onSvnGroupCommit}
+          data-action="svn-group-commit"
+        >
+          按组提交…
         </button>
       )}
       {showsSvnUpdate(capabilities) && svnMenuItems.length > 0 && (

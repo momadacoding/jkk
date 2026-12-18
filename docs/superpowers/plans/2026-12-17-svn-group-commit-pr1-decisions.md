@@ -13,8 +13,8 @@
 | T3 | 提交流程 G1–G5、恢复 | 完成 | `svn_group_commit.rs`（提交、恢复）；新建 `svn_group_record.rs`；`svn_journal.rs`（flow、三个 phase、`GroupJournal`）；`svn_xml::parse_revprop_revs`；`blob_export::filtered_bytes`；`svn_restore_local_only::disk_hashes` 改 `pub(crate)`；`svn_sync_in::take_over` 加 `GroupCommit` 分支；`commands/svn_sync.rs` 两个写命令 | `svn_group_commit` 51/51；`svn_journal` 18/18；`svn_group_commit_probe` 8/8；`svn_follow_hooks` 57/57；`svn_restore_local_only` 19/19；`commands_are_async` 过；`svn_xml` 单测 6/6；fmt 过；clippy（lib + 本计划测试 + `svn_journal`）无告警。另跑 `svn_sync_in` / `svn_sync_out` / `svn_follow` / `external_diff`，失败 8 个，逐个看过都是本容器的环境问题，见 Task 3 一节 |
 | T3b | 跟进读按组提交记录（Task 0 新增） | 完成 | `svn_follow.rs`（`group_record_sources`、`supersede_plan` 的 `only`、`finish` 里清记录）；新建 `src-tauri/tests/svn_group_commit_follow.rs` | `svn_group_commit_follow` 8/8；`svn_follow_hooks` 57/57；`svn_group_commit` 51/51；`svn_follow` 146/150，失败的 4 个都是本容器的环境问题（Task 3 一节的 3 个，加 `stat_refresh_after_the_lock_was_deleted_does_not_look_like_a_rename`，见下）；fmt 过；clippy（lib + 本计划测试）无告警 |
 | T4 | 其他流程对 `GroupCommit` journal 的处理 | 完成 | `svn_group_commit::unfinished_for`；`svn_sync_check`、`svn_sync_in`、`svn_sync_out`（含 `wrong_flow`）、`svn_sync_out_check`、`svn_follow`（跟进、手动跟进、`resume_follow`）、`commands/svn.rs::refuse_while_unfinished` | `other_flows_refuse_a_group_commit_journal`（11 个入口）过；变异检查失败后改回；`svn_group_commit` 51/51、`svn_group_commit_follow` 8/8、`svn_journal` 18/18、`svn_follow_hooks` 57/57、`svn_restore_local_only` 19/19；`svn_sync_in` / `svn_sync_out` / `svn_follow` 只剩 Task 3 一节列的环境失败；fmt 过；clippy（lib + 本计划测试）无告警 |
-| T5 | 前端纯逻辑 | 未开始 | | |
-| T6 | store 与弹框 | 未开始 | | |
+| T5 | 前端纯逻辑 | 完成 | `src/engine/svnGroupCommit.ts`；`svnJournal.ts`（`group_commit` flow、三个 phase、「恢复」）；`svnSync.ts`（`groupCommitContinue`）；`commitActions.ts`（右键入口） | `svnGroupCommit.test.ts` 43、`svnJournal.test.ts` +6、`commitActions.test.ts` +3 过 |
+| T6 | store 与弹框 | 完成（实机未验） | `repoStore.ts` 四个 invoke；`GroupCommitDialog.tsx`；`svnGroupCommitFlow.ts`；`RepoTab.tsx`、`Toolbar.tsx`、`BaselineBanner.tsx`、`svnFlowShared.ts`、`styles.css`；布局场景 3 个；`tests/svn_group_commit.rs::json_shapes_match_the_frontend_types` | `pnpm build` 过；`pnpm test` 136 文件 / 2619 过；布局测试有头 Chromium（本机无 Edge）309 过；组件 16、流程 11、工具栏 +3、横幅 +1；三处变异检查失败后改回；`pnpm tauri dev` 未跑（容器里没有桌面，留给 Windows 实机） |
 | T7 | 收尾、实机、独立 review | 未开始 | | |
 
 ## 决策条目
@@ -177,4 +177,60 @@
   `svn_changelist::flow_in_progress` 对任何 journal 都跳过补挂，已覆盖。
 - **为什么安全**：只改报错文案与错误码，判断条件（有 journal 就拒绝）一处没放宽。变异检查：让 `unfinished_for` 永远返回原错误，
   用例在第一个入口（`preview_sync_in`）就失败。
+
+### Task 5–6（2026-12-18）
+
+**偏离计划**
+
+- **没有先写失败测试。** 计划 Step 1 是失败测试；实际先写了实现再补测试。补救：对三处最容易写错的地方做了变异检查，
+  测试都能抓住——提交中 Esc 仍关框、晚回来的旧预检盖掉新的、提交成功后在 `running` 放开之前就跟进。
+- **`buildGroups` 的「最近」按候选里的位置，不按提交时间。** 后端 `GroupCandidate` 不带时间；候选本来就是
+  `svn/base..HEAD` 从旧到新，位置就是新旧。不为排序去改后端命令的返回形状。
+- **`describeBlocker` 多返回 `files`**（计划只写了 `{ text, action? }`）：弹框逐条列文件，文件跟着原因走最直接。
+- **多了 `stripGroup`、`groupLabel`、`commitBlockedReason`、`expectFromPreview`、`describeOutcome`**：都是弹框里本来
+  要写的判断，按 AGENTS.md §7.2 下沉到 engine 单测。
+- **流程单独成 `src/components/svnGroupCommitFlow.ts`**，计划把它算在 `RepoTab.tsx` 里。先写在 RepoTab 里，发现
+  「提交时占住 `running`、放开之后再跟进」「横幅恢复之后开结果视图、提交成了再跟进」这两段顺序没有任何测试能碰到，
+  照 `svnSyncOutFlow.ts` 的结构挪出来，在 node 里测先后（`svnGroupCommitFlow.test.ts`）。
+- **跟进的摘要不嵌进结果视图。** 计划写「结果复用 `FollowReportDialog` 的摘要」。实际是提交成了就调现成的
+  `handleFollow`，它自己的报告框、冲突框盖在结果视图上（弹框渲染顺序排在它们前面）。嵌进来要把跟进流程拆成
+  「返回结局、不弹框」的版本，改动大、与自动跟进的那套刷新纠缠；用户看到的信息是一样的。
+- **界面布局与计划的线框不同**（按设计取舍，用户偏好「好用、好看，不被现有代码束缚」）：
+  1. 右栏的「检查」排在最前、提交列表与文件清单在后。线框里检查在文件下面，几百个文件时阻断原因要滚很久才看得到，
+     按钮旁却写着「先处理上面的问题」（改成「先处理『检查』里的问题」）。
+  2. 提交说明钉在右栏下方，不随明细滚：它和提交按钮是一对。
+  3. 每条阻断先列 8 个文件，其余「展开其余 N 个」；「先跟进」紧跟原因、排在文件前。
+  4. 没有头部图标（不是危险确认框，是一个工作台），`.dlg-*` 在这个框里不缩进。
+- **右键入口不进 `useCallback` 依赖**：`handleCommitAction` 在早退之前，跟进流程在早退之后才建出来，经
+  `groupCommitRef` 转交（与 `svnFlowRef` 同一做法）。
+- **框用 `{ id, request }` 做 key**：横幅「恢复」时框可能正开着，结果视图要重新挂载；关闭只关自己那一个。
+
+**计划的错误**
+
+- 线框把「检查」放在文件之后、主按钮旁写「先处理上面的问题」：在长清单下两者对不上（见上）。
+- 计划说 `askConfirm(` 的限制要注意：本框不用原生确认框，没有涉及。
+
+**计划没写的坑**
+
+- `.dialog` 是纵向 flex：grid 写 `max-height` 只限住了 grid 自己，行高仍按内容长，两栏溢出盖到下面的说明上
+  （截图里提示文字叠在组列表上）。要 `grid-template-rows: minmax(0, 1fr) auto` 加固定高度（`66vh`，至少 300px），
+  行高才跟着容器走、两栏各自滚。布局测试没有抓到这个叠字（它量按钮够不够得着），是截图看出来的。
+- 布局场景的预检是异步的：`dialogs.layout.ts` 只等 `.dialog` 出现就开始量。用 `clickFirst` 点一下已选中的组
+  （`chooseGroup` 对同一组什么都不做），`thenShows` 等检查结果出来。`thenShows` 的文字要唯一：「先跟进」同时
+  出现在原因文案和按钮上，Playwright 严格模式报两个匹配。
+- `toErrorMessage` 会在后端错误前面加 `[code]`，组件测试要按正则匹配原文。
+- worktree 里没有 `node_modules` 时 `pnpm build` 会落到别处的 `tsc`，报 `baseUrl` 弃用（TS 7）；`pnpm install --frozen-lockfile`
+  之后正常。不是代码问题。
+- 本机（Linux 容器）没有 Edge：`pnpm test:layout` 写死 `channel: 'msedge'`。用 scratch 里的配置只换浏览器，跑同一套
+  `tests/layout`，有头 Chromium（Xvfb 提供显示），不是 headless。Edge 与 Chromium 同内核，但**仍需在 Windows 上跑一次
+  `pnpm test:layout`**。
+
+**为什么这么改是安全的**
+
+- 前端不做任何 git / svn 写操作，全部经四个 invoke 进后端；后端在锁内重算预检并与 `expect` 逐项核对
+  （Task 3），前端的 `expect` 只是「用户看到了什么」。`json_shapes_match_the_frontend_types` 钉住两边的 JSON 形状，
+  serde 属性一改就失败。
+- 提交只在 `running` 空闲时发起，占住到命令返回、刷新完再放开；与更新、交付、跟进互斥（与后端锁同向，前端先拦）。
+- 提交中框关不掉（Esc、取消都不行），避免用户以为取消了而 `svn commit` 已经发出。
+- 横幅「恢复」只在认得出的三个 phase 给按钮；认不出的 phase 不给按钮、说明认不出，不套用更新的「继续 / 放弃」。
 

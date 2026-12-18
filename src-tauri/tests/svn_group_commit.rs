@@ -12,8 +12,8 @@ use app_lib::engine::svn_follow::fault;
 use app_lib::engine::svn_follow::{follow, FollowOutcome};
 use app_lib::engine::svn_group_commit::{
     compute_target, group_candidates, preview_group_commit, resume_group_commit, run_group_commit,
-    run_group_commit_probed, Blocker, Change, GroupCommitExpect, GroupCommitOutcome,
-    GroupCommitPreview, GroupStep, Target,
+    run_group_commit_probed, Blocker, Change, GroupCandidate, GroupCommitExpect,
+    GroupCommitOutcome, GroupCommitPreview, GroupFile, GroupStep, NotRestored, Target,
 };
 use app_lib::engine::svn_group_record::read_records;
 use app_lib::engine::svn_journal::{self, Flow, Journal, Phase};
@@ -1148,4 +1148,121 @@ fn other_flows_refuse_a_group_commit_journal() {
         resume_group_commit(&wc).unwrap(),
         GroupCommitOutcome::Rejected { .. }
     ));
+}
+
+/// 前端 `src/engine/svnGroupCommit.ts` 照着这些 JSON 形状写类型（`kind` 标签、camelCase 字段）。
+/// Tauri 不做编译期检查，改了 serde 属性只会在运行时让界面拿到 undefined。
+#[test]
+fn json_shapes_match_the_frontend_types() {
+    use serde_json::json;
+    let cand = GroupCandidate {
+        oid: "a".into(),
+        summary: "[featureA] x".into(),
+        local_only: true,
+        merge: false,
+    };
+    assert_eq!(
+        serde_json::to_value(&cand).unwrap(),
+        json!({ "oid": "a", "summary": "[featureA] x", "localOnly": true, "merge": false })
+    );
+    let blockers = vec![
+        Blocker::TextConflict {
+            commit: "c".into(),
+            files: vec!["Code/main.lua".into()],
+        },
+        Blocker::NoChanges,
+        Blocker::Unsupported { files: vec![] },
+        Blocker::OutsideWhitelist { files: vec![] },
+        Blocker::Dirty { files: vec![] },
+        Blocker::BaselineBehind { files: vec![] },
+        Blocker::Stale { files: vec![] },
+        Blocker::EolRuleMissing,
+    ];
+    let kinds: Vec<_> = blockers
+        .iter()
+        .map(|b| serde_json::to_value(b).unwrap()["kind"].clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            json!("textConflict"),
+            json!("noChanges"),
+            json!("unsupported"),
+            json!("outsideWhitelist"),
+            json!("dirty"),
+            json!("baselineBehind"),
+            json!("stale"),
+            json!("eolRuleMissing"),
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(&blockers[0]).unwrap(),
+        json!({ "kind": "textConflict", "commit": "c", "files": ["Code/main.lua"] })
+    );
+    let preview = GroupCommitPreview {
+        baseline_oid: "b".into(),
+        head: "h".into(),
+        branch: "work".into(),
+        target_tree: None,
+        files: vec![GroupFile {
+            path: "Code/A.lua".into(),
+            status: "A".into(),
+            head_blob: "x".into(),
+            target_blob: "y".into(),
+        }],
+        blockers: vec![],
+    };
+    assert_eq!(
+        serde_json::to_value(&preview).unwrap(),
+        json!({
+            "baselineOid": "b", "head": "h", "branch": "work", "targetTree": null,
+            "files": [{ "path": "Code/A.lua", "status": "A", "headBlob": "x", "targetBlob": "y" }],
+            "blockers": []
+        })
+    );
+    let outcome = GroupCommitOutcome::Committed {
+        rev: 1251,
+        files: vec!["Code/A.lua".into()],
+        not_restored: vec![NotRestored {
+            path: "Code/A.lua".into(),
+            head_blob: "x".into(),
+            reason: "r".into(),
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(&outcome).unwrap(),
+        json!({
+            "kind": "committed", "rev": 1251, "files": ["Code/A.lua"],
+            "notRestored": [{ "path": "Code/A.lua", "headBlob": "x", "reason": "r" }]
+        })
+    );
+    for (o, kind) in [
+        (
+            GroupCommitOutcome::Rejected {
+                message: "m".into(),
+                not_restored: vec![],
+            },
+            "rejected",
+        ),
+        (
+            GroupCommitOutcome::Unknown {
+                message: "m".into(),
+                not_restored: vec![],
+            },
+            "unknown",
+        ),
+    ] {
+        assert_eq!(
+            serde_json::to_value(&o).unwrap(),
+            json!({ "kind": kind, "message": "m", "notRestored": [] })
+        );
+    }
+    // 前端 `expectFromPreview` 发来的形状
+    let e: GroupCommitExpect = serde_json::from_value(json!({
+        "commits": ["c1"], "head": "h", "baselineOid": "b", "targetTree": "t",
+        "files": ["Code/A.lua"], "message": "[featureA] x"
+    }))
+    .unwrap();
+    assert_eq!(e.baseline_oid, "b");
+    assert_eq!(e.target_tree, "t");
 }

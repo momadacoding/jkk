@@ -27,6 +27,7 @@ import {
   type PendingRestore,
 } from '../engine/svnFollow'
 import type { SyncActionId } from '../engine/svnSyncIn'
+import type { GroupCommitActionId } from '../engine/svnGroupCommit'
 import type { SyncOutActionId } from '../engine/svnSyncOut'
 import type { BannerAction } from '../engine/svnSync'
 import { describeStaleHooks, type HookHealth } from '../engine/tsvnHooks'
@@ -65,8 +66,8 @@ interface BaselineBannerProps {
   onCheck: () => void
   /** 走一次行尾迁移。调用方负责先弹确认。 */
   onMigrateEol: () => void
-  /** 未收尾同步横幅上「更新」那一组的「继续 / 放弃」，以及跟进记录的「继续」。 */
-  onSyncAction: (id: SyncActionId | FollowActionId) => void
+  /** 未收尾同步横幅上「更新」那一组的「继续 / 放弃」，跟进记录的「继续」，按组提交的「恢复」。 */
+  onSyncAction: (id: SyncActionId | FollowActionId | GroupCommitActionId) => void
   /** 未收尾同步横幅上「交付」那一组的「清理 / 继续 / 停止」。 */
   onSyncOutAction: (id: SyncOutActionId) => void
   /**
@@ -310,7 +311,7 @@ export function BaselineBanner({
               {unfinished.actions.map((a) => (
                 // 按 id 分流：交付记录的按钮交给「更新」的继续 / 放弃，后端会以
                 // sync_out_not_supported 拒绝。其余只可能是 `syncActions` 的那两个值
-                // 或跟进的 `followContinue`（Task 9 的测试钉着）
+                // 、跟进的 `followContinue`（Task 9 的测试钉着）或按组提交的 `groupCommitContinue`
                 // 执行中整条横幅的按钮都禁用：rebase 冲突时的「继续」不弹框，没有框挡着
                 <button
                   key={a.id}
@@ -318,7 +319,7 @@ export function BaselineBanner({
                   onClick={() =>
                     isSyncOutAction(a.id)
                       ? onSyncOutAction(a.id)
-                      : onSyncAction(a.id as SyncActionId | FollowActionId)
+                      : onSyncAction(a.id as SyncActionId | FollowActionId | GroupCommitActionId)
                   }
                 >
                   {syncActionBusy?.id === a.id ? syncActionBusy.label : a.label}
