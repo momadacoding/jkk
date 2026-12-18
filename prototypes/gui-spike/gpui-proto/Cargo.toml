@@ -1,0 +1,11 @@
+[package]
+name = "gpui-proto"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+# gpui-kit 1.0 锁定 gpui =0.3.0，并带上 gpui-component 1.0 与图标资源
+# tree-sitter-rust：diff 控件的 Rust 语法高亮（默认不开）
+gpui-kit = { version = "1.0.0", features = ["tree-sitter-rust"] }

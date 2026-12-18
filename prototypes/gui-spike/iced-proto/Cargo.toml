@@ -1,0 +1,10 @@
+[package]
+name = "iced-proto"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+# canvas：画提交图；highlighter：syntect 语法高亮；advanced：自定义控件接口
+iced = { version = "0.14.0", features = ["canvas", "highlighter", "advanced"] }

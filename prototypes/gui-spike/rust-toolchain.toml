@@ -1,0 +1,6 @@
+# gpui 0.3.0 用到 std::mem::DropGuard，1.99.1（仓库根钉的版本）里还是 unstable，1.100.0 起可用。
+# 只对这个原型 workspace 生效，主应用仍用根目录的 1.99.1。
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
