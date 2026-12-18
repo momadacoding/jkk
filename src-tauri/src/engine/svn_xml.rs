@@ -1318,7 +1318,6 @@ fn joined_child_text(node: &Node, tag: &str) -> String {
         .concat()
 }
 
-/// svn 在 Windows 上返回反斜杠，比较路径前统一成正斜杠。
 /// `svn status -u --xml` 里服务器上有更新的文件（过期）。按 target 的 entry 读 `<repos-status item>`，
 /// 不是 `none` 就算过期；路径统一成正斜杠，按字典序。
 ///
@@ -1366,6 +1365,7 @@ pub fn parse_revprop_revs(xml: &str, name: &str, value: &str) -> Result<Vec<u64>
     Ok(out)
 }
 
+/// svn 在 Windows 上返回反斜杠，比较路径前统一成正斜杠。
 fn norm_sep(p: &str) -> String {
     p.replace('\\', "/")
 }

@@ -555,10 +555,12 @@ const SCENES: Record<string, () => ReactNode> = {
       outcome={{
         kind: 'unknown',
         message: LONG_ERROR,
-        notRestored: paths(50).map((path) => ({
+        // 两种没写回都铺满，两段一起量
+        notRestored: paths(50).map((path, i) => ({
           path,
           headBlob: 'x',
-          reason: '提交期间被改过（磁盘上不是提交前的内容），没有写回',
+          reason: i % 2 ? '写不回去（被别的程序占用）' : '提交期间被改过（磁盘上不是提交前的内容），没有写回',
+          retry: i % 2 === 1,
         })),
       }}
     />

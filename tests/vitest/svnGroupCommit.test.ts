@@ -5,6 +5,7 @@ import {
   defaultMessage,
   describeBlocker,
   describeOutcome,
+  needsRetry,
   expectFromPreview,
   groupLabel,
   parseGroup,
@@ -202,6 +203,34 @@ describe('describeOutcome', () => {
     expect(v.title).toBe('SVN 拒绝了这次提交')
     expect(v.detail).toMatch(/磁盘已恢复原样/)
     expect(v.svnMessage).toBe('E165001: hook 拒绝')
+  })
+
+  const stuck = { path: 'Code/main.lua', headBlob: 'h', reason: '写不回去', retry: true }
+  const changed = { path: 'Code/A.lua', headBlob: 'h', reason: '被改过', retry: false }
+
+  it('needsRetry：只看 retry，被改过的不算', () => {
+    expect(needsRetry({ kind: 'committed', rev: 1, files: [], notRestored: [changed] })).toBe(false)
+    expect(needsRetry({ kind: 'committed', rev: 1, files: [], notRestored: [changed, stuck] })).toBe(true)
+  })
+
+  it('提交了但有写不回去的文件：不说「接着会跟进」，指向「恢复」', () => {
+    const v = describeOutcome({ kind: 'committed', rev: 1251, files: ['a'], notRestored: [stuck] })
+    expect(v.title).toBe('已提交 r1251')
+    expect(v.tone).toBe('warn')
+    expect(v.detail).toMatch(/「恢复」/)
+    expect(v.detail).not.toMatch(/接着会跟进/)
+  })
+
+  it('被拒但有写不回去的文件：不说磁盘已恢复原样', () => {
+    const v = describeOutcome({ kind: 'rejected', message: 'E165001', notRestored: [stuck] })
+    expect(v.detail).not.toMatch(/磁盘已恢复原样/)
+    expect(v.detail).toMatch(/「恢复」/)
+  })
+
+  it('拿不准且有写不回去的文件：不说磁盘已恢复原样', () => {
+    const v = describeOutcome({ kind: 'unknown', message: 'E170013', notRestored: [stuck] })
+    expect(v.detail).not.toMatch(/磁盘已恢复原样/)
+    expect(v.detail).toMatch(/没能写回/)
   })
 
   it('拿不准：指向横幅上的「恢复」', () => {

@@ -15,7 +15,7 @@
 | T4 | 其他流程对 `GroupCommit` journal 的处理 | 完成 | `svn_group_commit::unfinished_for`；`svn_sync_check`、`svn_sync_in`、`svn_sync_out`（含 `wrong_flow`）、`svn_sync_out_check`、`svn_follow`（跟进、手动跟进、`resume_follow`）、`commands/svn.rs::refuse_while_unfinished` | `other_flows_refuse_a_group_commit_journal`（11 个入口）过；变异检查失败后改回；`svn_group_commit` 51/51、`svn_group_commit_follow` 8/8、`svn_journal` 18/18、`svn_follow_hooks` 57/57、`svn_restore_local_only` 19/19；`svn_sync_in` / `svn_sync_out` / `svn_follow` 只剩 Task 3 一节列的环境失败；fmt 过；clippy（lib + 本计划测试）无告警 |
 | T5 | 前端纯逻辑 | 完成 | `src/engine/svnGroupCommit.ts`；`svnJournal.ts`（`group_commit` flow、三个 phase、「恢复」）；`svnSync.ts`（`groupCommitContinue`）；`commitActions.ts`（右键入口） | `svnGroupCommit.test.ts` 43、`svnJournal.test.ts` +6、`commitActions.test.ts` +3 过 |
 | T6 | store 与弹框 | 完成（实机未验） | `repoStore.ts` 四个 invoke；`GroupCommitDialog.tsx`；`svnGroupCommitFlow.ts`；`RepoTab.tsx`、`Toolbar.tsx`、`BaselineBanner.tsx`、`svnFlowShared.ts`、`styles.css`；布局场景 3 个；`tests/svn_group_commit.rs::json_shapes_match_the_frontend_types` | `pnpm build` 过；`pnpm test` 136 文件 / 2619 过；布局测试有头 Chromium（本机无 Edge）309 过；组件 16、流程 11、工具栏 +3、横幅 +1；三处变异检查失败后改回；`pnpm tauri dev` 未跑（容器里没有桌面，留给 Windows 实机） |
-| T7 | 收尾、实机、独立 review | 未开始 | | |
+| T7 | 收尾、实机、独立 review | 完成（Windows 实机未验） | 独立 review 13 条的修复（见 Task 7 一节）：`svn_group_commit.rs`、`svn_xml.rs`、`svnGroupCommit.ts`、`GroupCommitDialog.tsx`、`svnGroupCommitFlow.ts`、`svnJournal.ts`；新用例 4 个（Rust）+ 前端若干；README「SVN 按组提交」；spec 的 §11.1 清理 | `pnpm build` 过；`pnpm test` 136 文件 / 2626 过；布局测试有头 Chromium 309 过；`cargo fmt --check` 过；clippy（lib + 本计划测试）无告警；`svn_group_commit` 56/56、`svn_group_commit_follow` 8/8、`svn_group_commit_probe` 8/8、`svn_journal` 18/18、`svn_follow_hooks` 57/57、`svn_restore_local_only` 19/19、`commands_are_async` 过、lib `svn_xml` 6/6；三条新回归用例变异检查失败后改回。其余全部集成测试（除 `svn_recheck_wcdb`）跑过：57 个失败，逐个与基点 `c3b18f9`（只补了 Linux 编译的 `attention.rs`）同一批测试对比，56 个基点上同样失败（锁在非 Windows 上永远判空闲、非 ASCII 路径、merge-tree 会话等环境问题），剩下 1 个（`stat_refresh_after_the_lock_was_deleted_does_not_look_like_a_rename`，Task 3b 已记）在基点上重跑 3 次也失败 2 次。lib 测试在本容器卡在 `git_cli::line_session_tests`（不是本分支改的），只跑了 `svn_xml` |
 
 ## 决策条目
 
@@ -28,7 +28,7 @@
 
 ### Task 0（2026-12-17，Linux 容器：git 2.43.0、svn 1.14.3）
 
-实测环境与用户机器（Windows、git 2.55）不同：Windows 路径与 git 版本差异要在用户机器上补测（Task 7）。
+实测环境与用户机器（Windows、更新的 git）不同：Windows 路径与 git 版本差异要在用户机器上补测（Task 7）。
 
 - **计划没写的坑（阻断级）：用 TortoiseSVN 式事件交给跟进，会丢 U 的改动。** 顺序 S1 → U1 → S2、U1 与 S2 改相邻行、
   钩子健康并写了 Pre / Post 事件时，跟进 `Done`，把 S1、U1、S2 **三个都**换成 SVN 版本并丢掉，分支上没有了 U1 的改动
@@ -234,3 +234,62 @@
 - 提交中框关不掉（Esc、取消都不行），避免用户以为取消了而 `svn commit` 已经发出。
 - 横幅「恢复」只在认得出的三个 phase 给按钮；认不出的 phase 不给按钮、说明认不出，不套用更新的「继续 / 放弃」。
 
+
+### Task 7（2026-12-18）
+
+独立 review（独立 agent，读本日志「偏离计划」之后看 diff）报了 13 条。逐条处理如下；「补记」是 review 指出、此前没写进本日志的偏离。
+
+| # | 级别 | 问题 | 处理 |
+|---|---|---|---|
+| 1 | 阻断 | spec 记了用户机器上工具的确切版本、「项目自带」的说法、跨语言桥接的名字、项目定义类的写法（§11.1） | 改成通用说法，版本号全删，类定义写法换成占位 `Alpha`。**已推送的两个文档提交（7169237、f0b9000）里仍是原文**：只在当前分支替换；改写历史需要用户单独授权 |
+| 2 | 阻断 | 计划要求的用例缺了、偏离没记 | 补用例 `baseline_behind_when_tortoisesvn_updated_the_file_and_follow_has_not_run`；其余补记在下面 |
+| 3 | 高 | 写回失败照样删 journal，磁盘停在 T、「恢复」没了 | `NotRestored.retry`；有写回失败的文件时 journal 留着（phase 不变），「恢复」再写；前端此时不跟进、结果视图分两段列。Windows 上改名覆盖只读文件（svn:needs-lock 提交后被设回只读）先去掉目标只读位 |
+| 4 | 中 | G0 核对磁盘之后、写 T 之前的几秒里文件被存，改动无声丢失 | `write_targets` 动手前逐个再比原始字节；不一致不写任何文件，`svn_group_changed_on_disk` |
+| 5 | 中 | 查证用的路径在服务器上被删，`svn log` 每次 E160013，记录永远卡住 | 查不出时改问工作副本根（`.`） |
+| 6 | 中（PLAUSIBLE） | 崩溃后孤儿 `svn commit` 还在跑，「恢复」查不到 opid 就写回 T+U | 判「没提交」之前看工作副本写锁；锁着（或查不了）按「拿不准」处理、什么都不动。只认写锁：`Incomplete` 算进来会卡死（补 update 要先收掉这条记录） |
+| 7 | 中低 | 横幅 `group-restoring` 说「已经提交到 SVN」，拿不准的也停在这个阶段 | 文案改成两种都成立的说法 |
+| 8 | 低 | 预检没登记后台读 | 加 `svn_lock::background_read`（只在对外入口，锁内 G0 不走） |
+| 9 | 低 | 非零退出但 stdout 已有 `Committed revision N` 当成拿不准 | 不论退出码都先读 revision。「退出 0、没有输出」仍归拿不准，恢复时查证会得到「没提交」，未单独处理 |
+| 10 | 低 | 撤销登记按提交前快照比，会连用户这期间在 TortoiseSVN 里的 add / rm 一起撤 | **未改**：`svn_stage::unstage` 与交付共用，改它影响交付；留作后续 |
+| 11 | 低 | 「答复丢了」的用例没造出真实形态（BASE 已前进） | 新 helper `lose_the_answer`：BASE 回到提交前、磁盘是 T、`svn status` 为 modified |
+| 12 | 低 | 不核对 SVN 实际收到的内容 | **未改**，留作后续（G3 期间被改的文件已列在「没写回」里） |
+| 13 | 小 | `svn_xml.rs` 插入函数时把 `norm_sep` 的注释挪走了 | 挪回 |
+
+**偏离计划（补记）**
+
+- `GroupCandidate` 多了 `merge`（计划没有）：merge 提交要在列表里显示但不能勾，前端靠它置灰。`time` 去掉已在 Task 1 记过。
+- `compute_target` 多一个 `head` 参数，`Target::Tree` 是 `{tip, tree, changes}` 而不是 `{tree, files: Vec<GroupFile>}`：
+  候选范围是 `baseline..head`，预检拿 `head` 算一次、锁内 G0 用同一个值，不在函数里各读各的 HEAD；`changes` 只是基线到 T 的
+  变化，`head_blob` / `target_blob` 在预检里批量补（`blobs_at`），重放本身不碰 HEAD 树。
+- 基线核对的内容比对走 `svn_pristine::cat_base`，没有用计划写的 `svn_base_blobs` 缓存：只查 F（通常几个文件），缓存的
+  键（mtime、大小、属性）要整套读，省不了什么；漏一次缓存的后果是放过「revision 相同、内容不同」，这里宁可每次读。
+- 计划 Task 2 Step 1 的「Windows 路径纯函数用例」没写：后端没有自己的路径拼接函数（`Path::new(repo).join(rel)`，rel 是
+  git 给的正斜杠相对路径，Windows 上 `join` 接受正斜杠）；只差大小写的两个路径来自 `git diff` 的两条记录，代码里没有按
+  大小写合并的地方。真正的风险在 Windows 文件系统本身，只能在用户机器上验（见「留给用户机器」）。
+- 新增测试缝 `GroupStep::Journaled`（journal 落盘、写 T 之前），给第 4 条的回归用例用。
+
+**计划的错误**
+
+- Task 7 Step 1 的 `cargo test` 在本容器跑不完整：`svn_recheck_wcdb` 引用了 `#[cfg(windows)]` 的 fixture，Linux 上编译失败；
+  lib 里 `git_cli::line_session_tests` 两个用例在本容器卡住（`git merge-tree --stdin` 不退出，20 分钟以上）。两处都不是本分支
+  改的（`git diff` 为空），按目标逐个跑、跳过这两处，见进度总账。
+
+**计划没写的坑**
+
+- 容器里是 root：改目录权限挡不住写入。模拟「写回失败」改用在临时文件名（`.<name>.mygitclient-<pid>.tmp`）上先建一个目录。
+- `svn log -r HEAD:N path@` 在 path 于 HEAD 已删除时报 E160013（review 在 svn 1.14.3 上实测）；对工作副本根查同一范围不受影响。
+
+**为什么这么改是安全的**
+
+- 第 3 条：journal 留着只会让更新、交付、跟进先被「恢复」挡住，不会多写任何东西；「恢复」对每个文件仍按「磁盘 == T 才写回、
+  == HEAD 不动、其余不动并列出」，可重复执行。提交记录按 opid 覆盖写，重复写无害。
+- 第 4 条：核对在写任何文件之前，失败走 `abandon`；没写过的文件磁盘仍是 HEAD 的原样，`restore_disk` 不动它们；
+  被改过的那个列进「没写回」，不会被覆盖。
+- 第 5、6 条只影响「恢复」怎么判断；判不准时一律留着记录、什么都不动。
+- 三条回归用例都做了变异检查：把对应修复改回去，用例失败；改回来通过。
+
+**留给用户机器（Windows）**
+
+- `pnpm tauri dev`：四个新 invoke 真的通；在临时 fixture 混合仓库上走一遍按组提交、被拒、恢复（计划 Step 2）。
+- `pnpm test:layout`（Edge）。
+- `cargo clippy --all-targets` 全量（本容器在 `svn_recheck_wcdb` 上编译失败）与 `#[cfg(windows)]` 的用例（含第 3 条的只读位处理）。

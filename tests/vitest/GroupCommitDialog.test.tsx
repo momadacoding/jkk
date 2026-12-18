@@ -202,13 +202,21 @@ describe('GroupCommitDialog', () => {
         kind: 'committed',
         rev: 1251,
         files: ['Code/main.lua'],
-        notRestored: [{ path: 'Code/main.lua', headBlob: 'h1', reason: '提交期间被改过' }],
+        notRestored: [
+          { path: 'Code/main.lua', headBlob: 'h1', reason: '提交期间被改过', retry: false },
+          { path: 'Code/A.lua', headBlob: 'h2', reason: '写不回去', retry: true },
+        ],
       }),
       compare: (file) => (file === 'Code/main.lua' ? { label: 'Beyond Compare', open } : null),
     })
     await screen.findByText('✓ 文本依赖：没有冲突')
     fireEvent.click(commitButton())
-    await screen.findByText(/这些文件提交期间被改过，没有写回/)
+    // 两种没写回分开列：被改过的让用户对比取舍；写不回去的提示「恢复」会再写
+    const changedNote = await screen.findByText(/这些文件提交期间被改过，没有写回/)
+    const stuckNote = screen.getByText(/这些文件没能写回。磁盘上现在还是只含这一组改动的版本/)
+    expect(changedNote.nextElementSibling?.textContent).toContain('Code/main.lua')
+    expect(stuckNote.nextElementSibling?.textContent).toContain('Code/A.lua')
+    expect(stuckNote.nextElementSibling?.textContent).not.toContain('Code/main.lua')
     fireEvent.click(screen.getByRole('button', { name: '对比' }))
     expect(open).toHaveBeenCalledTimes(1)
   })

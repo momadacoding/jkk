@@ -60,6 +60,8 @@ export interface NotRestored {
   path: string
   headBlob: string
   reason: string
+  /** 写回失败（被占用、只读）：磁盘上还是只含这一组的版本，记录留着，「恢复」会再写。 */
+  retry: boolean
 }
 
 /** 后端 `GroupCommitOutcome`（`tag = "kind"`，字段 camelCase）。 */
@@ -250,10 +252,23 @@ export interface OutcomeView {
   svnMessage?: string
 }
 
+/** 有没写回去、要靠「恢复」再写的文件：这时记录还在，跟进会被它挡住，先别跟进。 */
+export function needsRetry(o: GroupCommitOutcome): boolean {
+  return o.notRestored.some((n) => n.retry)
+}
+
+const RETRY_HINT = '有的文件没能写回磁盘（被别的程序占用或只读），记录留着。关掉占用它们的程序后，点顶部横幅上的「恢复」再写。'
+
 /** 结局 → 结果视图的标题与说明。 */
 export function describeOutcome(o: GroupCommitOutcome): OutcomeView {
   switch (o.kind) {
     case 'committed':
+      if (needsRetry(o))
+        return {
+          tone: 'warn',
+          title: `已提交 r${o.rev}`,
+          detail: `提交了 ${o.files.length} 个文件。${RETRY_HINT}写完之后才会跟进。`,
+        }
       return {
         tone: 'ok',
         title: `已提交 r${o.rev}`,
@@ -265,7 +280,9 @@ export function describeOutcome(o: GroupCommitOutcome): OutcomeView {
       return {
         tone: 'danger',
         title: 'SVN 拒绝了这次提交',
-        detail: '磁盘已恢复原样，新增文件的登记也撤掉了，分支上什么都没变。',
+        detail: needsRetry(o)
+          ? `分支上什么都没变，新增文件的登记撤掉了。${RETRY_HINT}`
+          : '磁盘已恢复原样，新增文件的登记也撤掉了，分支上什么都没变。',
         svnMessage: o.message,
       }
     case 'unknown':
@@ -273,8 +290,9 @@ export function describeOutcome(o: GroupCommitOutcome): OutcomeView {
         tone: 'warn',
         title: '拿不准这次提交有没有到服务器',
         detail:
-          '磁盘已恢复原样，记录留着。等网络恢复后点顶部横幅上的「恢复」：它会去服务器上查，' +
-          '交上去了就补完收尾，没交上去就当没发生过。',
+          (needsRetry(o) ? '有的文件没能写回磁盘（被别的程序占用或只读），' : '磁盘已恢复原样，') +
+          '记录留着。等网络恢复后点顶部横幅上的「恢复」：它会去服务器上查，' +
+          '交上去了就补完收尾，没交上去就当没发生过；没写回的文件也会再写一次。',
         svnMessage: o.message,
       }
   }
@@ -283,5 +301,8 @@ export function describeOutcome(o: GroupCommitOutcome): OutcomeView {
 /** 未收尾横幅上按组提交那颗按钮（`svnJournal.ts`）。 */
 export type GroupCommitActionId = 'groupCommitContinue'
 
-/** 没写回的文件那一段的标题。 */
+/** 没写回的文件那一段的标题：提交期间被别的程序改过，没覆盖。 */
 export const NOT_RESTORED_TITLE = '这些文件提交期间被改过，没有写回'
+
+/** 没写回的文件那一段的标题：写不进去（`retry`），磁盘上还是只含这一组的版本。 */
+export const RETRY_TITLE = '这些文件没能写回'

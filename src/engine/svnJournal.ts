@@ -157,8 +157,10 @@ const GROUP_PHASE_DETAIL: Record<GroupCommitPhase, string> = {
   'group-committing':
     '提交已经发出，但不知道有没有到服务器。点「恢复」会去服务器上查：交上去了就补完收尾，' +
     '没交上去就把磁盘写回原样。',
+  // 「拿不准有没有提交」也停在这个阶段（独立 review 第 7 条），不能说成「已经提交」
   'group-restoring':
-    '已经提交到 SVN，正在把别的组的改动写回磁盘。点「恢复」接着写完。',
+    '提交已经到了 SVN，或者还没查清有没有到；别的组的改动还没全部写回磁盘。点「恢复」会先查清，' +
+    '再把它们写回去。',
 }
 
 const NOTE_GROUP_COMMIT =

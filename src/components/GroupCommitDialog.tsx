@@ -11,12 +11,14 @@ import {
   expectFromPreview,
   groupLabel,
   NOT_RESTORED_TITLE,
+  RETRY_TITLE,
   shortOid,
   stripGroup,
   type GroupCandidate,
   type GroupCommitExpect,
   type GroupCommitOutcome,
   type GroupCommitPreview,
+  type NotRestored,
 } from '../engine/svnGroupCommit'
 
 /** 打开按组提交框需要的一切。命令由调用方（RepoTab）接好：框里只管显示与先后。 */
@@ -397,41 +399,71 @@ function ResultView({
         <div className={`dialog-title gc-result-${v.tone}`}>{title}</div>
         <div className="dialog-message">{v.detail}</div>
         {v.svnMessage && <pre className="gc-svn-message">{v.svnMessage}</pre>}
-        {outcome.notRestored.length > 0 && (
-          <>
-            <div className="dlg-warning">
-              {NOT_RESTORED_TITLE}。它们完整的内容在分支上；磁盘上现在是别人（agent、IDE）改过的版本，
-              请对比之后自己决定留哪一份。
-            </div>
-            <ul className="gc-not-restored">
-              {outcome.notRestored.map((f) => {
-                const tool = request.compare(f.path)
-                return (
-                  <li key={f.path}>
-                    <span className="gc-path">{f.path}</span>
-                    <span className="gc-muted">{f.reason}</span>
-                    {tool && (
-                      <button
-                        onClick={() => {
-                          setCompareError(null)
-                          tool.open().catch((err) => setCompareError(toErrorMessage(err)))
-                        }}
-                        title={`在 ${tool.label} 中对比分支版本与磁盘`}
-                      >
-                        对比
-                      </button>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
-          </>
-        )}
+        <NotRestoredList
+          title={RETRY_TITLE}
+          note="磁盘上现在还是只含这一组改动的版本，别在这时提交它们；完整的内容在分支上。"
+          files={outcome.notRestored.filter((f) => f.retry)}
+          request={request}
+          onError={setCompareError}
+        />
+        <NotRestoredList
+          title={NOT_RESTORED_TITLE}
+          note="它们完整的内容在分支上；磁盘上现在是别人（agent、IDE）改过的版本，请对比之后自己决定留哪一份。"
+          files={outcome.notRestored.filter((f) => !f.retry)}
+          request={request}
+          onError={setCompareError}
+        />
         {compareError && <Reveal className="dlg-warning">{compareError}</Reveal>}
         <div className="dialog-actions">
           <button className="primary" autoFocus onClick={onClose}>关闭</button>
         </div>
       </div>
     </div>
+  )
+}
+
+/** 结果视图里一段没写回的文件，带「对比」（分支版本对磁盘）。 */
+function NotRestoredList({
+  title,
+  note,
+  files,
+  request,
+  onError,
+}: {
+  title: string
+  note: string
+  files: NotRestored[]
+  request: GroupCommitRequest
+  onError: (message: string | null) => void
+}) {
+  if (files.length === 0) return null
+  return (
+    <>
+      <div className="dlg-warning">
+        {title}。{note}
+      </div>
+      <ul className="gc-not-restored">
+        {files.map((f) => {
+          const tool = request.compare(f.path)
+          return (
+            <li key={f.path}>
+              <span className="gc-path">{f.path}</span>
+              <span className="gc-muted">{f.reason}</span>
+              {tool && (
+                <button
+                  onClick={() => {
+                    onError(null)
+                    tool.open().catch((err) => onError(toErrorMessage(err)))
+                  }}
+                  title={`在 ${tool.label} 中对比分支版本与磁盘`}
+                >
+                  对比
+                </button>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+    </>
   )
 }

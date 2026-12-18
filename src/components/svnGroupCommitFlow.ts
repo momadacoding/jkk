@@ -11,7 +11,7 @@ import {
   svnGroupCommitContinue,
   svnGroupCommitPreview,
 } from '../store/repoStore'
-import type { GroupCommitOutcome } from '../engine/svnGroupCommit'
+import { needsRetry, type GroupCommitOutcome } from '../engine/svnGroupCommit'
 import type { GroupCommitRequest } from './GroupCommitDialog'
 import { createAfterSync, exclusive, runOnBanner, type SyncActionBusy } from './svnFlowShared'
 
@@ -61,8 +61,9 @@ export function createGroupCommitFlow(d: GroupCommitFlowDeps) {
         await afterSync()
       }
       // 提交成了：分支上这一组的提交要换成 SVN 上的这次提交。放开 `running` 之后再跟进（跟进自己要占它），
-      // 不等：结果视图先出来，跟进的冲突框、报告框随后盖在上面
-      if (outcome.kind === 'committed') void d.follow()
+      // 不等：结果视图先出来，跟进的冲突框、报告框随后盖在上面。有没写回的文件时 journal 还在，
+      // 跟进会被它挡回来：等用户在横幅上「恢复」写完再跟进
+      if (outcome.kind === 'committed' && !needsRetry(outcome)) void d.follow()
       return outcome
     },
     follow: d.follow,
@@ -90,7 +91,7 @@ export function createGroupCommitFlow(d: GroupCommitFlowDeps) {
     })
     if (!box.outcome) return
     d.show(request(undefined, box.outcome))
-    if (box.outcome.kind === 'committed') await d.follow()
+    if (box.outcome.kind === 'committed' && !needsRetry(box.outcome)) await d.follow()
   }
 
   return { openGroupCommit: open, handleGroupCommitContinue: resume }

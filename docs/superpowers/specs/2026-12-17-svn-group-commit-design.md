@@ -2,7 +2,7 @@
 
 > 状态：已定稿（2026-12-17 用户确认第 11 节全部按推荐）。实现计划：`docs/superpowers/plans/2026-12-17-svn-group-commit-pr1.md`。
 > 依据：jkk 0.11.1（master `c3b18f9`）代码；用户项目的只读统计；2026-12-16 本机临时目录实测
-> （lua-language-server 3.19.2、ast-grep 0.51.3、git 2.55.0.windows.5、项目自带的 LuaJIT 2.1.0-beta3）。
+> （lua-language-server、ast-grep、git、LuaJIT 的命令行行为；工具版本不记录，以使用者机器上的为准）。
 > 本文只做设计，没有改代码。下文用 featureA / featureB、`main.lua` 指代用户的场景；revision 号一律是占位。
 
 ## 0. 结论
@@ -11,7 +11,7 @@
 同一个文件里别的组的改动留在磁盘和分支上。不走「交付」。
 
 - 只要求**这次提交的文件**没过期、且它们的基线与工作副本一致（逐文件，见 4.2 第 3 步），仓库整体可以是混合版本。
-- 提交前做 5 层依赖检查（L0–L4），其中 3 层用外部工具（项目自带的 LuaJIT、lua-language-server、ast-grep），
+- 提交前做 5 层依赖检查（L0–L4），其中 3 层用外部工具（用户配置的 LuaJIT、lua-language-server、ast-grep），
   没装就跳过那一层并注明。
 - 分 3 个 PR 实现，合计约 8–8.5 天（第 9 节）。
 
@@ -134,10 +134,10 @@ TortoiseSVN 只要求这次提交的那几个文件没过期。用户现在的�
 | 层 | 查什么 | 工具 | 结论 | 没有工具时 |
 |---|---|---|---|---|
 | L0 文本依赖 | S 改了 U 加的行；S、U 改了同一行或相邻行 | `git merge-tree`（已有） | 拦 | 内置 |
-| L1 语法 | 只含 S 的文件能不能解析（拆开后 `function` / `end` 不配对等） | tree-sitter（编进 jkk）+ 项目自带的 LuaJIT | 拦 | 只用 tree-sitter |
+| L1 语法 | 只含 S 的文件能不能解析（拆开后 `function` / `end` 不配对等） | tree-sitter（编进 jkk）+ 用户配置的 LuaJIT | 拦 | 只用 tree-sitter |
 | L2 名字依赖 | S 新引用的名字只在 U 里定义 | tree-sitter 抽取 + `git grep` 定置信度 | 高置信：警告；低置信：提示 | 内置 |
 | L3 LuaLS 差分 | T 里新出现的 `undefined-global`、参数个数不符等 | `lua-language-server --check` | 警告 | 跳过，注明「未检查」 |
-| L4 项目约定 | 项目特有的定义 / 引用写法，例如 `class("Name", Base)` 用字符串定义类 | `ast-grep scan` + 规则文件 | 并入 L2 | 跳过，注明「未检查」 |
+| L4 项目约定 | 项目特有的定义 / 引用写法，例如调用某个函数、以字符串参数定义类 | `ast-grep scan` + 规则文件 | 并入 L2 | 跳过，注明「未检查」 |
 
 ### 5.1 L0 文本依赖
 
@@ -148,7 +148,7 @@ TortoiseSVN 只要求这次提交的那几个文件没过期。用户现在的�
 
 - F 里每个 `.lua` / `.cs` 分别解析 T、HEAD、BASE 三个版本。只有 T 出错、HEAD 和 BASE 都没错，才算拆分造成的。
 - tree-sitter（tree-sitter-lua、tree-sitter-c-sharp）：看 `ERROR` / `MISSING` 节点，给行号。
-- LuaJIT：用户项目运行时是 LuaJIT 2.1，项目自带同版本的 `luajit.exe`（2.1.0-beta3）。路径在 jkk 设置里按仓库填，
+- LuaJIT：项目运行时是 LuaJIT 时，用同一大版本的 luajit 可执行文件做精确检查。路径在 jkk 设置里按仓库填，
   jkk 代码不写死任何项目路径。
 - 调用方式（实测）：内容从 stdin 传入，chunk 名走环境变量 `JKK_CHUNK`，只编译不执行：
 
@@ -158,9 +158,9 @@ TortoiseSVN 只要求这次提交的那几个文件没过期。用户现在的�
 
   语法错误时退出码 1，stderr 形如 `main.lua:7: 'end' expected (to close 'function' at line 2) near '<eof>'`；
   内容里写 `os.exit(7)` 不会被执行；不需要临时文件。
-- 不要把文件路径当位置参数传给 luajit，那样它会执行这个文件。也不用 `luajit -b`：这份 exe 在别的工作目录下报
+- 不要把文件路径当位置参数传给 luajit，那样它会执行这个文件。也不用 `luajit -b`：有的 LuaJIT 发行包在别的工作目录下报
   `jit.* modules not installed`。
-- 不用本机的 luac 5.4：它认 5.3 起才有的 `//`、`&` 等写法，实测 `local a = 7 // 2` 它放行、LuaJIT 报错，会漏报。
+- 不用 Lua 5.4 的 luac：它认 5.3 起才有的 `//`、`&` 等写法，实测 `local a = 7 // 2` 它放行、LuaJIT 报错，会漏报。
 - 裁决：配了 LuaJIT 时以它为准；tree-sitter 只在没配时兜底，或用来补行号。
 
 ### 5.3 L2 名字依赖（主力）
@@ -174,7 +174,7 @@ TortoiseSVN 只要求这次提交的那几个文件没过期。用户现在的�
 
 - Lua 定义：`function a.b()`、`function a:b()`、`function g()`、`local function f()`、`X = …`（全局赋值）、`t.k = …`、
   表构造里的 `k = …`。Lua 引用：标识符、`.字段`、`:方法`。
-- C# 定义：类、方法、属性、字段、枚举成员。Lua 里 `CS.命名空间.类型.成员` 的各段当作引用，跨语言按名字匹配（xLua 从 Lua 调 C#）。
+- C# 定义：类、方法、属性、字段、枚举成员。Lua 里经桥接访问 C# 的点号链（命名空间、类型、成员）各段当作引用，跨语言按名字匹配。
 - 实测：在用户项目 HEAD 树上（约 6000 个 `.lua`，70 余 MB）`git grep` 查 1 个名字 363 ms；5 个名字一次查 `.lua` + `.cs` 729 ms。
 
 ### 5.4 L3 LuaLS 差分诊断
@@ -183,7 +183,7 @@ TortoiseSVN 只要求这次提交的那几个文件没过期。用户现在的�
   内存约 5 GB。
 - 做法：库模式。只诊断要提交的文件，项目其余部分当「库」：库里的文件只建索引、提供定义，不做诊断。
   1. 把 HEAD 树的 Lua 目录导出到临时目录（`git archive` 或 `checkout-index --prefix`，不碰工作副本），按 HEAD 树 OID 缓存。
-  2. 建一个小工作区，只放 F 里的 `.lua`；`.luarc.json` 从项目复制（`runtime.version` 已是 LuaJIT），
+  2. 建一个小工作区，只放 F 里的 `.lua`；`.luarc.json` 从项目复制，
      把 `workspace.library` 改成导出目录（去掉 F 里的文件，免得定义重复）。
   3. 跑 `lua-language-server --check=<小工作区> --checklevel=Warning --check_format=json --check_out_path=<文件>`，得到 HEAD 版本的诊断。
   4. 把小工作区里的文件换成 T 版本，库里 U 改过的文件也换成 T 版本（让 U 新加的定义消失），再跑一次。
@@ -200,19 +200,19 @@ TortoiseSVN 只要求这次提交的那几个文件没过期。用户现在的�
 
 ### 5.5 L4 ast-grep 项目约定规则
 
-- 为什么要：项目用 `local Foo = class("Foo", Base)` 定义类，类名以字符串登记成全局。LuaLS 认不出，项目的 `.luarc.json`
-  因此手工列了大量 `diagnostics.globals`；L2 只认语法上的定义，也认不出。规则文件让这类约定不改 jkk 代码就能加进来。
+- 为什么要：有的项目调用一个函数、以字符串参数定义类，类名在运行时登记成全局。LuaLS 认不出，只能在 `.luarc.json`
+  里手工列 `diagnostics.globals`；L2 只认语法上的定义，也认不出。规则文件让这类约定不改 jkk 代码就能加进来。
 - 做法：规则文件放在 jkk 的仓库配置里（不进 SVN），每条规则用 `metadata.role` 标 `define` 或 `reference`，用 `$NAME`
   捕获名字（去掉引号）。jkk 对 T、HEAD、BASE 三个版本的相关文件跑
   `ast-grep scan --rule <文件> --json=stream --include-metadata`，结果并入 L2 的 N_U 与 R_S。
-- 实测（ast-grep 0.51.3）：下面这条规则在合成文件上抓到 `"Panel"`，输出里带 `ruleId` 和 `metadata`；
+- 实测（ast-grep，合成文件；`Alpha` 是占位，代表项目里定义类的那个函数）：下面这条规则在合成文件上抓到 `"Panel"`，输出里带 `ruleId` 和 `metadata`；
   `-p 'function $T.$N($$$A) $$$B end'` 抓到 `Util.NewFromB`，`-p '$O:$N($$$A)'` 抓到 `self.view:NewMethodFromB`。
 
 ```yaml
 id: class-define
 language: lua
 rule:
-  pattern: class($NAME, $$$REST)
+  pattern: Alpha($NAME, $$$REST)
 metadata:
   role: define
 ```
@@ -235,7 +235,7 @@ metadata:
 | tree-sitter | Rust crate | L1、L2 解析 | 必需 |
 | tree-sitter-lua | Rust crate（C 语法，构建时由 cc 编译） | Lua 语法 | 必需 |
 | tree-sitter-c-sharp | Rust crate | C# 语法与定义 | 必需 |
-| LuaJIT 2.1 | 外部可执行文件（项目自带） | L1 精确语法 | 只用 tree-sitter |
+| LuaJIT | 外部可执行文件（用户配置路径） | L1 精确语法 | 只用 tree-sitter |
 | lua-language-server | 外部可执行文件 | L3 | L3 跳过 |
 | ast-grep | 外部可执行文件 | L4 | L4 跳过 |
 
@@ -303,7 +303,7 @@ metadata:
 | 17 | L1：拆分后少了 `end` | 拦，给行号 |
 | 18 | L2：A 调 `Util.NewFromB`（只在 B 里定义）；A 调 `Show`（别处也有） | 前者高置信警告；后者低置信提示 |
 | 19 | L3：A 用了 B 新加的全局函数 | 警告；没装 LuaLS 时显示「L3 未检查」 |
-| 20 | L4：A 用了 B 用 `class("X", Base)` 新定义的类 | 警告 |
+| 20 | L4：A 用了 B 按项目约定（规则文件描述的写法）新定义的类 | 警告 |
 
 ## 11. 决定（2026-12-17 用户确认，全部按推荐）
 

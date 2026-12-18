@@ -589,6 +589,12 @@ describe('按组提交留下的记录（计划 2026-12-17-svn-group-commit-pr1 T
     expect(describeUnfinishedSync(group('group-committing'))!.detail).toMatch(/服务器上查/)
   })
 
+  it('group-restoring 不断言「已经提交」：拿不准的提交也停在这个阶段', () => {
+    const detail = describeUnfinishedSync(group('group-restoring'))!.detail
+    expect(detail).not.toMatch(/^已经提交到 SVN/)
+    expect(detail).toMatch(/还没查清/)
+  })
+
   it('认不出的阶段：没有按钮，说明认不出，不套用更新的文案', () => {
     // 别的版本写的记录可能带着这一版不认识的阶段名；拿它去调「恢复」后端会以 unknown_phase 拒绝
     const b = describeUnfinishedSync(group('rebase'))!

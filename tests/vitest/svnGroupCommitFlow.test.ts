@@ -128,6 +128,18 @@ describe('框里的提交', () => {
     expect(log.some((l) => l.startsWith('follow'))).toBe(false)
   })
 
+  it('提交了但有写不回去的文件：记录还在，跟进会被它挡回来，先不跟进', async () => {
+    const log: string[] = []
+    const { d, shown } = deps(log)
+    vi.mocked(store.svnGroupCommit).mockResolvedValue({
+      ...committed,
+      notRestored: [{ path: 'Code/main.lua', headBlob: 'h', reason: 'r', retry: true }],
+    } as GroupCommitOutcome)
+    await commitVia(d, shown)
+    await Promise.resolve()
+    expect(log.some((l) => l.startsWith('follow'))).toBe(false)
+  })
+
   it('后端报错：放开 running、照样刷新（记录可能留下了），错误抛回给框，不跟进', async () => {
     const log: string[] = []
     const { d, shown } = deps(log)
@@ -164,6 +176,18 @@ describe('handleGroupCommitContinue（横幅「恢复」）', () => {
       'show:committed:',
       'follow:running=false',
     ])
+  })
+
+  it('恢复后仍有写不回去的文件：显示结果，不跟进', async () => {
+    const log: string[] = []
+    const { d } = deps(log)
+    vi.mocked(store.svnGroupCommitContinue).mockResolvedValue({
+      ...committed,
+      notRestored: [{ path: 'Code/main.lua', headBlob: 'h', reason: 'r', retry: true }],
+    } as GroupCommitOutcome)
+    await createGroupCommitFlow(d).handleGroupCommitContinue()
+    expect(log).toContain('show:committed:')
+    expect(log.some((l) => l.startsWith('follow'))).toBe(false)
   })
 
   it('恢复失败：进错误条，不开框，不跟进', async () => {

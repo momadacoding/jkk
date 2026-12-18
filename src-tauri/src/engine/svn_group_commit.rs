@@ -20,7 +20,7 @@ use crate::engine::svn_group_record::{
 };
 use crate::engine::svn_journal::{self, Flow, GroupJournal, GroupJournalFile, Journal, Phase};
 use crate::engine::svn_lock;
-use crate::engine::svn_preflight::svn_targets;
+use crate::engine::svn_preflight::{find_operation_in_progress, svn_targets, InProgress};
 use crate::engine::svn_pristine::{cat_base, BaseContent};
 use crate::engine::svn_replay::{
     commits_between, no_resolved, no_superseded, replay_onto, ReplayCodes, ReplayCommit,
@@ -36,7 +36,7 @@ use crate::engine::svn_sync_in::new_opid;
 use crate::engine::svn_sync_out::{classify_commit_failure, commit_targets, CommitFailure};
 use crate::engine::svn_sync_out_check::DeliverChange;
 use crate::engine::svn_util::now_secs;
-use crate::engine::svn_wc::peg_safe;
+use crate::engine::svn_wc::{enumerate_wcs, peg_safe};
 use crate::engine::svn_xml::{
     parse_info, parse_info_schedules, parse_out_of_date, parse_revprop_revs, parse_status_entries,
 };
@@ -324,6 +324,9 @@ pub struct GroupCommitPreview {
 /// 没有 T，后面的检查都无从谈起，直接返回。
 pub fn preview_group_commit(repo: &str, selected: &[String]) -> Result<GroupCommitPreview> {
     svn_lock::assert_not_syncing(repo)?;
+    // 同 `preview_sync_out`：锁外跑 svn info / status / cat，期间开始的同步拿锁后等它读完
+    // （独立 review 第 8 条）。锁内的 G0 直接调 `preview_inner`，不走这里
+    let _read = svn_lock::background_read(repo)?;
     if svn_journal::read(repo)?.is_some() {
         return Err(unfinished());
     }
@@ -587,6 +590,9 @@ pub struct NotRestored {
     pub path: String,
     pub head_blob: String,
     pub reason: String,
+    /// 写回失败（被占用、只读），磁盘上还是只含这一组的版本。有这样的文件时 journal 留着，
+    /// 横幅上「恢复」会再写一次（独立 review 第 3 条：原来照样删 journal，磁盘就停在 T 上）。
+    pub retry: bool,
 }
 
 /// 一次按组提交（或恢复）的结局。
@@ -628,6 +634,8 @@ impl<F: Fn(GroupStep, &str)> GroupProbe for F {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupStep {
+    /// journal 已落盘、新增文件已登记，G2 写 T 之前（`group-writing`）。
+    Journaled,
     /// G2 完成：F 已是 T（`group-writing`）。
     Written,
     /// `group-committing` 已落盘，`svn commit` 之前。
@@ -742,6 +750,8 @@ pub fn run_group_commit_probed(
         }
     }
 
+    probe.at(GroupStep::Journaled, repo);
+
     // G2
     if let Err(e) = write_targets(repo, group(&j)?) {
         return abandon(repo, &j, e);
@@ -787,11 +797,9 @@ pub fn run_group_commit_probed(
             return abandon(repo, &j, e);
         }
     };
-    let rev = if out.code == 0 {
-        parse_committed_rev(&out.stdout)
-    } else {
-        None
-    };
+    // 非零退出但 stdout 里已有「Committed revision N」（例如提交后的工作副本收尾失败）：
+    // 服务器上已经有了，直接按已提交收尾，不必绕一圈「拿不准」（独立 review 第 9 条）
+    let rev = parse_committed_rev(&out.stdout);
     match rev {
         Some(rev) => {
             j.committed_rev = Some(rev);
@@ -864,6 +872,18 @@ pub fn resume_group_commit(repo: &str) -> Result<GroupCommitOutcome> {
                     group_mut(&mut j)?.commit_unknown = false;
                     svn_journal::write(repo, &j)?;
                     finish_committed(repo, &j, rev)
+                }
+                Found::No if wc_still_locked(repo) => {
+                    set_unknown(&mut j);
+                    svn_journal::write(repo, &j)?;
+                    Ok(GroupCommitOutcome::Unknown {
+                        message: "服务器上暂时没有这次提交，但工作副本还锁着：上一次的 svn commit \
+                                  可能还在后台跑（程序崩溃时它不会跟着退出）。这时写回磁盘，正在发送的文件\
+                                  可能带上别的组的改动，所以什么都没动，记录已保留。等一会儿再点「恢复」；\
+                                  确认没有 svn 在跑时，先用 TortoiseSVN 对工作副本做 Clean up。"
+                            .into(),
+                        not_restored: Vec::new(),
+                    })
                 }
                 Found::No => {
                     j.phase = Phase::GroupWriting;
@@ -1029,8 +1049,22 @@ enum Found {
 }
 
 /// 服务器上有没有带着本次 opid 的 revision（`svn log -r HEAD:<提交前的 revision>`）。
+///
+/// 先问 `log_path`；它在服务器上已经被删或移走时 svn 报 E160013，每次都查不出来，记录就永远
+/// 卡着更新、交付、跟进（独立 review 第 5 条）。这时改问工作副本根：范围相同，提交改到的路径
+/// 都在它下面。
 fn find_commit(repo: &str, g: &GroupJournal, opid: &str) -> Found {
-    let range = format!("HEAD:{}", g.log_rev);
+    match log_opid(repo, &g.log_path, g.log_rev, opid) {
+        Found::CannotTell(why) if g.log_path != "." => match log_opid(repo, ".", g.log_rev, opid) {
+            Found::CannotTell(_) => Found::CannotTell(why),
+            found => found,
+        },
+        found => found,
+    }
+}
+
+fn log_opid(repo: &str, path: &str, rev: u64, opid: &str) -> Found {
+    let range = format!("HEAD:{rev}");
     let out = match run_svn_code(
         repo,
         &[
@@ -1042,7 +1076,7 @@ fn find_commit(repo: &str, g: &GroupJournal, opid: &str) -> Found {
             "-r",
             &range,
             "--",
-            &peg_safe(&g.log_path),
+            &peg_safe(path),
         ],
     ) {
         Ok(o) => o,
@@ -1059,6 +1093,25 @@ fn find_commit(repo: &str, g: &GroupJournal, opid: &str) -> Found {
 
 /// G2：把 F 写成 T。写完逐个核对；有一个不对就整体报错，由调用方写回。
 fn write_targets(repo: &str, g: &GroupJournal) -> Result<()> {
+    // 写之前逐个再核对磁盘 == G0 存下的原始字节：G0 之后还有 svn status、journal、svn add，
+    // 这几秒里 agent / IDE 存了文件，覆盖成 T 之后 G4 会写回旧字节，改动无声丢失（独立 review
+    // 第 4 条）。只有 S 改过的文件也查：不写它，但 svn commit 会把被改过的内容交上去
+    let changed: Vec<String> = g
+        .files
+        .iter()
+        .filter(|f| disk_raw_hash(repo, &f.path).as_deref() != Some(f.raw_blob.as_str()))
+        .map(|f| f.path.clone())
+        .collect();
+    if !changed.is_empty() {
+        return Err(GitError::new(
+            "svn_group_changed_on_disk",
+            format!(
+                "确认之后这些文件又被改过（agent、IDE 或热重载）：\n{}\n\
+                 这里停下，没有写任何文件，服务器上什么都没有发生。请先提交这些改动，再按组提交。",
+                list_paths(&changed)
+            ),
+        ));
+    }
     for f in &g.files {
         if f.target_blob == f.head_blob {
             continue; // 这个文件只有 S 改过，磁盘本来就是 T
@@ -1095,6 +1148,31 @@ fn write_targets(repo: &str, g: &GroupJournal) -> Result<()> {
     Ok(())
 }
 
+/// 磁盘上的原始字节（不过过滤器）的 blob id；读不了时 `None`。与 [`save_raw`] 同一口径。
+fn disk_raw_hash(repo: &str, rel: &str) -> Option<String> {
+    let bytes = std::fs::read(Path::new(repo).join(rel)).ok()?;
+    run_git_stdin(repo, &["hash-object", "--no-filters", "--stdin"], &bytes)
+        .ok()
+        .map(|o| o.trim().to_string())
+}
+
+/// 工作副本根或白名单里的工作副本上有没释放的写锁。拿不准（命令失败）按「锁着」算：
+/// 这里放行的代价是可能把别的组的改动交上去。
+fn wc_still_locked(repo: &str) -> bool {
+    let Ok(cfg) = read_config(repo) else {
+        return true;
+    };
+    let Ok(wcs) = enumerate_wcs(repo, &cfg.whitelist) else {
+        return true;
+    };
+    // 只认写锁。`Incomplete`（上次 update 没跑完）与这次提交无关，算进来会卡死：
+    // 补跑 update 要先收掉这条记录
+    matches!(
+        find_operation_in_progress(repo, &wcs),
+        Ok(Some(InProgress::Locked(_))) | Err(_)
+    )
+}
+
 /// G4 / 恢复：磁盘 == T 的写回原始字节；== HEAD 的不动；其余不动并列出。可以重复执行。
 fn restore_disk(repo: &str, g: &GroupJournal) -> Vec<NotRestored> {
     let paths: Vec<String> = g.files.iter().map(|f| f.path.clone()).collect();
@@ -1105,6 +1183,7 @@ fn restore_disk(repo: &str, g: &GroupJournal) -> Vec<NotRestored> {
             path: f.path.clone(),
             head_blob: f.head_blob.clone(),
             reason: reason.to_string(),
+            retry: false,
         };
         match d.as_deref() {
             Some(d) if d == f.head_blob => {}
@@ -1118,7 +1197,13 @@ fn restore_disk(repo: &str, g: &GroupJournal) -> Vec<NotRestored> {
                             not_restored.push(miss("写回之后内容不对，可能被别的程序同时改了。"));
                         }
                     }
-                    Err(e) => not_restored.push(miss(&format!("写不回去：{}", e.message))),
+                    Err(e) => not_restored.push(NotRestored {
+                        retry: true,
+                        ..miss(&format!(
+                            "写不回去（{}）。磁盘上现在是只含这一组改动的版本；关掉占用它的程序后点横幅上的「恢复」再写。",
+                            e.message
+                        ))
+                    }),
                 }
             }
             Some(_) => not_restored.push(miss(
@@ -1141,8 +1226,19 @@ fn replace_file(repo: &str, rel: &str, bytes: &[u8]) -> Result<()> {
     let perms = std::fs::metadata(&path).ok().map(|m| m.permissions());
     let r = (|| -> std::io::Result<()> {
         std::fs::write(&tmp, bytes)?;
-        if let Some(p) = perms {
-            std::fs::set_permissions(&tmp, p)?;
+        if let Some(p) = &perms {
+            std::fs::set_permissions(&tmp, p.clone())?;
+            // Windows 上改名覆盖只读文件会 ACCESS_DENIED。svn:needs-lock 的文件提交后 svn 会把它
+            // 重新设成只读，写回就一直失败（独立 review 第 3 条）。先去掉目标的只读位，
+            // 新文件（tmp）带着原来的只读位换上去。Unix 上改名看目录权限，不需要
+            #[cfg(windows)]
+            if p.readonly() {
+                let mut w = p.clone();
+                // 只清 Windows 的只读属性，不是 Unix 上那种「所有人可写」，lint 的担心不适用
+                #[allow(clippy::permissions_set_readonly_false)]
+                w.set_readonly(false);
+                std::fs::set_permissions(&path, w)?;
+            }
         }
         std::fs::rename(&tmp, &path)
     })();
@@ -1162,8 +1258,15 @@ fn not_committed(repo: &str, j: &Journal) -> Result<Vec<NotRestored>> {
         let targets = svn_targets(repo, &cfg.whitelist)?;
         unstage(repo, &targets, &j.svn_status_before)?;
     }
-    svn_journal::remove(repo)?;
+    if !needs_retry(&not_restored) {
+        svn_journal::remove(repo)?;
+    }
     Ok(not_restored)
+}
+
+/// 有写回失败的文件：journal 留着（phase 不变），「恢复」重走写回。
+fn needs_retry(not_restored: &[NotRestored]) -> bool {
+    not_restored.iter().any(|n| n.retry)
 }
 
 /// 提交之前就失败了：收拾干净后把原因原样交出去。收拾本身失败时 journal 留着，两个原因一起报。
@@ -1173,14 +1276,19 @@ fn abandon(repo: &str, j: &Journal, cause: GitError) -> Result<GroupCommitOutcom
         Ok(not_restored) => Err(GitError::new(
             &cause.code,
             format!(
-                "{}\n另外这些文件没能写回：\n{}",
+                "{}\n另外这些文件没能写回：\n{}{}",
                 cause.message,
                 list_paths(
                     &not_restored
                         .iter()
                         .map(|n| n.path.clone())
                         .collect::<Vec<_>>()
-                )
+                ),
+                if needs_retry(&not_restored) {
+                    "\n记录已保留：关掉占用它们的程序后，点横幅上的「恢复」再写。"
+                } else {
+                    ""
+                }
             ),
         )),
         Err(e) => Err(GitError::new(
@@ -1209,7 +1317,11 @@ fn finish_committed(repo: &str, j: &Journal, rev: u64) -> Result<GroupCommitOutc
             commits: g.commits.clone(),
         },
     )?;
-    svn_journal::remove(repo)?;
+    // 记录照写（提交确实发生了，按 opid 覆盖写，重复无害）；写回没完成时 journal 留着，
+    // 跟进被它挡住，「恢复」写回之后再走到这里删掉
+    if !needs_retry(&not_restored) {
+        svn_journal::remove(repo)?;
+    }
     Ok(GroupCommitOutcome::Committed {
         rev,
         files: g.files.iter().map(|f| f.path.clone()).collect(),

@@ -388,6 +388,34 @@ fn baseline_behind_when_tortoisesvn_committed_the_file_and_follow_has_not_run() 
 }
 
 #[test]
+fn baseline_behind_when_tortoisesvn_updated_the_file_and_follow_has_not_run() {
+    // 计划 Task 2 点名的形态（独立 review 第 2 条：原来只测了 TortoiseSVN 提交）：同事改了第 14 行，
+    // 用户在 TortoiseSVN 里只更新了这一个文件，跟进没跑。工作副本里 F 的 revision 比基线新
+    let (fx, base, ca, _) = two_groups();
+    fx.colleague_commits(F, &text(&edit(&base, &[(14, "colleague14")])));
+    svn_cmd(&fx.wc(), &["update", "-q", "--non-interactive", "--", F]);
+    assert!(
+        disk(&fx, F).contains("colleague14"),
+        "svn 把同事的改动合进了磁盘"
+    );
+    let p = preview(&fx, &[&ca]);
+    assert!(
+        p.blockers.contains(&Blocker::BaselineBehind {
+            files: vec![F.to_string()]
+        }),
+        "{:?}",
+        p.blockers
+    );
+    assert!(
+        !p.blockers
+            .iter()
+            .any(|b| matches!(b, Blocker::Stale { .. })),
+        "更新过就不算过期：{:?}",
+        p.blockers
+    );
+}
+
+#[test]
 fn baseline_behind_when_the_added_file_is_already_versioned() {
     let (fx, _) = seeded();
     write(&fx, "Code/New.cs", "new\n");
@@ -942,14 +970,124 @@ fn commit_whose_answer_was_lost_is_found_by_its_opid() {
     let (fx, _, ca, _) = two_groups();
     let server = server_head(&fx);
     crash_at(&fx, &[&ca], GroupStep::Committed);
-    let mut j = journal(&fx).unwrap();
-    j.committed_rev = None;
-    j.phase = Phase::GroupCommitting;
-    svn_journal::write(&fx.wc_str(), &j).unwrap();
+    lose_the_answer(&fx, server);
     let rev = committed_rev(&resume_group_commit(&fx.wc_str()).unwrap());
     assert_eq!(rev, server + 1);
     assert_eq!(read_records(&fx.wc_str())[0].rev, rev);
     assert!(journal(&fx).is_none());
+}
+
+/// 把「提交后、写回前崩溃」改成「答复丢了」的真实形态：journal 里没有 revision、停在
+/// group-committing；工作副本里 F 的 BASE 还是提交前的 revision（svn 没来得及做提交后的
+/// 收尾），磁盘仍是 T（独立 review 第 11 条：原来 BASE 已经前进，测的不是这个形态）。
+fn lose_the_answer(fx: &SvnFixture, old_rev: u64) {
+    let mut j = journal(fx).unwrap();
+    j.committed_rev = None;
+    j.phase = Phase::GroupCommitting;
+    svn_journal::write(&fx.wc_str(), &j).unwrap();
+    let t = std::fs::read(fx.wc().join(F)).unwrap();
+    svn_out(&fx.wc(), &["update", "-q", "-r", &old_rev.to_string(), F]);
+    std::fs::write(fx.wc().join(F), &t).unwrap();
+    assert_eq!(svn_item(fx, F), "modified", "BASE 回到提交前，磁盘是 T");
+}
+
+#[test]
+fn lost_answer_is_found_even_after_the_probe_path_was_removed_on_the_server() {
+    // 独立 review 第 5 条：查证用的路径在服务器上被删了，对它 svn log 每次都 E160013，
+    // 原来就永远「拿不准」，记录卡住更新、交付、跟进。改问工作副本根
+    let (fx, _, ca, _) = two_groups();
+    let server = server_head(&fx);
+    crash_at(&fx, &[&ca], GroupStep::Committed);
+    lose_the_answer(&fx, server);
+    let url = format!("{}/{F}", file_url(&fx.repo()));
+    svn_out(fx.path(), &["rm", "-q", "-m", "colleague removed it", &url]);
+    let rev = committed_rev(&resume_group_commit(&fx.wc_str()).unwrap());
+    assert_eq!(rev, server + 1);
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn file_saved_after_confirming_is_not_overwritten() {
+    // 独立 review 第 4 条：G0 核对之后、写 T 之前，agent / IDE 存了文件。原来照样覆盖成 T，
+    // 写回时写的是 G0 存下的旧字节，这次保存无声丢失
+    let (fx, _, ca, _) = two_groups();
+    let server = server_head(&fx);
+    let p = preview(&fx, &[&ca]);
+    let e = run_group_commit_probed(
+        &fx.wc_str(),
+        &expect_from(&p, &[&ca], "m"),
+        &|s: GroupStep, repo: &str| {
+            if s == GroupStep::Journaled {
+                std::fs::write(std::path::Path::new(repo).join(F), "saved by agent\n").unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "svn_group_changed_on_disk", "{}", e.message);
+    assert_eq!(disk(&fx, F), "saved by agent\n");
+    assert_eq!(server_head(&fx), server);
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn failed_write_back_keeps_the_journal_and_resume_writes_it_again() {
+    // 独立 review 第 3 条：写回失败（被占用、只读）时原来照样删 journal，磁盘停在只含这一组的
+    // 版本上，「恢复」也没了。用占住临时文件名的目录让写回失败（容器里是 root，改权限挡不住）
+    let (fx, base, ca, _) = two_groups();
+    let before = disk(&fx, F);
+    let server = server_head(&fx);
+    let (dir, name) = F.rsplit_once('/').unwrap_or(("", F));
+    let blocker = fx
+        .wc()
+        .join(dir)
+        .join(format!(".{name}.mygitclient-{}.tmp", std::process::id()));
+    let p = preview(&fx, &[&ca]);
+    let blocker2 = blocker.clone();
+    let o = run_group_commit_probed(
+        &fx.wc_str(),
+        &expect_from(&p, &[&ca], "m"),
+        &move |s: GroupStep, _: &str| {
+            if s == GroupStep::Committed {
+                std::fs::create_dir(&blocker2).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    match &o {
+        GroupCommitOutcome::Committed { not_restored, .. } => {
+            assert_eq!(not_restored.len(), 1, "{not_restored:?}");
+            assert!(not_restored[0].retry, "{not_restored:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        disk(&fx, F),
+        text(&edit(&base, &[(2, "A2"), (3, "A3")])),
+        "磁盘还停在 T"
+    );
+    let j = journal(&fx).expect("journal 留着，「恢复」才能再写");
+    assert_eq!(j.phase, Phase::GroupRestoring);
+    assert_eq!(j.committed_rev, Some(server + 1));
+    assert_eq!(
+        read_records(&fx.wc_str()).len(),
+        1,
+        "提交确实发生了，记录照写"
+    );
+
+    std::fs::remove_dir(&blocker).unwrap();
+    match resume_group_commit(&fx.wc_str()).unwrap() {
+        GroupCommitOutcome::Committed {
+            rev, not_restored, ..
+        } => {
+            assert_eq!(rev, server + 1);
+            assert!(not_restored.is_empty(), "{not_restored:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(disk(&fx, F), before);
+    assert!(journal(&fx).is_none());
+    assert_eq!(read_records(&fx.wc_str()).len(), 1);
+    assert_eq!(server_head(&fx), server + 1, "恢复不会再提交一次");
 }
 
 #[test]
@@ -1165,7 +1303,7 @@ fn json_shapes_match_the_frontend_types() {
         serde_json::to_value(&cand).unwrap(),
         json!({ "oid": "a", "summary": "[featureA] x", "localOnly": true, "merge": false })
     );
-    let blockers = vec![
+    let blockers = [
         Blocker::TextConflict {
             commit: "c".into(),
             files: vec!["Code/main.lua".into()],
@@ -1227,13 +1365,14 @@ fn json_shapes_match_the_frontend_types() {
             path: "Code/A.lua".into(),
             head_blob: "x".into(),
             reason: "r".into(),
+            retry: true,
         }],
     };
     assert_eq!(
         serde_json::to_value(&outcome).unwrap(),
         json!({
             "kind": "committed", "rev": 1251, "files": ["Code/A.lua"],
-            "notRestored": [{ "path": "Code/A.lua", "headBlob": "x", "reason": "r" }]
+            "notRestored": [{ "path": "Code/A.lua", "headBlob": "x", "reason": "r", "retry": true }]
         })
     );
     for (o, kind) in [
