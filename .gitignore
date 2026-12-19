@@ -11,3 +11,6 @@ src-tauri/target/
 # 这几十个文件一个也用不上，但每次重跑都会冒出来
 src-tauri/icons/ios/
 src-tauri/icons/android/
+
+# GUI 原型（独立 cargo workspace）的构建产物
+prototypes/gui-spike/target/

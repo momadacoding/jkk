@@ -1,0 +1,21 @@
+# GUI 框架评估原型：独立 workspace，与 src-tauri 完全隔离。
+# 见 docs/superpowers/plans/2026-12-18-rust-gui-spike.md
+[workspace]
+resolver = "3"
+members = ["common", "gpui-proto", "iced-proto"]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+[workspace.dependencies]
+git2 = "0.20"
+common = { path = "common", package = "gui-spike-common" }
+
+# 测量要看真实性能：dev 也开优化，避免拿 debug 构建下结论
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+debug = "line-tables-only"

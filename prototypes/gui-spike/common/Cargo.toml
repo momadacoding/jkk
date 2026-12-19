@@ -1,0 +1,8 @@
+[package]
+name = "gui-spike-common"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+git2.workspace = true
