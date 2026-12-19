@@ -75,6 +75,12 @@ import type { BaselineMismatch } from '../engine/svnMismatch'
 import type { SyncInExpect, SyncInOutcome, SyncInPreview } from '../engine/svnSyncIn'
 import type { ResolveChoice, SvnConflict } from '../engine/svnConflicts'
 import type { SyncOutExpect, SyncOutOutcome, SyncOutPreview } from '../engine/svnSyncOut'
+import type {
+  GroupCandidate,
+  GroupCommitExpect,
+  GroupCommitOutcome,
+  GroupCommitPreview,
+} from '../engine/svnGroupCommit'
 import { nextSelection } from '../engine/selection'
 
 /** 首屏与每次「加载更多」拉多少条（spec §10.2：不做无限滚动）。 */
@@ -618,6 +624,26 @@ export function svnSyncOutContinue(path: string): Promise<SyncOutOutcome> {
 
 export function svnSyncOutAbort(path: string): Promise<SyncOutOutcome> {
   return invoke<SyncOutOutcome>('svn_sync_out_abort', { path })
+}
+
+/** 按组提交：`svn/base..HEAD` 里的本地提交，从旧到新。纯读。 */
+export function svnGroupCommitCandidates(path: string): Promise<GroupCandidate[]> {
+  return invoke<GroupCandidate[]>('svn_group_commit_candidates', { path })
+}
+
+/** 按组提交的预检。只读，但会跑 `svn status -u`（走网络）。 */
+export function svnGroupCommitPreview(path: string, commits: string[]): Promise<GroupCommitPreview> {
+  return invoke<GroupCommitPreview>('svn_group_commit_preview', { path, commits })
+}
+
+/** 按组提交。`expect` 的字段名是 camelCase，与后端 `GroupCommitExpect` 对齐（AGENTS.md §7.3）。 */
+export function svnGroupCommit(path: string, expect: GroupCommitExpect): Promise<GroupCommitOutcome> {
+  return invoke<GroupCommitOutcome>('svn_group_commit', { path, expect })
+}
+
+/** 横幅上的「恢复」：按 journal 的阶段与服务器上的事实收尾或写回原样。 */
+export function svnGroupCommitContinue(path: string): Promise<GroupCommitOutcome> {
+  return invoke<GroupCommitOutcome>('svn_group_commit_continue', { path })
 }
 
 /**

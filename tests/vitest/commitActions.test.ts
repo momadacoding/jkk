@@ -187,3 +187,33 @@ describe('planCommitCommand', () => {
     }
   })
 })
+
+describe('commitMenu：按组提交的入口（计划 2026-12-17-svn-group-commit-pr1 Task 6）', () => {
+  const svn = { ...ALL_CAPABILITIES, vcs: 'svn' as const }
+  const local = (message: string, extra: Partial<CommitNode> = {}): CommitNode => ({
+    ...commit,
+    message,
+    ...extra,
+  })
+  const entry = (c: CommitNode) =>
+    commitMenu(c, { isHead: false, caps: svn }).find((e) => e.action === 'group-commit')
+
+  it('带前缀的本地提交：点名这一组', () => {
+    expect(entry(local('[featureA] 加入口按钮\n\n正文'))?.label).toBe('按组提交「featureA」…')
+  })
+
+  it('组名只看首行：正文里的 [x] 不算', () => {
+    expect(entry(local('加入口按钮\n\n[featureA] 正文'))).toBeUndefined()
+  })
+
+  it('没有前缀、仅本地、SVN 节点、git 仓库都没有这一项', () => {
+    expect(entry(local('加入口按钮'))).toBeUndefined()
+    expect(entry(local('[featureA] x', { localOnly: true }))).toBeUndefined()
+    expect(entry(local('[featureA] x', { vcs: 'svn', svnRev: 1240, id: 'svn:1240' }))).toBeUndefined()
+    expect(
+      commitMenu(local('[featureA] x'), { isHead: false, caps: ALL_CAPABILITIES }).some(
+        (e) => e.action === 'group-commit',
+      ),
+    ).toBe(false)
+  })
+})

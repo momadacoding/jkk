@@ -1488,6 +1488,282 @@ body {
   border-color: #4fc3f7;
 }
 
+/* ---------- 按组提交（GroupCommitDialog） ---------- */
+
+/*
+ * 左栏选组、右栏看这一组。两栏各自滚，框本身限高：组再多、文件再多，按钮条也在原地。
+ * 宽度给到 860px：右栏要放得下长路径与提交说明，窗口窄时随 max-width: 90vw 收。
+ */
+.gc-dialog {
+  width: 860px;
+  gap: 10px;
+}
+
+/*
+ * 两行：上面左栏组、右栏明细（各自滚），下面右栏是提交说明（不随明细滚）。
+ * 行高用 minmax(0, 1fr)：不写的话行跟着内容长，限高只限住了 grid 自己，两栏照样溢出到下面的说明上。
+ * 整块限高、但不许被压到看不见：窗口很矮时让 .dialog 整框滚。
+ */
+.gc-body {
+  display: grid;
+  grid-template-columns: minmax(160px, 220px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 8px 12px;
+  flex: 0 1 auto;
+  height: 66vh;
+  min-height: 300px;
+}
+
+.gc-groups {
+  grid-row: 1 / span 2;
+}
+
+.gc-compose {
+  grid-column: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gc-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+  border-right: 1px solid #3a3a3a;
+}
+
+.gc-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  padding: 6px 8px;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.gc-group:hover:not(:disabled) {
+  background: #333;
+}
+
+.gc-group.active {
+  background: #263a47;
+  border-color: #4fc3f7;
+}
+
+.gc-group:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.gc-group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gc-group-count {
+  min-width: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: #3a3a3a;
+  color: #ccc;
+  font-size: 11px;
+  text-align: center;
+}
+
+.gc-group-local {
+  grid-column: 1 / -1;
+  color: #888;
+  font-size: 11px;
+}
+
+.gc-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.gc-section-title {
+  margin-top: 6px;
+  /* 组名可能很长：任意位置断行，不撑出横向滚动条 */
+  overflow-wrap: anywhere;
+  font-weight: 600;
+  color: #bbb;
+}
+
+.gc-section-title:first-child {
+  margin-top: 0;
+}
+
+.gc-commits,
+.gc-files,
+.gc-blockers,
+.gc-not-restored {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.gc-commits code {
+  color: #9cdcfe;
+}
+
+.gc-files {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  color: #ddd;
+}
+
+.gc-files li,
+.gc-commits li,
+.gc-not-restored li {
+  /* 路径、说明都可能很长：任意位置断行，不撑出横向滚动条 */
+  overflow-wrap: anywhere;
+}
+
+.gc-status {
+  display: inline-block;
+  width: 1.2em;
+  font-weight: 600;
+  color: #81c784;
+}
+
+.gc-blockers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 这个框没有头部图标：说明、警告、进度不缩进到图标下面（.dlg-* 默认缩进 54px） */
+.gc-dialog .dlg-warning,
+.gc-dialog .dlg-note,
+.gc-dialog .dlg-progress {
+  margin-left: 0;
+}
+
+.gc-blockers .gc-files {
+  margin-top: 4px;
+}
+
+.gc-follow {
+  margin: 6px 0 2px;
+}
+
+/* 「展开其余 N 个」：长得像链接，不和「先跟进」抢主次 */
+.gc-link {
+  display: block;
+  margin-top: 2px;
+  padding: 0;
+  background: none;
+  border: none;
+  color: #4fc3f7;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.gc-link:hover {
+  text-decoration: underline;
+}
+
+.gc-ok {
+  color: #81c784;
+}
+
+.gc-muted {
+  color: #888;
+}
+
+.gc-message {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 72px;
+  padding: 6px 8px;
+  background: #1e1e1e;
+  border: 1px solid #555;
+  border-radius: 3px;
+  color: var(--fg);
+  font: inherit;
+  resize: vertical;
+}
+
+.gc-message:focus {
+  outline: none;
+  border-color: #4fc3f7;
+}
+
+/* 按钮条左边那句「为什么不能提交」：顶到最左，按钮仍靠右 */
+.gc-reason {
+  margin-right: auto;
+  align-self: center;
+  color: #e0a060;
+  font-size: 12px;
+}
+
+.gc-result-ok {
+  color: #81c784;
+}
+
+.gc-result-danger {
+  color: #e57373;
+}
+
+.gc-result-warn {
+  color: #e0a060;
+}
+
+.gc-svn-message {
+  max-height: 160px;
+  margin: 0;
+  overflow: auto;
+  padding: 8px;
+  background: #1e1e1e;
+  border-radius: 3px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: #ddd;
+}
+
+.gc-not-restored {
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.gc-not-restored li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  padding: 3px 0;
+}
+
+.gc-not-restored .gc-path {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+}
+
+.gc-not-restored .gc-muted {
+  grid-column: 1;
+  font-size: 12px;
+}
+
+.gc-not-restored button {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
 /* ---------- 跟进报告（FollowReportDialog） ---------- */
 
 /*

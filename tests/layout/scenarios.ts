@@ -46,6 +46,22 @@ export const SCENARIOS: LayoutScenario[] = [
   { id: 'deliver-long', component: 'DeliverDialog' },
   // 错误在内容末尾、只有一行：从顶部点交付，它最容易出在视野外或藏在按钮条下面
   { id: 'deliver-short-error', component: 'DeliverDialog', clickPrimary: true },
+  // 按组提交：30 个组、200 个文件、超长路径与提交说明。预检是异步的：先点一下已选中的组（不触发任何事），
+  // 等检查结果出来再量。点「提交到 SVN」后端拒绝：长错误要看得见
+  {
+    id: 'group-commit-long-error',
+    component: 'GroupCommitDialog',
+    clickFirst: { selector: '.gc-group.active', thenShows: '✓ 文本依赖：没有冲突' },
+    clickPrimary: true,
+  },
+  // 有阻断：几百个文件分在几条原因下，「先跟进」在中间，主按钮置灰、按钮条上写原因
+  {
+    id: 'group-commit-blocked-long',
+    component: 'GroupCommitDialog',
+    clickFirst: { selector: '.gc-group.active', thenShows: '先处理「检查」里的问题' },
+  },
+  // 结果视图：拿不准有没有提交，SVN 原话很长，50 个没写回的文件各带「对比」
+  { id: 'group-commit-result-long', component: 'GroupCommitDialog' },
   { id: 'follow-report-long', component: 'FollowReportDialog' },
   // 几十个冲突文件、长路径长原因，后面跟着泄漏与快照两段：三个按钮仍要够得着
   { id: 'follow-conflict-long', component: 'FollowConflictDialog' },

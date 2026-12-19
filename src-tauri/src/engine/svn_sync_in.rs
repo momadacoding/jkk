@@ -159,8 +159,11 @@ pub enum SyncInOutcome {
 pub fn run_sync_in(repo: &str, expect: &SyncInExpect) -> Result<SyncInOutcome> {
     let opid = new_opid();
     let _lock = svn_lock::acquire(repo, &opid)?;
-    if svn_journal::read(repo)?.is_some() {
-        return Err(unfinished_error());
+    if let Some(j) = svn_journal::read(repo)? {
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &j,
+            unfinished_error(),
+        ));
     }
     // §7.2 第 7 条：锁内复核。预览与确认之间可能过了几分钟，什么都可能变。
     // **必须在接管之前**：接管会移动基线指针，复核不过就一个字节都不能动
@@ -2479,6 +2482,9 @@ fn take_over(repo: &str) -> Result<(svn_lock::SyncLock, Journal)> {
         Flow::SyncIn | Flow::FollowManual => {}
         Flow::SyncOut => return Err(sync_out_unsupported()),
         Flow::Follow => return Err(follow_unsupported()),
+        Flow::GroupCommit => {
+            return Err(crate::engine::svn_group_commit::group_commit_unsupported())
+        }
     }
     let lock = svn_lock::acquire(repo, &first.opid)?;
     // 拿锁之前那份只用来取 opid；两次读之间可能被另一个进程推进过

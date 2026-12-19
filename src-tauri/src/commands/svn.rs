@@ -179,7 +179,13 @@ pub fn hold_for_baseline_move(path: &str) -> Result<svn_lock::SyncLock, GitError
 /// 本次同步的继续 / 放弃都以本次发布的基线为准，挪动它只会让继续与放弃都走不通。
 /// 界面在未收尾时已经藏起了重建 / 迁移入口，这里不靠界面。
 fn refuse_while_unfinished(path: &str) -> Result<(), GitError> {
-    if svn_journal::read(path)?.is_some() {
+    if let Some(j) = svn_journal::read(path)? {
+        if j.flow == crate::engine::svn_journal::Flow::GroupCommit {
+            return Err(GitError::new(
+                "svn_group_commit_unfinished",
+                "按组提交没有收尾，基线正被它依赖着。请先在顶部横幅上点「恢复」，再重建基线。",
+            ));
+        }
         return Err(GitError::new(
             "sync_in_unfinished",
             "上一次同步还没有收尾，基线正被它依赖着。请先在顶部横幅上选择「继续」或\

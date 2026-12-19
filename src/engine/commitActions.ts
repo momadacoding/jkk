@@ -1,6 +1,7 @@
 import type { Capabilities } from './capabilities'
 import type { CommitNode } from './types'
 import { commitAuthorText, commitDateText } from './svnGraph'
+import { parseGroup, UNGROUPED } from './svnGroupCommit'
 
 /** 「仅本地，不交付」的 trailer（spec §6.7）。判定只认这一条，不新增配置。 */
 export const LOCAL_ONLY_TRAILER = 'Local-Only: true'
@@ -43,6 +44,8 @@ export type CommitAction =
   | 'local-only-on'
   | 'local-only-off'
   | 'local-only-split'
+  // 带 `[组名]` 前缀的本地提交：打开按组提交框，预选这一组（计划 2026-12-17-svn-group-commit-pr1 Task 6）
+  | 'group-commit'
 
 export interface CommitMenuEntry {
   action: CommitAction
@@ -149,6 +152,9 @@ export function commitMenu(commit: CommitNode, ctx: CommitMenuContext): CommitMe
       menu.push({ action: 'local-only-split', label: '拆出部分文件上服务器…' })
     } else {
       menu.push({ action: 'local-only-on', label: '标为「仅本地」…' })
+      // 仅本地的提交不参与按组提交，不给入口
+      const group = parseGroup(commit.message.split('\n')[0])
+      if (group !== UNGROUPED) menu.push({ action: 'group-commit', label: `按组提交「${group}」…` })
     }
   }
   return menu

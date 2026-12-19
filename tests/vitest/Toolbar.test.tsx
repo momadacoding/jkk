@@ -21,7 +21,7 @@ const CUSTOM: CustomCommandsApi = {
   openConfig: async () => {},
 }
 
-function mount(svnBlockedReason: string | null) {
+function mount(svnBlockedReason: string | null, onSvnGroupCommit?: () => void) {
   render(
     <Toolbar
       branch="work"
@@ -32,6 +32,7 @@ function mount(svnBlockedReason: string | null) {
       capabilities={NO_GIT_ONLY_CAPABILITIES}
       onSvnUpdate={async () => {}}
       onSvnDeliver={async () => {}}
+      onSvnGroupCommit={onSvnGroupCommit}
       svnBlockedReason={svnBlockedReason}
     />,
   )
@@ -382,5 +383,28 @@ describe('useToolbarRunner：工具栏和命令面板共用一个执行器', () 
     await waitFor(() => expect(result.current.updating).toBe(true))
     await act(async () => { finish(); await pending })
     expect(result.current.updating).toBe(false)
+  })
+})
+
+describe('Toolbar 的「按组提交…」（计划 2026-12-17-svn-group-commit-pr1 Task 6）', () => {
+  it('在「交付」旁边；点了只打开框', () => {
+    const open = vi.fn()
+    mount(null, open)
+    const b = svnButton('svn-group-commit')
+    expect(b.textContent).toBe('按组提交…')
+    expect(b.previousElementSibling?.getAttribute('data-action')).toBe('svn-deliver')
+    fireEvent.click(b)
+    expect(open).toHaveBeenCalledTimes(1)
+  })
+
+  it('同步被拦住时与「交付」一起禁用，悬停说明原因', () => {
+    mount('上次按组提交没有收尾，先用上方横幅里的按钮处理', vi.fn())
+    expect(svnButton('svn-group-commit').disabled).toBe(true)
+    expect(svnButton('svn-group-commit').title).toBe('上次按组提交没有收尾，先用上方横幅里的按钮处理')
+  })
+
+  it('没接入口时不显示', () => {
+    mount(null)
+    expect(document.querySelector('[data-action="svn-group-commit"]')).toBeNull()
   })
 })
