@@ -82,7 +82,7 @@ fn method_body<'a>(src: &'a str, name: &str) -> &'a str {
     let sig = format!("    fn {name}(");
     let start = src
         .find(&sig)
-        .unwrap_or_else(|| panic!("`{name}` 在 src/vcs/svn.rs 里找不到——方法改名了？"));
+        .unwrap_or_else(|| panic!("`{name}` 在 core/src/vcs/svn.rs 里找不到——方法改名了？"));
     let rest = &src[start + sig.len()..];
     let end = rest.find("\n    fn ").unwrap_or(rest.len());
     &rest[..end]
@@ -112,7 +112,7 @@ fn every_trait_method_is_classified_as_read_or_write() {
     let vanished: Vec<&String> = classified.difference(&actual).collect();
     assert!(
         vanished.is_empty(),
-        "分类表里这些方法在 src/vcs/svn.rs 里已经不存在了：{vanished:?}\n\
+        "分类表里这些方法在 core/src/vcs/svn.rs 里已经不存在了：{vanished:?}\n\
          表过期了会让下面两条断言悄悄失去覆盖，请同步删掉。"
     );
 }

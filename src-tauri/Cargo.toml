@@ -43,28 +43,11 @@ tauri-plugin-global-shortcut = "2.3.2"
 # settings.json 都按「一台机器一个进程」设计，多开会互相覆盖。只对 tauri build 的产物注册（tauri dev 不开），见 lib.rs
 tauri-plugin-single-instance = "2.4.5"
 
-# 删 worktree 撞上「文件被占用」时，用 Restart Manager 查出到底是哪个进程占着。
-# 这个 crate 本来就在依赖树里（tao → tauri），这里只是显式声明并打开需要的
-# feature，不会新增下载。非 Windows 平台不引入。
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
-  "Win32_Foundation",
-  "Win32_System_RestartManager",
-  # TortoiseSVN 钩子：读写 HKCU\Software\TortoiseSVN\hooks（C1h 计划 Task 1）
-  "Win32_System_Registry",
-  # 钩子的 stderr 按线程 ANSI 代码页写，TortoiseSVN 按它解读（C1h 日志 H4）
-  "Win32_Globalization",
-  # 删 worktree 撞上「工作目录停在里面」时查出是哪个进程、按用户要求结束它
-  # （engine/process_holders.rs）：枚举进程、读 PEB / 命令行、TerminateProcess
-  "Win32_System_Threading",
-  "Win32_System_Diagnostics_Debug",
-  "Win32_System_Diagnostics_ToolHelp",
-  "Wdk_System_Threading",
-  # 只读的 svn 子进程放进 kill-on-close 的 Job，jkk 退出（含崩溃）时跟着结束（engine/proc.rs，
-  # GitHub 第 205 条）。CreateJobObjectW 的参数类型在 Win32_Security 下
-  "Win32_System_JobObjects",
-  "Win32_Security",
-] }
+# 应用代码不直接用 windows crate（只用 std::os::windows），引擎要的 feature 在 core/Cargo.toml。
+# 这里只给 tests/tsvn_hook_cli.rs 切线程代码页用；不要往这里加引擎要的 feature——
+# 靠 feature unification 应用能编过，单独编 jkk-core（以后的 GPUI 前端）就会挂。
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_Globalization"] }
 
 [dev-dependencies]
 tempfile = "3.14"

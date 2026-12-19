@@ -39,10 +39,10 @@
 │   ├── engine/       # 提交图布局/路径/SVG 渲染
 │   ├── store/        # 全局状态与副作用
 │   └── App.tsx
-├── src-tauri/        # Rust 后端
+├── src-tauri/        # Rust 后端（cargo workspace 根）
+│   ├── core/         # jkk-core：git / SVN 引擎（engine、vcs、error），不依赖 Tauri
 │   ├── src/
 │   │   ├── commands/ # invoke 命令
-│   │   ├── engine/   # git 读取引擎
 │   │   └── main.rs
 │   └── tests/        # Rust fixtures 测试
 └── tests/
