@@ -5,19 +5,43 @@
 use crate::engine::app_settings::{self, AppSettings};
 use crate::error::{GitError, Result};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::{PageLoadEvent, PageLoadPayload};
 use tauri::{App, AppHandle, Manager, Runtime, Webview, Window, WindowEvent};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 pub(crate) const MAIN_WINDOW: &str = "main";
 /// 托盘图标的 id。`attention` 按它找回托盘，改图标和提示。
 pub(crate) const TRAY_ID: &str = "main";
 const MENU_SHOW: &str = "tray-show";
 const MENU_QUIT: &str = "tray-quit";
+
+/// 解析并校验一个快捷键字符串。
+///
+/// 放在这里而不在 `engine::app_settings`：它只服务 Tauri 全局快捷键插件的注册，
+/// 引擎（jkk-core）不依赖 Tauri。
+///
+/// 解析器本身接受单键（`"J"`、`"F5"`）和只带 Shift 的组合，但这些注册成**全局**
+/// 快捷键后，用户在任何程序里都再也打不出那个字符、按不出那个功能键，
+/// 所以要求至少带 Ctrl / Alt / Super 之一。
+pub fn validate_shortcut(text: &str) -> Result<Shortcut> {
+    let shortcut = Shortcut::from_str(text)
+        .map_err(|e| GitError::new("settings", format!("快捷键「{text}」无法识别：{e}")))?;
+    if !shortcut
+        .mods
+        .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER)
+    {
+        return Err(GitError::new(
+            "settings",
+            format!("快捷键「{text}」至少要带 Ctrl、Alt 或 Win 中的一个"),
+        ));
+    }
+    Ok(shortcut)
+}
 
 /// 运行期的设置状态。
 ///
@@ -120,7 +144,7 @@ impl DesktopState {
             .filter(|s| !s.is_empty());
         let wanted = show_shortcut
             .as_deref()
-            .map(app_settings::validate_shortcut)
+            .map(validate_shortcut)
             .transpose()?;
 
         let mut inner = self.lock();
@@ -263,7 +287,7 @@ pub fn setup(app: &mut App) -> std::result::Result<(), Box<dyn std::error::Error
     let mut registered = None;
     let mut shortcut_error = None;
     if let Some(text) = settings.show_shortcut.as_deref() {
-        match app_settings::validate_shortcut(text) {
+        match validate_shortcut(text) {
             Ok(sc) => match app.global_shortcut().register(sc) {
                 Ok(()) => registered = Some(sc),
                 Err(e) => shortcut_error = Some(register_error(text, e).message),

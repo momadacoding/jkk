@@ -294,7 +294,7 @@ export interface ConflictInfo {
   sameAsHead: boolean
 }
 
-/** `list_tree` / `list_head_files` 的返回形状（`src-tauri/src/engine/tree.rs` 的 `TreeListing`）。 */
+/** `list_tree` / `list_head_files` 的返回形状（`src-tauri/core/src/engine/tree.rs` 的 `TreeListing`）。 */
 export interface TreeListing {
   /** 相对仓库根的文件路径，不含目录本身。 */
   paths: string[]

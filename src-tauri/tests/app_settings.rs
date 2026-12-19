@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言，见 clippy.toml
+use app_lib::desktop::validate_shortcut;
 use app_lib::engine::app_settings::{self, AppSettings, DEFAULT_SHOW_SHORTCUT};
 use std::fs;
 use tempfile::TempDir;
@@ -155,7 +156,7 @@ fn validate_accepts_combos_with_a_real_modifier() {
         "Ctrl+Space",
         "Ctrl+Backquote",
     ] {
-        assert!(app_settings::validate_shortcut(ok).is_ok(), "{ok} 应该合法");
+        assert!(validate_shortcut(ok).is_ok(), "{ok} 应该合法");
     }
 }
 
@@ -172,9 +173,6 @@ fn validate_rejects_bare_keys_shift_only_and_garbage() {
         "Ctrl+J+K",
         "+",
     ] {
-        assert!(
-            app_settings::validate_shortcut(bad).is_err(),
-            "{bad:?} 应该被拒绝"
-        );
+        assert!(validate_shortcut(bad).is_err(), "{bad:?} 应该被拒绝");
     }
 }

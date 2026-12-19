@@ -1,7 +1,7 @@
 /**
  * 文件历史 / Blame 的纯逻辑（计划 2026-11-08-file-history-blame）。
  *
- * 数据形状与 `src-tauri/src/engine/file_history.rs` 一一对应；Rust 的 `Option` 到这边是 `null`。
+ * 数据形状与 `src-tauri/core/src/engine/file_history.rs` 一一对应；Rust 的 `Option` 到这边是 `null`。
  */
 import type { CommitNode, ConflictInfo, FileStatus, StatusData } from './types'
 import { baselineMap, findDelivered } from './svnGraph'
@@ -25,7 +25,7 @@ export interface FileHistoryEntry {
   svn?: EntrySvn | null
 }
 
-/** 本应用录的基线提交的记账（`src-tauri/src/engine/file_history.rs` 的 `BaselineInfo`）。 */
+/** 本应用录的基线提交的记账（`src-tauri/core/src/engine/file_history.rs` 的 `BaselineInfo`）。 */
 export interface BaselineInfo {
   /** 这个文件在该基线里对应的 SVN revision（不是 floor）。 */
   fileRev: number

@@ -1,7 +1,7 @@
 /**
  * 混合仓库的文件历史 / Blame 补全 SVN 的纯逻辑（计划 2026-11-27-svn-file-history）。
  *
- * 数据形状与 `src-tauri/src/engine/svn_file_history.rs` 一一对应；Rust 的 `Option` 到这边是 `null`。
+ * 数据形状与 `src-tauri/core/src/engine/svn_file_history.rs` 一一对应；Rust 的 `Option` 到这边是 `null`。
  */
 import { UNCOMMITTED, type BlameData, type FileHistoryEntry } from './fileHistory'
 

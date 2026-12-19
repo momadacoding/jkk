@@ -32,12 +32,9 @@ tauri-plugin-log = "2"
 git2 = "0.20"
 notify = "7"
 tauri-plugin-dialog = "2.7.2"
-
-# 只读查询 svn 工作副本的 wc.db（找被 `--set-depth=exclude` 掉的节点），代替跟进体检里那条
-# `svn info -R`：后者在 2 万文件的 fixture 上要 0.75–1.9 s，还与体检的 `svn diff` 抢 wc.db 的锁。
-# 只认格式号 31，其余退回 svn（engine::svn_wcdb）。`bundled`：Windows 上没有可以链接、版本
-# 可控的系统 SQLite，随包编译一份；不开默认 feature（语句缓存、wasm 后端都用不上）。
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+# git / SVN 引擎（engine、vcs、error），不依赖 Tauri；lib.rs 把它们 re-export 回 crate 根，
+# 所以 `crate::engine::…`、测试里的 `app_lib::engine::…` 路径都照旧
+jkk-core = { path = "core" }
 
 # 系统级快捷键呼出主界面。只在 Rust 侧注册，不引入对应的 npm 包、不开 JS 权限
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
@@ -46,41 +43,16 @@ tauri-plugin-global-shortcut = "2.3.2"
 # settings.json 都按「一台机器一个进程」设计，多开会互相覆盖。只对 tauri build 的产物注册（tauri dev 不开），见 lib.rs
 tauri-plugin-single-instance = "2.4.5"
 
-# svn 的 --xml 输出必须用真 parser 解析：`<wc-status` 与 `revision="…"` 不在同一行
-# 且是 CRLF，行内正则**不报错、只返回空集**，于是「nodeRevs 单值」这条不变量会以
-# 一种看起来通过了的方式被绕过（spec §6.6.4 陷阱三）。
-#
-# 选 roxmltree 而非 quick-xml：我们只读不写，DOM 查询能直接表达「取 <wc-status> 的
-# revision 而不是内层 <commit> 的」，不必手写嵌套状态机——取错那一层正是 spec
-# §6.6.4 陷阱二记录的永久误报。0.21 的依赖只有 memchr（已在树里），
-# rust-version 1.60，低于本 crate 声明的 MSRV。
-roxmltree = "0.21"
-
-# 删 worktree 撞上「文件被占用」时，用 Restart Manager 查出到底是哪个进程占着。
-# 这个 crate 本来就在依赖树里（tao → tauri），这里只是显式声明并打开需要的
-# feature，不会新增下载。非 Windows 平台不引入。
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
-  "Win32_Foundation",
-  "Win32_System_RestartManager",
-  # TortoiseSVN 钩子：读写 HKCU\Software\TortoiseSVN\hooks（C1h 计划 Task 1）
-  "Win32_System_Registry",
-  # 钩子的 stderr 按线程 ANSI 代码页写，TortoiseSVN 按它解读（C1h 日志 H4）
-  "Win32_Globalization",
-  # 删 worktree 撞上「工作目录停在里面」时查出是哪个进程、按用户要求结束它
-  # （engine/process_holders.rs）：枚举进程、读 PEB / 命令行、TerminateProcess
-  "Win32_System_Threading",
-  "Win32_System_Diagnostics_Debug",
-  "Win32_System_Diagnostics_ToolHelp",
-  "Wdk_System_Threading",
-  # 只读的 svn 子进程放进 kill-on-close 的 Job，jkk 退出（含崩溃）时跟着结束（engine/proc.rs，
-  # GitHub 第 205 条）。CreateJobObjectW 的参数类型在 Win32_Security 下
-  "Win32_System_JobObjects",
-  "Win32_Security",
-] }
+# 应用代码不直接用 windows crate（只用 std::os::windows），引擎要的 feature 在 core/Cargo.toml。
+# 这里只给 tests/tsvn_hook_cli.rs 切线程代码页用；不要往这里加引擎要的 feature——
+# 靠 feature unification 应用能编过，单独编 jkk-core（以后的 GPUI 前端）就会挂。
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_Globalization"] }
 
 [dev-dependencies]
 tempfile = "3.14"
+# tests/svn_wcdb.rs 直接改 wc.db 造场景；版本与 jkk-core 一致，不会多编一份
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
 # tests/ 下每个文件都是一个独立的测试二进制（现在有 89 个），每个都要把 tauri、git2
 # 整棵依赖树重新链接一遍。全量 debug 信息下单个 link.exe 约 1 GB，cargo 按核数并行
@@ -98,14 +70,21 @@ debug = false
 inherits = "dev"
 debug = true
 
+# app 与 core/（jkk-core）同一个 workspace：共用 Cargo.lock、target/、profile 与 lint。
+# default-members 含两个包，在 src-tauri/ 下直接 `cargo test` / `cargo clippy` 照旧覆盖全部。
+[workspace]
+members = [".", "core"]
+default-members = [".", "core"]
+resolver = "2"
+
 # 机械护栏：防止以后的改动悄悄引入会让后端 panic 的写法。
 # clippy 类只在 `cargo clippy` 时检查；测试代码的豁免见 clippy.toml 与各测试文件顶部。
-[lints.rust]
+[workspace.lints.rust]
 # 不用 forbid（它不能被局部放开）：Restart Manager / 注册表 / 代码页转换三处
 # Windows FFI 必须 unsafe，在那几个函数 / 模块上显式 #[allow] 并写明理由
 unsafe_code = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 unwrap_used = "deny"
 panic = "deny"
 todo = "deny"
@@ -113,3 +92,6 @@ unimplemented = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+
+[lints]
+workspace = true

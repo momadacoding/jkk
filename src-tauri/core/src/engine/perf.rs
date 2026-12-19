@@ -248,10 +248,10 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// 文件头的 `meta` 记录（设计 §4.1）。`extra_args` 是除 argv[0] 与 `--perf` 外的参数个数。
-pub fn meta_record(extra_args: usize, dev: bool) -> Record {
+/// `version` 由应用传入：引擎在 jkk-core 里，这里的 `CARGO_PKG_VERSION` 会是 jkk-core 的版本。
+pub fn meta_record(extra_args: usize, dev: bool, version: &str) -> Record {
     let mut rec = Record::rust("meta", "start");
-    rec.meta
-        .insert("version".into(), env!("CARGO_PKG_VERSION").into());
+    rec.meta.insert("version".into(), version.into());
     rec.meta.insert(
         "build".into(),
         if cfg!(debug_assertions) {
@@ -589,9 +589,10 @@ mod tests {
 
     #[test]
     fn meta_record_has_no_paths_or_args() {
-        let rec = meta_record(2, true);
+        let rec = meta_record(2, true, "9.9.9");
         assert_eq!(rec.kind, "meta");
         assert_eq!(rec.meta["argc"], 2);
+        assert_eq!(rec.meta["version"], "9.9.9");
         assert_eq!(rec.meta["dev"], true);
         assert!(rec.meta["cpus"].as_u64().is_some());
     }
