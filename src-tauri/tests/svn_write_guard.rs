@@ -48,8 +48,8 @@ const READ_METHODS: &[&str] = &[
 ];
 
 fn svn_backend_src() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/vcs/svn.rs");
-    fs::read_to_string(&path).expect("读不到 src/vcs/svn.rs")
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("core/src/vcs/svn.rs");
+    fs::read_to_string(&path).expect("读不到 core/src/vcs/svn.rs")
 }
 
 /// `impl Vcs for SvnGitBackend` 块里实际写着的方法名。
@@ -82,7 +82,7 @@ fn method_body<'a>(src: &'a str, name: &str) -> &'a str {
     let sig = format!("    fn {name}(");
     let start = src
         .find(&sig)
-        .unwrap_or_else(|| panic!("`{name}` 在 src/vcs/svn.rs 里找不到——方法改名了？"));
+        .unwrap_or_else(|| panic!("`{name}` 在 core/src/vcs/svn.rs 里找不到——方法改名了？"));
     let rest = &src[start + sig.len()..];
     let end = rest.find("\n    fn ").unwrap_or(rest.len());
     &rest[..end]
@@ -112,7 +112,7 @@ fn every_trait_method_is_classified_as_read_or_write() {
     let vanished: Vec<&String> = classified.difference(&actual).collect();
     assert!(
         vanished.is_empty(),
-        "分类表里这些方法在 src/vcs/svn.rs 里已经不存在了：{vanished:?}\n\
+        "分类表里这些方法在 core/src/vcs/svn.rs 里已经不存在了：{vanished:?}\n\
          表过期了会让下面两条断言悄悄失去覆盖，请同步删掉。"
     );
 }
@@ -411,7 +411,8 @@ fn sync_commands_suspend_the_watcher_and_their_engine_entries_take_the_lock() {
         );
         assert!(body.contains(engine_fn), "`{func}` 没有调 `{engine_fn}`");
     }
-    let eng = fs::read_to_string(root.join("engine/svn_sync_in.rs")).unwrap();
+    // 引擎在 jkk-core 里（core/src/）
+    let eng = fs::read_to_string(root.join("../core/src/engine/svn_sync_in.rs")).unwrap();
     assert!(fn_body(&eng, "run_sync_in").contains("svn_lock::acquire"));
     assert!(fn_body(&eng, "continue_sync").contains("take_over("));
     assert!(fn_body(&eng, "abort_sync").contains("take_over("));
@@ -438,7 +439,7 @@ fn delivery_commands_run_with_the_watcher_suspended() {
         );
         assert!(body.contains(engine_fn), "`{func}` 没有调 `{engine_fn}`");
     }
-    let eng = fs::read_to_string(root.join("engine/svn_sync_out.rs")).unwrap();
+    let eng = fs::read_to_string(root.join("../core/src/engine/svn_sync_out.rs")).unwrap();
     assert!(fn_body(&eng, "run_sync_out_probed").contains("svn_lock::acquire"));
     assert!(fn_body(&eng, "continue_sync_out").contains("take_over("));
     assert!(fn_body(&eng, "abort_sync_out").contains("take_over("));

@@ -1,0 +1,52 @@
+[package]
+name = "jkk-core"
+# 不单独发版，跟着应用走；版本号只看 src-tauri/Cargo.toml 的 app
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.90"
+publish = false
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+git2 = "0.20"
+# 只读查询 svn 工作副本的 wc.db（找被 `--set-depth=exclude` 掉的节点），代替跟进体检里那条
+# `svn info -R`：后者在 2 万文件的 fixture 上要 0.75–1.9 s，还与体检的 `svn diff` 抢 wc.db 的锁。
+# 只认格式号 31，其余退回 svn（engine::svn_wcdb）。`bundled`：Windows 上没有可以链接、版本
+# 可控的系统 SQLite，随包编译一份；不开默认 feature（语句缓存、wasm 后端都用不上）。
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+# svn 的 --xml 输出必须用真 parser 解析：`<wc-status` 与 `revision="…"` 不在同一行
+# 且是 CRLF，行内正则**不报错、只返回空集**，于是「nodeRevs 单值」这条不变量会以
+# 一种看起来通过了的方式被绕过（spec §6.6.4 陷阱三）。
+#
+# 选 roxmltree 而非 quick-xml：我们只读不写，DOM 查询能直接表达「取 <wc-status> 的
+# revision 而不是内层 <commit> 的」，不必手写嵌套状态机——取错那一层正是 spec
+# §6.6.4 陷阱二记录的永久误报。0.21 的依赖只有 memchr（已在树里），
+# rust-version 1.60，低于本 crate 声明的 MSRV。
+roxmltree = "0.21"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  # 删 worktree 撞上「文件被占用」时查是哪个进程（engine/process_holders.rs）
+  "Win32_System_RestartManager",
+  # TortoiseSVN 钩子：读写 HKCU\Software\TortoiseSVN\hooks
+  "Win32_System_Registry",
+  # 钩子的 stderr 按线程 ANSI 代码页写
+  "Win32_Globalization",
+  # 枚举进程、读 PEB / 命令行、TerminateProcess（engine/process_holders.rs）
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Wdk_System_Threading",
+  # 只读的 svn 子进程放进 kill-on-close 的 Job（engine/proc.rs）
+  "Win32_System_JobObjects",
+  "Win32_Security",
+] }
+
+[dev-dependencies]
+tempfile = "3.14"
+
+[lints]
+workspace = true

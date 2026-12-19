@@ -189,6 +189,9 @@ function rustPackages() {
     }
   }
   seen.delete(rootId)
+  // workspace 里的其他成员（src-tauri/core 的 jkk-core）是我们自己的代码，不是第三方组件；
+  // 不排除的话它会以 license UNKNOWN 出现，让 render 直接报错
+  for (const id of meta.workspace_members) seen.delete(id)
 
   return [...seen]
     .map((id) => byId.get(id))

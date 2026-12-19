@@ -49,7 +49,7 @@ cargo fmt --check
 - `src/engine/` — 纯逻辑：commit graph 布局、路径、选择、错误映射（无 React / 无 Tauri 依赖，可直接单测）
 - `src/store/` — 全局状态与副作用（`invoke` 统一从这里出去）
 - `src-tauri/src/commands/` — `#[tauri::command]` 入口
-- `src-tauri/src/engine/` — git 读取引擎
+- `src-tauri/core/` — git / SVN 引擎（crate `jkk-core`，不依赖 Tauri；`src-tauri/src/lib.rs` 把 `engine`、`vcs`、`error` re-export 回应用 crate 根）
 - `src-tauri/tests/` — Rust fixture 仓库集成测试
 - `tests/vitest/` — 前端单元测试
 - `docs/superpowers/{specs,plans,e2e}/` — 设计规格 / 实现计划 / E2E 清单
@@ -62,7 +62,7 @@ components → store → engine(前端纯逻辑)
 ```
 
 ### 新增一个 git 操作的顺序
-1. 在 `src-tauri/src/engine/` 实现逻辑，走 `run_git` 或 git2
+1. 在 `src-tauri/core/src/engine/` 实现逻辑，走 `run_git` 或 git2
 2. 在 `src-tauri/src/commands/` 暴露 `#[tauri::command]`，错误映射到 `GitError`
 3. 在 `src-tauri/tests/` 用 fixture 仓库补集成测试
 4. 在 `src/store/` 接 `invoke`，注意 `snake_case` → `camelCase` 参数名转换

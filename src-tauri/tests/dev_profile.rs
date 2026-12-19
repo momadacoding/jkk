@@ -189,7 +189,9 @@ fn literal_json_joins_next_to_app_config_dir_are_all_classified() {
     // 认法有局限，名字照实说：只扫「用了 `app_config_dir()` 的源文件」里 `.join("xxx.json")`
     // 这种字面量写法。文件名放在常量里、或者在别的模块拼路径的，这里看不见。
     let mut files = Vec::new();
+    // 应用与引擎（jkk-core，core/src/）都扫：拼配置文件路径的代码以后可能落在引擎里
     collect_rs(&Path::new(MANIFEST).join("src"), &mut files);
+    collect_rs(&Path::new(MANIFEST).join("core").join("src"), &mut files);
     let mut found = BTreeSet::new();
     for f in &files {
         let src = fs::read_to_string(f).unwrap();
