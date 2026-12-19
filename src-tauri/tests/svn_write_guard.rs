@@ -48,8 +48,8 @@ const READ_METHODS: &[&str] = &[
 ];
 
 fn svn_backend_src() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/vcs/svn.rs");
-    fs::read_to_string(&path).expect("读不到 src/vcs/svn.rs")
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("core/src/vcs/svn.rs");
+    fs::read_to_string(&path).expect("读不到 core/src/vcs/svn.rs")
 }
 
 /// `impl Vcs for SvnGitBackend` 块里实际写着的方法名。
@@ -411,7 +411,8 @@ fn sync_commands_suspend_the_watcher_and_their_engine_entries_take_the_lock() {
         );
         assert!(body.contains(engine_fn), "`{func}` 没有调 `{engine_fn}`");
     }
-    let eng = fs::read_to_string(root.join("engine/svn_sync_in.rs")).unwrap();
+    // 引擎在 jkk-core 里（core/src/）
+    let eng = fs::read_to_string(root.join("../core/src/engine/svn_sync_in.rs")).unwrap();
     assert!(fn_body(&eng, "run_sync_in").contains("svn_lock::acquire"));
     assert!(fn_body(&eng, "continue_sync").contains("take_over("));
     assert!(fn_body(&eng, "abort_sync").contains("take_over("));
@@ -438,7 +439,7 @@ fn delivery_commands_run_with_the_watcher_suspended() {
         );
         assert!(body.contains(engine_fn), "`{func}` 没有调 `{engine_fn}`");
     }
-    let eng = fs::read_to_string(root.join("engine/svn_sync_out.rs")).unwrap();
+    let eng = fs::read_to_string(root.join("../core/src/engine/svn_sync_out.rs")).unwrap();
     assert!(fn_body(&eng, "run_sync_out_probed").contains("svn_lock::acquire"));
     assert!(fn_body(&eng, "continue_sync_out").contains("take_over("));
     assert!(fn_body(&eng, "abort_sync_out").contains("take_over("));

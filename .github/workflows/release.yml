@@ -261,7 +261,8 @@ jobs:
       - run: pnpm build
       - name: cargo fmt --check
         if: steps.preflight.outputs.verified != 'true'
-        run: cargo fmt --check --manifest-path src-tauri/Cargo.toml
+        # --all：带 --manifest-path 时 cargo fmt 只查 app 本身，不查 workspace 里的 jkk-core（src-tauri/core）
+        run: cargo fmt --all --check --manifest-path src-tauri/Cargo.toml
       - name: cargo clippy
         if: steps.preflight.outputs.verified != 'true'
         run: cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings

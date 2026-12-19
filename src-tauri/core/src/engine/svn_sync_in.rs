@@ -2035,7 +2035,7 @@ pub(crate) fn unresolved(files: &[String]) -> GitError {
     )
 }
 
-pub(crate) fn new_opid() -> String {
+pub fn new_opid() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
