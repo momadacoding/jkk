@@ -40,7 +40,7 @@
 
 必须优先以这些信息为事实来源：
 
-1. 仓库代码和测试（`src/`、`src-tauri/src/`、`tests/vitest/`、`src-tauri/tests/`）
+1. 仓库代码和测试（`src/`、`src-tauri/src/`、`src-tauri/core/src/`、`tests/vitest/`、`src-tauri/tests/`）
 2. `package.json` scripts 与 `src-tauri/Cargo.toml`
 3. README、`docs/superpowers/` 下的 spec / plan / e2e 文档
 4. 实际命令输出（含真实 `git` 命令在 fixture 仓库中的行为）
@@ -254,7 +254,7 @@ Commit message 格式：
 |---|---|
 | 前端 TS/React 运行时代码（`src/**`） | `pnpm build`（含 `tsc` 类型检查）、`pnpm test` |
 | 前端测试代码（`tests/vitest/**`） | `pnpm test` |
-| Rust 代码（`src-tauri/src/**`） | 在 `src-tauri/` 下：`cargo fmt --check`、`cargo clippy --all-targets`、`cargo test` |
+| Rust 代码（`src-tauri/src/**`、`src-tauri/core/**`） | 在 `src-tauri/` 下：`cargo fmt --check`、`cargo clippy --all-targets`、`cargo test` |
 | Rust 测试（`src-tauri/tests/**`） | `cargo test` |
 | Tauri 命令签名 / `tauri.conf.json` / `capabilities/**` | 前后端两侧全跑，并实际启动 `pnpm tauri dev` 确认相关 invoke 真的通 |
 | UI / 样式 | 在真实窗口或 Vite dev server 现场验证，见 §6.1 |
@@ -346,6 +346,7 @@ cargo fmt --check
 ### 7.3 Rust / Tauri
 
 - MUST：**改 `#[tauri::command]` 的签名必须前后端同步**。Tauri 会把 Rust 的 `snake_case` 参数名转成 JS 侧的 `camelCase`（例如 `start_point` → `invoke('create_branch', { startPoint })`）。这层转换没有编译期检查，写错只会在运行时静默失败或报参数缺失，因此签名改动必须实际跑一次 `pnpm tauri dev` 验证该命令。
+- MUST：`src-tauri/core/`（crate `jkk-core`）不得依赖 `tauri` 或任何 `tauri-plugin-*`。它是 Tauri 应用和以后 GPUI 前端共用的引擎（`docs/superpowers/specs/2026-12-19-gpui-migration-design.md`）；只服务 Tauri 的逻辑放在 `src-tauri/src/`，例如全局快捷键的校验在 `desktop.rs`。应用要用的引擎函数必须是 `pub`，`pub(crate)` 跨 crate 看不见。
 - MUST：读取走 libgit2（`git2`），写入走 git CLI，这是本项目的既定分工，不要在没有说明理由的情况下切换某个操作的实现路径。
 - MUST：所有 git CLI 调用统一经过现有的 `run_git` 封装，不要新写一套进程调用；错误必须映射为 `crate::error::GitError`，不要向前端抛裸字符串。
 - MUST：`cargo clippy --all-targets` 的告警要处理掉，不要用 `#[allow(...)]` 掩盖，除非在注释里说明理由。
@@ -375,7 +376,7 @@ React 组件 (src/components)
     ↓  invoke
 Tauri 命令 (src-tauri/src/commands)
     ↓
-git 引擎 (src-tauri/src/engine)
+git 引擎 (src-tauri/core/src/engine，crate jkk-core)
     ↓
 libgit2 (读) / git CLI (写)
 ```

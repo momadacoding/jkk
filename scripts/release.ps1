@@ -295,7 +295,7 @@ if ($current -eq $Version) {
         Step '本地 cargo fmt --check / clippy'
         Push-Location src-tauri
         try {
-            Invoke-Checked 'cargo fmt --check' { cargo fmt --check }
+            Invoke-Checked 'cargo fmt --check' { cargo fmt --all --check }
             Invoke-Checked 'cargo clippy' { cargo clippy --all-targets -- -D warnings }
         } finally { Pop-Location }
 

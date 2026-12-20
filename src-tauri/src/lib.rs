@@ -3,9 +3,10 @@ pub mod build_info;
 pub mod commands;
 pub mod desktop;
 pub mod dev_profile;
-pub mod engine;
-pub mod error;
-pub mod vcs;
+
+// 引擎在 jkk-core（src-tauri/core/）里，re-export 回 crate 根：`crate::engine::…` 与测试里的
+// `app_lib::engine::…` 路径都不用改（GPUI 迁移阶段 0）
+pub use jkk_core::{engine, error, vcs};
 
 use tauri::Manager;
 
@@ -38,7 +39,11 @@ fn open_perf_log<R: tauri::Runtime>(app: &tauri::App<R>, extra_args: usize) {
     match opened {
         Ok(log) => {
             engine::perf::install(log);
-            engine::perf::record(&engine::perf::meta_record(extra_args, tauri::is_dev()));
+            engine::perf::record(&engine::perf::meta_record(
+                extra_args,
+                tauri::is_dev(),
+                env!("CARGO_PKG_VERSION"),
+            ));
         }
         Err(reason) => {
             log::warn!("性能记录没有打开：{reason}");

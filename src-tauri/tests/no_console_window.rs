@@ -17,6 +17,18 @@ use std::path::{Path, PathBuf};
 /// 唯一允许出现裸 `Command::new` 的地方：helper 自己。
 const ALLOWED: &str = "proc.rs";
 
+/// 应用（`src/`）与引擎（`core/src/`，jkk-core）的全部源文件。两处都要扫：
+/// `proc.rs` 和绝大多数子进程调用在引擎里，只扫 `src/` 会让两个断言里的「扫到 helper」那条直接失败。
+fn source_files() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for dir in [root.join("src"), root.join("core").join("src")] {
+        assert!(dir.is_dir(), "找不到源码目录: {}", dir.display());
+        collect_rs(&dir, &mut files);
+    }
+    files
+}
+
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("读取源码目录失败") {
         let path = entry.expect("读取目录项失败").path();
@@ -30,11 +42,7 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn every_subprocess_goes_through_hidden_command() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    assert!(src.is_dir(), "找不到源码目录: {}", src.display());
-
-    let mut files = Vec::new();
-    collect_rs(&src, &mut files);
+    let files = source_files();
     assert!(!files.is_empty(), "一个源文件都没扫到，测试本身失效了");
 
     let mut offenders = Vec::new();
@@ -101,9 +109,7 @@ const SPAWN_ALLOWED: [(&str, usize); 5] = [
 /// 漏一个不会报错，只会让记录里少一类进程、时间线对不上（设计 §4.3）。
 #[test]
 fn every_output_goes_through_the_timed_wrapper() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs(&src, &mut files);
+    let files = source_files();
 
     let mut offenders = Vec::new();
     let mut wrapped = 0usize;

@@ -26,7 +26,7 @@ describe('buildCommitMessage', () => {
   })
 
   it('trailer 那一行与 Rust 侧读它的形态逐字一致', () => {
-    // **写和读跨了语言**：这里写，`src-tauri/src/engine/graph.rs` 的
+    // **写和读跨了语言**：这里写，`src-tauri/core/src/engine/graph.rs` 的
     // parse_local_only 读。两边没有共享常量，也没有编译期检查。
     //
     // 原先这条是拿前端的 `isLocalOnly` 做往返，看着闭环、其实两头都是自己人；

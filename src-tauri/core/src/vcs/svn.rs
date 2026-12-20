@@ -227,8 +227,8 @@ fn refuse_baseline_branch(name: &str) -> Result<()> {
 ///
 /// 界面按 `isProtectedBaseline` 禁了提交，但后端不能只靠界面。checkout 到基线不拦：
 /// 查看基线内容是正当的，同步流程自己也会切过去。判据与 `refuse_baseline_branch` 一样不区分
-/// 大小写。`pub(crate)` 是给不走 trait 的 `commands::ops::revert` 用的。
-pub(crate) fn refuse_while_on_baseline(root: &str) -> Result<()> {
+/// 大小写。`pub` 是给不走 trait 的 `commands::ops::revert`（在应用 crate 里）用的。
+pub fn refuse_while_on_baseline(root: &str) -> Result<()> {
     let head = crate::engine::git_read::symbolic_head(root)?;
     let on_base = head
         .as_deref()

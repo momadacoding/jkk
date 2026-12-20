@@ -5,8 +5,6 @@
 use crate::error::{GitError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::str::FromStr;
-use tauri_plugin_global_shortcut::{Modifiers, Shortcut};
 
 /// 默认的呼出快捷键。
 ///
@@ -100,24 +98,4 @@ pub fn save_to(path: &Path, settings: &AppSettings) -> Result<()> {
     let text = serde_json::to_string_pretty(settings)
         .map_err(|e| GitError::new("settings", e.to_string()))?;
     crate::engine::session::write_atomic(path, &text)
-}
-
-/// 解析并校验一个快捷键字符串。
-///
-/// 解析器本身接受单键（`"J"`、`"F5"`）和只带 Shift 的组合，但这些注册成**全局**
-/// 快捷键后，用户在任何程序里都再也打不出那个字符、按不出那个功能键，
-/// 所以要求至少带 Ctrl / Alt / Super 之一。
-pub fn validate_shortcut(text: &str) -> Result<Shortcut> {
-    let shortcut = Shortcut::from_str(text)
-        .map_err(|e| GitError::new("settings", format!("快捷键「{text}」无法识别：{e}")))?;
-    if !shortcut
-        .mods
-        .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER)
-    {
-        return Err(GitError::new(
-            "settings",
-            format!("快捷键「{text}」至少要带 Ctrl、Alt 或 Win 中的一个"),
-        ));
-    }
-    Ok(shortcut)
 }
