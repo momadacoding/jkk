@@ -346,7 +346,7 @@ cargo fmt --check
 ### 7.3 Rust / Tauri
 
 - MUST：**改 `#[tauri::command]` 的签名必须前后端同步**。Tauri 会把 Rust 的 `snake_case` 参数名转成 JS 侧的 `camelCase`（例如 `start_point` → `invoke('create_branch', { startPoint })`）。这层转换没有编译期检查，写错只会在运行时静默失败或报参数缺失，因此签名改动必须实际跑一次 `pnpm tauri dev` 验证该命令。
-- MUST：`src-tauri/core/`（crate `jkk-core`）不得依赖 `tauri` 或任何 `tauri-plugin-*`。它是 Tauri 应用和以后 GPUI 前端共用的引擎（`docs/superpowers/specs/2026-12-19-gpui-migration-design.md`）；只服务 Tauri 的逻辑放在 `src-tauri/src/`，例如全局快捷键的校验在 `desktop.rs`。应用要用的引擎函数必须是 `pub`，`pub(crate)` 跨 crate 看不见。
+- MUST：`src-tauri/core/`（crate `jkk-core`）不得依赖 `tauri` 或任何 `tauri-plugin-*`。它是 Tauri 应用和以后 GPUI 前端共用的引擎（`docs/superpowers/specs/2026-12-19-gpui-migration-design.md`）；只服务 Tauri 的逻辑放在 `src-tauri/src/`，例如全局快捷键的校验在 `desktop.rs`。应用要用的引擎函数必须是 `pub`，`pub(crate)` 跨 crate 看不见。由 `src-tauri/tests/core_no_tauri.rs` 用 `cargo tree` 检查传递依赖（tauri*、tao、wry、webview2-com），违反时 `cargo test` 失败。
 - MUST：读取走 libgit2（`git2`），写入走 git CLI，这是本项目的既定分工，不要在没有说明理由的情况下切换某个操作的实现路径。
 - MUST：所有 git CLI 调用统一经过现有的 `run_git` 封装，不要新写一套进程调用；错误必须映射为 `crate::error::GitError`，不要向前端抛裸字符串。
 - MUST：`cargo clippy --all-targets` 的告警要处理掉，不要用 `#[allow(...)]` 掩盖，除非在注释里说明理由。
