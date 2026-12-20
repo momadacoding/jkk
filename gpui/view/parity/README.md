@@ -15,4 +15,10 @@ node_modules/.bin/vitest run --config gpui/view/parity/vitest.config.mts
   190 组 20～420 个提交，10 组 5 万个提交
 - 比较：每行的车道、每个提交的分支归属文字、每条连线（车道、端点、拐弯、拐角位置、虚线）全部相等
 
-中间文件写在 `gpui/target/parity/`（已被 `.gitignore` 忽略）。
+中间文件写在 `gpui/target/parity/`（已被 `.gitignore` 忽略）。只在 Windows 上跑（脚本调用 `layout_dump.exe`）。
+
+不在对照范围内、只靠 `cargo test` 守着的：
+
+- ref 标签的 `remotes` / `goneUpstream`（对照只比分支归属文字；随机图不生成 goneUpstream）
+- `lane_tint`（TS 输出 CSS 字符串，Rust 输出 `0xRRGGBBAA`，形状不同）
+- `filter_paths_to_band`

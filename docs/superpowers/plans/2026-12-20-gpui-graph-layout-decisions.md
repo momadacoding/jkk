@@ -17,10 +17,11 @@
 ### 全局
 
 - **偏离迁移设计**：设计写「把引擎抽成 jkk-core、GPUI 版与 Tauri 版共用」，没说 GPUI 版放哪。实际放进仓库根的独立 workspace `gpui/`，不并进 `src-tauri/` 的 workspace：
-  - gpui 0.3 要 Rust 1.100，`src-tauri/` 钉的是 1.99.1，release CI 也用它。独立 workspace 自带 `rust-toolchain.toml`，Tauri 版的工具链与发版完全不受影响
+  - gpui 0.3 要 Rust 1.100，仓库根的 `rust-toolchain.toml` 钉的是 1.99.1（`src-tauri/` 与 release CI 都用它）。独立 workspace 自带 `rust-toolchain.toml`，Tauri 版的工具链与发版完全不受影响
   - 一个 workspace 只能有一个工具链。并进 `src-tauri/` 就得整个升到 1.100，等于把「升 Rust」这件事提前塞进阶段 1（阶段 0 的决策日志刚把它推迟）
   - 共用 `Cargo.lock` 时，gpui 的几百个 crate 都会进 Tauri 版的锁文件，Tauri 版的依赖改动 diff 会被淹没
   - 代价：jkk-core 在两个 target 目录各编一份
+  - **两份锁文件的版本要对齐**（review 发现）：`gpui/Cargo.lock` 最初是独立解析的，同一份 jkk-core 在两边链接了不同的 libgit2-sys（0.18.9 对 0.18.7）与 serde_json。改为从 `src-tauri/Cargo.lock` 复制一份再让 cargo 裁剪，git2 / libgit2-sys / rusqlite / serde_json 版本两边一致。以后 `src-tauri/` 升级 jkk-core 的依赖时，照此重做一次（复制后在 `gpui/` 下 `cargo test`）
 - **依赖授权**：用户 2026-12-19 选定 GPUI、2026-12-20 回复「继续」推进阶段 1，视为对 gpui-kit 这一套依赖的授权（阶段 1b 才真正引入）。1a 的 `jkk-view` 只依赖 jkk-core；dev 依赖 `serde_json` 是 jkk-core 已有的依赖，不是新引入的第三方 crate。
 - **类型**：车道逻辑只需要提交的 id 与父，用 trait `GraphCommit` 抽象，jkk-core 的 `CommitNode` 与测试里的小结构都实现它；ref 直接用 jkk-core 的 `RefPointer`。
 
@@ -32,6 +33,8 @@
   - `LanePath` 多了 `lane` 字段（TS 只有 `id: lane-N`），渲染与对照都要用
   - `RefPill` 借用输入（`&'a str`），不派生 `Debug` / `PartialEq`：jkk-core 的 `RefPointer` 只派生了 `Serialize`，给 core 加派生属于改 core 接口，留到真正需要时
   - `with_workdir_row` 只接受 `Vec<CommitNode>`（伪行要造一个 `CommitNode`）
+  - 坐标用 `f32`（GPUI 的像素类型），TS 是 `f64`。行数超过约 60 万（y 超过 2^24）后丢整数精度；后端最多读 5000 个提交，不受影响
+  - `compute_lane_branches` 按行序遍历（review 发现：最初遍历 HashMap，结果只在拓扑序输入下才与 TS 一致）
 - **测试一一对应**：owners 24、layout 24、workdir 14、laneBranch 14 与 TS 条数相同；paths 14 对 14；refPills 21 对 22——TS 的「旧后端没发 goneUpstream 字段（undefined）」在 Rust 里就是 `None`，与「没有 gone 的分支」是同一个用例。测试里两个分支名缩短了（只是标识符，不影响形态）。
 - **计划没写的坑**：
   - JS `Array.sort` 稳定，Rust `sort_by_key` 也稳定，同一行上多个 ref 的顺序一致；不能换成 `sort_unstable`

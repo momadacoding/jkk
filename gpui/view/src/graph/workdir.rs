@@ -28,7 +28,11 @@ pub struct GraphState<'a> {
 /// 这句话。后端只在 HEAD 确实 unborn 时给空 `head_hash`，所以拿它当前提。
 /// orphan 分支 HEAD 也是空的，但图上有别的分支，不提示。
 pub fn unborn_graph_hint(s: GraphState<'_>) -> Option<&'static str> {
-    if s.path.is_none() || s.loading || !s.head_hash.is_empty() || s.commit_count > 0 {
+    if s.path.is_none_or(str::is_empty)
+        || s.loading
+        || !s.head_hash.is_empty()
+        || s.commit_count > 0
+    {
         return None;
     }
     Some(UNBORN_GRAPH_HINT)
@@ -227,5 +231,11 @@ mod tests {
         };
         assert_eq!(unborn_graph_hint(loading), None);
         assert_eq!(unborn_graph_hint(no_repo), None);
+        // TS 版是 `!s.path`：空串同样算没打开
+        let empty_path = GraphState {
+            path: Some(""),
+            ..OPENED
+        };
+        assert_eq!(unborn_graph_hint(empty_path), None);
     }
 }

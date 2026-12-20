@@ -279,6 +279,7 @@ Commit message 格式：
 ```text
 前端：pnpm build → pnpm test
 Rust：cargo fmt --check → cargo clippy --all-targets → cargo test
+GPUI（gpui/ 下）：cargo fmt --all --check → cargo clippy --all-targets -- -D warnings → cargo test
 ```
 
 只在用户明确要求跳过时可跳过，并必须说明风险。
@@ -316,7 +317,7 @@ Rust：cargo fmt --check → cargo clippy --all-targets → cargo test
 ### 7.1 工具链
 
 - MUST：Node 侧使用 `pnpm`，不要使用 npm 或 yarn。
-- MUST：Rust 侧使用 `cargo`，命令在 `src-tauri/` 目录下执行。
+- MUST：Rust 侧使用 `cargo`，Tauri 版的命令在 `src-tauri/` 目录下执行；GPUI 前端（迁移中）是独立 workspace，命令在 `gpui/` 下执行，用它自己的 `rust-toolchain.toml`。
 - MUST：新增依赖（npm 包或 crate）前先征得用户确认。
 - MUST：不要引入 ghost dependency；代码 import 的库必须显式存在于 `package.json` 或 `Cargo.toml`。
 

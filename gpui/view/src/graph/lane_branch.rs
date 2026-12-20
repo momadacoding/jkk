@@ -77,9 +77,14 @@ pub fn compute_lane_branches<C: GraphCommit>(
     };
     let mut memo: HashMap<usize, LaneBranch> = HashMap::new();
     let mut out = HashMap::with_capacity(owner_of.len());
-    for (id, &owner) in owner_of {
+    // 按行序解析，与 TS 遍历 Map 的插入顺序一致。memo 让结果与顺序无关的前提是 owner 之间不成环，
+    // 拓扑序输入保证这一点；按行序走就不必依赖它（脏数据成环时也和 TS 给同样的答案）
+    for c in &real {
+        let Some(&owner) = owner_of.get(c.id()) else {
+            continue;
+        };
         let lane = ctx.resolve(owner, &mut HashSet::new(), &mut memo);
-        out.insert(id.clone(), lane);
+        out.insert(c.id().to_string(), lane);
     }
     out
 }

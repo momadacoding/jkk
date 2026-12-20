@@ -56,6 +56,7 @@ cargo fmt --all --check
 - `src-tauri/src/commands/` — `#[tauri::command]` 入口
 - `src-tauri/core/` — git / SVN 引擎（crate `jkk-core`，不依赖 Tauri；`src-tauri/src/lib.rs` 把 `engine`、`vcs`、`error` re-export 回应用 crate 根）
 - `src-tauri/tests/` — Rust fixture 仓库集成测试
+- `gpui/` — GPUI 前端（迁移中，独立 cargo workspace，Rust 1.100）；`gpui/view/` 是不依赖 gpui 的纯视图逻辑
 - `tests/vitest/` — 前端单元测试
 - `docs/superpowers/{specs,plans,e2e}/` — 设计规格 / 实现计划 / E2E 清单
 
