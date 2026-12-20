@@ -8,9 +8,9 @@
 |---|---|---|---|
 | 1 fixture | 完成 | `scripts/make-git-perf-fixture.mjs`；fixture 在 `perf-fixtures/git-50k` | 50000 提交、3748 分支、HEAD diff 3000+/3000- |
 | 2 common | 完成 | `prototypes/gui-spike/common` | `cargo test -p gui-spike-common` 10 passed（含后加的日期格式化用例） |
-| 3 GPUI 原型 | 完成（T2 待人工） | `prototypes/gui-spike/gpui-proto` | T1/T3 见下方「GPUI 测量」；截图核对过画面 |
-| 4 iced 原型 | 完成（T2 待人工） | `prototypes/gui-spike/iced-proto` | 见「Task 4」与「结论」 |
-| 5 测量与结论 | 完成（T2 待人工） | `run-bench.ps1`、`run-all.ps1`、本文件「结论」 | 两框架 × 3 场景 × 600 帧 |
+| 3 GPUI 原型 | 完成（T2 通过，2026-12-20 用户人工验证） | `prototypes/gui-spike/gpui-proto` | T1/T3 见下方「GPUI 测量」；截图核对过画面 |
+| 4 iced 原型 | 完成（T2 未验：已选 GPUI，不再需要） | `prototypes/gui-spike/iced-proto` | 见「Task 4」与「结论」 |
+| 5 测量与结论 | 完成 | `run-bench.ps1`、`run-all.ps1`、本文件「结论」 | 两框架 × 3 场景 × 600 帧 |
 
 ## 决策条目
 
@@ -108,7 +108,7 @@
 - 每帧 CPU 不受垂直同步和锁屏影响，是最可靠的一项：graph 基本持平（4.19 vs 4.14 ms），diff 上 iced 更省（2.81 vs 4.38 ms）。
 - 锁屏时 GPUI 每轮有 1–2 次跨多个 vblank 的卡顿（39–100 ms），基线里也有；**解锁后复测（上一节）只剩 1 次 34.6 ms**，所以主要是锁屏环境造成的。iced 两轮都没有超过 30 ms 的间隔。
 - 之前版本写的「iced p95 不通过、GPUI 性能余量领先」不成立，已删。
-- **T2（中文输入法）两边都未验**：必须人工操作，步骤见下。
+- **T2（中文输入法）**：GPUI 已由用户人工验证通过（2026-12-20，见「T2 结果」）；iced 没验，选定 GPUI 后不再需要。
 
 其他对比：
 
@@ -124,11 +124,15 @@
 
 - 理由是现成控件（尤其是虚拟化 diff）、内存、中文等宽字体开箱即用。
 - iced 的优势：每帧 CPU 略省、没有测到多帧卡顿、不用升级工具链。
-- 推荐成立的前提：T2 人工验证通过。另一条前提「解锁后 GPUI 的卡顿不成规律」已经满足（2026-12-20 复测）。
+- 推荐成立的两条前提都已满足（2026-12-20）：GPUI 的 T2 人工验证通过；解锁复测后 GPUI 的卡顿不成规律。
 
 ### 决定（2026-12-19）
 
 用户拍板：**选 GPUI**。T2 与解锁复测没有因此取消，改为迁移阶段 1、2 的进入条件。迁移方案见 [GPUI 迁移设计](../specs/2026-12-19-gpui-migration-design.md)。
+
+### T2 结果（2026-12-20）
+
+用户按下面的步骤在 `gpui-proto.exe` 里用微软拼音验证，回复「都正常」：候选框在光标正下方、组字中 Backspace 只删拼音字母、空格上屏「中文」。iced 侧没验。迁移设计阶段 2 的进入条件（T2）已满足。
 
 ### T2 人工验证步骤（解锁屏幕后做）
 
