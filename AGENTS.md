@@ -256,6 +256,8 @@ Commit message 格式：
 | 前端测试代码（`tests/vitest/**`） | `pnpm test` |
 | Rust 代码（`src-tauri/src/**`、`src-tauri/core/**`） | 在 `src-tauri/` 下：`cargo fmt --check`、`cargo clippy --all-targets`、`cargo test` |
 | Rust 测试（`src-tauri/tests/**`） | `cargo test` |
+| GPUI 前端（`gpui/**`，独立 workspace，工具链 1.100） | 在 `gpui/` 下：`cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` |
+| 提交图布局（`src/engine/{owners,layout,paths,laneBranch,refPills,workdir}.ts` 或 `gpui/view/src/graph/**`） | 上面对应一侧的检查，外加 TS / Rust 对照：`gpui/view/parity/README.md`。过渡期两边必须同步改 |
 | Tauri 命令签名 / `tauri.conf.json` / `capabilities/**` | 前后端两侧全跑，并实际启动 `pnpm tauri dev` 确认相关 invoke 真的通 |
 | UI / 样式 | 在真实窗口或 Vite dev server 现场验证，见 §6.1 |
 | 弹框及其样式（`.dialog*`、新增或改动 `src/components/*Dialog.tsx`、`SvnInitWizard`） | 额外跑 `pnpm test:layout`（有头 Edge，量按钮是否够得着）；测试代码 `tests/layout/**` 同样跑它 |

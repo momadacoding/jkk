@@ -33,6 +33,11 @@ cd src-tauri
 cargo test                     # Rust 集成测试（fixture 仓库）
 cargo clippy --all-targets
 cargo fmt --check
+
+cd ../gpui                     # GPUI 前端（独立 workspace，rust-toolchain 1.100）
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all --check
 ```
 
 本仓库**没有 lint 工具、没有 PR 门禁 CI**。前端唯一的静态检查是 `pnpm build` 里的 `tsc`，且 `tsc` 只覆盖 `src/`，不覆盖 `tests/vitest/`。详见 `AGENTS.md` §5。
