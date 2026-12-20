@@ -70,7 +70,10 @@ import { createSvnSyncFlow } from './svnSyncFlow'
 import { reportAutoFollowBlocked } from '@/store/attentionStore'
 import { createSvnSyncOutFlow } from './svnSyncOutFlow'
 import type { SyncActionBusy } from './svnFlowShared'
+import { createGroupCommitFlow } from './svnGroupCommitFlow'
 import { useDeliverDialog } from './DeliverDialog'
+import { GroupCommitDialog, type GroupCommitRequest } from './GroupCommitDialog'
+import { parseGroup } from '../engine/svnGroupCommit'
 import { useFollowReportDialog } from './FollowReportDialog'
 import { useFollowConflictDialog } from './FollowConflictDialog'
 import { SplitLocalOnlyDialog, type SplitLocalOnlyRequest } from './SplitLocalOnlyDialog'
@@ -409,6 +412,12 @@ export function RepoTab({
   const syncFlowRunning = useRef(false)
   // 交付对话框的提交信息草稿：没交付成功时关掉框，下次打开还在（spec §13）
   const deliverDraft = useRef('')
+  // 按组提交框（计划 2026-12-17-svn-group-commit-pr1 Task 6）；`null` 时不显示。打开它的函数要用到
+  // 早退之后才建出来的跟进流程，右键菜单（早退之前的 useCallback）经 ref 转交
+  // `id` 做 key：横幅上「恢复」时框可能正开着，换成结果视图要重新挂载，不能沿用旧框的状态
+  const [groupCommit, setGroupCommit] = useState<{ id: number; request: GroupCommitRequest } | null>(null)
+  const groupCommitSeq = useRef(0)
+  const groupCommitRef = useRef<(group?: string) => void>(() => {})
 
   /**
    * 应用发起会触发合并的操作之前，重新检查 merge driver（spec §4.6）。
@@ -762,6 +771,9 @@ export function RepoTab({
           if (box.done) await afterLocalOnlyEdit(path, box.done)
           return
         }
+        case 'group-commit':
+          groupCommitRef.current(parseGroup(commit.message.split('\n')[0]))
+          return
         case 'local-only-split': {
           const files = await svnLocalOnlyFiles(path, commit.id)
           setSplitRequest({
@@ -1485,6 +1497,35 @@ export function RepoTab({
     offerSvnConflicts,
   })
 
+  // 「按组提交…」与横幅上的「恢复」（计划 2026-12-17-svn-group-commit-pr1 Task 6）。`running` 与更新、交付共用
+  const { openGroupCommit, handleGroupCommitContinue } = createGroupCommitFlow({
+    running: syncFlowRunning,
+    repoPath,
+    guardMerge,
+    clearError,
+    reportError,
+    refreshSvnSyncState,
+    refreshSvnSync,
+    fetchSvnLog,
+    setSyncActionBusy,
+    follow: handleFollow,
+    // HEAD 版本对磁盘。跟进之后 HEAD 变了，但树与提交前的 HEAD 相同（跟进只换这一组的提交），对比的仍是同一份。
+    // 工具配置与路径按框渲染时的最新值读，理由同 compareDrift
+    compare: (file) => {
+      const cfg = toolsConfigRef.current
+      const path = statePathRef.current
+      if (!cfg || !path) return null
+      const tool = toolFor(cfg, file, 'diff')
+      if (!tool) return null
+      return {
+        label: tool.label,
+        open: () => openExternalDiff(path, tool.id, { kind: 'worktree', from: 'HEAD', file }),
+      }
+    },
+    show: (request) => setGroupCommit({ id: ++groupCommitSeq.current, request }),
+  })
+  groupCommitRef.current = (group) => void openGroupCommit(group)
+
   /**
    * 走一次行尾迁移：装规则 + 重录基线（spec §7.3.0）。
    *
@@ -1677,7 +1718,9 @@ export function RepoTab({
         onRebuild={() => void handleRebuildBaseline()}
         onCheck={() => void handleCheckBaseline()}
         onMigrateEol={() => void handleMigrateEol()}
-        onSyncAction={(id) => void handleSyncAction(id)}
+        onSyncAction={(id) =>
+          void (id === 'groupCommitContinue' ? handleGroupCommitContinue() : handleSyncAction(id))
+        }
         onSyncOutAction={(id) => void handleSyncOutAction(id)}
         syncActionBusy={syncActionBusy}
         onSvnUpdate={() => void handleSvnUpdate()}
@@ -1727,6 +1770,7 @@ export function RepoTab({
         capabilities={state.capabilities}
         onSvnUpdate={handleSvnUpdate}
         onSvnDeliver={handleSvnDeliver}
+        onSvnGroupCommit={() => void openGroupCommit()}
         svnBlockedReason={svnSyncBlockedReason(state.svnSyncState)}
         onCheckBaseline={() => void handleCheckBaseline()}
         checkBlockedReason={manualCheckBlockedReason(
@@ -1919,6 +1963,15 @@ export function RepoTab({
       )}
       {promptDialog}
       {deliverDialog}
+      {/* 排在跟进的报告框、冲突框之前：提交后的跟进、「先跟进」弹的框要盖在它上面 */}
+      {groupCommit && (
+        <GroupCommitDialog
+          key={`group-commit-${groupCommit.id}`}
+          request={groupCommit.request}
+          // 只关自己：之后又打开了一个（横幅「恢复」）时，旧框的关闭不能把新框也关掉
+          onClose={() => setGroupCommit((g) => (g?.id === groupCommit.id ? null : g))}
+        />
+      )}
       {followReportDialog}
       {followConflictDialog}
       {svnConflictsDialog}

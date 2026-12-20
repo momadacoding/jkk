@@ -109,6 +109,7 @@ export interface BannerAction {
     | 'syncContinue'
     | 'syncAbort'
     | 'followContinue'
+    | 'groupCommitContinue'
     | 'svnUpdate'
     | 'syncOutCleanup'
     | 'syncOutContinue'

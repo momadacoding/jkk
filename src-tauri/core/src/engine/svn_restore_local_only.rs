@@ -678,7 +678,7 @@ fn touches(c: &Commit, path: &str) -> bool {
 ///
 /// 先整批算；整批失败时 git 只说第一个读不了的文件，所以逐个重算，免得一个被锁住的文件把
 /// 其余的都拖成「核对不了」。
-fn disk_hashes(repo: &str, paths: &[String]) -> Vec<Option<String>> {
+pub(crate) fn disk_hashes(repo: &str, paths: &[String]) -> Vec<Option<String>> {
     let batch = |ps: &[String]| -> Option<Vec<String>> {
         // `--stdin-paths` 按行读，以 `"` 开头的行会被当成 C 风格引号去掉；Windows 文件名里不能有
         // `"`，换行也进不了文件名，所以按行喂是安全的（`checkout-index` 那边用的是 NUL 分隔）

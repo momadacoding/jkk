@@ -35,6 +35,9 @@ pub enum Flow {
     /// 手动跟进（计划 Task 13）。阶段与 `sync_in` 共用 Start…ApplyingStash，继续 / 放弃也走
     /// `sync_in` 的入口；单独一个 flow 是因为它不切基线、不跑 `svn update`，恢复时不能套用 S3–S7。
     FollowManual,
+    /// 按组提交（`svn_group_commit`）。不切分支、不动索引，只在 F 上写文件、`svn commit` F；
+    /// 恢复走 `svn_group_commit::resume_group_commit`，不能套用别的流程的任何一步。
+    GroupCommit,
 }
 
 /// 流程停在哪一步。字符串**逐字**取自 spec §7.6 的两张表，不要「优化」拼写：
@@ -70,6 +73,13 @@ pub enum Phase {
     // —— 跟进（计划 Task 10）——
     /// 发布阶段，走到哪一步看 [`FollowSteps::step`]。
     FollowPublishing,
+    // —— 按组提交（`svn_group_commit`）——
+    /// G1–G2：登记新增文件、把 F 写成 T。到这一步为止服务器确定没变。
+    GroupWriting,
+    /// G3：`svn commit` 即将发出或已经发出，结果要查证。
+    GroupCommitting,
+    /// G4：提交的结局已知（`committed_rev`）或已记下拿不准（`group.commit_unknown`），正在写回。
+    GroupRestoring,
 }
 
 /// 跟进发布走到了哪一步：**这一步即将执行，或者已经执行**（写前日志，见模块头）。
@@ -292,6 +302,43 @@ pub struct Journal {
     // —— 以下只有跟进用 ——
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_steps: Option<FollowSteps>,
+
+    // —— 以下只有按组提交用（`orig_branch` / `orig_head` / `baseline_oid_before` /
+    // `commit_message` / `svn_status_before` / `new_parent_dirs` / `committed_rev` 与交付共用）——
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupJournal>,
+}
+
+/// F 里的一个文件在按组提交里的全部状态。
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupJournalFile {
+    pub path: String,
+    /// `A` 或 `M`。
+    pub status: String,
+    /// 提交前磁盘应当是的内容（分支 HEAD 里的 blob）。
+    pub head_blob: String,
+    /// 提交的内容（基线 + S 里的 blob）。磁盘 == 它才写回。
+    pub target_blob: String,
+    /// 写 T 之前磁盘上的**原始字节**（`hash-object -w --no-filters`）。写回用它，不用 HEAD blob
+    /// 过一遍过滤器：一个字节都不变，换行、编码都和提交前一样。
+    pub raw_blob: String,
+}
+
+/// [`Journal::group`]。
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupJournal {
+    /// S：这一组的提交（分支上的顺序）。写进按组提交记录，跟进只换它们。
+    pub commits: Vec<String>,
+    pub files: Vec<GroupJournalFile>,
+    /// 查「这次提交发生了没有」用的路径与它提交前的 revision：`svn log -r HEAD:<rev>` 里找带着
+    /// 本次 opid 的 revision。有修改的文件时是第一个；只有新增文件时是它最近的受控祖先目录。
+    pub log_path: String,
+    pub log_rev: u64,
+    /// `svn commit` 退出非零、又不能确定服务器没变（`classify_commit_failure` 的 Unknown）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commit_unknown: bool,
 }
 
 /// `<repo_root>/.git/mygitclient-sync.json`。与 `svn_lock::lock_path` 同一约定。

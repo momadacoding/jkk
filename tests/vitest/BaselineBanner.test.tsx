@@ -636,3 +636,17 @@ describe('BaselineBanner「缺 Local-Only 补丁」横幅（计划 2026-11-12-au
     expect(screen.queryByText(/缺 Local-Only 补丁/)).toBeNull()
   })
 })
+
+describe('BaselineBanner：按组提交留下的记录（计划 2026-12-17-svn-group-commit-pr1 Task 6）', () => {
+  it('「恢复」交给 onSyncAction(groupCommitContinue)，不走交付那一组', () => {
+    const { onSyncAction, onSyncOutAction } = renderWith({
+      locked: false,
+      holder: null,
+      unfinished: { flow: 'group_commit', phase: 'group-committing', opid: 'x', startedAt: 1 },
+    })
+    expect(screen.getByText('上次按组提交没有正常结束')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '恢复' }))
+    expect(onSyncAction.mock.calls).toEqual([['groupCommitContinue']])
+    expect(onSyncOutAction).not.toHaveBeenCalled()
+  })
+})
