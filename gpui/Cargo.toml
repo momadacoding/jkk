@@ -1,0 +1,22 @@
+# GPUI 前端的 cargo workspace（迁移设计 docs/superpowers/specs/2026-12-19-gpui-migration-design.md）。
+# 过渡期与 src-tauri/ 并存、互不影响：独立的工具链（rust-toolchain.toml）、Cargo.lock 与 target/。
+# 引擎 jkk-core 以 path 依赖从 src-tauri/core 引入，两边共用同一份源码。
+[workspace]
+members = ["view"]
+resolver = "2"
+
+[workspace.dependencies]
+jkk-core = { path = "../src-tauri/core" }
+
+# 与 src-tauri/Cargo.toml 的护栏一致：防止引入会 panic 的写法
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"

@@ -5,6 +5,7 @@ test-results/
 node_modules/
 dist/
 src-tauri/target/
+gpui/target/
 .DS_Store
 
 # `pnpm tauri icon` 顺带生成移动端图标，本项目只做桌面端（没有 src-tauri/gen/），

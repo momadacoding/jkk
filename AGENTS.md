@@ -256,6 +256,8 @@ Commit message 格式：
 | 前端测试代码（`tests/vitest/**`） | `pnpm test` |
 | Rust 代码（`src-tauri/src/**`、`src-tauri/core/**`） | 在 `src-tauri/` 下：`cargo fmt --check`、`cargo clippy --all-targets`、`cargo test` |
 | Rust 测试（`src-tauri/tests/**`） | `cargo test` |
+| GPUI 前端（`gpui/**`，独立 workspace，工具链 1.100） | 在 `gpui/` 下：`cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` |
+| 提交图布局（`src/engine/{owners,layout,paths,laneBranch,refPills,workdir}.ts` 或 `gpui/view/src/graph/**`） | 上面对应一侧的检查，外加 TS / Rust 对照：`gpui/view/parity/README.md`。过渡期两边必须同步改 |
 | Tauri 命令签名 / `tauri.conf.json` / `capabilities/**` | 前后端两侧全跑，并实际启动 `pnpm tauri dev` 确认相关 invoke 真的通 |
 | UI / 样式 | 在真实窗口或 Vite dev server 现场验证，见 §6.1 |
 | 弹框及其样式（`.dialog*`、新增或改动 `src/components/*Dialog.tsx`、`SvnInitWizard`） | 额外跑 `pnpm test:layout`（有头 Edge，量按钮是否够得着）；测试代码 `tests/layout/**` 同样跑它 |
@@ -277,6 +279,7 @@ Commit message 格式：
 ```text
 前端：pnpm build → pnpm test
 Rust：cargo fmt --check → cargo clippy --all-targets → cargo test
+GPUI（gpui/ 下）：cargo fmt --all --check → cargo clippy --all-targets -- -D warnings → cargo test
 ```
 
 只在用户明确要求跳过时可跳过，并必须说明风险。
@@ -314,7 +317,7 @@ Rust：cargo fmt --check → cargo clippy --all-targets → cargo test
 ### 7.1 工具链
 
 - MUST：Node 侧使用 `pnpm`，不要使用 npm 或 yarn。
-- MUST：Rust 侧使用 `cargo`，命令在 `src-tauri/` 目录下执行。
+- MUST：Rust 侧使用 `cargo`，Tauri 版的命令在 `src-tauri/` 目录下执行；GPUI 前端（迁移中）是独立 workspace，命令在 `gpui/` 下执行，用它自己的 `rust-toolchain.toml`。
 - MUST：新增依赖（npm 包或 crate）前先征得用户确认。
 - MUST：不要引入 ghost dependency；代码 import 的库必须显式存在于 `package.json` 或 `Cargo.toml`。
 

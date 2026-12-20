@@ -1,0 +1,7 @@
+# GPUI 前端自己的 Rust 版本。gpui 0.3 用了 1.100 才稳定的 `std::mem::DropGuard`，
+# 而 Tauri 版（仓库根 rust-toolchain.toml）仍钉 1.99.1。rustup 从当前目录往上找这个文件，
+# 所以在 gpui/ 下运行的 cargo 用这里的版本。
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

@@ -33,6 +33,8 @@
 │   ├── specs/    # 设计规格文档
 │   ├── plans/    # 实现计划
 │   └── e2e/      # E2E 验证清单
+├── gpui/             # GPUI 前端（迁移中，独立 cargo workspace，Rust 1.100）
+│   └── view/         # jkk-view：提交图布局等纯视图逻辑，不依赖 gpui
 ├── scripts/          # 维护脚本（发版、图标生成、CI 签名等）
 ├── src/              # React 前端
 │   ├── components/   # UI 组件
