@@ -75,7 +75,7 @@ Task 0 的实测不依赖 PR1 的代码，可以先做。
 ### Task 0: 实测与依赖接入（决策日志）
 
 **Files:**
-- Modify: `src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`
+- Modify: `src-tauri/core/Cargo.toml`（#254 起引擎在 jkk-core 这个 crate 里，依赖加在这里）、`src-tauri/Cargo.lock`
 - Create: `src-tauri/tests/svn_group_deps_probe.rs`（实测用例，之后保留为回归测试）
 - Modify: `docs/superpowers/plans/2026-12-20-svn-group-commit-pr2-decisions.md`
 
@@ -98,8 +98,8 @@ Task 0 的实测不依赖 PR1 的代码，可以先做。
 ### Task 1: 后端：读文件版本与解析的公共部分
 
 **Files:**
-- Create: `src-tauri/src/engine/svn_group_parse.rs`
-- Modify: `src-tauri/src/engine/mod.rs`
+- Create: `src-tauri/core/src/engine/svn_group_parse.rs`
+- Modify: `src-tauri/core/src/engine/mod.rs`
 - Test: `src-tauri/tests/svn_group_parse.rs`
 
 **Interfaces:**
@@ -132,8 +132,8 @@ pub(crate) fn blobs_in_tree(repo: &str, tree: &str, paths: &[&str]) -> Result<BT
 ### Task 2: 后端：L1 语法（tree-sitter）
 
 **Files:**
-- Create: `src-tauri/src/engine/svn_group_syntax.rs`
-- Modify: `src-tauri/src/engine/svn_group_commit.rs`（`Blocker` 加变体、`preview_inner` 接入）、`src-tauri/src/engine/mod.rs`
+- Create: `src-tauri/core/src/engine/svn_group_syntax.rs`
+- Modify: `src-tauri/core/src/engine/svn_group_commit.rs`（`Blocker` 加变体、`preview_inner` 接入）、`src-tauri/core/src/engine/mod.rs`
 - Test: `src-tauri/tests/svn_group_syntax.rs`、`src-tauri/tests/svn_group_commit.rs`
 
 **Interfaces:**
@@ -186,9 +186,9 @@ pub(crate) struct SyntaxReport {
 ### Task 3: 后端：L1 的 LuaJIT 与按仓库的路径设置
 
 **Files:**
-- Create: `src-tauri/src/engine/svn_group_luajit.rs`
-- Modify: `src-tauri/src/engine/svn_config.rs`（`luajit` 字段与 `set_luajit`）、`src-tauri/src/commands/svn_sync.rs`、`src-tauri/src/lib.rs`
-- Modify: `src-tauri/src/engine/svn_group_syntax.rs`
+- Create: `src-tauri/core/src/engine/svn_group_luajit.rs`
+- Modify: `src-tauri/core/src/engine/svn_config.rs`（`luajit` 字段与 `set_luajit`）、`src-tauri/src/commands/svn_sync.rs`、`src-tauri/src/lib.rs`
+- Modify: `src-tauri/core/src/engine/svn_group_syntax.rs`
 - Test: `src-tauri/tests/svn_group_luajit.rs`
 
 **Interfaces:**
@@ -238,8 +238,8 @@ pub(crate) fn luajit_check(lj: &Luajit, chunk: &str, src: &[u8]) -> Result<Optio
 ### Task 4: 后端：L2 名字依赖
 
 **Files:**
-- Create: `src-tauri/src/engine/svn_group_names.rs`
-- Modify: `src-tauri/src/engine/svn_group_commit.rs`（预览新字段、接入）
+- Create: `src-tauri/core/src/engine/svn_group_names.rs`
+- Modify: `src-tauri/core/src/engine/svn_group_commit.rs`（预览新字段、接入）
 - Test: `src-tauri/tests/svn_group_names.rs`、`src-tauri/tests/svn_group_commit.rs`
 
 **Interfaces:**
@@ -319,7 +319,7 @@ pub luajit: Option<String>,
 ### Task 5: 后端：提交前核对警告
 
 **Files:**
-- Modify: `src-tauri/src/engine/svn_group_commit.rs`（`GroupCommitExpect`、`verify_expect`）
+- Modify: `src-tauri/core/src/engine/svn_group_commit.rs`（`GroupCommitExpect`、`verify_expect`）
 - Test: `src-tauri/tests/svn_group_commit.rs`
 
 ```rust

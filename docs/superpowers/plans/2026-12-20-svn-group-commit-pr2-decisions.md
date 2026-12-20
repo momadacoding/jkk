@@ -25,6 +25,7 @@
   所以计划不承诺 C# 括号问题的精确行号。
 - tree-sitter-lua 按 Lua 5.4 解析，放行 `//`、`<const>`；LuaJIT 2.1 两者都报错。LuaJIT 放行 BOM 与首行 `#!`。
 - `git grep -o -w -F` 多 `-e` 一次查完，输出带匹配到的名字；没匹配退出码 1。
+- 计划写完后 master 合进了 #254：引擎搬到 `src-tauri/core`（crate jkk-core）。计划里的引擎路径与加依赖的 `Cargo.toml` 已改成 core 下的。
 
 ### 偏离 spec（计划阶段就定下的，review 时逐条核对）
 
