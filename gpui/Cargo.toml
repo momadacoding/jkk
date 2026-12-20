@@ -2,7 +2,7 @@
 # 过渡期与 src-tauri/ 并存、互不影响：独立的工具链（rust-toolchain.toml）、Cargo.lock 与 target/。
 # 引擎 jkk-core 以 path 依赖从 src-tauri/core 引入，两边共用同一份源码。
 [workspace]
-members = ["view"]
+members = ["app", "view"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -20,3 +20,7 @@ unimplemented = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+
+# 依赖开优化、自己的 crate 不开：GUI 在 debug 下也要流畅，jkk-view 的测试仍然编得快
+[profile.dev.package."*"]
+opt-level = 2

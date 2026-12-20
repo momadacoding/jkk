@@ -122,6 +122,37 @@ pub fn filter_paths_to_band(paths: &[LanePath], top: f32, bottom: f32) -> Vec<La
         .collect()
 }
 
+/// 一条线段画成的折线（绝对像素坐标）。移植自 `src/engine/pathData.ts`。
+///
+/// 跨车道用**斜线**过渡：线在自己的车道里笔直地走，只在靠近另一端时用一段占一行高的斜线切过去。
+/// 跨越整段高度的曲线一旦跨十几行就横扫几百像素，看不出连的是哪两个提交（TS 版换过两版才定下）。
+/// 斜线正好占一行高，所有分叉 / 合并的斜率才一致。
+pub fn segment_points(s: &PathSegment, row_height: f32) -> Vec<(f32, f32)> {
+    if !s.curve {
+        return vec![(s.x1, s.y1), (s.x2, s.y2)];
+    }
+    // 父子相邻时整段距离就等于一行，斜线占满全程，中间不该再插一个转折点（会画出零长度竖线）
+    let span = (s.y2 - s.y1).abs();
+    let diag = row_height.min(span);
+    let mut pts = vec![(s.x1, s.y1)];
+    if s.corner_at_top {
+        // 第二父：从子节点立刻斜进父提交的车道，再一路竖下去
+        let turn = s.y1 + diag;
+        pts.push((s.x2, turn));
+        if turn != s.y2 {
+            pts.push((s.x2, s.y2));
+        }
+    } else {
+        // 第一父：在子节点的车道里竖下来，最后一行才斜过去
+        let turn = s.y2 - diag;
+        if turn != s.y1 {
+            pts.push((s.x1, turn));
+        }
+        pts.push((s.x2, s.y2));
+    }
+    pts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +393,82 @@ mod tests {
             out.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             ["lane-1"]
         );
+    }
+
+    // ---- toPathData（TS 断言 SVG 字符串里的点，这里直接断言点）----
+
+    const ROW: f32 = 24.0;
+
+    fn curve(x1: f32, y1: f32, x2: f32, y2: f32, corner_at_top: bool) -> PathSegment {
+        PathSegment {
+            curve: true,
+            corner_at_top,
+            ..seg(x1, y1, x2, y2)
+        }
+    }
+
+    #[test]
+    fn same_lane_is_one_straight_line() {
+        assert_eq!(
+            segment_points(&seg(10.0, 12.0, 10.0, 60.0), ROW),
+            [(10.0, 12.0), (10.0, 60.0)]
+        );
+    }
+
+    #[test]
+    fn cross_lane_uses_only_straight_pieces() {
+        // TS 断言不出现圆弧指令；折线天然只有直线，这里断言每段要么竖直要么正好一行高的斜线
+        let pts = segment_points(&curve(10.0, 12.0, 34.0, 108.0, false), ROW);
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            assert!(a.0 == b.0 || (b.1 - a.1).abs() <= ROW, "{a:?} → {b:?}");
+        }
+    }
+
+    #[test]
+    fn first_parent_runs_down_then_diagonal_in_last_row() {
+        let pts = segment_points(&curve(10.0, 12.0, 34.0, 108.0, false), ROW);
+        assert_eq!(pts, [(10.0, 12.0), (10.0, 108.0 - ROW), (34.0, 108.0)]);
+    }
+
+    #[test]
+    fn second_parent_diagonal_first_then_runs_down() {
+        let pts = segment_points(&curve(10.0, 12.0, 34.0, 108.0, true), ROW);
+        assert_eq!(pts, [(10.0, 12.0), (34.0, 12.0 + ROW), (34.0, 108.0)]);
+    }
+
+    #[test]
+    fn crossing_leftwards_is_also_a_diagonal() {
+        let pts = segment_points(&curve(34.0, 12.0, 10.0, 108.0, false), ROW);
+        assert_eq!(pts[1], (34.0, 108.0 - ROW));
+        assert_eq!(pts[2], (10.0, 108.0));
+    }
+
+    #[test]
+    fn adjacent_parent_is_a_single_diagonal() {
+        let pts = segment_points(&curve(10.0, 12.0, 34.0, 36.0, false), ROW);
+        assert_eq!(pts, [(10.0, 12.0), (34.0, 36.0)]);
+    }
+
+    #[test]
+    fn adjacent_second_parent_also_has_two_points() {
+        let pts = segment_points(&curve(10.0, 12.0, 34.0, 36.0, true), ROW);
+        assert_eq!(pts, [(10.0, 12.0), (34.0, 36.0)]);
+    }
+
+    #[test]
+    fn diagonal_never_exceeds_the_span() {
+        // 父子距离小于一行高时斜线收敛到实际距离，不画反向折返
+        let pts = segment_points(&curve(10.0, 12.0, 34.0, 24.0, false), ROW);
+        assert!(pts.iter().all(|&(_, y)| (12.0..=24.0).contains(&y)));
+    }
+
+    #[test]
+    fn segments_are_independent_polylines() {
+        // TS 断言两段拼成的 path 里有两个 M；这里每段各出一条折线，起点各是自己的 (x1, y1)
+        let a = segment_points(&seg(10.0, 12.0, 10.0, 36.0), ROW);
+        let b = segment_points(&curve(10.0, 36.0, 34.0, 84.0, false), ROW);
+        assert_eq!(a[0], (10.0, 12.0));
+        assert_eq!(b[0], (10.0, 36.0));
     }
 }

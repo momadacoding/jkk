@@ -1,0 +1,95 @@
+//! 行里显示的文字：时间、hash、提交标题。与 Tauri 版的 `commitDateText` / `shortHash` 对齐。
+
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
+use jkk_core::engine::graph::CommitNode;
+
+/// 提交图里的时间：作者时间优先（跟进重放过的提交，提交时间是跟进那一刻），见 `commitTime.ts` 的 `shownTime`。
+///
+/// 格式对齐 Tauri 版 `toLocaleString()` 在中文系统上的样子：`2026/12/21 08:03:07`，月、日不补零。
+pub fn commit_date_text(c: &CommitNode, tz: &TimeZone) -> String {
+    let secs = c.author_time.unwrap_or(c.time);
+    match Timestamp::from_second(secs) {
+        Ok(ts) => ts
+            .to_zoned_datetime(tz.clone())
+            .strftime("%Y/%-m/%-d %H:%M:%S")
+            .to_string(),
+        Err(_) => "时间未知".to_string(),
+    }
+}
+
+/// git 默认的 7 位缩写；SVN 节点（`svn:N`）显示 `rN`，截短 `svn:12346` 只会得到无意义的 `svn:123`。
+pub fn short_hash(id: &str) -> String {
+    match id.strip_prefix("svn:") {
+        Some(rev) => format!("r{rev}"),
+        None => id.chars().take(7).collect(),
+    }
+}
+
+/// 列表里只放标题行：后端给的是 summary，这里再防一手多行。
+pub fn summary_line(message: &str) -> &str {
+    message.lines().next().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit(time: i64, author_time: Option<i64>) -> CommitNode {
+        CommitNode {
+            id: "a".repeat(40),
+            parents: Vec::new(),
+            author: String::new(),
+            time,
+            author_time,
+            message: String::new(),
+            baseline_rev: None,
+            baseline_floor: None,
+            baseline_newer: None,
+            baseline_gone: None,
+            delivered_rev: None,
+            local_only: false,
+        }
+    }
+
+    #[test]
+    fn date_uses_author_time_and_no_zero_padding_for_month_and_day() {
+        // 2026-01-05 08:03:07 UTC
+        let c = commit(0, Some(1_767_600_187));
+        assert_eq!(commit_date_text(&c, &TimeZone::UTC), "2026/1/5 08:03:07");
+    }
+
+    #[test]
+    fn date_falls_back_to_commit_time() {
+        let c = commit(1_767_600_187, None);
+        assert_eq!(commit_date_text(&c, &TimeZone::UTC), "2026/1/5 08:03:07");
+    }
+
+    #[test]
+    fn date_follows_the_given_time_zone() {
+        let east8 = TimeZone::fixed(jiff::tz::offset(8));
+        let c = commit(1_767_600_187, None);
+        assert_eq!(commit_date_text(&c, &east8), "2026/1/5 16:03:07");
+    }
+
+    #[test]
+    fn out_of_range_time_does_not_panic() {
+        assert_eq!(
+            commit_date_text(&commit(i64::MAX, None), &TimeZone::UTC),
+            "时间未知"
+        );
+    }
+
+    #[test]
+    fn short_hash_is_seven_chars_or_svn_revision() {
+        assert_eq!(short_hash("0123456789abcdef"), "0123456");
+        assert_eq!(short_hash("abc"), "abc");
+        assert_eq!(short_hash("svn:12346"), "r12346");
+    }
+
+    #[test]
+    fn summary_is_the_first_line() {
+        assert_eq!(summary_line("title\n\nbody"), "title");
+        assert_eq!(summary_line(""), "");
+    }
+}

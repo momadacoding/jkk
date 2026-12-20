@@ -1,0 +1,44 @@
+# GPUI 迁移阶段 1b：GPUI 窗口与提交图 — 实现日志
+
+计划：[2026-12-21-gpui-graph-window.md](2026-12-21-gpui-graph-window.md)
+
+## 进度总账
+
+| Task | 状态 | 产出 | 验证 |
+|---|---|---|---|
+| 1 pathData 移植 | 完成 | `gpui/view/src/graph/paths.rs` 的 `segment_points` | 9 个用例与 `pathData.test.ts` 一一对应 |
+| 2 app crate | 完成 | `gpui/app/`（`jkk-gpui`） | `cargo build` / clippy `-D warnings` 通过 |
+| 3 打开仓库 | 完成 | 命令行参数、目录选择框、工具栏「打开…」 | 临时 fixture 仓库与本仓库（只读）都能打开 |
+| 4 提交图渲染 | 完成 | `gpui/view/src/graph/model.rs`、`gpui/app/src/{main,paint,text}.rs` | 截图核对；滚动 25 格后线与圆点仍对齐 |
+| 5 验证 | 完成 | | `gpui/` 下 fmt / clippy / test（app 6、view 130）全过；release 版启动后保持运行 |
+
+## 决策条目
+
+### 全局
+
+- **叠加 PR**：1a（PR 257）还没合并，1b 从它的分支切出、PR 的 base 指向它。合并顺序：先 257 再本 PR（AGENTS.md §4.5）。
+- **依赖授权**：gpui-kit 1.0 沿用原型（`prototypes/gui-spike/gpui-proto`）同一版本，授权来源见 1a 决策日志。`jiff = "1"` 是 gpui-component 已有的依赖（默认 feature 含系统时区），直接用不新增 crate。加入 gpui-kit 后 `gpui/Cargo.lock` 里与 Tauri 版共用的 git2 / libgit2-sys / rusqlite / serde_json 等版本不变（逐个核对过）。
+- **dev 构建给依赖开优化**（`[profile.dev.package."*"] opt-level = 2`）：GUI 在 debug 下也要流畅；自己的 crate 不开，jkk-view 的测试照样编得快。
+
+### Task 1、4
+
+- **偏离计划（模型放哪）**：计划只说「渲染」，实际把伪行、HEAD、游离 HEAD、圆点形状、可见行范围这些不涉及绘制的判断放进 `jkk-view` 的 `GraphModel`（10 个测试），app 只管画。这些判断在 TS 里散在 `GraphView.tsx` / `svgRenderer.tsx` / `CommitRow.tsx`，没有单测。
+- **画法**：线和圆点画在列表上方的一层 `canvas` 里，按 `UniformListScrollHandle` 的偏移平移、只画可见条带；没有给每行各画一段。每行各画一段的话，跨很多行的长线要建「行 → 线段」索引，长线多时索引很大；一层 canvas 每帧只遍历一次线段（几千条），也不会在行边界断开。
+- **圆点尺寸**：SVG 描边压在圆周上（内外各半），gpui 的 quad 边框画在边界以内，所以 quad 半径取「圆半径 + 半个线宽」，外轮廓才和 Tauri 版一样大。工作区伪行的虚线圆用 32 段折线加 `dash_array` 画（quad 的边框不支持虚线）。
+- **偏离 Tauri 版**：
+  - 工作区伪行只写「Local Changes」，不显示改动数：改动数要读工作区状态，留到 1c 接 diff 时一起做
+  - 图那一列最多画 24 条车道，多出的被裁掉；Tauri 版是横向滚动。1b 先不做横向滚动
+  - ref 标签不显示 PR 徽标（要走 GitHub API，迁移设计里属阶段 3）；悬停提示只给 gone 标记，完整 ref 名、远程名的提示后补
+  - 没有选中、搜索、右键菜单、「加载更多 SVN 历史」
+- **计划没写的坑**：
+  - `PathPromptOptions` 是 gpui 自带的（Windows 上是系统目录对话框），不需要 rfd
+  - jiff 1.x 的接口是 `Timestamp::to_zoned_datetime`，不是 0.2 的 `to_zoned`；`%-m` / `%-d` 去掉补零，对齐 `toLocaleString()` 在中文系统上的格式
+  - gpui 的 `flex_shrink` 要传系数；`when` 在 `prelude::FluentBuilder` 里；Tooltip 在 `gpui_kit::component::tooltip`
+  - 本仓库的 PreToolUse hook 拦一切 `git tag v…`，在临时 fixture 里建 tag 也一样。fixture 的 tag 改名 `rel-1`（名字对测试无影响）
+- **为什么安全**：只读。打开仓库走 `graph::load`（libgit2 revwalk + refs + reflog），不调 git CLI、不写任何东西。截图用的 fixture 建在 scratchpad 的临时目录；本仓库只以只读方式打开过。
+
+### Task 5 验证
+
+- 截图（PrintWindow，2026-12-21）：fixture 仓库有分支、两次 `--no-ff` 合并、合并后删掉的分支、上游已删的分支（`gone`）、同提交的本地 / 远程分支（☁︎）、tag、工作区伪行，形状与配色逐项对照 `svgRenderer.tsx` / `styles.css`
+- 滚动：往窗口发 25 次 `WM_MOUSEWHEEL` 后截图，圆点仍落在各自行的中线上，说明 canvas 读到的滚动偏移与列表同帧
+- 没做帧率测量：后两次截图时屏幕已锁（LogonUI 在），锁屏下帧率测量作废；原型阶段已在解锁状态测过同一套渲染路径（5 万提交 p95 17 ms）
