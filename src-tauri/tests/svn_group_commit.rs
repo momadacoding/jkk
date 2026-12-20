@@ -1405,3 +1405,297 @@ fn json_shapes_match_the_frontend_types() {
     assert_eq!(e.baseline_oid, "b");
     assert_eq!(e.target_tree, "t");
 }
+
+// —— 独立 review 第二轮 ——
+
+/// 在工作副本根上留一把 svn 写锁，形态与「svn commit 还在后台跑 / 崩了没解锁」相同
+/// （`svn status` 显示 `L`）。直接写 wc.db 的 `WC_LOCK` 表：各平台都能造，不靠独占文件。
+fn lock_wc(fx: &SvnFixture) {
+    let db = rusqlite::Connection::open(fx.wc().join(".svn/wc.db")).unwrap();
+    db.execute(
+        "INSERT INTO WC_LOCK (wc_id, local_dir_relpath, locked_levels) VALUES (1, '', -1)",
+        [],
+    )
+    .unwrap();
+    let st = svn_out(&fx.wc(), &["status", "--xml", "--depth=empty", "."]);
+    assert!(
+        st.contains("wc-locked=\"true\""),
+        "前提：svn 认出写锁：{st}"
+    );
+}
+fn unlock_wc(fx: &SvnFixture) {
+    let db = rusqlite::Connection::open(fx.wc().join(".svn/wc.db")).unwrap();
+    db.execute("DELETE FROM WC_LOCK", []).unwrap();
+}
+
+#[test]
+fn resume_leaves_disk_alone_while_locked_even_when_the_server_has_the_commit() {
+    // 第二轮第 1 条：查到了提交，但上一次的 svn commit 还锁着工作副本——不写回、记下 revision
+    let (fx, base, ca, _) = two_groups();
+    let before = disk(&fx, F);
+    let server = server_head(&fx);
+    crash_at(&fx, &[&ca], GroupStep::Committed);
+    lose_the_answer(&fx, server);
+    let t = text(&edit(&base, &[(2, "A2"), (3, "A3")]));
+    lock_wc(&fx);
+
+    match resume_group_commit(&fx.wc_str()).unwrap() {
+        GroupCommitOutcome::Waiting { rev, not_restored } => {
+            assert_eq!(rev, Some(server + 1));
+            assert!(not_restored.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(disk(&fx, F), t, "锁着时磁盘不动");
+    let j = journal(&fx).expect("journal 留着");
+    assert_eq!(j.committed_rev, Some(server + 1), "查到的 revision 记下来");
+    assert!(read_records(&fx.wc_str()).is_empty());
+
+    unlock_wc(&fx);
+    assert_eq!(
+        committed_rev(&resume_group_commit(&fx.wc_str()).unwrap()),
+        server + 1
+    );
+    assert_eq!(disk(&fx, F), before);
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn resume_leaves_disk_alone_while_locked_when_the_server_cannot_be_asked() {
+    // 第二轮第 1 条：连不上服务器（原来直接写回），工作副本又锁着
+    let (fx, base, ca, _) = two_groups();
+    let before = disk(&fx, F);
+    let server = server_head(&fx);
+    crash_at(&fx, &[&ca], GroupStep::Committed);
+    lose_the_answer(&fx, server);
+    let t = text(&edit(&base, &[(2, "A2"), (3, "A3")]));
+    let away = fx.path().join("repo-away");
+    std::fs::rename(fx.repo(), &away).unwrap();
+    lock_wc(&fx);
+
+    match resume_group_commit(&fx.wc_str()).unwrap() {
+        GroupCommitOutcome::Waiting { rev, .. } => assert_eq!(rev, None),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(disk(&fx, F), t, "锁着时磁盘不动");
+    let j = journal(&fx).expect("journal 留着");
+    assert!(j.group.as_ref().unwrap().commit_unknown);
+
+    unlock_wc(&fx);
+    std::fs::rename(&away, fx.repo()).unwrap();
+    assert_eq!(
+        committed_rev(&resume_group_commit(&fx.wc_str()).unwrap()),
+        server + 1
+    );
+    assert_eq!(disk(&fx, F), before);
+    assert!(journal(&fx).is_none());
+}
+
+#[test]
+fn resume_leaves_disk_alone_while_locked_when_the_server_has_nothing() {
+    // 原有的那一条（查不到 + 锁着）改成同一个结局
+    let (fx, base, ca, _) = two_groups();
+    let server = server_head(&fx);
+    crash_at(&fx, &[&ca], GroupStep::Committing);
+    lock_wc(&fx);
+    match resume_group_commit(&fx.wc_str()).unwrap() {
+        GroupCommitOutcome::Waiting { rev, .. } => assert_eq!(rev, None),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(disk(&fx, F), text(&edit(&base, &[(2, "A2"), (3, "A3")])));
+    assert_eq!(server_head(&fx), server);
+    assert!(journal(&fx).is_some());
+}
+
+#[test]
+fn added_file_matched_by_svn_ignore_is_not_baseline_behind_and_commits() {
+    // 第二轮第 2 条：父目录的 svn:ignore 命中新文件，`svn status` 报 `ignored`。原来算「基线落后」，
+    // 「先跟进」永远消不掉
+    let (fx, _) = seeded();
+    svn_out(&fx.wc(), &["propset", "-q", "svn:ignore", "New.cs", "Code"]);
+    write(&fx, "Code/New.cs", "new\n");
+    let c = commit_all(&fx, "[featureA] 新文件");
+    assert_eq!(svn_item(&fx, "Code/New.cs"), "ignored", "前提");
+    let p = preview(&fx, &[&c]);
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    committed_rev(&commit_group(&fx, &[&c]));
+    assert_eq!(server_cat(&fx, "Code/New.cs"), "new\n");
+}
+
+fn raw_pins(fx: &SvnFixture) -> String {
+    git(
+        fx,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/mygitclient/group/",
+        ],
+    )
+}
+
+#[test]
+fn raw_bytes_survive_gc_while_the_journal_is_kept() {
+    // 第二轮第 3 条：写回用的原始字节原来是没有 ref 指着的散对象，`gc --prune=now` 之后
+    // 「恢复」永远写不回去。只有检出过滤器改字节时它才与 HEAD 的 blob 不同（否则同一个对象、
+    // 分支上本来就可达，钉不钉都一样）：这里给 F 配 `eol=crlf`，磁盘是 CRLF、blob 是 LF
+    let (fx, _, ca, _) = two_groups();
+    let attrs = fx.wc().join(".git/info/attributes");
+    let mut a = std::fs::read_to_string(&attrs).unwrap();
+    a.push_str("*.cs text eol=crlf\n");
+    std::fs::write(&attrs, a).unwrap();
+    let crlf = disk(&fx, F).replace('\n', "\r\n");
+    write(&fx, F, &crlf);
+    // 改了属性之后索引的 stat 信息过期，status 会报 M；add 一次刷新，内容不变
+    git(&fx, &["add", "--", F]);
+    assert_eq!(
+        git(&fx, &["status", "--porcelain"]),
+        "",
+        "前提：git 看不出改动"
+    );
+    let before = std::fs::read(fx.wc().join(F)).unwrap();
+    let server = server_head(&fx);
+    let (dir, name) = F.rsplit_once('/').unwrap();
+    let blocker = fx
+        .wc()
+        .join(dir)
+        .join(format!(".{name}.mygitclient-{}.tmp", std::process::id()));
+    let p = preview(&fx, &[&ca]);
+    let blocker2 = blocker.clone();
+    let o = run_group_commit_probed(
+        &fx.wc_str(),
+        &expect_from(&p, &[&ca], "m"),
+        &move |s: GroupStep, _: &str| {
+            if s == GroupStep::Committed {
+                std::fs::create_dir(&blocker2).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(committed_rev(&o), server + 1);
+    assert_ne!(
+        std::fs::read(fx.wc().join(F)).unwrap(),
+        before,
+        "磁盘停在 T"
+    );
+    assert!(!raw_pins(&fx).is_empty(), "journal 在，原始字节钉着");
+
+    git(&fx, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&fx, &["gc", "-q", "--prune=now"]);
+    std::fs::remove_dir(&blocker).unwrap();
+    match resume_group_commit(&fx.wc_str()).unwrap() {
+        GroupCommitOutcome::Committed { not_restored, .. } => {
+            assert!(not_restored.is_empty(), "{not_restored:?}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(fx.wc().join(F)).unwrap(),
+        before,
+        "按字节写回"
+    );
+    assert!(journal(&fx).is_none());
+    assert_eq!(raw_pins(&fx), "", "收尾之后拆掉");
+}
+
+#[test]
+fn raw_pin_is_removed_on_every_ending() {
+    // 成功、被拒、写前就停下：journal 删掉的同时 ref 也拆掉，不留垃圾
+    let (fx, _, ca, _) = two_groups();
+    committed_rev(&commit_group(&fx, &[&ca]));
+    assert_eq!(raw_pins(&fx), "");
+
+    let (fx, _, ca, _) = two_groups();
+    install_rejecting_pre_commit_hook(&fx);
+    let p = preview(&fx, &[&ca]);
+    assert!(matches!(
+        run_group_commit(&fx.wc_str(), &expect_from(&p, &[&ca], "m")).unwrap(),
+        GroupCommitOutcome::Rejected { .. }
+    ));
+    assert_eq!(raw_pins(&fx), "");
+
+    let (fx, _, ca, _) = two_groups();
+    let p = preview(&fx, &[&ca]);
+    run_group_commit_probed(
+        &fx.wc_str(),
+        &expect_from(&p, &[&ca], "m"),
+        &|s: GroupStep, repo: &str| {
+            if s == GroupStep::Journaled {
+                std::fs::write(std::path::Path::new(repo).join(F), "saved by agent\n").unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(raw_pins(&fx), "");
+}
+
+#[test]
+fn git_writes_are_refused_while_a_file_is_left_at_the_group_version() {
+    // 第二轮第 4 条：写回失败、磁盘停在 T 上时，jkk 里暂存 / 提交会把别的组的改动从分支上撤掉
+    use app_lib::vcs::svn::SvnGitBackend;
+    use app_lib::vcs::Vcs;
+    let (fx, _, ca, _) = two_groups();
+    let (dir, name) = F.rsplit_once('/').unwrap();
+    let blocker = fx
+        .wc()
+        .join(dir)
+        .join(format!(".{name}.mygitclient-{}.tmp", std::process::id()));
+    let p = preview(&fx, &[&ca]);
+    let blocker2 = blocker.clone();
+    run_group_commit_probed(
+        &fx.wc_str(),
+        &expect_from(&p, &[&ca], "m"),
+        &move |s: GroupStep, _: &str| {
+            if s == GroupStep::Committed {
+                std::fs::create_dir(&blocker2).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    let head_before = head(&fx);
+    let vcs = SvnGitBackend::open(&fx.wc_str()).unwrap();
+    let e = vcs.stage(&[F.to_string()]).unwrap_err();
+    assert_eq!(e.code, "svn_group_commit_unfinished", "{}", e.message);
+    assert_eq!(
+        vcs.commit("x", false).unwrap_err().code,
+        "svn_group_commit_unfinished"
+    );
+    assert_eq!(
+        vcs.stash_push(None, false).unwrap_err().code,
+        "svn_group_commit_unfinished"
+    );
+    assert_eq!(head(&fx), head_before);
+    assert_eq!(git(&fx, &["diff", "--cached", "--name-only"]), "");
+
+    // 写回之后放行
+    std::fs::remove_dir(&blocker).unwrap();
+    resume_group_commit(&fx.wc_str()).unwrap();
+    vcs.stage(&[F.to_string()]).unwrap();
+}
+
+#[test]
+fn git_writes_are_allowed_once_the_disk_is_restored_even_if_the_result_is_unknown() {
+    // 拿不准、但磁盘已写回：断网几小时也要能照常提交
+    use app_lib::vcs::svn::SvnGitBackend;
+    use app_lib::vcs::Vcs;
+    let (fx, _, ca, _) = two_groups();
+    let p = preview(&fx, &[&ca]);
+    let away = fx.path().join("repo-away");
+    let repo = fx.repo();
+    let away2 = away.clone();
+    let o = run_group_commit_probed(
+        &fx.wc_str(),
+        &expect_from(&p, &[&ca], "m"),
+        &move |s: GroupStep, _: &str| {
+            if s == GroupStep::Committing {
+                std::fs::rename(&repo, &away2).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    assert!(matches!(o, GroupCommitOutcome::Unknown { .. }));
+    assert!(journal(&fx).is_some());
+    write(&fx, "Code/Other.cs", "x\n");
+    let vcs = SvnGitBackend::open(&fx.wc_str()).unwrap();
+    vcs.stage(&["Code/Other.cs".to_string()]).unwrap();
+    std::fs::rename(&away, fx.repo()).unwrap();
+}

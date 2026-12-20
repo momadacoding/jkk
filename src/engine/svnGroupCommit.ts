@@ -69,6 +69,11 @@ export type GroupCommitOutcome =
   | { kind: 'committed'; rev: number; files: string[]; notRestored: NotRestored[] }
   | { kind: 'rejected'; message: string; notRestored: NotRestored[] }
   | { kind: 'unknown'; message: string; notRestored: NotRestored[] }
+  /**
+   * 「恢复」时工作副本还锁着（上一次的 svn commit 可能还在后台跑）：磁盘一个字节都没动，记录留着。
+   * `rev` 非空：服务器上已经查到了这次提交。`notRestored` 恒为空。
+   */
+  | { kind: 'waiting'; rev: number | null; notRestored: NotRestored[] }
 
 /** 没有 `[组名]` 前缀的提交归到这一组。 */
 export const UNGROUPED = ''
@@ -294,6 +299,16 @@ export function describeOutcome(o: GroupCommitOutcome): OutcomeView {
           '记录留着。等网络恢复后点顶部横幅上的「恢复」：它会去服务器上查，' +
           '交上去了就补完收尾，没交上去就当没发生过；没写回的文件也会再写一次。',
         svnMessage: o.message,
+      }
+    case 'waiting':
+      return {
+        tone: 'warn',
+        title: o.rev === null ? '工作副本还锁着，先没动磁盘' : `已提交 r${o.rev}，但工作副本还锁着`,
+        detail:
+          '上一次的 svn commit 可能还在后台跑（程序崩溃时它不会跟着退出）。这时写磁盘，' +
+          (o.rev === null ? '正在发送的文件可能带上别的组的改动' : 'svn 收尾时可能把文件又换回去') +
+          '，所以什么都没动，记录留着。等一会儿再点顶部横幅上的「恢复」；确认没有 svn 在跑时，' +
+          '先用 TortoiseSVN 对工作副本做 Clean up。',
       }
   }
 }

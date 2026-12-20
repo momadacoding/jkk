@@ -16,6 +16,7 @@
 | T5 | 前端纯逻辑 | 完成 | `src/engine/svnGroupCommit.ts`；`svnJournal.ts`（`group_commit` flow、三个 phase、「恢复」）；`svnSync.ts`（`groupCommitContinue`）；`commitActions.ts`（右键入口） | `svnGroupCommit.test.ts` 43、`svnJournal.test.ts` +6、`commitActions.test.ts` +3 过 |
 | T6 | store 与弹框 | 完成（实机未验） | `repoStore.ts` 四个 invoke；`GroupCommitDialog.tsx`；`svnGroupCommitFlow.ts`；`RepoTab.tsx`、`Toolbar.tsx`、`BaselineBanner.tsx`、`svnFlowShared.ts`、`styles.css`；布局场景 3 个；`tests/svn_group_commit.rs::json_shapes_match_the_frontend_types` | `pnpm build` 过；`pnpm test` 136 文件 / 2619 过；布局测试有头 Chromium（本机无 Edge）309 过；组件 16、流程 11、工具栏 +3、横幅 +1；三处变异检查失败后改回；`pnpm tauri dev` 未跑（容器里没有桌面，留给 Windows 实机） |
 | T7 | 收尾、实机、独立 review | 完成（Windows 实机未验） | 独立 review 13 条的修复（见 Task 7 一节）：`svn_group_commit.rs`、`svn_xml.rs`、`svnGroupCommit.ts`、`GroupCommitDialog.tsx`、`svnGroupCommitFlow.ts`、`svnJournal.ts`；新用例 4 个（Rust）+ 前端若干；README「SVN 按组提交」；spec 的 §11.1 清理 | `pnpm build` 过；`pnpm test` 136 文件 / 2626 过；布局测试有头 Chromium 309 过；`cargo fmt --check` 过；clippy（lib + 本计划测试）无告警；`svn_group_commit` 56/56、`svn_group_commit_follow` 8/8、`svn_group_commit_probe` 8/8、`svn_journal` 18/18、`svn_follow_hooks` 57/57、`svn_restore_local_only` 19/19、`commands_are_async` 过、lib `svn_xml` 6/6；三条新回归用例变异检查失败后改回。其余全部集成测试（除 `svn_recheck_wcdb`）跑过：57 个失败，逐个与基点 `c3b18f9`（只补了 Linux 编译的 `attention.rs`）同一批测试对比，56 个基点上同样失败（锁在非 Windows 上永远判空闲、非 ASCII 路径、merge-tree 会话等环境问题），剩下 1 个（`stat_refresh_after_the_lock_was_deleted_does_not_look_like_a_rename`，Task 3b 已记）在基点上重跑 3 次也失败 2 次。lib 测试在本容器卡在 `git_cli::line_session_tests`（不是本分支改的），只跑了 `svn_xml` |
+| T7b | 第二轮独立 review（`/code-review high`） | 完成（Windows 实机未验） | `svn_group_commit.rs`（恢复前看写锁、新结局 `Waiting`、`ignored` 不算基线落后、原始字节钉成 ref、`refuse_while_files_at_target`）；`vcs/svn.rs` 七个写方法挂守卫；`svnGroupCommit.ts`（`waiting`）；新用例 8 个（Rust）+ 前端 3 个 | `svn_group_commit` 64/64、`svn_group_commit_follow` 8/8、`svn_group_commit_probe` 8/8、`svn_journal` 18/18、`svn_write_guard` 9/9、`svn_backend` 37/37、`vcs_backend` 21/21、`svn_follow_hooks` 57/57、`svn_restore_local_only` 19/19、`commands_are_async` 过；fmt 过；clippy（lib + 上述测试，`-D warnings`）无告警；`pnpm build` 过；`pnpm test` 136 文件 / 2629 过；四处修复各做变异检查，去掉修复后对应用例失败 |
 
 ## 决策条目
 
@@ -293,3 +294,32 @@
 - `pnpm tauri dev`：四个新 invoke 真的通；在临时 fixture 混合仓库上走一遍按组提交、被拒、恢复（计划 Step 2）。
 - `pnpm test:layout`（Edge）。
 - `cargo clippy --all-targets` 全量（本容器在 `svn_recheck_wcdb` 上编译失败）与 `#[cfg(windows)]` 的用例（含第 3 条的只读位处理）。
+
+### Task 7b（2026-12-20，第二轮独立 review）
+
+`/code-review high` 对整个分支报了 4 条重要问题（另有几条小问题，本轮不处理）。
+
+| # | 问题 | 处理 |
+|---|---|---|
+| 1 | 「恢复」只在「服务器上查不到」时看工作副本写锁；「查不清」直接写回，「查到了」也直接写回。崩溃后孤儿 `svn commit` 还在发文件时，别的组的改动可能被一起交上去；已提交的，svn 收尾可能把文件又换回 T | 三条路都先看写锁。锁着就什么都不动、journal 留着，新结局 `Waiting { rev }`：查到了提交时把 revision 记进 journal（下次不再查）。原来「查不到 + 锁着」返回 `Unknown`，前端会说「磁盘已恢复原样」，与事实不符，也改成 `Waiting` |
+| 2 | 新增文件被父目录的 `svn:ignore` 命中时，`svn status` 报 `ignored`，被当成「基线落后」，「先跟进」永远消不掉 | `ignored` 与 `unversioned` 同样算「还没受控」。实测点名的 `svn add --parents` 照样登记它，提交成功 |
+| 3 | 写回用的原始字节（`raw_blob`）是没有 ref 指着的散对象，gc 会清掉 | 写 journal 之前包成 commit 挂到 `refs/mygitclient/group/<opid>`，journal 删掉时一起拆。见下「计划没写的坑」：多数情况下它与 HEAD 的 blob 是同一个对象，只在检出过滤器改字节时才真的会丢 |
+| 4 | 写回失败、磁盘停在 T 上时，jkk 里照样能暂存、提交，等于在分支上撤掉别的组的改动 | `SvnGitBackend` 的 stage / discard / commit / checkout / stash_push / stash_apply / stash_pop 在 `assert_not_syncing` 之后再过 `refuse_while_files_at_target`：有按组提交的 journal、且 F 里有文件磁盘还等于 T 时拒绝。磁盘已写回（拿不准但写回了）时放行，断网几小时也能照常提交 |
+
+**偏离计划**
+
+- 新结局 `Waiting`（计划只有 Committed / Rejected / Unknown）：理由见第 1 条。前端 `describeOutcome` 加一支，流程只在 `committed` 时跟进，不用改。
+- `vcs/svn.rs` 多了一道守卫（计划没有）：理由见第 4 条。`svn_write_guard.rs` 只查 `assert_not_syncing`，新守卫没有进它的分类表：只有会把磁盘写进 git 或换掉磁盘的七个方法需要，unstage、建删改名分支、stash_drop 不需要。
+
+**计划没写的坑**
+
+- `raw_blob` 通常等于 `head_blob`：`save_raw` 要求「HEAD 按检出过滤器还原 == 磁盘字节」，换行规则是 `* -text` 时检出不改字节，两者是同一个对象，分支上本来就可达。只有某些路径另配了改字节的检出过滤器（例如 `*.cs text eol=crlf`）时才不同。第一版回归用例没配过滤器，去掉修复也照样通过（虚假信心），改成配 `eol=crlf` 之后去掉修复会失败（`cat-file ... bad file`）。
+- 改了 `.git/info/attributes` 之后，索引里的 stat 信息过期，`git status` 报 `M`，`git diff` 却为空；`git add` 一次刷新即可。
+- Linux 上造 svn 写锁：往 `.svn/wc.db` 的 `WC_LOCK` 表插一行（`wc_id=1, local_dir_relpath='', locked_levels=-1`），`svn status --xml` 显示 `wc-locked="true"`。原来的写锁用例只在 Windows 上靠独占文件造。
+
+**为什么这么改是安全的**
+
+- 第 1 条只会让「恢复」更多地停下不动；停下时 journal 留着，什么都没写，下一次「恢复」照常查。查到的 revision 写进 journal 只是省一次查询，`finish_committed` 本来就可重复执行。
+- 第 3 条：钉的 ref 在 journal 写盘之前建好；journal 写失败时立刻拆。拆 ref 失败只记日志：多留一个 `refs/mygitclient/` 下的 ref，graph 不显示它，不影响任何流程。顺序是先删 journal 再拆 ref，反过来的话崩在中间会留下没有依据的 journal。
+- 第 4 条只拒绝，不写任何东西；读不了磁盘的文件按「停在 T 上」算，方向是少放行。没有 journal 时只读一次文件是否存在，不起进程。
+- 四处修复各做了变异检查：去掉修复，对应用例失败；改回来通过。

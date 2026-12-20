@@ -233,6 +233,22 @@ describe('describeOutcome', () => {
     expect(v.detail).toMatch(/没能写回/)
   })
 
+  it('工作副本还锁着：不说磁盘已恢复，说清楚什么都没动、等一会儿再「恢复」', () => {
+    const v = describeOutcome({ kind: 'waiting', rev: null, notRestored: [] })
+    expect(v.title).toBe('工作副本还锁着，先没动磁盘')
+    expect(v.tone).toBe('warn')
+    expect(v.detail).not.toMatch(/磁盘已恢复原样/)
+    expect(v.detail).toMatch(/什么都没动/)
+    expect(v.detail).toMatch(/「恢复」/)
+    expect(v.detail).toMatch(/别的组的改动/)
+  })
+
+  it('工作副本还锁着、但服务器上已有这次提交：标题给出 revision', () => {
+    const v = describeOutcome({ kind: 'waiting', rev: 1251, notRestored: [] })
+    expect(v.title).toBe('已提交 r1251，但工作副本还锁着')
+    expect(v.detail).toMatch(/换回去/)
+  })
+
   it('拿不准：指向横幅上的「恢复」', () => {
     const v = describeOutcome({ kind: 'unknown', message: 'E170013', notRestored: [] })
     expect(v.title).toBe('拿不准这次提交有没有到服务器')

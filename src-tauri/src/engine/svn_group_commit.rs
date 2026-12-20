@@ -7,7 +7,7 @@
 //! 本模块的前半（这里）只读：列候选提交、在对象层算 T 和 F，不碰磁盘、不发 SVN 写命令。
 
 use crate::engine::blob_export::filtered_bytes;
-use crate::engine::git_cli::{run_git, run_git_bytes, run_git_code, run_git_stdin};
+use crate::engine::git_cli::{run_git, run_git_bytes, run_git_code, run_git_env, run_git_stdin};
 use crate::engine::svn_attributes::has_eol_rule;
 use crate::engine::svn_baseline::hash_blob_dry;
 use crate::engine::svn_basemap::read_base_map;
@@ -521,7 +521,12 @@ fn baseline_behind(repo: &str, baseline: &str, files: &[GroupFile]) -> Result<Ve
         &added,
     )? {
         for st in parse_status_entries(&chunk)? {
-            if !matches!(st.item.as_str(), "unversioned" | "added" | "none") {
+            // `ignored`：父目录的 `svn:ignore` 命中了它，它照样还没受控。点名的 `svn add` 不看
+            // 忽略规则（G1 照常登记）；当成「基线落后」的话「先跟进」永远消不掉（独立 review 第二轮第 2 条）
+            if !matches!(
+                st.item.as_str(),
+                "unversioned" | "added" | "none" | "ignored"
+            ) {
                 behind.push(st.path);
             }
         }
@@ -617,6 +622,13 @@ pub enum GroupCommitOutcome {
     /// 拿不准提交了没有。磁盘已写回，journal 留着（`commitUnknown`），横幅上「恢复」会再查。
     Unknown {
         message: String,
+        not_restored: Vec<NotRestored>,
+    },
+    /// 恢复时工作副本还锁着：上一次的 `svn commit` 可能还在后台跑。磁盘一个字节都没动，journal 留着。
+    /// `rev`：服务器上已经查到了这次提交（journal 里记下了，下次「恢复」不再查）。
+    /// `not_restored` 恒为空，只为与别的结局同形（前端统一看它决定要不要跟进）。
+    Waiting {
+        rev: Option<u64>,
         not_restored: Vec<NotRestored>,
     },
 }
@@ -721,7 +733,13 @@ pub fn run_group_commit_probed(
         }),
         ..Default::default()
     };
-    svn_journal::write(repo, &j)?;
+    // 写回只靠 raw blob。检出过滤器改字节时它与 HEAD 的 blob 不是同一个对象，没有 ref 指着，
+    // gc 会清掉。journal 在一天，钉一天
+    pin_raw(repo, &opid, raw.values())?;
+    if let Err(e) = svn_journal::write(repo, &j) {
+        unpin_raw(repo, &opid);
+        return Err(e);
+    }
     // 写 T 之后 IDE 刷新可能摘掉 changelist（`ignore-on-commit` 也在其中）：先记下，收尾后补挂
     svn_changelist::record(repo, &cfg.whitelist, &opid);
 
@@ -862,28 +880,41 @@ pub fn resume_group_commit(repo: &str) -> Result<GroupCommitOutcome> {
             })
         }
         Phase::GroupCommitting | Phase::GroupRestoring => {
-            if let Some(rev) = j.committed_rev {
-                return finish_committed(repo, &j, rev);
-            }
-            match find_commit(repo, group(&j)?, &j.opid) {
-                Found::Yes(rev) => {
-                    j.committed_rev = Some(rev);
-                    j.phase = Phase::GroupRestoring;
-                    group_mut(&mut j)?.commit_unknown = false;
-                    svn_journal::write(repo, &j)?;
-                    finish_committed(repo, &j, rev)
+            let found = match j.committed_rev {
+                Some(rev) => Found::Yes(rev),
+                None => find_commit(repo, group(&j)?, &j.opid),
+            };
+            // 任何一条路都要写磁盘，写之前先看工作副本还锁不锁着：程序崩溃时 svn commit 不会跟着退出，
+            // 还在发文件时写回，别的组的改动可能被一起交上去；已经提交了的，svn 收尾时还可能把文件
+            // 重新换成提交的版本。原来只有「查不到」这一条看了（独立 review 第二轮第 1 条）
+            if wc_still_locked(repo) {
+                let rev = match found {
+                    Found::Yes(rev) => Some(rev),
+                    _ => None,
+                };
+                match rev {
+                    Some(rev) => {
+                        j.committed_rev = Some(rev);
+                        j.phase = Phase::GroupRestoring;
+                        group_mut(&mut j)?.commit_unknown = false;
+                    }
+                    None => set_unknown(&mut j),
                 }
-                Found::No if wc_still_locked(repo) => {
-                    set_unknown(&mut j);
-                    svn_journal::write(repo, &j)?;
-                    Ok(GroupCommitOutcome::Unknown {
-                        message: "服务器上暂时没有这次提交，但工作副本还锁着：上一次的 svn commit \
-                                  可能还在后台跑（程序崩溃时它不会跟着退出）。这时写回磁盘，正在发送的文件\
-                                  可能带上别的组的改动，所以什么都没动，记录已保留。等一会儿再点「恢复」；\
-                                  确认没有 svn 在跑时，先用 TortoiseSVN 对工作副本做 Clean up。"
-                            .into(),
-                        not_restored: Vec::new(),
-                    })
+                svn_journal::write(repo, &j)?;
+                return Ok(GroupCommitOutcome::Waiting {
+                    rev,
+                    not_restored: Vec::new(),
+                });
+            }
+            match found {
+                Found::Yes(rev) => {
+                    if j.committed_rev != Some(rev) {
+                        j.committed_rev = Some(rev);
+                        j.phase = Phase::GroupRestoring;
+                        group_mut(&mut j)?.commit_unknown = false;
+                        svn_journal::write(repo, &j)?;
+                    }
+                    finish_committed(repo, &j, rev)
                 }
                 Found::No => {
                     j.phase = Phase::GroupWriting;
@@ -1259,9 +1290,67 @@ fn not_committed(repo: &str, j: &Journal) -> Result<Vec<NotRestored>> {
         unstage(repo, &targets, &j.svn_status_before)?;
     }
     if !needs_retry(&not_restored) {
-        svn_journal::remove(repo)?;
+        remove_journal(repo, &j.opid)?;
     }
     Ok(not_restored)
+}
+
+/// 钉住写回要用的原始字节的 ref。
+fn raw_pin_ref(opid: &str) -> String {
+    format!("refs/mygitclient/group/{opid}")
+}
+
+/// 钉的 commit 的身份：写死，用户没配 `user.name` 时也不多一个失败点（同 `svn_follow_index`）。
+const PIN_IDENTITY: [(&str, &str); 4] = [
+    ("GIT_AUTHOR_NAME", "mygitclient"),
+    ("GIT_AUTHOR_EMAIL", "mygitclient@localhost"),
+    ("GIT_COMMITTER_NAME", "mygitclient"),
+    ("GIT_COMMITTER_EMAIL", "mygitclient@localhost"),
+];
+
+/// 把 `raw` 这几个 blob 包进树、挂到 `refs/mygitclient/group/<opid>`（独立 review 第二轮第 3 条）。
+///
+/// 多数时候 raw blob 就是 HEAD 的 blob（换行规则 `* -text`，检出不改字节），分支上本来可达；
+/// 某些路径另配了改字节的检出过滤器（`eol=crlf` 等）时，`hash-object -w` 写出的是一个没有 ref 指着的
+/// 散对象，journal 只是一个文件，gc 看不见它。记录留得久（断网几天、文件一直被占着），或者用户跑了
+/// `gc --prune=now`，写回就永远读不到原始字节。包成 commit 再挂 ref，与跟进钉索引的做法一致
+/// （`svn_follow_index::pin_raw_index`）。
+fn pin_raw<'a>(repo: &str, opid: &str, raw: impl Iterator<Item = &'a String>) -> Result<()> {
+    let blobs: BTreeSet<&String> = raw.collect();
+    let listing: String = blobs
+        .iter()
+        .map(|b| format!("100644 blob {b}\t{b}\n"))
+        .collect();
+    let tree = run_git_stdin(repo, &["mktree"], listing.as_bytes())?;
+    let msg = format!("mygitclient: group commit {opid} raw bytes");
+    let commit = run_git_env(
+        repo,
+        &["commit-tree", tree.trim(), "-m", &msg],
+        &PIN_IDENTITY,
+    )?;
+    run_git(repo, &["update-ref", &raw_pin_ref(opid), commit.trim()])?;
+    Ok(())
+}
+
+/// 拆掉 [`pin_raw`] 的 ref。删不掉只是多留一个 ref（不影响任何流程），记一笔，不报错。
+fn unpin_raw(repo: &str, opid: &str) {
+    let r = raw_pin_ref(opid);
+    match run_git_code(repo, &["rev-parse", "-q", "--verify", &r]) {
+        Ok((0, _)) => {
+            if let Err(e) = run_git(repo, &["update-ref", "-d", &r]) {
+                log::warn!("按组提交：拆不掉 {r}：{}", e.message);
+            }
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!("按组提交：查不了 {r}：{}", e.message),
+    }
+}
+
+/// 删 journal，再拆钉住原始字节的 ref。顺序不能反：journal 还在时 ref 没了，写回就没有依据。
+fn remove_journal(repo: &str, opid: &str) -> Result<()> {
+    svn_journal::remove(repo)?;
+    unpin_raw(repo, opid);
+    Ok(())
 }
 
 /// 有写回失败的文件：journal 留着（phase 不变），「恢复」重走写回。
@@ -1320,7 +1409,7 @@ fn finish_committed(repo: &str, j: &Journal, rev: u64) -> Result<GroupCommitOutc
     // 记录照写（提交确实发生了，按 opid 覆盖写，重复无害）；写回没完成时 journal 留着，
     // 跟进被它挡住，「恢复」写回之后再走到这里删掉
     if !needs_retry(&not_restored) {
-        svn_journal::remove(repo)?;
+        remove_journal(repo, &j.opid)?;
     }
     Ok(GroupCommitOutcome::Committed {
         rev,
@@ -1353,6 +1442,46 @@ fn parse_committed_rev(stdout: &str) -> Option<u64> {
         .collect::<String>()
         .parse()
         .ok()
+}
+
+/// 按组提交没收尾、且 F 里还有文件停在「只含这一组」的版本（T）上时，拒绝会把磁盘内容写进 git 或
+/// 换掉磁盘的操作（暂存、提交、检出、stash、丢弃）。这时提交，等于在分支上把别的组的改动悄悄撤掉
+/// （独立 review 第二轮第 4 条）。磁盘已经写回（拿不准、但已写回）时放行：断网几小时也能照常干活。
+///
+/// 读不出 journal（坏了）时报错；读不了磁盘的文件按「停在 T 上」算，方向是少放行。
+pub(crate) fn refuse_while_files_at_target(repo: &str) -> Result<()> {
+    let Some(j) = svn_journal::read(repo)? else {
+        return Ok(());
+    };
+    if j.flow != Flow::GroupCommit {
+        return Ok(());
+    }
+    let Some(g) = j.group.as_ref() else {
+        return Err(corrupt());
+    };
+    let split: Vec<&GroupJournalFile> = g
+        .files
+        .iter()
+        .filter(|f| f.target_blob != f.head_blob)
+        .collect();
+    let paths: Vec<String> = split.iter().map(|f| f.path.clone()).collect();
+    let at_target: Vec<String> = split
+        .iter()
+        .zip(disk_hashes(repo, &paths))
+        .filter(|(f, d)| d.as_deref().is_none_or(|d| d == f.target_blob))
+        .map(|(f, _)| f.path.clone())
+        .collect();
+    if at_target.is_empty() {
+        return Ok(());
+    }
+    Err(GitError::new(
+        "svn_group_commit_unfinished",
+        format!(
+            "按组提交还没收尾，这些文件在磁盘上还是只含这一组改动的版本：\n{}\n\
+             这时暂存、提交或切换，会把别的组的改动从分支上撤掉。请先点顶部横幅上的「恢复」。",
+            list_paths(&at_target)
+        ),
+    ))
 }
 
 /// 别的流程（更新、交付、跟进）碰到按组提交留下的 journal 时给的错误。它们的「继续 / 放弃」

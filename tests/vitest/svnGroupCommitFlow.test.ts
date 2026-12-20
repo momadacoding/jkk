@@ -190,6 +190,19 @@ describe('handleGroupCommitContinue（横幅「恢复」）', () => {
     expect(log.some((l) => l.startsWith('follow'))).toBe(false)
   })
 
+  it('恢复时工作副本还锁着（服务器上已有这次提交）：显示结果，不跟进', async () => {
+    const log: string[] = []
+    const { d } = deps(log)
+    vi.mocked(store.svnGroupCommitContinue).mockResolvedValue({
+      kind: 'waiting',
+      rev: 1251,
+      notRestored: [],
+    })
+    await createGroupCommitFlow(d).handleGroupCommitContinue()
+    expect(log.some((l) => l.startsWith('show:waiting'))).toBe(true)
+    expect(log.some((l) => l.startsWith('follow'))).toBe(false)
+  })
+
   it('恢复失败：进错误条，不开框，不跟进', async () => {
     const log: string[] = []
     const { d } = deps(log)
