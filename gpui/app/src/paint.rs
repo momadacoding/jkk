@@ -15,6 +15,8 @@ fn color(c: u32) -> Hsla {
     rgb(c).into()
 }
 
+/// 坐标是 f32 的绝对像素：50 万行（约 1400 万像素）时精度才降到 1px；`graph::load` 最多读 5000 个提交。
+///
 /// 画可见条带内的线与圆点。`bounds` 是 canvas（图那一列的视口），`scroll_top` 是列表滚过的像素。
 pub fn paint_graph(
     model: &GraphModel,

@@ -153,8 +153,10 @@ impl JkkWindow {
             )
     }
 
+    /// Tauri 版 `laneCount = Math.max(1, ...lanes) + 1`（GraphView.tsx）：至少两列宽，
+    /// 单车道仓库的文字也从 48px 起，和 Tauri 版对齐。
     fn graph_width(model: &GraphModel) -> f32 {
-        model.lane_count.clamp(1, MAX_VISIBLE_LANES) as f32 * LANE_WIDTH
+        model.lane_count.clamp(2, MAX_VISIBLE_LANES) as f32 * LANE_WIDTH
     }
 
     fn row(&self, model: &GraphModel, ix: usize) -> Stateful<Div> {
@@ -196,11 +198,7 @@ impl JkkWindow {
             );
         }
         for p in build_ref_pills(model.pill_refs(ix)) {
-            let mut label = p.label.to_string();
-            if !p.remotes.is_empty() {
-                // \u{FE0E}：按文本字形画，别画成彩色 emoji
-                label.push_str(" \u{2601}\u{FE0E}");
-            }
+            let label = p.label.to_string();
             let el = match p.kind {
                 "branch" => pill(label.into())
                     .bg(rgba(lane_tint(lane_rgb, 0.22)))
@@ -214,25 +212,63 @@ impl JkkWindow {
                     .text_color(rgb(0xe3c85a)),
                 _ => pill(label.into())
                     .bg(rgb(0x34383c))
-                    .text_color(rgb(0xa8b0b8)),
+                    .text_color(rgb(0xa8b0b8))
+                    .font_weight(FontWeight::NORMAL),
             };
+            // \u{FE0E}：按文本字形画，别画成彩色 emoji
+            let el = el.when(!p.remotes.is_empty(), |d| {
+                d.child(
+                    div()
+                        .ml(px(5.))
+                        .opacity(0.75)
+                        .font_weight(FontWeight::NORMAL)
+                        .child("\u{2601}\u{FE0E}"),
+                )
+            });
             let el = match p.gone_upstream {
                 Some(up) => {
                     let tip: SharedString = gone_upstream_tooltip(up).into();
-                    el.child(div().text_color(rgb(0xf48771)).child("gone"))
-                        .id(SharedString::from(format!("pill-{}", p.key)))
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                .build(window, cx)
-                        })
-                        .into_any_element()
+                    el.child(
+                        div()
+                            .ml(px(5.))
+                            .opacity(0.75)
+                            .italic()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::NORMAL)
+                            .child("gone"),
+                    )
+                    .id(SharedString::from(format!("pill-{}", p.key)))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .into_any_element()
                 }
                 None => el.into_any_element(),
             };
             pills = pills.child(el);
         }
 
-        base.child(
+        base.when(c.local_only, |d| {
+            d.child(
+                div()
+                    .id(SharedString::from(format!("local-only-{ix}")))
+                    .flex_none()
+                    .px(px(5.))
+                    .rounded(px(3.))
+                    .bg(rgb(0x4a3d16))
+                    .text_color(rgb(0xf0e2b8))
+                    .text_size(px(10.))
+                    .line_height(px(16.))
+                    .child("仅本地")
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "仅本地，不交付。注意：交付流程要到 Phase 3 才会读这条标记。",
+                        )
+                        .build(window, cx)
+                    }),
+            )
+        })
+        .child(
             div()
                 .flex_shrink(1.)
                 .min_w_0()
@@ -322,6 +358,7 @@ fn pill(label: SharedString) -> Div {
         .items_center()
         .gap_1()
         .px(px(7.))
+        .py(px(1.))
         .rounded(px(3.))
         .text_size(px(11.))
         .line_height(px(16.))
@@ -381,7 +418,7 @@ impl Render for JkkWindow {
             .flex_col()
             .bg(rgb(theme::BG))
             .text_color(rgb(theme::FG))
-            .text_size(px(13.))
+            .text_size(px(12.))
             .font_family(theme::UI_FONT)
             .child(self.toolbar(cx))
             .child(body)

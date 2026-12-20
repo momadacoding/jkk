@@ -42,3 +42,20 @@
 - 截图（PrintWindow，2026-12-21）：fixture 仓库有分支、两次 `--no-ff` 合并、合并后删掉的分支、上游已删的分支（`gone`）、同提交的本地 / 远程分支（☁︎）、tag、工作区伪行，形状与配色逐项对照 `svgRenderer.tsx` / `styles.css`
 - 滚动：往窗口发 25 次 `WM_MOUSEWHEEL` 后截图，圆点仍落在各自行的中线上，说明 canvas 读到的滚动偏移与列表同帧
 - 没做帧率测量：后两次截图时屏幕已锁（LogonUI 在），锁屏下帧率测量作废；原型阶段已在解锁状态测过同一套渲染路径（5 万提交 p95 17 ms）
+
+### 独立 review（2026-12-21，无阻断）
+
+已改：
+
+- 「仅本地」角标（`local_only`，spec §6.7）：最初漏了。它表示不交付，有安全含义；配色与悬停提示照 `.local-only-badge`
+- 正文字号 13 → 12px（Tauri 版 `body { font-size: 12px }`）
+- gone 标记沿用标签文字色，斜体、10px、0.75 透明度（`.ref-pill-gone`），不再写死红色；远程 ☁︎ 单独成块，左距 5px、0.75 透明度
+- 图那一列至少两条车道宽（Tauri 版 `laneCount = max(1, 最大车道号) + 1`），单车道仓库的文字从 48px 起
+- 标签上下 1px 内边距；远程标签字重 400
+
+确认不改：
+
+- 混合基线标注（`mixedBaselineLabel`）：TS 只在接合过 SVN 历史的图上标（`vcs === "git"` 由 `spliceHistory` 写入），普通 git 图同样不标。1b 不接合，行为一致；阶段 4 接 SVN 时一起移植
+- 空仓库提示沿用 TS 原文「到左侧 Local Changes…」：1c 加上工作区面板后这句话就对了，届时再核对
+
+记为差异、后补：标签按宽度收缩并在名字处省略（`min-width: 2em`）、日期 / hash / 作者的悬停提示、SVN 菱形的圆角接合、字体用 `system-ui` 的回退链（现在写死 Microsoft YaHei UI）。
