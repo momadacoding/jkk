@@ -40,9 +40,12 @@ export type SyncPhase =
   | 'applying-stash'
   | 'follow-publishing'
 
+/** 按组提交的三个阶段（后端 `Phase::Group*`）。 */
+export type GroupCommitPhase = 'group-writing' | 'group-committing' | 'group-restoring'
+
 export interface UnfinishedSync {
-  flow: 'sync_in' | 'sync_out' | 'follow' | 'follow_manual'
-  phase: SyncPhase | SyncOutPhase
+  flow: 'sync_in' | 'sync_out' | 'follow' | 'follow_manual' | 'group_commit'
+  phase: SyncPhase | SyncOutPhase | GroupCommitPhase
   opid: string
   startedAt: number
   /**
@@ -143,6 +146,26 @@ const NOTE_FOLLOW_MANUAL =
 const NOTE_FOLLOW_MANUAL_REBASE =
   `${CONTINUE_AFTER_REBASE}点「放弃」回到手动跟进之前，基线保持在新的位置。两者都不会丢掉你的提交和未提交的改动。`
 
+/**
+ * 按组提交停下时磁盘上是什么（同样回答「我的东西现在在哪」）。三个阶段的出口都是「恢复」：
+ * 后端按阶段与服务器上的事实决定往前收尾还是写回原样，用户不用选。
+ */
+const GROUP_PHASE_DETAIL: Record<GroupCommitPhase, string> = {
+  'group-writing':
+    '正在把这一组的内容写到磁盘上，还没提交到 SVN。别的组的改动都在分支上，丢不了；' +
+    '点「恢复」把磁盘写回原样。',
+  'group-committing':
+    '提交已经发出，但不知道有没有到服务器。点「恢复」会去服务器上查：交上去了就补完收尾，' +
+    '没交上去就把磁盘写回原样。',
+  // 「拿不准有没有提交」也停在这个阶段（独立 review 第 7 条），不能说成「已经提交」
+  'group-restoring':
+    '提交已经到了 SVN，或者还没查清有没有到；别的组的改动还没全部写回磁盘。点「恢复」会先查清，' +
+    '再把它们写回去。',
+}
+
+const NOTE_GROUP_COMMIT =
+  '恢复之前请不要改这些文件，也不要用 TortoiseSVN 提交或更新它们：磁盘上可能正是只有这一组改动的版本。'
+
 /** 「已经持续多久」。与后端 `svn_lock::describe_age` 同一套说法。 */
 export function sinceText(startedAt: number, nowSecs: number): string {
   const secs = Math.max(0, nowSecs - startedAt)
@@ -223,6 +246,20 @@ export function describeUnfinishedSync(
         `交付停在「${u.phase}」这一步，这个版本的界面还不认识它。请不要手工去动分支指针，记录都还在。`,
       actions: syncOutActions(u.phase),
       note: b?.note,
+    }
+  }
+
+  // 同样先于下面：按组提交只有「恢复」（`svn_group_commit_continue`），更新的继续 / 放弃会拒绝它
+  if (s.unfinished.flow === 'group_commit') {
+    const detail = (GROUP_PHASE_DETAIL as Record<string, string | undefined>)[s.unfinished.phase]
+    return {
+      tone: 'danger',
+      title: '上次按组提交没有正常结束',
+      detail:
+        detail ??
+        `按组提交停在「${s.unfinished.phase}」这一步，这个版本的界面还不认识它。请不要手工去动这些文件，记录都还在。`,
+      actions: detail ? [{ id: 'groupCommitContinue', label: '恢复' }] : [],
+      note: detail ? NOTE_GROUP_COMMIT : undefined,
     }
   }
 
@@ -320,6 +357,7 @@ export function svnSyncBlockedReason(s: SyncState | SyncStateUnreadable | null):
       sync_out: '交付',
       follow: '跟进',
       follow_manual: '手动跟进',
+      group_commit: '按组提交',
     }[s.unfinished.flow]
     return `上次${what}没有收尾，先用上方横幅里的按钮处理`
   }

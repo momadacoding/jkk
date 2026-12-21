@@ -17,6 +17,10 @@ use crate::engine::svn_follow::{
     follow_auto_with_sync, follow_with_disk, follow_with_sync, manual_follow, resume_follow,
     AutoFollowOutcome, FollowOutcome, Followed,
 };
+use crate::engine::svn_group_commit::{
+    group_candidates, preview_group_commit, resume_group_commit, run_group_commit, GroupCandidate,
+    GroupCommitExpect, GroupCommitOutcome, GroupCommitPreview,
+};
 use crate::engine::svn_local_only_edit::{
     local_only_files, set_local_only, split_local_only, EditOutcome,
 };
@@ -154,6 +158,45 @@ pub fn svn_sync_out_continue(handle: AppHandle, path: String) -> Result<SyncOutO
 #[tauri::command(async)]
 pub fn svn_sync_out_abort(handle: AppHandle, path: String) -> Result<SyncOutOutcome, GitError> {
     with_watch_suspended(&handle, &path, || abort_sync_out(&path))
+}
+
+/// 按组提交：`svn/base..HEAD` 的提交（从旧到新），前端按说明前缀分组。只读。
+/// JS 侧：`invoke('svn_group_commit_candidates', { path })`。
+#[tauri::command(async)]
+pub fn svn_group_commit_candidates(path: String) -> Result<Vec<GroupCandidate>, GitError> {
+    group_candidates(&path)
+}
+
+/// 按组提交的预检（设计 2026-12-17 §4.2）：算 T 与 F，列出拦住提交的原因。只读，会连服务器
+/// （`svn status -u`）。JS 侧：`invoke('svn_group_commit_preview', { path, commits })`。
+#[tauri::command(async)]
+pub fn svn_group_commit_preview(
+    path: String,
+    commits: Vec<String>,
+) -> Result<GroupCommitPreview, GitError> {
+    preview_group_commit(&path, &commits)
+}
+
+/// 按组提交（设计 §4.3 G0–G5）。`expect` 是用户在确认框里看到并同意的预检结果与提交信息：
+/// `{ commits, head, baselineOid, targetTree, files, message }`。
+/// JS 侧：`invoke('svn_group_commit', { path, expect })`。成功后由前端发起一次跟进。
+#[tauri::command(async)]
+pub fn svn_group_commit(
+    handle: AppHandle,
+    path: String,
+    expect: GroupCommitExpect,
+) -> Result<GroupCommitOutcome, GitError> {
+    with_watch_suspended(&handle, &path, || run_group_commit(&path, &expect))
+}
+
+/// 恢复一次中断的、或结果拿不准的按组提交（设计 §4.4）。
+/// JS 侧：`invoke('svn_group_commit_continue', { path })`。
+#[tauri::command(async)]
+pub fn svn_group_commit_continue(
+    handle: AppHandle,
+    path: String,
+) -> Result<GroupCommitOutcome, GitError> {
+    with_watch_suspended(&handle, &path, || resume_group_commit(&path))
 }
 
 /// graph 右键菜单的「取消仅本地」/「标为仅本地」（使用报告 9.2）：改写当前分支上 `commit` 及之后的

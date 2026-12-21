@@ -11,6 +11,14 @@ use std::path::Path;
 /// 必须用 `run_git_bytes` 按字节原样写盘，`run_git` 的 `from_utf8_lossy` 会改坏 UTF-16、GBK。
 /// git 失败时不写任何文件——拿空文件顶替，用户会以为那一侧是空的。
 pub fn export_filtered(repo: &str, rel_path: &str, oid: &str, dest: &Path) -> Result<()> {
+    let bytes = filtered_bytes(repo, rel_path, oid)?;
+    std::fs::write(dest, bytes)?;
+    Ok(())
+}
+
+/// [`export_filtered`] 不落盘的那一半：这个 blob 按 `rel_path` 的过滤器检出时的字节。
+/// 按组提交拿它写 F（`svn_group_commit`），与这里同一套过滤器约束。
+pub fn filtered_bytes(repo: &str, rel_path: &str, oid: &str) -> Result<Vec<u8>> {
     if rel_path.is_empty() {
         return Err(GitError::new("external_tool_export", "导出路径为空"));
     }
@@ -32,9 +40,7 @@ pub fn export_filtered(repo: &str, rel_path: &str, oid: &str, dest: &Path) -> Re
         args.extend(["-c", kv.as_str()]);
     }
     args.extend(["cat-file", "--filters", &path_arg, oid]);
-    let bytes = run_git_bytes(repo, &args).map_err(export_error)?;
-    std::fs::write(dest, bytes)?;
-    Ok(())
+    run_git_bytes(repo, &args).map_err(export_error)
 }
 
 /// 这个路径生效的 `filter` 属性指向哪个过滤器驱动；没有设置时返回 None。

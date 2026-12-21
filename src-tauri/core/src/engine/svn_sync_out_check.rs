@@ -54,8 +54,11 @@ pub fn preview_sync_out(repo: &str) -> Result<SyncOutPreview> {
     svn_lock::assert_not_syncing(repo)?;
     // 同 `preview_sync_in`：锁外读 wc.db，期间开始的同步拿锁后等它读完
     let _read = svn_lock::background_read(repo)?;
-    if svn_journal::read(repo)?.is_some() {
-        return Err(unfinished_error());
+    if let Some(j) = svn_journal::read(repo)? {
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &j,
+            unfinished_error(),
+        ));
     }
     check_sync_out(repo)
 }

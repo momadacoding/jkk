@@ -1318,6 +1318,53 @@ fn joined_child_text(node: &Node, tag: &str) -> String {
         .concat()
 }
 
+/// `svn status -u --xml` 里服务器上有更新的文件（过期）。按 target 的 entry 读 `<repos-status item>`，
+/// 不是 `none` 就算过期；路径统一成正斜杠，按字典序。
+///
+/// 没过期的文件在 `--depth=empty` 下**根本没有 `<entry>`**（`<target>` 里只有 `<against>`），属性顺序
+/// 也不固定（2026-12-17 实测，svn 1.14，`tests/svn_group_commit_probe.rs` Step 3）。
+pub fn parse_out_of_date(xml: &str) -> Result<Vec<String>> {
+    let doc = parse_doc(xml)?;
+    let mut out = Vec::new();
+    for entry in doc.descendants().filter(|n| n.has_tag_name("entry")) {
+        let Some(repos) = entry.children().find(|n| n.has_tag_name("repos-status")) else {
+            continue;
+        };
+        let item = attr(&repos, "item")?;
+        let props = repos.attribute("props").unwrap_or("none");
+        if item != "none" || props != "none" {
+            out.push(norm_sep(&attr(&entry, "path")?));
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// `svn log --xml --with-revprop <name>` 里 revprop `name` 的值等于 `value` 的 revision，升序。
+///
+/// 按组提交靠它查「带着本次 opid 的提交到底发生了没有」：svn 退出非零、或进程中途崩溃之后，
+/// 工作副本的 revision 不可信（TortoiseSVN 期间更新过也会变），服务器上的 revprop 才是证据。
+pub fn parse_revprop_revs(xml: &str, name: &str, value: &str) -> Result<Vec<u64>> {
+    let doc = parse_doc(xml)?;
+    let mut out = Vec::new();
+    for entry in doc.descendants().filter(|n| n.has_tag_name("logentry")) {
+        let hit = entry
+            .descendants()
+            .filter(|n| n.has_tag_name("property"))
+            .any(|n| n.attribute("name") == Some(name) && joined_text(&n) == value);
+        if hit {
+            let rev = attr(&entry, "revision")?;
+            out.push(rev.parse::<u64>().map_err(|_| {
+                GitError::new("svn_xml", format!("svn log 的 revision 不是数字：{rev}"))
+            })?);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
 /// svn 在 Windows 上返回反斜杠，比较路径前统一成正斜杠。
 fn norm_sep(p: &str) -> String {
     p.replace('\\', "/")
@@ -1385,8 +1432,68 @@ mod blame_tests {
     }
 
     #[test]
+    fn out_of_date_reads_repos_status_and_skips_targets_without_entries() {
+        // 2026-12-17 实测的形状：A 过期，B 没过期（target 里没有 entry），属性顺序各不相同
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<status>
+<target path="Code/A.cs"><entry path="Code/A.cs"><wc-status item="normal" revision="2" props="none"></wc-status><repos-status item="modified" props="none"></repos-status></entry><against revision="4"/></target>
+<target path="Code/B.cs"><against revision="4"/></target>
+<target path="Code\C.cs"><entry path="Code\C.cs"><wc-status props="none" item="normal" revision="4"></wc-status><repos-status props="modified" item="none"></repos-status></entry></target>
+</status>"#;
+        assert_eq!(
+            parse_out_of_date(xml).unwrap(),
+            vec!["Code/A.cs".to_string(), "Code/C.cs".to_string()]
+        );
+    }
+
+    #[test]
+    fn out_of_date_is_empty_when_nothing_changed_on_the_server() {
+        let xml = r#"<status><target path="Code/B.cs"><against revision="4"/></target></status>"#;
+        assert!(parse_out_of_date(xml).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_line_without_commit_is_none() {
         let xml = r#"<blame><target path="x"><entry line-number="1"></entry></target></blame>"#;
         assert_eq!(parse_blame(xml).unwrap(), vec![None]);
+    }
+}
+
+#[cfg(test)]
+mod revprop_tests {
+    use super::*;
+
+    /// `svn log --xml -r HEAD:1 --with-revprop mygitclient:opid .` 的真实输出（2026-12-17，svn 1.14.3）。
+    const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<log>
+<logentry
+   revision="2">
+<revprops>
+<property
+   name="mygitclient:opid">abc</property>
+</revprops>
+</logentry>
+<logentry
+   revision="1">
+</logentry>
+</log>
+"#;
+
+    #[test]
+    fn finds_the_revision_carrying_the_opid() {
+        assert_eq!(
+            parse_revprop_revs(SAMPLE, "mygitclient:opid", "abc").unwrap(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn other_opid_or_other_prop_is_not_a_hit() {
+        assert!(parse_revprop_revs(SAMPLE, "mygitclient:opid", "ab")
+            .unwrap()
+            .is_empty());
+        assert!(parse_revprop_revs(SAMPLE, "svn:log", "abc")
+            .unwrap()
+            .is_empty());
     }
 }

@@ -159,8 +159,11 @@ pub enum SyncInOutcome {
 pub fn run_sync_in(repo: &str, expect: &SyncInExpect) -> Result<SyncInOutcome> {
     let opid = new_opid();
     let _lock = svn_lock::acquire(repo, &opid)?;
-    if svn_journal::read(repo)?.is_some() {
-        return Err(unfinished_error());
+    if let Some(j) = svn_journal::read(repo)? {
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &j,
+            unfinished_error(),
+        ));
     }
     // §7.2 第 7 条：锁内复核。预览与确认之间可能过了几分钟，什么都可能变。
     // **必须在接管之前**：接管会移动基线指针，复核不过就一个字节都不能动
@@ -1220,7 +1223,8 @@ pub(crate) fn finish_forward(repo: &str, j: &mut Journal) -> Result<SyncInOutcom
     if manual {
         // 分支已经落到基线上，旧快照里的 HEAD 与暂存都过时了。换成这一刻只含 commit 的快照
         // （跟进的 F6 同样换）：放回收起的改动不动 HEAD，暂存本来就不记，放在这里与放在后面一样
-        renew_mark_after_follow(repo);
+        // 手动跟进中途用户可能改文件、解冲突，内容没有更早的时刻可依
+        renew_mark_after_follow(repo, None);
     }
     // 收尾核对只给手动跟进：更新（sync_in）自己跑了 svn update，磁盘本来就该变
     let mut audit = manual.then(Audit::default);
@@ -2479,6 +2483,9 @@ fn take_over(repo: &str) -> Result<(svn_lock::SyncLock, Journal)> {
         Flow::SyncIn | Flow::FollowManual => {}
         Flow::SyncOut => return Err(sync_out_unsupported()),
         Flow::Follow => return Err(follow_unsupported()),
+        Flow::GroupCommit => {
+            return Err(crate::engine::svn_group_commit::group_commit_unsupported())
+        }
     }
     let lock = svn_lock::acquire(repo, &first.opid)?;
     // 拿锁之前那份只用来取 opid；两次读之间可能被另一个进程推进过

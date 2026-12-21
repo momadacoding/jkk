@@ -7,6 +7,7 @@
  */
 import type { OutcomeNotice, SyncActionId } from '../engine/svnSyncIn'
 import type { SyncOutActionId } from '../engine/svnSyncOut'
+import type { GroupCommitActionId } from '../engine/svnGroupCommit'
 import type { ConfirmRequest } from './ConfirmDialog'
 
 export interface AfterSyncDeps {
@@ -64,7 +65,7 @@ export async function exclusive(
 
 /** 横幅上正在执行的那颗按钮：`id` 是按钮的 id，`label` 是执行中替换上去的文案。 */
 export interface SyncActionBusy {
-  id: SyncActionId | SyncOutActionId
+  id: SyncActionId | SyncOutActionId | GroupCommitActionId
   label: string
 }
 

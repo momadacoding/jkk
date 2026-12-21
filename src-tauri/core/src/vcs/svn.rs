@@ -18,6 +18,9 @@ use crate::engine::stash::StashEntry;
 use crate::engine::svn_config::{SvnConfig, BASELINE_BRANCH};
 use crate::engine::svn_journal;
 use crate::engine::svn_lock::assert_not_syncing;
+// 按组提交停在半路、磁盘上还是只含一组改动的版本时，会把磁盘写进 git 或换掉磁盘的操作一律拒绝
+// （独立 review 第二轮第 4 条）。只读 journal，平时没有 journal 时不起进程
+use crate::engine::svn_group_commit::refuse_while_files_at_target;
 use crate::engine::svn_sync_stash::stash_position;
 use crate::error::{GitError, Result};
 
@@ -103,6 +106,7 @@ impl Vcs for SvnGitBackend {
     }
     fn stage(&self, paths: &[String]) -> Result<()> {
         assert_not_syncing(&self.root)?;
+        refuse_while_files_at_target(&self.root)?;
         self.git.stage(paths)
     }
     fn unstage(&self, paths: &[String]) -> Result<()> {
@@ -111,10 +115,12 @@ impl Vcs for SvnGitBackend {
     }
     fn discard(&self, paths: &[String], staged: bool) -> Result<()> {
         assert_not_syncing(&self.root)?;
+        refuse_while_files_at_target(&self.root)?;
         self.git.discard(paths, staged)
     }
     fn commit(&self, message: &str, amend: bool) -> Result<()> {
         assert_not_syncing(&self.root)?;
+        refuse_while_files_at_target(&self.root)?;
         refuse_while_on_baseline(&self.root)?;
         self.git.commit(message, amend)
     }
@@ -137,6 +143,7 @@ impl Vcs for SvnGitBackend {
     }
     fn checkout(&self, rev: &str) -> Result<()> {
         assert_not_syncing(&self.root)?;
+        refuse_while_files_at_target(&self.root)?;
         self.git.checkout(rev)
     }
     fn list_stashes(&self) -> Result<Vec<StashEntry>> {
@@ -144,14 +151,17 @@ impl Vcs for SvnGitBackend {
     }
     fn stash_push(&self, message: Option<&str>, include_untracked: bool) -> Result<()> {
         assert_not_syncing(&self.root)?;
+        refuse_while_files_at_target(&self.root)?;
         self.git.stash_push(message, include_untracked)
     }
     fn stash_apply(&self, index: usize) -> Result<()> {
         assert_not_syncing(&self.root)?;
+        refuse_while_files_at_target(&self.root)?;
         self.git.stash_apply(index)
     }
     fn stash_pop(&self, index: usize) -> Result<()> {
         assert_not_syncing(&self.root)?;
+        refuse_while_files_at_target(&self.root)?;
         assert_not_sync_backup(&self.root, index)?;
         self.git.stash_pop(index)
     }

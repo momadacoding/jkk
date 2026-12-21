@@ -35,9 +35,10 @@ const MARK_FILE: &str = "follow-mark.json";
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowMark {
-    /// unix 秒，只供排查。
+    /// 写下来的时刻，unix 秒，只供排查。
     pub at: i64,
-    /// unix 毫秒。C1h 起有钩子事件时要与 t_commit 比先后（分析 §6.13.3），秒分不出同一秒内
+    /// `head_oid` 里的本地工作都不晚于这一刻，unix 毫秒；收尾快照可以早于 `at`
+    /// （[`write_commit_mark`]）。C1h 起有钩子事件时要与 t_commit 比先后（分析 §6.13.3），秒分不出同一秒内
     /// 的先后。旧格式没有（`None`），按拿不准处理。
     #[serde(default)]
     pub at_ms: Option<i64>,
@@ -78,14 +79,24 @@ pub fn mark_path(repo: &str) -> PathBuf {
 ///
 /// `diff-index --cached` 只比索引与树，不扫工作区，也不写索引，失焦时跑得起。
 pub fn write_mark(repo: &str) -> Result<()> {
-    write_mark_with(repo, true).map(|_| ())
+    write_mark_with(repo, true, None).map(|_| ())
 }
 
 /// 跟进收尾时记的快照：HEAD 与基线照记，暂存记空（2026-11-26 使用报告第 6.1 节做法甲）。
 ///
 /// 收尾时清掉快照、等下一次失焦再写，中间有空窗：跟进完马上去 TortoiseSVN update / 提交，失焦那
 /// 一刻判定不是一致，不写，F2 ① 就一直没有快照可用。收尾这一刻的 HEAD 是跟进刚落下的，它的祖先
-/// 一定早于此后才开始的外部提交；跟进期间就开始的提交，开始时刻早于快照，按「不是快照之后」处理。
+/// 一定早于此后才开始的外部提交。
+///
+/// # 时刻不是收尾那一刻（2026-12-18 现场）
+///
+/// 跟进要几十秒，期间开始的 SVN 提交早于收尾。按收尾那一刻记，它「不是快照之后」；reflog 那一路也
+/// 认不出，因为提交那一刻 HEAD 上的提交正被这次跟进重写。两路同时失效，以后每次都卡在同一个冲突上。
+/// 跟进落下的提交都是重放出来的，内容早于准备时读到 HEAD 的那一刻，所以记那一刻（`landed`）。
+///
+/// 前提是 HEAD 仍是这次发布的顶端。发布之后、崩溃后点「继续」之前可能又有新提交，配上早的时刻会把它们
+/// 当成早于 SVN 提交而换掉。对不上、或者调用方给不出（用了磁盘内容、手动跟进：内容可能是中途改的）时
+/// 记此刻，方向是少换。
 ///
 /// 只在钩子健康时有用（[`FollowMark::after_follow`]）：先后按本机提交事件的开始时刻比。没有钩子时
 /// 跟进按「快照的基线之后才进基线的路径」认外部提交，而收尾时的基线可能并不含快照之前的所有
@@ -96,12 +107,19 @@ pub fn write_mark(repo: &str) -> Result<()> {
 /// 一律走三方合并，与没有快照时相同。下一次判定一致时的失焦会写一份完整的快照替换它。
 ///
 /// 返回是否写了（HEAD 解析不出来、这里没有 `.git` 时不写）。
-pub fn write_commit_mark(repo: &str) -> Result<bool> {
-    write_mark_with(repo, false)
+pub fn write_commit_mark(repo: &str, landed: Option<Landed>) -> Result<bool> {
+    write_mark_with(repo, false, landed)
+}
+
+/// 跟进刚落下的分支顶端，和「它里面的本地工作都早于这一刻」的时刻（unix 毫秒）。
+#[derive(Debug, Clone, Copy)]
+pub struct Landed<'a> {
+    pub tip: &'a str,
+    pub at_ms: i64,
 }
 
 /// `with_staged` 为 false 时是收尾快照（[`write_commit_mark`]）。返回是否写了。
-fn write_mark_with(repo: &str, with_staged: bool) -> Result<bool> {
+fn write_mark_with(repo: &str, with_staged: bool, landed: Option<Landed>) -> Result<bool> {
     // git 会往上找外层仓库，HEAD 解析得出来不代表这里有 `.git`。这时往下建目录会凭空造出
     // 一个 `.git`，§6.1 随后把目录认成 SvnSuspicious（与 `hold_for_baseline_move` 同一理由）
     if !Path::new(repo).join(".git").is_dir() {
@@ -137,7 +155,10 @@ fn write_mark_with(repo: &str, with_staged: bool) -> Result<bool> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
     let mark = FollowMark {
         at: now.map_or(0, |d| d.as_secs() as i64),
-        at_ms: now.map(|d| d.as_millis() as i64),
+        at_ms: landed
+            .filter(|l| l.tip == head_oid)
+            .map(|l| l.at_ms)
+            .or_else(|| now.map(|d| d.as_millis() as i64)),
         head_oid,
         base_oid,
         branch,
@@ -236,8 +257,8 @@ pub fn read_mark(repo: &str) -> Result<Option<FollowMark>> {
 
 /// 跟进收尾：换成 [`write_commit_mark`]。没写成（出错、或者条件不满足没写）就照旧删掉，旧快照不能
 /// 留到跟进之后；收尾也不因快照失败（快照只是线索）。
-pub fn renew_mark_after_follow(repo: &str) {
-    match write_commit_mark(repo) {
+pub fn renew_mark_after_follow(repo: &str, landed: Option<Landed>) {
+    match write_commit_mark(repo, landed) {
         Ok(true) => {}
         Ok(false) => {
             crate::engine::perf::mark(

@@ -233,12 +233,17 @@ fn paint<R: Runtime>(app: &AppHandle<R>, reason: Option<&str>) {
             }
         }
     }
-    let Some(window) = app.get_webview_window(crate::desktop::MAIN_WINDOW) else {
-        return;
-    };
-    let overlay = reason.map(|_| Image::new_owned(overlay_rgba(), OVERLAY_SIZE, OVERLAY_SIZE));
-    if let Err(e) = window.set_overlay_icon(overlay) {
-        log::warn!("改任务栏角标失败: {e}");
+    // 任务栏角标是 Windows 才有的 API（`set_overlay_icon` 只在 Windows 上定义），别的平台不编进来，
+    // 否则 Linux 上整个 crate 编不过、测试跑不了
+    #[cfg(windows)]
+    {
+        let Some(window) = app.get_webview_window(crate::desktop::MAIN_WINDOW) else {
+            return;
+        };
+        let overlay = reason.map(|_| Image::new_owned(overlay_rgba(), OVERLAY_SIZE, OVERLAY_SIZE));
+        if let Err(e) = window.set_overlay_icon(overlay) {
+            log::warn!("改任务栏角标失败: {e}");
+        }
     }
 }
 

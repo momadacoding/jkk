@@ -153,6 +153,10 @@ fn every_phase_uses_the_exact_string_from_the_spec() {
         (Phase::PostCommit, "post-commit"),
         (Phase::RestoringBranch, "restoring-branch"),
         (Phase::FollowPublishing, "follow-publishing"),
+        // 按组提交（计划 `2026-12-17-svn-group-commit-pr1.md` Task 3）
+        (Phase::GroupWriting, "group-writing"),
+        (Phase::GroupCommitting, "group-committing"),
+        (Phase::GroupRestoring, "group-restoring"),
     ];
     for (phase, text) in cases {
         let encoded = serde_json::to_string(&phase).unwrap();
@@ -173,6 +177,10 @@ fn flow_uses_the_exact_strings_from_the_spec() {
     assert_eq!(
         serde_json::to_string(&Flow::FollowManual).unwrap(),
         "\"follow_manual\""
+    );
+    assert_eq!(
+        serde_json::to_string(&Flow::GroupCommit).unwrap(),
+        "\"group_commit\""
     );
 }
 
@@ -225,6 +233,7 @@ fn follow_steps_use_fixed_strings_and_round_trip() {
             index_blob: Some("b".to_string()),
             index_stages: Some("s".to_string()),
             lock_created: true,
+            head_read_ms: Some(9),
             report: FollowReport {
                 new_floor: 7,
                 ..Default::default()

@@ -76,7 +76,13 @@ use crate::engine::svn_follow_index::{
     judge_staging, prepare_index, prepare_index_with, rename_lock_into_index, ComposeReport,
     PathFacts, PreparedIndex,
 };
-use crate::engine::svn_follow_mark::{my_svn_user, read_mark, renew_mark_after_follow, FollowMark};
+use crate::engine::svn_follow_mark::{
+    my_svn_user, read_mark, renew_mark_after_follow, FollowMark, Landed,
+};
+use crate::engine::svn_group_record::{
+    now_ms as group_now_ms, prune_records as prune_group_records,
+    read_records as read_group_records,
+};
 use crate::engine::svn_health::Health;
 use crate::engine::svn_include_check::normalize_roots;
 use crate::engine::svn_init::{confirm_tombstones, record_mixed_for_follow, Recorded};
@@ -445,7 +451,10 @@ fn follow_carrying(
 pub fn resume_follow(repo: &str) -> Result<FollowOutcome> {
     let first = svn_journal::read(repo)?.ok_or_else(no_unfinished)?;
     if first.flow != Flow::Follow {
-        return Err(wrong_flow());
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &first,
+            wrong_flow(),
+        ));
     }
     let next = {
         let _lock = svn_lock::acquire(repo, &first.opid)?;
@@ -654,6 +663,8 @@ fn prepare_auto(repo: &str) -> std::result::Result<Plan, AutoSkip> {
         rec,
         held,
         started_ms: plan.started_ms,
+        old_head: plan.old_head.clone(),
+        head_read_ms: plan.head_read_ms,
     };
     match prepare(repo, true, Some(&partial), DiskUse::Off) {
         Ok(p) if auto_blocker(&p).is_none() => Ok(p),
@@ -730,6 +741,9 @@ struct Partial {
     held: BTreeMap<String, String>,
     /// 第一遍准备开始的时刻（[`Plan::started_ms`]）。
     started_ms: i64,
+    /// 第一遍读到的 HEAD 与读到它的时刻（[`Plan::head_read_ms`]）。
+    old_head: String,
+    head_read_ms: i64,
 }
 
 fn unix_now_ms() -> i64 {
@@ -1325,6 +1339,8 @@ fn publish_auto(repo: &str, opid: &str, plan: Plan) -> Result<AutoFollowOutcome>
         others,
         report,
         who,
+        head_read_ms,
+        disk_used,
         ..
     } = plan;
     let Target::Tip(tip) = target else {
@@ -1342,6 +1358,7 @@ fn publish_auto(repo: &str, opid: &str, plan: Plan) -> Result<AutoFollowOutcome>
             old_base: &old_base,
             new_base: &new_base,
             tip: Some(tip.clone()),
+            head_read_ms: disk_used.is_empty().then_some(head_read_ms),
         },
         others,
         report,
@@ -1540,8 +1557,11 @@ pub fn manual_follow(repo: &str, opid: &str) -> Result<SyncInOutcome> {
         return Err(not_hybrid());
     }
     let _lock = svn_lock::acquire(repo, opid)?;
-    if svn_journal::read(repo)?.is_some() {
-        return Err(unfinished());
+    if let Some(j) = svn_journal::read(repo)? {
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &j,
+            unfinished(),
+        ));
     }
     check_git_idle(repo, "svn_follow_git_busy", "手动跟进")?;
     require_index_free(repo)?;
@@ -1829,6 +1849,8 @@ struct Plan {
     disk_used: BTreeMap<String, String>,
     /// 准备开始的时刻（unix 毫秒），收件箱清理的截点不晚于它。部分跟进的第二遍沿用第一遍的。
     started_ms: i64,
+    /// `old_head` 上的提交都早于这一刻（unix 毫秒）：读到它之后立刻取的。
+    head_read_ms: i64,
 }
 
 /// 判定「是不是我提交的」「早于外部提交吗」的线索（计划 Task 9）。全部拿不准时走保守分支。
@@ -1972,6 +1994,32 @@ impl Who {
             },
         }
     }
+}
+
+/// 有钩子事件时，我在快照之后用 TortoiseSVN 提交、而且快照的基线里还没有的路径。
+///
+/// 只比时刻不够：收尾快照记的是读 HEAD 的时刻（`write_commit_mark`），那之后、扫描工作副本之前就完成的
+/// 提交已经在那次跟进的新基线里，那次也核对过、把没交上去的改动留在了分支上。再算一次「快照之后」，同事
+/// 改到旁边时冲突块里分不清，留下的改动会被静默换掉（独立 review）。部分跟进留在旧基线上的文件，快照的
+/// 基线里记的是旧 revision，照常算。基线读不出来时一条都不算，方向是少换。
+fn mine_after_mark(repo: &str, who: &Who, ev: &HookEvidence) -> BTreeSet<String> {
+    let Some(base) = who.mark.as_ref().and_then(|m| m.base_oid.as_deref()) else {
+        return BTreeSet::new();
+    };
+    let map = match read_base_map(repo, base) {
+        Ok(m) => m,
+        Err(e) => {
+            log::warn!("快照的基线读不出来，按拿不准处理：{}", e.message);
+            return BTreeSet::new();
+        }
+    };
+    let already = |p: &str| map.gone.get(p).copied().unwrap_or_else(|| map.rev_of(p));
+    ev.commits
+        .iter()
+        .filter(|c| who.committed_after_mark(c))
+        .flat_map(|c| c.paths.iter().filter(|p| already(p) < c.revision))
+        .cloned()
+        .collect()
 }
 
 /// 快照之后才进基线的路径：`diff-tree <mark.base_oid> NEW`。
@@ -2141,9 +2189,17 @@ impl External {
 /// 线索里的路径在分支顶端 `tip` 与新基线上完全相同时，分支上（到 `tip` 为止）每个碰过它的 commit 都换，
 /// 不逐个核对、不受前面没通过的挡（2026-12-09 现场 tau.py：前一个提交带着 SVN 上没有的调试行、核对
 /// 不通过，后一个把文件改到与 SVN 相同，结果前一个照常重放、后一个被挡，冲突）。
+///
+/// # 按组提交记录的限制（`only`）
+///
+/// `only[p]` 是按组提交记录说「只有这些提交可以在 `p` 上换成 SVN 版本」（[`group_record_sources`]）。
+/// 不在里面、又改过 `p` 的提交，在 `p` 上一律按「没通过」：不换、之后的提交在 `p` 上也被挡，压过其他
+/// 所有线索与整条换（Task 0 实测：U 紧挨着 S 时，钩子事件那一路会把 U 一起换掉，U 的改动从分支上
+/// 消失）。Local-Only 提交改过 `p` 时同样挡住之后的提交。`only` 为空时与原来逐字节相同。
 fn supersede_plan(
     repo: &str,
     sources: &[SupersedeSource],
+    only: &BTreeMap<String, BTreeSet<String>>,
     new_base: &str,
     branch: &str,
     tip: &str,
@@ -2191,6 +2247,39 @@ fn supersede_plan(
             }
         }
     }
+    // 按组提交记录：不在 S 里、又改过记录路径的提交，在那条路径上不换（见函数文档）
+    let only_paths: BTreeSet<String> = only.keys().cloned().collect();
+    let mut deny: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if !only_paths.is_empty() {
+        for c in &chain {
+            let [parent] = c.parents.as_slice() else {
+                continue; // 合并提交之后本来就一律不换
+            };
+            let touched = match touched_paths(repo, parent, &c.oid, &only_paths) {
+                Ok(t) => t,
+                // 读不出改过什么：按全都改过算，方向是少换
+                Err(e) => {
+                    log::warn!(
+                        "F2 ①：读不出 {} 改过的路径，按组提交的路径一律不换：{}",
+                        short(&c.oid),
+                        e.message
+                    );
+                    only_paths.clone()
+                }
+            };
+            let d: BTreeSet<String> = touched
+                .into_iter()
+                .filter(|p| only.get(p).is_some_and(|s| !s.contains(&c.oid)))
+                .collect();
+            if !d.is_empty() {
+                if let Some(f) = forced_on.get_mut(&c.oid) {
+                    f.retain(|p| !d.contains(p));
+                }
+                deny.insert(c.oid.clone(), d);
+            }
+        }
+    }
+    let denied = |oid: &str| deny.get(oid).cloned().unwrap_or_default();
     let forced = |oid: &str| forced_on.get(oid).cloned().unwrap_or_default();
     let everything: BTreeSet<String> = eligible.values().flatten().cloned().collect();
     // 每个 commit 要逐个核对的路径（当前分支上整条换的不用核对）
@@ -2235,11 +2324,16 @@ fn supersede_plan(
             .cloned()
             .unwrap_or_else(|| everything.clone());
         if c.local_only {
-            open_after.insert(c.oid.clone(), open);
+            let d = denied(&c.oid);
+            open_after.insert(
+                c.oid.clone(),
+                open.into_iter().filter(|p| !d.contains(p)).collect(),
+            );
             continue;
         }
         let paths = &to_check[&c.oid];
-        let blocked: BTreeSet<String> = paths.difference(&open).cloned().collect();
+        let mut blocked: BTreeSet<String> = paths.difference(&open).cloned().collect();
+        blocked.extend(denied(&c.oid).intersection(paths).cloned());
         let mut check = match entries.get(&c.oid) {
             _ if paths.is_empty() => SupersedeCheck::default(),
             Some(Ok(e)) => supersede_safe(repo, &c.oid, e, paths, &blocked, &mut blobs),
@@ -2509,6 +2603,79 @@ fn reflog_sources(
         .collect()
 }
 
+/// 按组提交记录（`svn_group_record`）给的线索：每条记录一路，路径取 F 里这次跟进带进来、且新基线里
+/// 不早于记录 revision 的那些（与 [`reflog_sources`] 同一条理由：路径进来了不代表这次提交也进来了）；
+/// `head` 取提交时的 HEAD 与当前分支 `tip` 的公共祖先。同时返回 `only`：路径 → 可以换的提交（S 的并集）。
+///
+/// 公共祖先已经在新基线的历史里（记录里的提交早被改写或跟进掉了）时，这条记录对这次跟进没有用，
+/// 它的限制也不加：否则一条过期记录会挡住之后 TortoiseSVN 提交在同一路径上的正常替换。
+///
+/// 读不出公共祖先的一路跳过，限制也不加：没有这一路时 S 的提交不在 `chain` 里，本来就不会被换。
+fn group_record_sources(
+    repo: &str,
+    changes: &[ExternalChange],
+    new_base: &str,
+    tip: &str,
+) -> (Vec<SupersedeSource>, BTreeMap<String, BTreeSet<String>>) {
+    let rev_in_new: BTreeMap<&str, u64> =
+        changes.iter().map(|c| (c.path.as_str(), c.rev)).collect();
+    let mut sources = Vec::new();
+    let mut only: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for r in read_group_records(repo) {
+        let paths: BTreeSet<String> = r
+            .paths
+            .iter()
+            .filter(|p| rev_in_new.get(p.as_str()).is_some_and(|v| *v >= r.rev))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            continue;
+        }
+        let head = match git_read::merge_base(repo, &r.head, tip) {
+            Ok(Some(h)) => h,
+            Ok(None) => continue,
+            Err(e) => {
+                log::warn!(
+                    "F2 ①：按组提交 r{} 读不出公共祖先，这一路不认：{}",
+                    r.rev,
+                    e.message
+                );
+                continue;
+            }
+        };
+        match run_git_code(repo, &["merge-base", "--is-ancestor", &head, new_base]) {
+            Ok((1, _)) => {}
+            Ok((0, _)) => continue,
+            Ok((code, _)) => {
+                log::warn!(
+                    "F2 ①：按组提交 r{} 判断不了是否已跟进（git 退出 {code}），这一路不认",
+                    r.rev
+                );
+                continue;
+            }
+            Err(e) => {
+                log::warn!(
+                    "F2 ①：按组提交 r{} 判断不了是否已跟进，这一路不认：{}",
+                    r.rev,
+                    e.message
+                );
+                continue;
+            }
+        }
+        for p in &paths {
+            only.entry(p.clone())
+                .or_default()
+                .extend(r.commits.iter().cloned());
+        }
+        sources.push(SupersedeSource {
+            from: format!("按组提交 r{}", r.rev),
+            head,
+            paths,
+        });
+    }
+    (sources, only)
+}
+
 fn check_git_version(repo: &str) -> Result<()> {
     /// 进程内只问一次「够新」：PATH 上的 git 不会在应用运行中变旧。不够新的结果不记，用户
     /// 升级 git 之后不用重启应用（性能 P3：每次跟进省一个子进程）。
@@ -2605,13 +2772,24 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     // 这次的基线不一定含它。部分跟进的第二遍复用第一遍的录制，截点也沿用第一遍的（2026-12-09 现场：
     // 第二遍重新取截点，录制之后提交的 r40269 被当成已处理清掉）
     let started_ms = partial.map_or_else(unix_now_ms, |p| p.started_ms);
-    if svn_journal::read(repo)?.is_some() {
-        return Err(unfinished());
+    if let Some(j) = svn_journal::read(repo)? {
+        return Err(crate::engine::svn_group_commit::unfinished_for(
+            &j,
+            unfinished(),
+        ));
     }
     check_git_idle(repo, "svn_follow_git_busy", "跟进")?;
     require_index_free(repo)?;
     let branch = attached_branch(repo)?;
     let old_head = rev_parse(repo, "HEAD")?;
+    // 在读 HEAD 之后取：HEAD 上的提交都早于它，收尾快照拿它与 SVN 提交比先后（见 `write_commit_mark`）。
+    // 不能用 `started_ms`：那是读 HEAD 之前，部分跟进的第二遍还沿用第一遍的，两遍之间可能有新提交。
+    // 第二遍的 HEAD 没变时，第一遍读到它的时刻同样成立，而且更早
+    let head_read_ms = match partial {
+        Some(p) if p.old_head == old_head => p.head_read_ms,
+        _ => unix_now_ms(),
+    };
+    fault::reach(fault::Point::HeadRead, None);
     let old_base = rev_parse(repo, &format!("refs/heads/{BASELINE_BRANCH}"))?;
     let cfg = read_config(repo)?;
 
@@ -2715,12 +2893,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     // F2 ①：早于失焦快照的 commit 里，被我在快照之后用 TortoiseSVN 提交过的路径取 SVN 版本
     // 有钩子事件时，「我在快照之后提交的」直接取本机提交事件，不按作者猜（分析 §6.13.3 表第 3 行）
     let mine: BTreeSet<String> = match &who.events {
-        Some(ev) => ev
-            .commits
-            .iter()
-            .filter(|c| who.committed_after_mark(c))
-            .flat_map(|c| c.paths.iter().cloned())
-            .collect(),
+        Some(ev) => mine_after_mark(repo, &who, ev),
         None => ext.mine(&who),
     };
     let replaceable: BTreeSet<String> = match &who.after_mark {
@@ -2740,8 +2913,11 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         .collect();
     // 快照写漏时也认得出（2026-11-30 使用报告方案 A）
     sources.extend(reflog_sources(repo, &who, &ext.changes, &old_head));
+    // 按组提交自己的记录：不看钩子健康，带着「只许换哪些提交」（计划 2026-12-17 Task 3b）
+    let (group_sources, only) = group_record_sources(repo, &ext.changes, &new_base, &old_head);
+    sources.extend(group_sources);
     // 换之前逐个提交核对，改动不全在 SVN 版本里就不换（2026-11-26 使用报告第 6.2 节）
-    let plan = supersede_plan(repo, &sources, &new_base, &branch, &old_head);
+    let plan = supersede_plan(repo, &sources, &only, &new_base, &branch, &old_head);
     // 事后排查要的输入与结论（2026-11-30 使用报告方案 D：现场只能从 reflog 和收件箱倒推当时的快照）
     // 性能记录不带路径、分支名、错误原文（设计 2026-11-12-performance-monitor-design §4.5）：只记数量、
     // revision 号、毫秒时刻和 10 位 oid。oid 不是仓库内容，现场倒推要拿它对 reflog
@@ -3051,6 +3227,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         overlap_err,
         disk_used,
         started_ms,
+        head_read_ms,
     })
 }
 
@@ -4558,6 +4735,8 @@ fn publish(repo: &str, opid: &str, plan: Plan) -> Result<FollowOutcome> {
         others,
         report,
         who,
+        head_read_ms,
+        disk_used,
         ..
     } = plan;
     let tip = match &target {
@@ -4577,6 +4756,7 @@ fn publish(repo: &str, opid: &str, plan: Plan) -> Result<FollowOutcome> {
             old_base: &old_base,
             new_base: &new_base,
             tip: tip.clone(),
+            head_read_ms: disk_used.is_empty().then_some(head_read_ms),
         },
         others,
         report,
@@ -4626,6 +4806,8 @@ struct Moves<'a> {
     old_base: &'a str,
     new_base: &'a str,
     tip: Option<String>,
+    /// 见 `FollowSteps::head_read_ms`。用了磁盘内容时给 `None`：磁盘是准备途中读的，可能晚于读 HEAD。
+    head_read_ms: Option<i64>,
 }
 
 /// 发布用的 journal，步骤从 `first` 开始。
@@ -4652,6 +4834,7 @@ fn publishing_journal(
             index_blob: None,
             index_stages: None,
             lock_created: false,
+            head_read_ms: m.head_read_ms,
             report,
         }),
         ..Default::default()
@@ -4939,6 +5122,16 @@ fn move_back_failed(repo: &str, j: &Journal) -> Option<String> {
     }
 }
 
+/// `commits` 里没有一个还在某条本地分支上。查不出来时当作还在（记录留着，靠 14 天上限清）。
+fn no_branch_contains(repo: &str, commits: &[String]) -> bool {
+    commits.iter().all(|c| {
+        matches!(
+            run_git(repo, &["for-each-ref", "--format=%(refname)", "--contains", c, "refs/heads/"]),
+            Ok(out) if out.trim().is_empty()
+        )
+    })
+}
+
 /// CAS 其他分支与 F6。步骤全部幂等，重开时从头跑一遍。
 fn finish(repo: &str, j: &mut Journal) -> Result<FollowOutcome> {
     let s = steps(j)?.clone();
@@ -4966,8 +5159,12 @@ fn finish(repo: &str, j: &mut Journal) -> Result<FollowOutcome> {
         }
         fault::reach(fault::Point::OtherMoved, None);
     }
-    // 换成收尾这一刻的快照，不留空窗（2026-11-26 使用报告第 2.4 节）
-    renew_mark_after_follow(repo);
+    // 换成这次落下的快照，不留空窗（2026-11-26 使用报告第 2.4 节）
+    let landed = match (&s.new_tip, s.head_read_ms) {
+        (Some(tip), Some(at_ms)) => Some(Landed { tip, at_ms }),
+        _ => None,
+    };
+    renew_mark_after_follow(repo, landed);
     // 跟进完成：准备开始之前到的事件都已反映在新基线里（C1h），留在旧基线上的文件除外。之后才到的、
     // 碰到留下的文件的，留给下一次
     if let Some(cutoff) = report.evidence_cutoff_ms {
@@ -4978,6 +5175,13 @@ fn finish(repo: &str, j: &mut Journal) -> Result<FollowOutcome> {
             unix_now_ms(),
         );
     }
+    // 按组提交记录：S 的提交没有任何本地分支还含着，记录就没用了（跟进把它们换掉或改写了）；
+    // 有分支没跟进到（冲突、被检出）时留着，下次跟进还要用。另有 14 天上限
+    prune_group_records(
+        repo,
+        &|r| no_branch_contains(repo, &r.commits),
+        group_now_ms(),
+    );
     trim_pins(repo, &j.opid);
     fault::reach(fault::Point::BeforeFinish, None);
     svn_journal::remove(repo)?;
@@ -5236,6 +5440,8 @@ pub mod fault {
     /// 发布途中可注入的位置，按执行顺序。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Point {
+        /// 准备阶段读完 HEAD，还没扫描工作副本
+        HeadRead,
         /// 准备阶段录完新基线，还没读收件箱
         Recorded,
         /// 准备阶段做完，还没拿同步锁
