@@ -1472,6 +1472,58 @@ fn work_committed_before_resuming_a_crashed_follow_is_not_taken_as_older() {
 }
 
 #[test]
+fn a_line_kept_by_one_follow_is_not_dropped_by_the_next() {
+    // 独立 review：SVN 提交在读 HEAD 之后开始、扫描工作副本之前就完成了，已经在这次的新基线里。快照
+    // 时刻早于它，事件也晚于截点、还留着。这次跟进核对出「mine 那一行没交上去」、特意保留；下一次不能
+    // 再把它当成「快照之后的提交」：同事改到旁边时，冲突块里分不清，mine 会被静默换掉
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "somebody-else");
+    seed_lines(&fx, A);
+    const LOCAL: &str = "1\n2\n3\nmine\n4\n5\n6\n7\nfinal\n";
+    write(&fx, A, LOCAL);
+    commit_all(&fx, "加一行，改第 8 行");
+    {
+        let _h = healthy();
+        let (repo, wc) = (fx.wc_str(), fx.wc());
+        let _c = once_at(fault::Point::HeadRead, move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::fs::write(wc.join(A), "1\n2\n3\n4\n5\n6\n7\nfinal\n").unwrap();
+            commit_starts(&repo, A);
+            let args = ["commit", "-m", "tortoise", "--non-interactive", "--", A];
+            svn_cmd(&wc, &args);
+            write_event(
+                &repo,
+                &TsvnEvent {
+                    version: 1,
+                    kind: "post_commit".to_string(),
+                    at_ms: now_ms(),
+                    paths: vec![A.to_string()],
+                    revision: Some(3),
+                    error: None,
+                    warned: None,
+                },
+            )
+            .unwrap();
+            std::fs::write(wc.join(A), LOCAL).unwrap();
+        });
+        done(&fx);
+    }
+    assert_eq!(youngest(&fx), 3, "事件里写的 revision 要对得上");
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), LOCAL.trim_end());
+    assert_eq!(inbox_count(&fx), 2, "事件晚于截点，还在");
+
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nfinal\n");
+    fx.colleague_commits(A, "1\ns1\ns2\ns3\n4\n5\n6\n7\nfinal\n");
+    svn_update(&fx, A);
+    let _h = healthy();
+
+    match follow(&fx.wc_str(), "op2").unwrap() {
+        FollowOutcome::NeedsManual { files, .. } => assert_eq!(files, vec![A.to_string()]),
+        other => panic!("应当 NeedsManual，mine 不能被换掉：{other:?}"),
+    }
+}
+
+#[test]
 fn a_follow_that_took_disk_content_marks_the_moment_it_finished() {
     // 磁盘内容是准备途中读的，可能晚于读 HEAD：这时快照照旧记收尾那一刻。对照：没用磁盘内容的跟进记
     // 读 HEAD 的时刻，早于准备做完

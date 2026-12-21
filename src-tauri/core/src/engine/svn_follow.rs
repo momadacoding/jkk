@@ -1996,6 +1996,32 @@ impl Who {
     }
 }
 
+/// 有钩子事件时，我在快照之后用 TortoiseSVN 提交、而且快照的基线里还没有的路径。
+///
+/// 只比时刻不够：收尾快照记的是读 HEAD 的时刻（`write_commit_mark`），那之后、扫描工作副本之前就完成的
+/// 提交已经在那次跟进的新基线里，那次也核对过、把没交上去的改动留在了分支上。再算一次「快照之后」，同事
+/// 改到旁边时冲突块里分不清，留下的改动会被静默换掉（独立 review）。部分跟进留在旧基线上的文件，快照的
+/// 基线里记的是旧 revision，照常算。基线读不出来时一条都不算，方向是少换。
+fn mine_after_mark(repo: &str, who: &Who, ev: &HookEvidence) -> BTreeSet<String> {
+    let Some(base) = who.mark.as_ref().and_then(|m| m.base_oid.as_deref()) else {
+        return BTreeSet::new();
+    };
+    let map = match read_base_map(repo, base) {
+        Ok(m) => m,
+        Err(e) => {
+            log::warn!("快照的基线读不出来，按拿不准处理：{}", e.message);
+            return BTreeSet::new();
+        }
+    };
+    let already = |p: &str| map.gone.get(p).copied().unwrap_or_else(|| map.rev_of(p));
+    ev.commits
+        .iter()
+        .filter(|c| who.committed_after_mark(c))
+        .flat_map(|c| c.paths.iter().filter(|p| already(p) < c.revision))
+        .cloned()
+        .collect()
+}
+
 /// 快照之后才进基线的路径：`diff-tree <mark.base_oid> NEW`。
 ///
 /// 「早于快照」只有在快照早于这批 SVN 提交时才说明「早于 SVN 提交」。判定 InSync 时写的快照可以
@@ -2763,6 +2789,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         Some(p) if p.old_head == old_head => p.head_read_ms,
         _ => unix_now_ms(),
     };
+    fault::reach(fault::Point::HeadRead, None);
     let old_base = rev_parse(repo, &format!("refs/heads/{BASELINE_BRANCH}"))?;
     let cfg = read_config(repo)?;
 
@@ -2866,12 +2893,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     // F2 ①：早于失焦快照的 commit 里，被我在快照之后用 TortoiseSVN 提交过的路径取 SVN 版本
     // 有钩子事件时，「我在快照之后提交的」直接取本机提交事件，不按作者猜（分析 §6.13.3 表第 3 行）
     let mine: BTreeSet<String> = match &who.events {
-        Some(ev) => ev
-            .commits
-            .iter()
-            .filter(|c| who.committed_after_mark(c))
-            .flat_map(|c| c.paths.iter().cloned())
-            .collect(),
+        Some(ev) => mine_after_mark(repo, &who, ev),
         None => ext.mine(&who),
     };
     let replaceable: BTreeSet<String> = match &who.after_mark {
@@ -5418,6 +5440,8 @@ pub mod fault {
     /// 发布途中可注入的位置，按执行顺序。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Point {
+        /// 准备阶段读完 HEAD，还没扫描工作副本
+        HeadRead,
         /// 准备阶段录完新基线，还没读收件箱
         Recorded,
         /// 准备阶段做完，还没拿同步锁
