@@ -134,6 +134,10 @@ pub struct FollowSteps {
     /// [`FollowStep::PrepareIndex`] 时只有这条记录能证明路径上的锁可以删。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_created: bool,
+    /// `new_tip` 里的本地工作都早于这一刻（unix 毫秒）：准备时读到 HEAD 的时刻。收尾快照用它
+    /// （`svn_follow_mark::write_commit_mark`）。`None`：用了磁盘内容，或者旧版本留下的记录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_read_ms: Option<i64>,
     /// 重开之后要交给用户的报告。泄漏告警只在这次跟进里看得见，不能因为崩溃就丢了。
     pub report: FollowReport,
 }

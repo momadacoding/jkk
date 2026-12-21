@@ -15,11 +15,11 @@ use app_lib::engine::git_cli::run_git;
 use app_lib::engine::svn_config::{read_config, write_config};
 use app_lib::engine::svn_follow::fault;
 use app_lib::engine::svn_follow::{
-    follow, follow_auto, follow_with_disk, AutoFollowOutcome, ConflictDetail, DiskVerdict,
-    Evidence, FollowOutcome, FollowReport,
+    follow, follow_auto, follow_with_disk, resume_follow, AutoFollowOutcome, ConflictDetail,
+    DiskVerdict, Evidence, FollowOutcome, FollowReport,
 };
 use app_lib::engine::svn_follow_index::StageDecision;
-use app_lib::engine::svn_follow_mark::{mark_path, write_mark};
+use app_lib::engine::svn_follow_mark::{mark_path, read_mark, write_mark};
 use app_lib::engine::svn_leak::Leak;
 use app_lib::engine::tsvn_hook_cli::{parse_hook_args, run_hook};
 use app_lib::engine::tsvn_hooks::HookHealth;
@@ -1306,6 +1306,204 @@ fn an_event_that_arrives_after_the_recording_started_is_kept() {
     done(&fx);
 
     assert_eq!(inbox_count(&fx), 1, "录制之后到的事件不能当成已处理");
+}
+
+// —— 2026-12-18 现场：SVN 提交开始于跟进进行中、结束于发布之后 ——
+//
+// 收尾快照原来记收尾那一刻，晚于提交开始；同一次跟进又把提交那一刻 HEAD 上的提交全部重写，reflog 也
+// 认不出。两路线索同时失效，之后每次跟进都卡在同一个冲突上。
+
+/// 只写 Pre：TortoiseSVN 的提交刚开始、还没完成。
+fn commit_starts(repo: &str, rel: &str) {
+    write_event(
+        repo,
+        &TsvnEvent {
+            version: 1,
+            kind: "pre_commit".to_string(),
+            at_ms: now_ms(),
+            paths: vec![rel.to_string()],
+            revision: None,
+            error: None,
+            warned: None,
+        },
+    )
+    .unwrap();
+}
+
+/// [`commit_starts`] 的那次提交完成。
+fn commit_completes(fx: &SvnFixture, rel: &str) {
+    let r = tortoise_commit(fx, rel);
+    event(fx, "post_commit", now_ms(), &[rel], Some(r));
+}
+
+fn auto_holding(fx: &SvnFixture, opid: &str) -> Vec<String> {
+    match follow_auto(&fx.wc_str(), opid).unwrap() {
+        AutoFollowOutcome::Done { report } => {
+            report.held_back.iter().map(|h| h.path.clone()).collect()
+        }
+        other => panic!("应当跟进：{other:?}"),
+    }
+}
+
+fn mark_ms(fx: &SvnFixture) -> i64 {
+    read_mark(&fx.wc_str()).unwrap().unwrap().at_ms.unwrap()
+}
+
+/// 本地提交在 A 第 3 行后加一行，同事改了紧挨着的第 2、3 行（重放必冲突，两端判定也不接），另改了 B。
+/// 第一次自动跟进把 A 留在旧基线上；走到 `starts_at` 时用 TortoiseSVN 交 A 的提交开始，发布之后完成。
+fn commit_overlapping_a_partial_follow(starts_at: fault::Point) {
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "somebody-else");
+    seed_lines(&fx, A);
+    write(&fx, A, "1\n2\n3\nmine\n4\n5\n6\n7\n8\n");
+    commit_all(&fx, "加一行");
+    fx.colleague_commits(A, "1\ns1\ns2\ns3\n4\n5\n6\n7\n8\n");
+    fx.colleague_commits(B, "b2\n");
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\n8\n");
+    svn_cmd(&fx.wc(), &["update", "--non-interactive"]);
+    const MERGED: &str = "1\ns1\ns2\ns3\nmine\n4\n5\n6\n7\n8\n";
+    write(&fx, A, MERGED);
+    {
+        let _h = healthy();
+        let repo = fx.wc_str();
+        let _c = once_at(starts_at, move || commit_starts(&repo, A));
+        assert_eq!(auto_holding(&fx, "auto1"), vec![A.to_string()]);
+    }
+    commit_completes(&fx, A);
+    let _h = healthy();
+
+    assert!(auto_holding(&fx, "auto2").is_empty());
+
+    assert_eq!(oid(&fx, "HEAD"), oid(&fx, "svn/base"), "那一行已在 SVN 上");
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), MERGED.trim_end());
+}
+
+#[test]
+fn a_tortoise_commit_started_just_before_publishing_is_recognised_next_time() {
+    commit_overlapping_a_partial_follow(fault::Point::Prepared);
+}
+
+#[test]
+fn a_tortoise_commit_started_between_the_two_passes_is_recognised_next_time() {
+    // 部分跟进准备两遍，第二遍重读 HEAD。HEAD 没变时用第一遍读到它的时刻
+    commit_overlapping_a_partial_follow(fault::Point::Recorded);
+}
+
+/// A 的 SVN 提交（a3）已经开始之后，又提交了 git 的新工作 a4。a4 不在 SVN 上，跟进不能把它换掉：
+/// 冲突块里分不清，换之前的核对拦不住，只能靠先后。
+fn assert_a4_survives(fx: &SvnFixture) {
+    match follow(&fx.wc_str(), "last").unwrap() {
+        FollowOutcome::NeedsManual { files, .. } => {
+            assert!(files.contains(&A.to_string()), "{files:?}")
+        }
+        other => panic!("应当 NeedsManual，a4 不能被换掉：{other:?}"),
+    }
+}
+
+#[test]
+fn work_committed_between_the_two_passes_is_not_taken_as_older_than_the_tortoise_commit() {
+    // 第二遍重读的 HEAD 带着两遍之间的新提交，这时不能沿用第一遍的时刻
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "somebody-else");
+    const C: &str = "Code/C.cs";
+    fx.colleague_commits(C, "c1\n");
+    svn_update(&fx, C);
+    {
+        let _h = healthy();
+        done(&fx);
+    }
+    // B 冲突，逼出第二遍；C 正常跟进，第二遍才有东西可发布
+    write(&fx, B, "b-mine\n");
+    commit_all(&fx, "改 B");
+    write(&fx, B, "b1\n");
+    fx.colleague_commits(B, "b2\n");
+    fx.colleague_commits(C, "c2\n");
+    svn_update(&fx, B);
+    svn_update(&fx, C);
+    {
+        let _h = healthy();
+        let (repo, wc) = (fx.wc_str(), fx.wc());
+        let _c = once_at(fault::Point::Recorded, move || {
+            commit_starts(&repo, A);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::fs::write(wc.join(A), "a4\n").unwrap();
+            run_git(&repo, &["commit", "-qm", "提交开始之后的新工作", "--", A]).unwrap();
+        });
+        assert_eq!(auto_holding(&fx, "auto1"), vec![B.to_string()]);
+    }
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), "a4", "第二遍带上了新提交");
+    write(&fx, A, "a3\n");
+    commit_completes(&fx, A);
+    write(&fx, A, "a4\n");
+    let _h = healthy();
+
+    assert_a4_survives(&fx);
+}
+
+#[test]
+fn work_committed_before_resuming_a_crashed_follow_is_not_taken_as_older() {
+    // 崩在收尾，点「继续」之前又交了 SVN、又提交了新工作：补做收尾时 HEAD 已不是那次发布的顶端，
+    // 不能配上准备时的时刻
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "somebody-else");
+    write(&fx, "Code/L.cs", "local\n");
+    commit_all(&fx, "别的本地工作");
+    fx.colleague_commits(B, "b2\n");
+    svn_update(&fx, B);
+    {
+        let _h = healthy();
+        let _c = fault::crash_at(fault::Point::BeforeFinish);
+        let repo = fx.wc_str();
+        assert!(std::panic::catch_unwind(move || follow(&repo, "op1")).is_err());
+    }
+    write(&fx, A, "a3\n");
+    commit_starts(&fx.wc_str(), A);
+    commit_completes(&fx, A);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    write(&fx, A, "a4\n");
+    git(&fx, &["commit", "-qm", "提交之后的新工作", "--", A]);
+    let _h = healthy();
+    match resume_follow(&fx.wc_str()).unwrap() {
+        FollowOutcome::Done { .. } => {}
+        other => panic!("应当补做完：{other:?}"),
+    }
+
+    assert_a4_survives(&fx);
+}
+
+#[test]
+fn a_follow_that_took_disk_content_marks_the_moment_it_finished() {
+    // 磁盘内容是准备途中读的，可能晚于读 HEAD：这时快照照旧记收尾那一刻。对照：没用磁盘内容的跟进记
+    // 读 HEAD 的时刻，早于准备做完
+    let prepared = std::rc::Rc::new(std::cell::Cell::new(0));
+    let note = |p: &std::rc::Rc<std::cell::Cell<i64>>| {
+        let p = p.clone();
+        move || p.set(now_ms())
+    };
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nmine\n");
+    commit_all(&fx, "改第 8 行");
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\n8\n");
+    fx.colleague_commits(A, "1\n2\n3\n4\n5\n6\n7\nsvn\n");
+    svn_update(&fx, A);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nsvn mine\n");
+    {
+        let _h = healthy();
+        let (files, details, ready) = dialog(follow(&fx.wc_str(), "op1").unwrap());
+        assert!(ready, "{details:?}");
+        let _c = fault::call_at(fault::Point::Prepared, note(&prepared));
+        let rep = click_disk(&fx, &files, &details);
+        assert!(!rep.disk_resolved.is_empty());
+    }
+    assert!(mark_ms(&fx) >= prepared.get(), "用了磁盘内容");
+
+    fx.colleague_commits(B, "b2\n");
+    svn_update(&fx, B);
+    let _h = healthy();
+    let _c = fault::call_at(fault::Point::Prepared, note(&prepared));
+    done(&fx);
+    assert!(mark_ms(&fx) < prepared.get(), "没用磁盘内容");
 }
 
 #[test]

@@ -233,6 +233,7 @@ fn follow_steps_use_fixed_strings_and_round_trip() {
             index_blob: Some("b".to_string()),
             index_stages: Some("s".to_string()),
             lock_created: true,
+            head_read_ms: Some(9),
             report: FollowReport {
                 new_floor: 7,
                 ..Default::default()

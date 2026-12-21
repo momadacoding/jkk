@@ -76,7 +76,9 @@ use crate::engine::svn_follow_index::{
     judge_staging, prepare_index, prepare_index_with, rename_lock_into_index, ComposeReport,
     PathFacts, PreparedIndex,
 };
-use crate::engine::svn_follow_mark::{my_svn_user, read_mark, renew_mark_after_follow, FollowMark};
+use crate::engine::svn_follow_mark::{
+    my_svn_user, read_mark, renew_mark_after_follow, FollowMark, Landed,
+};
 use crate::engine::svn_group_record::{
     now_ms as group_now_ms, prune_records as prune_group_records,
     read_records as read_group_records,
@@ -661,6 +663,8 @@ fn prepare_auto(repo: &str) -> std::result::Result<Plan, AutoSkip> {
         rec,
         held,
         started_ms: plan.started_ms,
+        old_head: plan.old_head.clone(),
+        head_read_ms: plan.head_read_ms,
     };
     match prepare(repo, true, Some(&partial), DiskUse::Off) {
         Ok(p) if auto_blocker(&p).is_none() => Ok(p),
@@ -737,6 +741,9 @@ struct Partial {
     held: BTreeMap<String, String>,
     /// 第一遍准备开始的时刻（[`Plan::started_ms`]）。
     started_ms: i64,
+    /// 第一遍读到的 HEAD 与读到它的时刻（[`Plan::head_read_ms`]）。
+    old_head: String,
+    head_read_ms: i64,
 }
 
 fn unix_now_ms() -> i64 {
@@ -1332,6 +1339,8 @@ fn publish_auto(repo: &str, opid: &str, plan: Plan) -> Result<AutoFollowOutcome>
         others,
         report,
         who,
+        head_read_ms,
+        disk_used,
         ..
     } = plan;
     let Target::Tip(tip) = target else {
@@ -1349,6 +1358,7 @@ fn publish_auto(repo: &str, opid: &str, plan: Plan) -> Result<AutoFollowOutcome>
             old_base: &old_base,
             new_base: &new_base,
             tip: Some(tip.clone()),
+            head_read_ms: disk_used.is_empty().then_some(head_read_ms),
         },
         others,
         report,
@@ -1839,6 +1849,8 @@ struct Plan {
     disk_used: BTreeMap<String, String>,
     /// 准备开始的时刻（unix 毫秒），收件箱清理的截点不晚于它。部分跟进的第二遍沿用第一遍的。
     started_ms: i64,
+    /// `old_head` 上的提交都早于这一刻（unix 毫秒）：读到它之后立刻取的。
+    head_read_ms: i64,
 }
 
 /// 判定「是不是我提交的」「早于外部提交吗」的线索（计划 Task 9）。全部拿不准时走保守分支。
@@ -2744,6 +2756,13 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     require_index_free(repo)?;
     let branch = attached_branch(repo)?;
     let old_head = rev_parse(repo, "HEAD")?;
+    // 在读 HEAD 之后取：HEAD 上的提交都早于它，收尾快照拿它与 SVN 提交比先后（见 `write_commit_mark`）。
+    // 不能用 `started_ms`：那是读 HEAD 之前，部分跟进的第二遍还沿用第一遍的，两遍之间可能有新提交。
+    // 第二遍的 HEAD 没变时，第一遍读到它的时刻同样成立，而且更早
+    let head_read_ms = match partial {
+        Some(p) if p.old_head == old_head => p.head_read_ms,
+        _ => unix_now_ms(),
+    };
     let old_base = rev_parse(repo, &format!("refs/heads/{BASELINE_BRANCH}"))?;
     let cfg = read_config(repo)?;
 
@@ -3186,6 +3205,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         overlap_err,
         disk_used,
         started_ms,
+        head_read_ms,
     })
 }
 
@@ -4693,6 +4713,8 @@ fn publish(repo: &str, opid: &str, plan: Plan) -> Result<FollowOutcome> {
         others,
         report,
         who,
+        head_read_ms,
+        disk_used,
         ..
     } = plan;
     let tip = match &target {
@@ -4712,6 +4734,7 @@ fn publish(repo: &str, opid: &str, plan: Plan) -> Result<FollowOutcome> {
             old_base: &old_base,
             new_base: &new_base,
             tip: tip.clone(),
+            head_read_ms: disk_used.is_empty().then_some(head_read_ms),
         },
         others,
         report,
@@ -4761,6 +4784,8 @@ struct Moves<'a> {
     old_base: &'a str,
     new_base: &'a str,
     tip: Option<String>,
+    /// 见 `FollowSteps::head_read_ms`。用了磁盘内容时给 `None`：磁盘是准备途中读的，可能晚于读 HEAD。
+    head_read_ms: Option<i64>,
 }
 
 /// 发布用的 journal，步骤从 `first` 开始。
@@ -4787,6 +4812,7 @@ fn publishing_journal(
             index_blob: None,
             index_stages: None,
             lock_created: false,
+            head_read_ms: m.head_read_ms,
             report,
         }),
         ..Default::default()
@@ -5111,8 +5137,12 @@ fn finish(repo: &str, j: &mut Journal) -> Result<FollowOutcome> {
         }
         fault::reach(fault::Point::OtherMoved, None);
     }
-    // 换成收尾这一刻的快照，不留空窗（2026-11-26 使用报告第 2.4 节）
-    renew_mark_after_follow(repo);
+    // 换成这次落下的快照，不留空窗（2026-11-26 使用报告第 2.4 节）
+    let landed = match (&s.new_tip, s.head_read_ms) {
+        (Some(tip), Some(at_ms)) => Some(Landed { tip, at_ms }),
+        _ => None,
+    };
+    renew_mark_after_follow(repo, landed);
     // 跟进完成：准备开始之前到的事件都已反映在新基线里（C1h），留在旧基线上的文件除外。之后才到的、
     // 碰到留下的文件的，留给下一次
     if let Some(cutoff) = report.evidence_cutoff_ms {

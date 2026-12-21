@@ -1223,7 +1223,8 @@ pub(crate) fn finish_forward(repo: &str, j: &mut Journal) -> Result<SyncInOutcom
     if manual {
         // 分支已经落到基线上，旧快照里的 HEAD 与暂存都过时了。换成这一刻只含 commit 的快照
         // （跟进的 F6 同样换）：放回收起的改动不动 HEAD，暂存本来就不记，放在这里与放在后面一样
-        renew_mark_after_follow(repo);
+        // 手动跟进中途用户可能改文件、解冲突，内容没有更早的时刻可依
+        renew_mark_after_follow(repo, None);
     }
     // 收尾核对只给手动跟进：更新（sync_in）自己跑了 svn update，磁盘本来就该变
     let mut audit = manual.then(Audit::default);
