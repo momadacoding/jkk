@@ -6,6 +6,10 @@
 //! crate，编译、clippy 都不会报错——要等 GPUI 前端编不过、或者被迫跟着带上整套 WebView 才发现。
 //!
 //! 用 `cargo tree` 看**传递**依赖，而不是只读 `core/Cargo.toml` 的文本：间接依赖同样算。
+//! `--all-features`：写成 `optional = true`、再由应用打开 feature 拉进来的 Tauri 同样拦住。
+//!
+//! 已知盲区：`cargo tree` 只看本机平台（Windows），写在 `[target.'cfg(unix)'.dependencies]` 下的
+//! Tauri 看不到。`--target all` 本机离线能跑，但没在干净的 CI runner 上核实过，暂不加。
 
 use std::path::Path;
 use std::process::Command;
@@ -28,6 +32,7 @@ fn dependency_names(package: &str) -> Vec<String> {
             "normal,build",
             "--prefix",
             "none",
+            "--all-features",
             "--offline",
             "--locked",
         ])
