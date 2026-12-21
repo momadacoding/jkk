@@ -6,6 +6,7 @@
 // 不弹控制台窗口：与 Tauri 版一致（src-tauri/src/main.rs）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod fatal;
 mod paint;
 mod text;
 
@@ -434,10 +435,15 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
-        open_window(options, cx, move |_window, cx| {
+        let opening = open_window(options, cx, move |_window, cx| {
             cx.new(|cx| JkkWindow::new(repo, cx))
+        });
+        cx.spawn(async move |_| {
+            if let Err(e) = opening.await {
+                fatal::exit_with_error(&format!("打不开窗口：{e:#}"));
+            }
         })
-        .detach_and_log_err(cx);
+        .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
     });
 }

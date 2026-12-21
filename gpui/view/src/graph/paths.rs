@@ -153,6 +153,80 @@ pub fn segment_points(s: &PathSegment, row_height: f32) -> Vec<(f32, f32)> {
     pts
 }
 
+/// 虚线的实段与空段长度，与 Tauri 版 `strokeDasharray="3 3"` 相同。
+pub const DASH: f32 = 3.0;
+
+/// 视口（绝对像素坐标）。左边界恒为 0，不用传。
+#[derive(Debug, Clone, Copy)]
+pub struct Viewport {
+    pub top: f32,
+    pub bottom: f32,
+    pub right: f32,
+}
+
+/// 线段落在视口里的那一截折线；看不见时为空。
+///
+/// 描边和切虚线的开销跟着折线长度走，而一条线可能跨几千行（HEAD 在很下面时，工作区伪行的虚线
+/// 有十几万像素长）。整条交给绘制层，每一帧都要为屏幕外的部分付钱，所以先裁再画。
+///
+/// 起点会比视口上缘再靠上一点，退到整数个虚线周期处：虚线从折线起点开始数，
+/// 起点随滚动任意移动的话，虚线看上去会沿着线爬。
+pub fn visible_points(s: &PathSegment, row_height: f32, view: Viewport) -> Vec<(f32, f32)> {
+    if s.x1.min(s.x2) > view.right || s.y1.max(s.y2) < view.top || s.y1.min(s.y2) > view.bottom {
+        return Vec::new();
+    }
+    let pts = segment_points(s, row_height);
+    // 布局保证父在子下方，折线一路向下；不满足时不裁，照原样画
+    if s.y2 <= s.y1 {
+        return pts;
+    }
+    let length = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0).hypot(b.1 - a.1);
+
+    // 折线起点到视口上缘的弧长
+    let mut enter = 0.0;
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b.1 < view.top {
+            enter += length(a, b);
+            continue;
+        }
+        if a.1 < view.top {
+            enter += length(a, b) * (view.top - a.1) / (b.1 - a.1);
+        }
+        break;
+    }
+    let from = enter - enter % (2.0 * DASH);
+
+    let mut out = Vec::new();
+    let mut travelled = 0.0;
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let start = travelled;
+        let len = length(a, b);
+        travelled += len;
+        if travelled <= from {
+            continue;
+        }
+        if a.1 > view.bottom {
+            break;
+        }
+        let lerp = |t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        if out.is_empty() {
+            out.push(lerp((from - start).max(0.0) / len));
+        }
+        if b.1 > view.bottom {
+            out.push(lerp((view.bottom - a.1) / (b.1 - a.1)));
+            break;
+        }
+        out.push(b);
+    }
+    // 第二父的线在上端就拐走：起点在左侧车道，视口里的那一截却可能全在右边界之外
+    if out.iter().all(|p| p.0 > view.right) {
+        out.clear();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +544,76 @@ mod tests {
         let b = segment_points(&curve(10.0, 36.0, 34.0, 84.0, false), ROW);
         assert_eq!(a[0], (10.0, 12.0));
         assert_eq!(b[0], (10.0, 36.0));
+    }
+
+    // ---- visible_points：只留视口内的部分 ----
+
+    const VIEW: Viewport = Viewport {
+        top: 1000.0,
+        bottom: 1900.0,
+        right: 480.0,
+    };
+
+    #[test]
+    fn segment_inside_viewport_is_untouched() {
+        let s = curve(10.0, 1100.0, 34.0, 1300.0, false);
+        assert_eq!(visible_points(&s, ROW, VIEW), segment_points(&s, ROW));
+    }
+
+    #[test]
+    fn long_line_is_cut_to_viewport_on_a_dash_boundary() {
+        // HEAD 在很下面：工作区伪行的虚线长约 14 万像素，切虚线的开销必须只跟视口有关
+        let s = PathSegment {
+            dashed: true,
+            ..seg(10.0, 14.0, 10.0, 140_014.0)
+        };
+        let pts = visible_points(&s, ROW, VIEW);
+        assert_eq!(pts.len(), 2);
+        let (start, end) = (pts[0].1, pts[1].1);
+        assert!(
+            start <= VIEW.top && start > VIEW.top - 2.0 * DASH,
+            "{start}"
+        );
+        // 起点离线段真正的起点是整数个虚线周期，滚动时虚线才不会爬动
+        assert_eq!((start - 14.0) % (2.0 * DASH), 0.0);
+        assert_eq!(end, VIEW.bottom);
+    }
+
+    #[test]
+    fn cut_inside_the_diagonal_keeps_dash_phase() {
+        // 视口上缘落在最后一行的斜线里：退回整周期后起点仍在折线上，弧长是周期的整数倍
+        let s = curve(10.0, 12.0, 34.0, 1010.0, false);
+        let turn = 1010.0 - ROW;
+        let pts = visible_points(&s, ROW, VIEW);
+        assert_eq!(pts.last(), Some(&(34.0, 1010.0)));
+        let (x, y) = pts[0];
+        assert!((x - 10.0 - (y - turn)).abs() < 0.01, "不在斜线上：{x},{y}");
+        let arc = (turn - 12.0) + (x - 10.0).hypot(y - turn);
+        let phase = arc % (2.0 * DASH);
+        assert!(phase.min(2.0 * DASH - phase) < 0.01, "{phase}");
+    }
+
+    #[test]
+    fn segments_above_below_or_right_of_viewport_are_dropped() {
+        for s in [
+            seg(10.0, 0.0, 10.0, 900.0),
+            seg(10.0, 2000.0, 10.0, 3000.0),
+            seg(490.0, 0.0, 490.0, 3000.0),
+        ] {
+            assert_eq!(visible_points(&s, ROW, VIEW), [], "{s:?}");
+        }
+    }
+
+    #[test]
+    fn segment_whose_visible_part_is_right_of_viewport_is_dropped() {
+        // 子节点在左侧车道，但在视口上方就已经拐进很靠右的车道
+        let s = curve(10.0, 100.0, 5000.0, 3000.0, true);
+        assert_eq!(visible_points(&s, ROW, VIEW), []);
+    }
+
+    #[test]
+    fn segment_reaching_in_from_the_right_is_kept() {
+        let s = curve(5000.0, 0.0, 10.0, 1500.0, false);
+        assert_eq!(visible_points(&s, ROW, VIEW).last(), Some(&(10.0, 1500.0)));
     }
 }

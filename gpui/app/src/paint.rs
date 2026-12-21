@@ -3,8 +3,8 @@
 //! 坐标来自 jkk-view（整条历史的绝对像素）；这里按滚动偏移平移到屏幕上，只画可见条带。
 
 use gpui_kit::*;
-use jkk_view::graph::model::{GraphModel, NodeShape, ROW_HEIGHT};
-use jkk_view::graph::paths::{lane_color, segment_points};
+use jkk_view::graph::model::{GraphModel, NodeShape, LANE_WIDTH, ROW_HEIGHT};
+use jkk_view::graph::paths::{lane_color, visible_points, Viewport, DASH};
 
 use crate::theme;
 
@@ -28,26 +28,27 @@ pub fn paint_graph(
     let to_screen = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y - scroll_top));
     let height = f32::from(bounds.size.height);
     // 条带上下各多一行：圆点与拐角跨在可见边缘上时也要画出来，由 content mask 裁掉
-    let band_top = scroll_top - ROW_HEIGHT;
-    let band_bottom = scroll_top + height + ROW_HEIGHT;
+    let width = f32::from(bounds.size.width);
+    let view = Viewport {
+        top: scroll_top - ROW_HEIGHT,
+        bottom: scroll_top + height + ROW_HEIGHT,
+        right: width + LINE_WIDTH / 2.0,
+    };
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         for path in &model.paths {
             let line_color = color(path.color);
             for s in &path.segments {
-                if s.y1.max(s.y2) < band_top || s.y1.min(s.y2) > band_bottom {
+                let pts = visible_points(s, ROW_HEIGHT, view);
+                let Some((&(x, y), rest)) = pts.split_first() else {
                     continue;
-                }
-                let pts = segment_points(s, ROW_HEIGHT);
+                };
                 let mut b = PathBuilder::stroke(px(LINE_WIDTH));
                 if s.dashed {
-                    b = b.dash_array(&[px(3.), px(3.)]);
+                    b = b.dash_array(&[px(DASH), px(DASH)]);
                 }
-                let mut it = pts.iter();
-                if let Some(&(x, y)) = it.next() {
-                    b.move_to(to_screen(x, y));
-                }
-                for &(x, y) in it {
+                b.move_to(to_screen(x, y));
+                for &(x, y) in rest {
                     b.line_to(to_screen(x, y));
                 }
                 if let Ok(p) = b.build() {
@@ -60,8 +61,12 @@ pub fn paint_graph(
             let Some(node) = model.rows.get(row) else {
                 continue;
             };
-            let cx = node.lane as f32 * jkk_view::graph::model::LANE_WIDTH
-                + jkk_view::graph::model::LANE_WIDTH / 2.0;
+            // 圆点不超出自己那条车道，车道整条在右边界外就不用画
+            let lane_left = node.lane as f32 * LANE_WIDTH;
+            if lane_left > width {
+                continue;
+            }
+            let cx = lane_left + LANE_WIDTH / 2.0;
             let cy = row as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.0;
             paint_node(
                 model.node_shape(row),
