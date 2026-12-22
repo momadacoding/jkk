@@ -1,7 +1,7 @@
 use crate::engine::proc::hidden_command;
 use crate::error::{GitError, Result};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn not_found(program: &str) -> GitError {
     GitError::new(
@@ -55,24 +55,16 @@ pub fn resolve_program(program: &str) -> Result<PathBuf> {
 ///    由 std 经 cmd.exe 启动，在装机版上会闪黑框；反正标准流已经全接到 null，
 ///    那个窗口里本来也看不到任何输出。
 pub fn spawn_detached(program: &str, args: &[String], cwd: Option<&str>) -> Result<()> {
-    spawn_detached_with(program, |command| {
-        command.args(args);
-        if let Some(dir) = cwd {
-            command.current_dir(dir);
-        }
-    })
-}
-
-/// 同 [`spawn_detached`]，参数由 `configure` 自己加：给不按常规拆命令行的程序
-/// （explorer.exe）用 `raw_arg` 留的口子。
-pub fn spawn_detached_with(program: &str, configure: impl FnOnce(&mut Command)) -> Result<()> {
     let resolved = resolve_program(program)?;
     let mut command = hidden_command(&resolved);
-    configure(&mut command);
     command
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
     crate::engine::perf::record_launch(command.get_program());
     let child = command.spawn().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => not_found(program),

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言，见 clippy.toml
-//! 「在文件管理器中打开」：选中哪个路径、交给 explorer 的参数长什么样。
-//! 不真的弹出资源管理器窗口，只测到启动之前。
+//! 「在文件管理器中打开」：选中哪个路径。
+//! 不真的弹出文件管理器窗口，只测到启动之前。
 
 use app_lib::engine::reveal::{reveal_target, Reveal};
 use std::fs;
@@ -42,7 +42,7 @@ fn missing_file_opens_nearest_existing_folder() {
     );
 }
 
-/// 目录后来变成了同名文件：不能把文件当文件夹打开（explorer 会用默认程序运行它）。
+/// 目录后来变成了同名文件：不能把文件当文件夹打开（shell 会运行它）。
 #[test]
 fn parent_replaced_by_file_is_never_opened() {
     let dir = tempfile::tempdir().unwrap();
@@ -75,25 +75,46 @@ fn missing_repo_folder_is_an_error() {
     assert_eq!(err.code, "reveal");
 }
 
-/// explorer 自己解析命令行：引号只能包住路径，不能连 `/select,` 一起包；分隔符必须是反斜杠。
+/// 仓库路径来自 git，用的是正斜杠；Windows 的 shell API 只认反斜杠。
 #[cfg(windows)]
 #[test]
-fn explorer_argument_quotes_only_the_path() {
-    use app_lib::engine::reveal::explorer_arg;
+fn forward_slashes_become_backslashes() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("a, b.txt"), "x").unwrap();
-    // 仓库路径来自 git，用的是正斜杠
-    let root = dir.path().to_str().unwrap().replace('\\', "/");
-
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/a, b.txt"), "x").unwrap();
     let back = dir.path().to_str().unwrap();
-    let select = reveal_target(&root, "a, b.txt").unwrap();
-    assert_eq!(
-        explorer_arg(&select).to_str().unwrap(),
-        format!(r#"/select,"{back}\a, b.txt""#)
-    );
-    let open = reveal_target(&root, "gone.txt").unwrap();
-    assert_eq!(
-        explorer_arg(&open).to_str().unwrap(),
-        format!(r#""{back}""#)
+    let root = back.replace('\\', "/");
+
+    let Reveal::Select(file) = reveal_target(&root, "sub/a, b.txt").unwrap() else {
+        panic!("文件存在，应当选中");
+    };
+    assert_eq!(file.to_str().unwrap(), format!(r"{back}\sub\a, b.txt"));
+    let Reveal::Open(folder) = reveal_target(&root, "sub/gone.txt").unwrap() else {
+        panic!("文件不在，应当打开文件夹");
+    };
+    assert_eq!(folder.to_str().unwrap(), format!(r"{back}\sub"));
+}
+
+/// 仓库里有 `tools` 文件夹和同名的 `tools.bat` 时，打开文件夹不能变成运行那个脚本：
+/// shell 按路径字符串找目标时会自己补扩展名。
+#[cfg(windows)]
+#[test]
+#[ignore = "会真的弹出文件管理器窗口，改 reveal.rs 时手动跑：cargo test --test reveal -- --ignored"]
+fn opening_a_folder_never_runs_a_script_with_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("tools")).unwrap();
+    let marker = dir.path().join("ran.txt");
+    fs::write(
+        dir.path().join("tools.bat"),
+        "@echo off\r\necho ran> \"%~dp0ran.txt\"\r\n",
+    )
+    .unwrap();
+
+    app_lib::engine::reveal::reveal_in_file_manager(dir.path().to_str().unwrap(), "tools/gone.txt")
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(
+        !marker.exists(),
+        "运行了 tools.bat，而不是打开 tools 文件夹"
     );
 }
