@@ -202,7 +202,7 @@
 - `pnpm tauri dev` + 临时 fixture 混合仓库：用例 17、18、勾选后提交、提交后自动跟进都对；`svn_set_luajit` 参数对得上，
   四种坏路径都拒绝且配置不变；选文件框能弹出、能取消。
 - 性能（debug 构建）：L1 约 0.17 秒，L2 约 2.74 秒，合计约 2.9 秒。
-- **仍未验证**：真 LuaJIT 在 Windows 上的检查（含 stderr 的编码），机器上没装。
+- 真 LuaJIT 当天没装，次日装上后补验，见下一节。
 
 验证发现三处，已修：
 
@@ -211,3 +211,15 @@
 | 1 | `luajit_check_timeout` 只有 Unix 用例用，Windows 上 clippy 报未使用的导入 | 导入加 `#[cfg(unix)]` |
 | 2 | 找 LuaJIT 用 `sh -c "command -v luajit"`，Windows 上得到 `/c/...`，装了 LuaJIT 反而会红 | 改成自己按 PATH 找，返回本机绝对路径（`svn_fixtures::luajit_in`）；用例 `the_lookup_gives_a_native_absolute_path` |
 | 3 | 有警告、提示时，保存 LuaJIT 失败的错误落在右栏可视区外 | 错误用 `Reveal` 滚进视野；重新预检时清掉旧错误，免得换组后又滚过去。组件测试一条，`tests/layout/luajit.layout.ts` 两条，都先确认会红 |
+
+### 真 LuaJIT（2026-12-23，LuaJIT 2.1.0-beta3，Windows）
+
+- 真实窗口：设置路径后显示版本行并重新预检，语法改由 LuaJIT 判，用例 17 报第 7 行；中文目录下的文件正常检查、没有退回
+  tree-sitter；清除后配置里没有这个键。
+- stderr 的编码：`os.getenv` 按 ANSI 代码页转，代码页 1252 上中文 chunk 名成了 `??`。产品代码的 chunk 名是固定的 `jkk`，不受影响；
+  探针 `luajit_rejects_lua_53_syntax_and_accepts_bom_shebang_and_odd_bytes` 的中文断言改成只在 Unix 上查。
+
+| # | 问题 | 处理 |
+|---|---|---|
+| 4 | `luajit_version` 跑 `-v` 没带 `-E`：LuaJIT 打印版本之后照样执行用户环境里的 `LUA_INIT`，违背「不执行」（独立 review 第 4 条只改了语法检查那一处）。并行跑测试时 `lua_init_is_not_run` 因此偶发失败 | 改成 `-E -v`；`lua_init_is_not_run` 在同一个环境里也查 `luajit_version`，修之前必红 |
+| 5 | 带上 `-E` 后，不认它的程序（git）把整段用法说明写进 stderr，全进了错误信息 | 只取第一行；用例 `the_refusal_quotes_only_the_first_line` |

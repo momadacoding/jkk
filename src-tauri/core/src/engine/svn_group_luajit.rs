@@ -112,10 +112,11 @@ fn lj_error(msg: String) -> GitError {
     GitError::new("svn_group_luajit", msg)
 }
 
-/// 跑 `<path> -v`，stdout 以 `LuaJIT ` 开头才算数，返回那一行。LuaJIT 2.1 把版本行写在 stdout。
+/// 跑 `<path> -E -v`，stdout 以 `LuaJIT ` 开头才算数，返回那一行。LuaJIT 2.1 把版本行写在 stdout。
 pub fn luajit_version(path: &str, timeout: Duration) -> Result<String> {
     let mut cmd = proc::hidden_command(path);
-    cmd.arg("-v");
+    // `-E`：不带的话 LuaJIT 打印版本之后照样执行用户环境里的 LUA_INIT（2026-12-23 实测 2.1.0-beta3）
+    cmd.args(["-E", "-v"]);
     let (status, stdout, stderr) =
         run_deadline(cmd, b"", timeout).map_err(|e| lj_error(format!("运行不了 {path}：{e}")))?;
     let text = String::from_utf8_lossy(&stdout);
@@ -124,7 +125,9 @@ pub fn luajit_version(path: &str, timeout: Duration) -> Result<String> {
         return Ok(line);
     }
     let said = if line.is_empty() {
-        String::from_utf8_lossy(&stderr).trim().to_string()
+        // 只取第一行：别的程序不认 `-E` 时会写出一整段用法说明
+        let err = String::from_utf8_lossy(&stderr);
+        err.trim().lines().next().unwrap_or("").to_string()
     } else {
         line
     };

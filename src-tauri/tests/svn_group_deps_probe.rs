@@ -83,7 +83,14 @@ fn luajit_rejects_lua_53_syntax_and_accepts_bom_shebang_and_odd_bytes() {
     ] {
         assert_eq!(lj(d.path(), "a.lua", ok), (0, String::new()), "{ok:?}");
     }
-    // chunk 名里的空格与中文原样回来
+    // chunk 名里的空格原样回来
+    assert_eq!(
+        lj(d.path(), "Code/a x.lua", b"x = = 1\n"),
+        (1, "Code/a x.lua:1: unexpected symbol near '='".into())
+    );
+    // 中文只在 Unix 上原样回来：Windows 的 `os.getenv` 按 ANSI 代码页转，代码页 1252 上成了 `??`
+    // （2026-12-23 实测）。产品代码因此把 chunk 名固定为 ASCII 的 `jkk`，路径自己记
+    #[cfg(unix)]
     assert_eq!(
         lj(d.path(), "Code/中文 x.lua", b"x = = 1\n"),
         (1, "Code/中文 x.lua:1: unexpected symbol near '='".into())

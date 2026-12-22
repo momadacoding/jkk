@@ -82,7 +82,8 @@ fn a_long_path_keeps_its_issue() {
 
 #[test]
 fn lua_init_is_not_run() {
-    // `-E`：用户环境里的 LUA_INIT 不执行（独立 review 第 4 条）。只在这个测试里设，别的测试也带 -E，不受影响
+    // `-E`：用户环境里的 LUA_INIT 不执行（独立 review 第 4 条），保存设置时的 `-v` 也一样：LuaJIT 打印版本之后
+    // 照样跑 LUA_INIT（2026-12-23 实测 2.1.0-beta3）。只在这个测试里设，别的测试也带 -E，不受影响
     let Some(p) = real_luajit() else { return };
     let d = TempDir::new().unwrap();
     let marker = d.path().join("init-ran");
@@ -95,9 +96,13 @@ fn lua_init_is_not_run() {
     );
     let lj = Luajit { path: p };
     let i = luajit_check(&lj, "main.lua", MISSING_END);
+    let ran_by_check = marker.exists();
+    let v = luajit_version(&lj.path, Duration::from_secs(5));
     std::env::remove_var("LUA_INIT");
     assert_eq!(i.unwrap().unwrap().line, 2);
-    assert!(!marker.exists());
+    assert!(!ran_by_check, "检查语法时执行了 LUA_INIT");
+    assert!(v.unwrap().starts_with("LuaJIT "));
+    assert!(!marker.exists(), "查版本时执行了 LUA_INIT");
 }
 
 #[test]
@@ -270,6 +275,16 @@ fn set_luajit_refuses_things_that_are_not_luajit_and_keeps_the_config() {
             "{bad}"
         );
     }
+}
+
+/// 不认 `-E` 的程序（git）会往 stderr 写一整段用法说明：错误里只带第一行。
+#[test]
+fn the_refusal_quotes_only_the_first_line() {
+    let git = if cfg!(windows) { "git.exe" } else { "git" };
+    let e = luajit_version(git, Duration::from_secs(5)).unwrap_err();
+    assert!(e.message.contains("不像是 LuaJIT"), "{}", e.message);
+    assert!(e.message.contains("unknown option"), "{}", e.message);
+    assert_eq!(e.message.lines().count(), 1, "{}", e.message);
 }
 
 #[test]
