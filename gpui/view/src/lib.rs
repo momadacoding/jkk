@@ -3,4 +3,5 @@
 //! 每个模块都从 Tauri 版前端的 `src/engine/*.ts` 移植过来，测试与 `tests/vitest/` 一一对应。
 //! 过渡期两边并存，改其中一边的行为要同步另一边（迁移设计阶段 1）。
 pub mod commit;
+pub mod diff;
 pub mod graph;

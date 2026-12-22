@@ -3,39 +3,67 @@
 //! 单独一个模块：`gpui_kit::*` 里有个同名的 `test` 宏，和它放在一起时 `#[test]` 会展开失败。
 
 use gpui_kit::component::diff::DiffFile;
-use jkk_core::engine::diff::{self, DiffViewOptions, FileDiff};
+use jkk_core::engine::diff::{self, FileDiff};
 use jkk_view::commit::detail::file_note;
 use jkk_view::commit::patch::patch_text;
+use jkk_view::diff::eol::ignore_eol_changes;
+use jkk_view::diff::invisible::Marks;
+use jkk_view::diff::position::{rows, Row};
+use jkk_view::diff::prefs::DiffPrefs;
 
 pub enum Prepared {
     /// 没有行可显示，这是原因
     Note(&'static str),
-    Files(Vec<DiffFile>),
+    Files {
+        files: Vec<DiffFile>,
+        /// 每一行在两侧的行号，切换开关后靠它回到原来那一行
+        rows: Vec<Row>,
+        /// 标了不可见字符时用的符号，复制时要还原
+        marks: Option<Marks>,
+    },
 }
 
 /// 引擎的 diff → patch → 控件的文件。没有行可显示时给出原因。
-pub fn prepare(file: &FileDiff) -> Result<Prepared, String> {
-    if let Some(note) = file_note(file) {
+pub fn prepare(file: &FileDiff, prefs: &DiffPrefs) -> Result<Prepared, String> {
+    let mut file = file.clone();
+    let mut eol_hidden = false;
+    if prefs.ignore_eol && !file.binary {
+        (file.hunks, eol_hidden) = ignore_eol_changes(&file.hunks, prefs.effective_context());
+    }
+    if let Some(note) = file_note(&file, &file.hunks, eol_hidden, prefs.ignore_whitespace) {
         return Ok(Prepared::Note(note));
     }
-    DiffFile::parse(&patch_text(file))
-        .map(Prepared::Files)
+    let marks = prefs.show_invisibles.then(|| Marks::for_hunks(&file.hunks));
+    DiffFile::parse(&patch_text(&file, marks.as_ref()))
+        .map(|files| Prepared::Files {
+            files,
+            rows: rows(&file.hunks),
+            marks,
+        })
         .map_err(|e| format!("第 {} 行：{}", e.line(), e.message()))
 }
 
 /// 提交太大、只列了文件时，单独读这一个文件。
-pub fn prepare_on_demand(repo: &str, scope: &str, file: &FileDiff) -> Result<Prepared, String> {
+pub fn prepare_on_demand(
+    repo: &str,
+    scope: &str,
+    file: &FileDiff,
+    prefs: &DiffPrefs,
+) -> Result<Prepared, String> {
     let data = diff::read_diff_file(
         repo,
         scope,
         &file.path,
         file.old_path.as_deref(),
-        &DiffViewOptions::default(),
+        &prefs.backend(),
     )
     .map_err(|e| e.message)?;
     match data.files.first() {
-        Some(file) => prepare(file),
-        None => Ok(Prepared::Note("没有文本改动")),
+        Some(file) => prepare(file, prefs),
+        // 忽略空白开着时，只改了空白的文件连这一项都没有
+        None => Ok(Prepared::Note(
+            file_note(file, &[], false, prefs.ignore_whitespace).unwrap_or("没有文本改动"),
+        )),
     }
 }
 
@@ -73,8 +101,13 @@ mod tests {
     }
 
     fn parsed(f: &FileDiff) -> DiffFile {
-        match prepare(f).unwrap() {
-            Prepared::Files(mut files) if files.len() == 1 => files.remove(0),
+        // 这里测的是解析器，不能让「忽略换行符」先把行藏掉
+        let raw = DiffPrefs {
+            ignore_eol: false,
+            ..Default::default()
+        };
+        match prepare(f, &raw).unwrap() {
+            Prepared::Files { mut files, .. } if files.len() == 1 => files.remove(0),
             _ => panic!("应当解析出一个文件"),
         }
     }
@@ -171,7 +204,7 @@ mod tests {
     #[test]
     fn files_without_lines_become_a_note() {
         assert!(matches!(
-            prepare(&file("a", "renamed", &[])).unwrap(),
+            prepare(&file("a", "renamed", &[]), &DiffPrefs::default()).unwrap(),
             Prepared::Note("没有文本改动")
         ));
     }
@@ -239,18 +272,22 @@ mod tests {
         let scope = repo.commit();
 
         let path = repo.0.to_str().unwrap();
-        let data = diff::read_diff(path, scope.clone()).unwrap();
+        let prefs = DiffPrefs {
+            ignore_eol: false,
+            ..Default::default()
+        };
+        let data = diff::read_diff_with(path, scope.clone(), &prefs.backend()).unwrap();
         assert_eq!(data.files.len(), 6);
         for f in &data.files {
             // 按需单独读的那条路，结果要和整个提交一起读的相同
-            let alone = prepare_on_demand(path, &scope, f).unwrap();
+            let alone = prepare_on_demand(path, &scope, f, &prefs).unwrap();
             if f.path == "bin.dat" {
                 assert!(matches!(alone, Prepared::Note("二进制文件，无法按行显示")));
                 continue;
             }
             let whole = parsed(f);
             assert_eq!(whole.path().as_ref(), f.path);
-            let expected = jkk_view::commit::detail::count_changes(&f.hunks);
+            let expected = jkk_view::diff::eol::count_changes(&f.hunks, false);
             assert_eq!(
                 (whole.additions(), whole.deletions()),
                 expected,
@@ -258,9 +295,91 @@ mod tests {
                 f.path
             );
             match alone {
-                Prepared::Files(files) => assert_eq!(lines(&files[0]), lines(&whole)),
+                Prepared::Files { files, .. } => assert_eq!(lines(&files[0]), lines(&whole)),
                 Prepared::Note(n) => panic!("{}：{n}", f.path),
             }
         }
+    }
+
+    #[test]
+    fn each_switch_changes_what_a_real_commit_shows() {
+        let repo = Repo::new("switches");
+        let numbered = |eol: &str, tenth: &str| -> Vec<u8> {
+            (1..=20)
+                .map(|i| {
+                    format!(
+                        "{}{eol}",
+                        if i == 10 {
+                            tenth.into()
+                        } else {
+                            format!("l{i}")
+                        }
+                    )
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        repo.write("eol.txt", &numbered("\n", "l10"));
+        repo.write("both.txt", &numbered("\n", "l10"));
+        repo.write("space.txt", b"a b\n");
+        repo.commit();
+        repo.write("eol.txt", &numbered("\r\n", "l10"));
+        repo.write("both.txt", &numbered("\r\n", "new\t10"));
+        repo.write("space.txt", b"a  b\n");
+        let scope = repo.commit();
+        let path = repo.0.to_str().unwrap();
+
+        // 走「单独读一个文件」那条路，与整个提交一起读的结果相同由上一个用例保证
+        let show = |name: &str, prefs: DiffPrefs| -> String {
+            let listed = FileDiff {
+                path: name.to_string(),
+                status: "modified".to_string(),
+                old_path: None,
+                binary: false,
+                hunks: Vec::new(),
+            };
+            match prepare_on_demand(path, &scope, &listed, &prefs).unwrap() {
+                Prepared::Note(note) => note.to_string(),
+                Prepared::Files { files, .. } => files[0]
+                    .source_lines()
+                    .filter(|(p, _)| p.side() == DiffSide::Modified)
+                    .map(|(p, text)| format!("{}:{text}|", p.line()))
+                    .collect(),
+            }
+        };
+        let base = DiffPrefs::default();
+        let raw = DiffPrefs {
+            ignore_eol: false,
+            ..base
+        };
+
+        assert_eq!(
+            show("eol.txt", base),
+            "只有换行符（CRLF / LF）改动，已按设置忽略"
+        );
+        assert!(show("eol.txt", raw).starts_with("1:l1|2:l2|"));
+
+        assert_eq!(
+            show("both.txt", base),
+            "7:l7|8:l8|9:l9|10:new\t10|11:l11|12:l12|13:l13|"
+        );
+        let one = DiffPrefs {
+            context_lines: 1,
+            show_invisibles: true,
+            ..base
+        };
+        assert_eq!(show("both.txt", one), "9:l9␍|10:new→10␍|11:l11␍|");
+        let full = DiffPrefs {
+            full_file: true,
+            ..base
+        };
+        assert_eq!(show("both.txt", full).matches('|').count(), 20);
+
+        assert_eq!(show("space.txt", base), "1:a  b|");
+        let no_space = DiffPrefs {
+            ignore_whitespace: true,
+            ..base
+        };
+        assert!(show("space.txt", no_space).starts_with("没有文本改动（忽略空白开着"));
     }
 }

@@ -9,6 +9,7 @@
 mod detail;
 mod fatal;
 mod paint;
+mod prefs_file;
 mod prepare;
 mod text;
 
