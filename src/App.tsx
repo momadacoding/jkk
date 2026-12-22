@@ -8,6 +8,7 @@ import { paletteKey, touchRecent, type PaletteEntry } from './engine/commandPale
 import { appCommandEntries, repoEntries, type RepoPaletteProvider } from './engine/paletteEntries'
 import { RepoTab } from './components/RepoTab'
 import { SettingsDialog } from './components/SettingsDialog'
+import { ToastLayer } from './components/FeedbackLayer'
 import { TabBar } from './components/TabBar'
 import type { AppSettingsView } from './engine/appSettings'
 import { sameOnTab, type TabStatus } from './engine/autoFetch'
@@ -284,6 +285,15 @@ function App() {
           />
         </div>
       ))}
+      {/* 结局提示（计划 2026-12-22-ui-feedback）：整个应用一份，切标签不丢 */}
+      <ToastLayer
+        activeScope={tabs.find((t) => t.id === activeId)?.path}
+        onActivateScope={(path) => {
+          const tab = tabs.find((t) => samePath(t.path, path))
+          if (tab) setActiveId(tab.id)
+          return tab !== undefined
+        }}
+      />
     </div>
   )
 }

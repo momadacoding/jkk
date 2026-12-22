@@ -49,6 +49,7 @@ import type { DiffData } from '@/engine/types'
 import { DiffView } from './DiffView'
 import { STATUS_MARK } from './FileTree'
 import { ContextMenu, useContextMenu, type MenuItem } from './ContextMenu'
+import { copyWithToast } from './FeedbackLayer'
 
 interface FileHistoryViewProps {
   repoPath: string
@@ -607,7 +608,7 @@ function BlamePane({ repoPath, rev, initial, headHash, workdirVersion, entries, 
       },
       {
         label: '复制提交 hash',
-        onSelect: () => { void navigator.clipboard.writeText(commit) },
+        onSelect: () => { void copyWithToast(commit, '完整提交号') },
         disabled: uncommitted,
       },
     ]
@@ -625,7 +626,7 @@ function BlamePane({ repoPath, rev, initial, headHash, workdirVersion, entries, 
         disabled: true,
         title: 'SVN 条目暂不支持',
       },
-      { label: '复制版本号', onSelect: () => { void navigator.clipboard.writeText(`r${svnRev}`) } },
+      { label: '复制版本号', onSelect: () => { void copyWithToast(`r${svnRev}`, '版本号') } },
     ]
     open(e, items)
   }

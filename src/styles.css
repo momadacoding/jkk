@@ -3821,3 +3821,233 @@ body {
   color: #777;
   font-size: 11px;
 }
+
+/* ── 统一操作反馈（计划 2026-12-22-ui-feedback）────────────────────────────
+   进行中：工具栏右端的胶囊；结局：右下角的提示。配色沿用 #4fc3f7 强调色与 .dlg-icon 的绿 / 红。 */
+.fb-spin {
+  display: inline-block;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  border: 2px solid #4a4a4a;
+  border-top-color: #4fc3f7;
+  border-radius: 50%;
+  animation: dlg-spin 0.7s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fb-spin { animation-duration: 2s; }
+}
+
+.fb-dim {
+  color: #8f8f8f;
+}
+
+.fb-chip-wrap {
+  position: relative;
+  display: flex;
+}
+
+.fb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 22px;
+  padding: 0 10px 0 8px;
+  border: 1px solid rgba(79, 195, 247, 0.35);
+  border-radius: 11px;
+  background: rgba(79, 195, 247, 0.1);
+  color: #cfeefd;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  animation: fb-in 0.15s ease-out;
+}
+
+.fb-chip b {
+  font-weight: 600;
+}
+
+.fb-chip.done {
+  border-color: rgba(129, 199, 132, 0.4);
+  background: rgba(129, 199, 132, 0.12);
+  color: #c8e6c9;
+  cursor: default;
+}
+
+.fb-chip.done svg {
+  color: #81c784;
+}
+
+.fb-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 1100;
+  min-width: 280px;
+  padding: 6px;
+  background: #2a2a2a;
+  border: 1px solid #3c3c3c;
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  outline: none;
+}
+
+.fb-pop-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: start;
+  gap: 10px;
+  padding: 8px;
+}
+
+.fb-pop-row .fb-spin {
+  margin-top: 2px;
+}
+
+.fb-toasts {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  /* 压在弹框遮罩（100）下面：框开着时提示看得见但点不着，「撤销」「查看」不会在框背后动手
+     （第二轮 review 第 1 条） */
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(380px, calc(100vw - 28px));
+  pointer-events: none;
+}
+
+.fb-toast {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: start;
+  gap: 10px;
+  padding: 10px 10px 10px 12px;
+  background: #2a2a2a;
+  border: 1px solid #3c3c3c;
+  border-left: 3px solid #4fc3f7;
+  border-radius: 6px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  font-size: 12.5px;
+  line-height: 1.45;
+  pointer-events: auto;
+  animation: fb-in 0.18s ease-out;
+}
+
+.fb-toast.ok { border-left-color: #81c784; }
+.fb-toast.error { border-left-color: #e57373; }
+
+.fb-toast-icon {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(79, 195, 247, 0.15);
+  color: #4fc3f7;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.fb-toast.ok .fb-toast-icon { background: rgba(129, 199, 132, 0.16); color: #81c784; }
+.fb-toast.error .fb-toast-icon { background: rgba(229, 115, 115, 0.18); color: #e57373; }
+
+.fb-toast-repo {
+  color: #8f8f8f;
+}
+
+.fb-toast-sub {
+  margin-top: 2px;
+  color: #8f8f8f;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.fb-toast-action {
+  align-self: center;
+  padding: 3px 10px;
+  border: 1px solid rgba(79, 195, 247, 0.45);
+  border-radius: 4px;
+  background: transparent;
+  color: #4fc3f7;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fb-toast-action:hover {
+  background: rgba(79, 195, 247, 0.12);
+}
+
+.fb-toast-x {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: #8f8f8f;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.fb-toast-x:hover {
+  color: #ddd;
+}
+
+@keyframes fb-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fb-chip, .fb-toast { animation: none; }
+}
+
+/* 体检基线框：核对中 */
+.dlg-icon.working {
+  background: rgba(79, 195, 247, 0.12);
+}
+
+.fb-check-live {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid rgba(79, 195, 247, 0.22);
+  border-radius: 6px;
+  background: rgba(79, 195, 247, 0.07);
+}
+
+.fb-check-live .fb-dim {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.fb-bar {
+  height: 3px;
+  margin-top: 10px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: #333;
+}
+
+.fb-bar i {
+  display: block;
+  width: 35%;
+  height: 100%;
+  border-radius: 2px;
+  background: #4fc3f7;
+  animation: fb-indet 1.3s ease-in-out infinite;
+}
+
+@keyframes fb-indet {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(290%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fb-bar i { animation: none; width: 100%; opacity: 0.4; }
+}

@@ -121,7 +121,7 @@ import {
 } from '@/store/externalToolsStore'
 import type { ExternalToolsMenu } from './externalToolItems'
 import { computeLaneBranches, formatLaneBranch } from '../engine/laneBranch'
-import { describeHealth, describePinned, healthNeedsRebuild } from '../engine/svnInit'
+import { describeHealth, describePinned, type Health } from '../engine/svnInit'
 import { MIGRATE_EOL_WARNING } from '../engine/svnSync'
 import { svnSyncBlockedReason } from '@/engine/svnJournal'
 import { needsRecovery } from '../engine/syncRecovery'
@@ -146,6 +146,10 @@ import { useAutoFetch } from './useAutoFetch'
 import type { TabStatus } from '../engine/autoFetch'
 import { mergeRiskConfirm, triggersMerge } from '@/engine/mergeDrivers'
 import { useConfirm } from './ConfirmDialog'
+import { BaselineCheckDialog, type BaselineCheckState } from './BaselineCheckDialog'
+import { copyWithToast } from './FeedbackLayer'
+import { feedback, scopedFeedback } from '../store/feedbackStore'
+import { defaultWorktreeName, worktreeNameProblem } from '../engine/worktreeName'
 import { save } from '@tauri-apps/plugin-dialog'
 import type { CommitNode, Worktree } from '../engine/types'
 import { commitBeforeFollowWarning } from '@/engine/svnCommitGuard'
@@ -165,6 +169,13 @@ const CONFIRM_LABELS: Partial<Record<CommitAction, string>> = {
   checkout: 'Checkout',
   'cherry-pick': 'Cherry Pick',
   revert: 'Revert',
+}
+
+/** 确认框转圈时、做完提示时用的动词（计划 2026-12-22-ui-feedback Task 3）。 */
+const COMMIT_ACTION_VERBS: Partial<Record<CommitAction, string>> = {
+  checkout: '切换到',
+  'cherry-pick': '拣选',
+  revert: '还原',
 }
 
 function LocalChangesIcon() {
@@ -399,6 +410,13 @@ export function RepoTab({
   const [autoNudge, setAutoNudge] = useState(0)
   // TortoiseSVN 钩子（C1h）：健康状态给横幅；注册框开着时是读到的状态
   const [hooksHealth, setHooksHealth] = useState<HookHealth | null>(null)
+  /** 体检基线框（计划 2026-12-22-ui-feedback Task 1）。null 是没在体检、框也没开。 */
+  const [baselineCheck, setBaselineCheck] = useState<BaselineCheckState | null>(null)
+  /** 体检做完那一刻框是不是放到后台了：在 setState 外面读，提示不能在 updater 里发（StrictMode 会调两次）。 */
+  const baselineCheckRef = useRef(baselineCheck)
+  baselineCheckRef.current = baselineCheck
+  /** 本标签的「进行中」与提示，都记上这个仓库（计划 2026-12-22-ui-feedback）。 */
+  const fb = useMemo(() => scopedFeedback(feedback, repoPath), [repoPath])
   const [hooksDialog, setHooksDialog] = useState<TsvnHooksStatus | null>(null)
   const [hooksBusy, setHooksBusy] = useState(false)
   const [hooksError, setHooksError] = useState<string | null>(null)
@@ -588,11 +606,12 @@ export function RepoTab({
     }
   }, { staged: state.status?.staged.length ?? 0, amend }, (committed) => committed), [state.path, state.capabilities.vcs, state.status, following, freshSvnSync, noteOwnCommit, confirm, refreshGraph, refreshChanges, reportError, repoState])
 
-  const runAndRefresh = useCallback(async (cmd: string, args: Record<string, unknown>, refresh: () => Promise<void>) => {
-    if (!state.path) return
+  /** 返回命令成没成（`runGitOp`）；没跑（没打开仓库、合并前确认没过）也是 false。 */
+  const runAndRefresh = useCallback(async (cmd: string, args: Record<string, unknown>, refresh: () => Promise<void>): Promise<boolean> => {
+    if (!state.path) return false
     // stash apply / pop 也会调用 merge driver（Task 10 实测）
-    if (triggersMerge(cmd) && !(await guardMerge())) return
-    await runGitOp({ invoke, clearError, reportError }, cmd, { path: state.path, ...args }, refresh)
+    if (triggersMerge(cmd) && !(await guardMerge())) return false
+    return runGitOp({ invoke, clearError, reportError }, cmd, { path: state.path, ...args }, refresh)
   }, [state.path, clearError, reportError, guardMerge])
 
   /**
@@ -619,12 +638,13 @@ export function RepoTab({
   }, [state.path, reportError, refreshChanges, afterIndexWrite])
 
   /** 工具栏动作：跑完把所有受影响的状态刷一遍。 */
-  const runToolbar = useCallback(async (command: string, args: Record<string, unknown>) => {
+  /** `guarded`：调用方已经问过合并风险（提交右键菜单先问再开转圈的确认框，独立 review 第 4 条）。 */
+  const runToolbar = useCallback(async (command: string, args: Record<string, unknown>, guarded = false): Promise<boolean> => {
     const path = state.path
-    if (!path) return
+    if (!path) return false
     const before = state.headHash
-    if (triggersMerge(command) && !(await guardMerge())) return
-    await runGitOp({ invoke, clearError, reportError }, command, { path, ...args }, async () => {
+    if (!guarded && triggersMerge(command) && !(await guardMerge())) return false
+    return runGitOp({ invoke, clearError, reportError }, command, { path, ...args }, async () => {
       // fetch/pull/push/stash 会同时影响图、状态、上游计数和 stash 列表
       const after = await refreshHead(path)
       // HEAD 动了才把选中挪过去：pull 会动，fetch/push/stash 不会，
@@ -729,10 +749,10 @@ export function RepoTab({
       switch (action) {
         case 'copy-hash':
           // 复制完整 hash：短 hash 贴到别的仓库或以后可能不再唯一
-          await navigator.clipboard.writeText(commit.id)
+          await copyWithToast(commit.id, '完整提交号')
           return
         case 'copy-info':
-          await navigator.clipboard.writeText(formatCommitInfo(commit))
+          await copyWithToast(formatCommitInfo(commit), '提交信息')
           return
         case 'new-branch': {
           const name = await prompt({
@@ -741,8 +761,10 @@ export function RepoTab({
             confirmLabel: 'Create',
           })
           if (!name) return
-          await invoke('create_branch', { path, name, startPoint: commit.id })
-          await refreshGraph(path)
+          await fb.track('新建分支', async () => {
+            await invoke('create_branch', { path, name, startPoint: commit.id })
+            await refreshGraph(path)
+          }, { ok: `已在 ${short} 上新建分支 ${name}` })
           return
         }
         case 'new-tag': {
@@ -752,8 +774,10 @@ export function RepoTab({
             confirmLabel: 'Create',
           })
           if (!name) return
-          await invoke('create_tag', { path, name, rev: commit.id })
-          await refreshGraph(path)
+          await fb.track('新建标签', async () => {
+            await invoke('create_tag', { path, name, rev: commit.id })
+            await refreshGraph(path)
+          }, { ok: `已在 ${short} 上新建标签 ${name}` })
           return
         }
         case 'local-only-on':
@@ -775,7 +799,7 @@ export function RepoTab({
           groupCommitRef.current(parseGroup(commit.message.split('\n')[0]))
           return
         case 'local-only-split': {
-          const files = await svnLocalOnlyFiles(path, commit.id)
+          const files = await fb.track('读取改动的文件', () => svnLocalOnlyFiles(path, commit.id))
           setSplitRequest({
             label: `${short} ${commit.message.split('\n')[0]}`,
             files,
@@ -794,7 +818,9 @@ export function RepoTab({
             filters: [{ name: 'Patch', extensions: ['patch'] }],
           })
           if (!file) return
-          await invoke('save_patch', { path, rev: commit.id, out: file })
+          await fb.track('保存补丁', () => invoke('save_patch', { path, rev: commit.id, out: file }), {
+            ok: { tone: 'ok', text: '补丁已保存', sub: file },
+          })
           return
         }
         default: {
@@ -804,19 +830,33 @@ export function RepoTab({
             caps: state.capabilities,
           }).find((e) => e.action === action)
           if (!plan || !entry?.confirm) return
+          const verb = COMMIT_ACTION_VERBS[action] ?? '执行'
+          // 合并风险先问：它和下面的确认框共用一个框位，放进 action 里问会把转圈的框换掉
+          if (triggersMerge(plan.command) && !(await guardMerge())) return
+          let done = false
           const ok = await confirm({
             title: entry.label.replace(/…$/, ''),
             message: entry.confirm,
             confirmLabel: CONFIRM_LABELS[action] ?? 'OK',
+            // 框留着、确认键转圈，做完再关：原来确认完框就关，之后几秒看不出在干活。
+            // 失败时 runToolbar 已经报到错误条上，这里只是不说「已完成」
+            busyLabel: `正在${verb} ${short}…`,
+            action: async () => {
+              done = await runToolbar(plan.command, plan.args, true)
+            },
           })
-          if (!ok) return
-          await runToolbar(plan.command, plan.args)
+          if (!ok || !done) return
+          fb.toast({
+            tone: 'ok',
+            text: action === 'checkout' ? `已切换到 ${short}` : `已${verb} ${short}`,
+            sub: commit.message.split('\n')[0],
+          })
         }
       }
     } catch (err) {
       reportError(err)
     }
-  }, [state.path, state.headHash, prompt, confirm, runToolbar, refreshGraph, reportError, afterLocalOnlyEdit])
+  }, [state.path, state.headHash, prompt, confirm, runToolbar, refreshGraph, reportError, afterLocalOnlyEdit, guardMerge, fb])
 
   /**
    * 丢弃改动。这是界面上少数不可逆的操作之一，必须先确认。
@@ -1109,7 +1149,7 @@ export function RepoTab({
   const openHooks = async () => {
     try {
       setHooksError(null)
-      setHooksDialog(await tsvnHooksStatus(repoPath))
+      setHooksDialog(await fb.track('读取 TortoiseSVN 钩子', () => tsvnHooksStatus(repoPath)))
     } catch (err) {
       reportError(err)
     }
@@ -1564,34 +1604,54 @@ export function RepoTab({
    * ——初始化与重建路径上的体检失败会直接中止流程，用户看不到那个结论。
    */
   const handleCheckBaseline = async () => {
+    // 已经在核对：把框亮出来，不发第二次（原来连点几下就并发几次核对）
+    if (baselineCheck?.phase === 'running') {
+      setBaselineCheck({ ...baselineCheck, visible: true })
+      return
+    }
+    // 标签重新挂载过、组件状态丢了，但上一次核对还没回来：不发第二次（第二轮 review 第 3 条）
+    if (fb.running('体检基线')) {
+      fb.toast({ tone: 'info', text: '体检基线还在进行，做完会在这里告诉你' })
+      return
+    }
+    // 点下去那一刻横幅上的那组文件：体检报没问题、而且都覆盖到了才记下，同一组不再提示
+    // （设计 2026-11-25 §6.2，判据见 `mismatchAckAfterCheck`）
+    const shown = mismatch?.files ?? []
+    // 框先开、再联网：原来要等核对完才弹框，这几秒到几十秒里界面毫无变化
+    setBaselineCheck({ phase: 'running', started: Date.now(), visible: true })
+    const job = fb.start('体检基线', '拿基线和 SVN 服务器逐个文件核对')
+    let health: Health
     try {
-      // 点下去那一刻横幅上的那组文件：体检报没问题、而且都覆盖到了才记下，同一组不再提示
-      // （设计 2026-11-25 §6.2，判据见 `mismatchAckAfterCheck`）
-      const shown = mismatch?.files ?? []
-      const health = await svnCheckBaseline(repoPath)
-      const ack = mismatchAckAfterCheck(health, shown)
-      if (ack !== null) setMismatchAck(ack)
-      // 复用向导那边的同一份翻译，不另写一套——两份文案迟早说出不同的话。
-      const n = describeHealth(health)
-      // 报「基线在撒谎」时必须就地给出路：那个结论只在 revision 对得上时出现，
-      // 而重建按钮挂在失同步横幅上，那时横幅不在（判据见 `healthNeedsRebuild`）。
-      const offerRebuild = healthNeedsRebuild(health)
-      const ok = await confirm({
-        title: n.title,
-        message:
-          n.tone === 'error'
-            ? '下面这些文件，基线记的内容与服务器上的不一致：'
-            : n.detail,
-        // `Lying` 的文件清单走红底警告条——「基线在撒谎」与普通说明不是一个分量。
-        warning: n.tone === 'error' ? n.detail : undefined,
-        confirmLabel: offerRebuild ? '重建基线' : '知道了',
-      })
-      // 接着弹重建自己那个确认框，而不是在这里直接动手：重建要说明「不碰工作
-      // 目录、不推进工作分支」，那段话只应有一份。两个框的代价是多点一次，
-      // 比两处文案迟早说出不同的话便宜。
-      if (offerRebuild && ok) await handleRebuildBaseline()
+      health = await svnCheckBaseline(repoPath)
     } catch (err) {
-      reportError(err)
+      fb.end(job)
+      const hidden = baselineCheckRef.current?.visible === false
+      setBaselineCheck({ phase: 'failed', message: toErrorMessage(err), visible: !hidden })
+      // 放到后台的：框不自己弹出来（可能在别的标签里），给一条不自动消失的提示（第二轮 review 第 2 条）
+      if (hidden) {
+        fb.toast({
+          tone: 'error',
+          text: '没能完成体检基线',
+          action: { label: '查看', run: () => setBaselineCheck((c) => (c ? { ...c, visible: true } : c)) },
+        })
+      }
+      return
+    }
+    const ack = mismatchAckAfterCheck(health, shown)
+    if (ack !== null) setMismatchAck(ack)
+    // 复用向导那边的同一份翻译，不另写一套——两份文案迟早说出不同的话。
+    const n = describeHealth(health)
+    fb.end(job, '体检完成')
+    const visible = baselineCheckRef.current?.visible ?? true
+    setBaselineCheck({ phase: 'done', health, visible })
+    // 放到后台的：右下角给结论，点「查看」打开框；有问题的（error / warn）不自动消失
+    if (!visible) {
+      fb.toast({
+        tone: n.tone === 'ok' ? 'ok' : 'error',
+        text: n.title,
+        action: { label: '查看', run: () => setBaselineCheck((c) => (c ? { ...c, visible: true } : c)) },
+        ttl: n.tone === 'ok' ? 8000 : 0,
+      })
     }
   }
 
@@ -1638,7 +1698,67 @@ export function RepoTab({
   /** 检出本地分支：侧边栏双击和命令面板共用。落后于基线的分支先走提示（`handleCheckoutBehind`）。 */
   const checkoutLocal = (name: string) => {
     if (state.svnBranchesBehind.includes(name)) void handleCheckoutBehind(name)
-    else void runAndRefresh('checkout', { rev: name }, refreshAfterCheckout)
+    else void fb.track(`切换到 ${name}`, () => runAndRefresh('checkout', { rev: name }, refreshAfterCheckout), {
+      ok: (done) => (done ? `已切换到 ${name}` : null),
+    })
+  }
+
+  /**
+   * 删 stash：不弹确认，删完给「撤销」（计划 2026-12-22-ui-feedback Task 4）。
+   *
+   * 原来点 ✕ 不问就删、删完也不说。改成先问一句也行，但删 stash 是常事，每次都问只会练出不看就点
+   * 「确定」的手；删掉的 stash 提交还在对象库里，按它的 oid `git stash store` 就能放回原处。
+   */
+  const dropStash = async (index: number) => {
+    const path = state.path
+    const entry = state.stashes.find((x) => x.index === index)
+    if (!path || !entry) return
+    const refresh = async () => { await refreshStashes(path) }
+    await fb.track('删除 stash', () => runAndRefresh('stash_drop', { index }, refresh), {
+      ok: (done) =>
+        done
+          ? {
+              tone: 'ok',
+              text: `已删除 stash@{${index}}`,
+              sub: entry.message,
+              action: {
+                label: '撤销',
+                run: () =>
+                  void fb.track(
+                    '恢复 stash',
+                    () => runAndRefresh('stash_store', { oid: entry.hash, message: entry.message }, refresh),
+                    { ok: (back) => (back ? '已恢复，放回了 stash 列表最上面' : null) },
+                  ),
+              },
+            }
+          : null,
+    })
+  }
+
+  /** WORKTREES 的「+」：先问名字（预填原来自动起的 `wt-<时间>`），名字不合法就带着原因再问。 */
+  const createWorktree = async () => {
+    const path = state.path
+    if (!path) return
+    const taken = state.worktrees.map((w) => w.name)
+    // 名字会成为新分支名；和已有分支同名时 git 会改成检出那条分支，不是新建（独立 review 第 5 条）
+    const branches = state.refs.filter((r) => r.kind === 'branch').map((r) => r.name.replace(/^refs\/heads\//, ''))
+    let value = defaultWorktreeName(Date.now())
+    let problem: string | null = null
+    for (;;) {
+      const name = await prompt({
+        title: 'New Worktree',
+        message: `${problem ? `${problem}\n\n` : ''}在主仓库的 .worktrees 下新建一个 worktree，同时建一条同名分支。`,
+        defaultValue: value,
+        confirmLabel: 'Create',
+      })
+      if (name === null) return
+      value = name.trim()
+      problem = worktreeNameProblem(value, taken, branches)
+      if (problem === null) break
+    }
+    await fb.track('新建 worktree', () => runAndRefresh('create_worktree', { name: value }, async () => await refreshWorktrees(path)), {
+      ok: (done) => (done ? `已新建 worktree ${value}` : null),
+    })
   }
 
   const commandContext = { worktree: state.path, branch: state.head, headHash: state.headHash }
@@ -1755,6 +1875,19 @@ export function RepoTab({
           onClose={() => setHooksDialog(null)}
         />
       )}
+      {baselineCheck?.visible && (
+        <BaselineCheckDialog
+          state={baselineCheck}
+          onHide={() => setBaselineCheck((c) => (c ? { ...c, visible: false } : c))}
+          onClose={() => setBaselineCheck(null)}
+          // 接着弹重建自己那个确认框，而不是在这里直接动手：重建要说明「不碰工作目录、不推进
+          // 工作分支」，那段话只应有一份
+          onRebuild={() => {
+            setBaselineCheck(null)
+            void handleRebuildBaseline()
+          }}
+        />
+      )}
       <MergeDriverBanner report={state.mergeDrivers} />
       {state.error && (
         <div className="banner-error">
@@ -1763,6 +1896,7 @@ export function RepoTab({
         </div>
       )}
       <Toolbar
+        activityScope={repoPath}
         branch={state.head}
         upstream={state.upstream}
         onRun={runToolbar}
@@ -1844,7 +1978,7 @@ export function RepoTab({
                 onOpenInNewTab={onOpenInNewTab}
                 onSelect={handleSelectWorktree}
                 selectedPath={selectedWorktree}
-                onCreate={(name) => runAndRefresh('create_worktree', { name }, async () => await refreshWorktrees(state.path!))}
+                onCreate={() => void createWorktree()}
                 onDelete={handleDeleteWorktree}
               />
               )}
@@ -1852,17 +1986,15 @@ export function RepoTab({
                 stashes={state.stashes}
                 selectedId={state.selectedId}
                 onSelect={(hash) => { setViewMode('commits'); selectCommit(hash) }}
-                onApply={(index) => runAndRefresh('stash_apply', { index }, async () => {
+                onApply={(index) => void fb.track('应用 stash', () => runAndRefresh('stash_apply', { index }, async () => {
                   await refreshStatus(state.path!)
                   await refreshStashes(state.path!)
-                })}
-                onPop={(index) => runAndRefresh('stash_pop', { index }, async () => {
+                }), { ok: (done) => (done ? `已把 stash@{${index}} 的改动取回工作区` : null) })}
+                onPop={(index) => void fb.track('弹出 stash', () => runAndRefresh('stash_pop', { index }, async () => {
                   await refreshStatus(state.path!)
                   await refreshStashes(state.path!)
-                })}
-                onDrop={(index) => runAndRefresh('stash_drop', { index }, async () => {
-                  await refreshStashes(state.path!)
-                })}
+                }), { ok: (done) => (done ? `已取回并删除 stash@{${index}}` : null) })}
+                onDrop={(index) => void dropStash(index)}
               />
             </div>
           </Panel>

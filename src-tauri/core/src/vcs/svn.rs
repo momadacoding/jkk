@@ -170,6 +170,11 @@ impl Vcs for SvnGitBackend {
         assert_not_sync_backup(&self.root, index)?;
         self.git.stash_drop(index)
     }
+    fn stash_store(&self, oid: &str, message: &str) -> Result<()> {
+        // 同步中栈顶可能是同步自己的 WIP 备份，此时插一条上去会让它找错（同 stash_drop 的门）
+        assert_not_syncing(&self.root)?;
+        self.git.stash_store(oid, message)
+    }
 }
 
 /// 未收尾的同步把 WIP 的原始备份放在 stash 里。冲突出口放开了锁，`assert_not_syncing`

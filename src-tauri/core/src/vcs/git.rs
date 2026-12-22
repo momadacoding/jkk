@@ -145,4 +145,8 @@ impl Vcs for GitBackend {
     fn stash_drop(&self, index: usize) -> Result<()> {
         engine::stash::drop_entry(&self.root, index)
     }
+
+    fn stash_store(&self, oid: &str, message: &str) -> Result<()> {
+        engine::stash::store(&self.root, oid, message)
+    }
 }

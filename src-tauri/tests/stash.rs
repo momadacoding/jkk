@@ -349,3 +349,77 @@ fn pop_of_a_stash_without_untracked_ignores_unrelated_new_files() {
         "changed"
     );
 }
+
+/// 删 stash 的「撤销」（计划 2026-12-22-ui-feedback Task 5）：按 oid 放回，说明与内容都不变。
+#[test]
+fn a_dropped_stash_can_be_stored_back_with_the_same_message_and_content() {
+    let dir = repo();
+    let p = dir.path().to_str().unwrap().to_string();
+    fs::write(dir.path().join("a.txt"), "older").unwrap();
+    cmd::stash_push(p.clone(), Some("older".into()), false).unwrap();
+    fs::write(dir.path().join("a.txt"), "newer").unwrap();
+    cmd::stash_push(p.clone(), Some("newer".into()), false).unwrap();
+
+    // 删的是下面那条（stash@{1}），放回后它在最上面
+    let before = stash::list(&p).unwrap();
+    let gone = before.iter().find(|e| e.index == 1).unwrap();
+    let (oid, message) = (gone.hash.clone(), gone.message.clone());
+    cmd::stash_drop(p.clone(), 1).unwrap();
+    assert_eq!(stash::list(&p).unwrap().len(), 1);
+
+    cmd::stash_store(p.clone(), oid.clone(), message.clone()).unwrap();
+    let after = stash::list(&p).unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].hash, oid, "放回的那条在 stash@{{0}}");
+    assert_eq!(after[0].message, message, "说明原样保留");
+    assert!(after[1].message.contains("newer"));
+
+    // 内容也是原来那条：应用它得到 older
+    cmd::stash_apply(p.clone(), 0).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "older"
+    );
+}
+
+#[test]
+fn stash_store_refuses_anything_but_a_full_hex_oid() {
+    let dir = repo();
+    let p = dir.path().to_str().unwrap().to_string();
+    // 以 - 开头的值会被 git 当成选项；短 hash、ref 名都不收
+    for bad in ["--help", "HEAD", "abc123", &"g".repeat(40), ""] {
+        let err = cmd::stash_store(p.clone(), bad.to_string(), "x".into()).unwrap_err();
+        assert_eq!(err.code, "stash_store_bad_oid", "{bad}");
+    }
+    assert!(stash::list(&p).unwrap().is_empty());
+}
+
+#[test]
+fn stash_store_of_a_non_stash_commit_is_refused_by_git() {
+    let dir = repo();
+    let p = dir.path().to_str().unwrap().to_string();
+    let head = git_out(dir.path(), &["rev-parse", "HEAD"]);
+    // 普通提交不是 stash 的形状（不是 merge），git 自己会拒绝，不能悄悄塞进列表
+    assert!(cmd::stash_store(p.clone(), head, "x".into()).is_err());
+    assert!(stash::list(&p).unwrap().is_empty());
+}
+
+/// 空说明（AGENTS §6.2：构造 git 参数要覆盖空输入）。原样登记空说明的话，之后列 stash 时
+/// libgit2 的 `stash_foreach` 会崩（实测 SIGSEGV），所以换成固定的一句。
+#[test]
+fn stash_store_with_an_empty_message_puts_the_entry_back_with_a_fixed_message() {
+    let dir = repo();
+    let p = dir.path().to_str().unwrap().to_string();
+    fs::write(dir.path().join("a.txt"), "changed").unwrap();
+    cmd::stash_push(p.clone(), Some("x".into()), false).unwrap();
+    let oid = stash::list(&p).unwrap()[0].hash.clone();
+    cmd::stash_drop(p.clone(), 0).unwrap();
+
+    for empty in ["", "   "] {
+        cmd::stash_store(p.clone(), oid.clone(), empty.to_string()).unwrap();
+        let after = stash::list(&p).unwrap();
+        assert_eq!(after[0].hash, oid);
+        assert_eq!(after[0].message, stash::EMPTY_STORE_MESSAGE);
+        cmd::stash_drop(p.clone(), 0).unwrap();
+    }
+}

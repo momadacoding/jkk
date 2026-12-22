@@ -20,25 +20,28 @@ export interface GitOpDeps {
  * 清在命令开始前的话，长时间的 push 跑着的时候旧错误先没了，失败了又冒回来，横幅会闪一下。
  *
  * **自己不抛**：失败都交给 `reportError`，与原来两处的 `try/catch` 一致。
+ *
+ * 返回命令本身成没成（刷新失败不算命令失败）：调用方据此决定给不给「已完成」的提示，
+ * 失败时它已经报过错，不能再说一句「已切换」（计划 2026-12-22-ui-feedback Task 2）。
  */
 export async function runGitOp(
   d: GitOpDeps,
   cmd: string,
   args: Record<string, unknown>,
   refresh: () => Promise<void>,
-): Promise<void> {
+): Promise<boolean> {
   try {
     await d.invoke(cmd, args)
   } catch (err) {
     d.reportError(err)
     // 超时或用户停止时命令可能做了一半，照样刷新。不清错误：横幅要留着说明发生了什么
-    if (!wasEndedByUs(err)) return
+    if (!wasEndedByUs(err)) return false
     try {
       await refresh()
     } catch (refreshErr) {
       d.reportError(refreshErr)
     }
-    return
+    return false
   }
   d.clearError()
   try {
@@ -46,4 +49,5 @@ export async function runGitOp(
   } catch (err) {
     d.reportError(err)
   }
+  return true
 }

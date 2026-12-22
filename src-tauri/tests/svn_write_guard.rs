@@ -33,6 +33,7 @@ const WRITE_METHODS: &[&str] = &[
     "stash_apply",
     "stash_pop",
     "stash_drop",
+    "stash_store",
 ];
 
 /// 读方法：**不得**有守卫。spec §5.1 明确要求读操作不阻塞——同步期间界面还要

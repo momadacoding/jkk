@@ -49,6 +49,7 @@ import {
 import { toolFor } from '@/engine/externalTools'
 import { ConflictNotice } from './ConflictNotice'
 import { useConfirm } from './ConfirmDialog'
+import { copyWithToast } from './FeedbackLayer'
 
 interface FileSectionProps {
   title: string
@@ -502,7 +503,7 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
       },
       {
         label: copied.length > 1 ? `Copy paths (${copied.length})` : 'Copy path',
-        onSelect: () => { void navigator.clipboard.writeText(copied.join('\n')) },
+        onSelect: () => { void copyWithToast(copied.join('\n'), copied.length > 1 ? ` ${copied.length} 个路径` : '路径') },
       },
       // 二进制冲突整个取一边：只对右键点中的那一个文件，不跟随多选（第 51 条）
       ...takeSideItems(path),

@@ -142,3 +142,33 @@ pub fn drop_entry(path: &str, index: usize) -> Result<()> {
     run_git(path, &["stash", "drop", &format!("stash@{{{index}}}")])?;
     Ok(())
 }
+
+/// 把一条删掉的 stash 放回列表最上面（删除后的「撤销」，计划 2026-12-22-ui-feedback Task 5）。
+///
+/// `git stash drop` 只删 reflog 里那一行，stash 提交本身还在对象库里，直到 gc 清掉不可达对象；
+/// `git stash store -m <说明> <oid>` 把它按原说明重新登记。放回后它是 `stash@{0}`，不回到原来
+/// 的位置：stash 的序号就是 reflog 的顺序，插不回中间。
+///
+/// `oid` 只收完整的十六进制对象名（SHA-1 40 位 / SHA-256 64 位）：它直接进 git 的参数，
+/// 以 `-` 开头的值会被当成选项。不是 stash 形状的提交（不是 merge）git 会拒绝，原样报错。
+pub fn store(path: &str, oid: &str, message: &str) -> Result<()> {
+    let hex = oid.len() == 40 || oid.len() == 64;
+    if !hex || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(GitError::new(
+            "stash_store_bad_oid",
+            format!("要放回的 stash 对象名不对：{oid}"),
+        ));
+    }
+    // 空说明换成固定的一句：说明为空的 stash 会让 `list` 里 libgit2 的 `stash_foreach` 崩溃
+    // （Linux 实测 SIGSEGV，2026-12-22），放回去之后整个 stash 列表都读不出来
+    let message = if message.trim().is_empty() {
+        EMPTY_STORE_MESSAGE
+    } else {
+        message
+    };
+    run_git(path, &["stash", "store", "-m", message, oid])?;
+    Ok(())
+}
+
+/// `store` 收到空说明时用的说明。
+pub const EMPTY_STORE_MESSAGE: &str = "jkk：撤销删除后放回";

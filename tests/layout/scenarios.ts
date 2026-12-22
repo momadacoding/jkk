@@ -112,4 +112,8 @@ export const SCENARIOS: LayoutScenario[] = [
     clickPrimary: true,
     afterPrimaryShows: '处冲突没处理',
   },
+  // 体检基线框（计划 2026-12-22-ui-feedback）：结论是「基线在撒谎」、清单几百条，「重建基线」要够得着
+  { id: 'baseline-check-lying-long', component: 'BaselineCheckDialog' },
+  // 没能核对：svn 的原话很长
+  { id: 'baseline-check-failed-long', component: 'BaselineCheckDialog' },
 ]

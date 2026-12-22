@@ -16,6 +16,7 @@ import type { BranchDeletionStep } from '../engine/deleteBranchTargets'
 import { goneUpstreamName, goneUpstreamTooltip } from '../engine/refPills'
 import { mergedPullRequestsFor } from '../engine/deleteBranchNote'
 import { prefetchRemoteDefaultForRef } from '@/store/repoStore'
+import { copyWithToast } from './FeedbackLayer'
 
 interface BranchViewProps {
   refs: RefPointer[]
@@ -210,7 +211,7 @@ export function BranchView({
     },
     {
       label: 'Copy branch name',
-      onSelect: () => { void navigator.clipboard.writeText(full) },
+      onSelect: () => { void copyWithToast(full, '分支名') },
     },
     {
       label: 'Delete remote branch…',

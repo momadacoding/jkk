@@ -13,13 +13,14 @@ import {
 import type { Capabilities } from '../engine/capabilities'
 import { ContextMenu, useContextMenu, type MenuItem } from './ContextMenu'
 import { CustomCommandBar } from './CustomCommandBar'
+import { ActivityChip } from './FeedbackLayer'
 
 interface ToolbarProps {
   /** 当前分支名，来自 state.head。 */
   branch: string
   upstream: UpstreamInfo | null
   /** 执行一次工具栏动作；由 RepoTab 负责 invoke 与刷新。 */
-  onRun: (command: string, args: Record<string, unknown>) => Promise<void>
+  onRun: (command: string, args: Record<string, unknown>) => Promise<unknown>
   /** 自定义命令的占位符取值来源；未打开仓库时 worktree 为 null。 */
   commandContext: CommandContext
   /** 后端能力。不支持远程的后端不渲染 fetch/pull/push。 */
@@ -62,6 +63,8 @@ interface ToolbarProps {
    */
   /** 返回后端停到了几个；0 表示点得太早，命令还没到后端（见 `cancel_remote_ops`） */
   onCancel?: () => Promise<number>
+  /** 「进行中」胶囊只显示这个仓库的事（仓库路径，同 `scopedFeedback`）。 */
+  activityScope?: string
 }
 
 /** 会连远程、能被「停止」的动作。stash 是本地操作，不在其列。 */
@@ -84,7 +87,7 @@ export interface ToolbarRunner {
  */
 export function useToolbarRunner(opts: {
   branch: string
-  onRun: (command: string, args: Record<string, unknown>) => Promise<void>
+  onRun: (command: string, args: Record<string, unknown>) => Promise<unknown>
   onSvnUpdate?: () => Promise<void>
   onSvnDeliver?: () => Promise<void>
 }): ToolbarRunner {
@@ -149,6 +152,7 @@ export function Toolbar({
   runner,
   customCommands,
   onCancel,
+  activityScope,
 }: ToolbarProps) {
   // 两个都无条件调用（hook 不能按条件调）；传了外部执行器就只用外部那个
   const own = useToolbarRunner({ branch, onRun, onSvnUpdate, onSvnDeliver })
@@ -300,6 +304,8 @@ export function Toolbar({
           {stopping ? '停止中…' : '■ 停止'}
         </button>
       )}
+      {/* 「进行中」胶囊（计划 2026-12-22-ui-feedback）：同样放在弹性空白之后，出现、消失不挪左边的按钮 */}
+      <ActivityChip scope={activityScope} />
       <CustomCommandBar context={commandContext} custom={customCommands} />
     </div>
   )

@@ -71,6 +71,18 @@ describe('runGitOp', () => {
 
   it('自己不抛：失败都交给 reportError', async () => {
     const { d } = deps(async () => { throw new Error('boom') })
-    await expect(runGitOp(d, 'stash', { path: '/repo' }, async () => undefined)).resolves.toBeUndefined()
+    await expect(runGitOp(d, 'stash', { path: '/repo' }, async () => undefined)).resolves.toBe(false)
+  })
+
+  it('返回命令本身成没成：刷新失败不算命令失败，被结束算失败', async () => {
+    // 调用方据此决定给不给「已完成」的提示（计划 2026-12-22-ui-feedback Task 2）
+    const ok = deps(async () => undefined)
+    expect(await runGitOp(ok.d, 'checkout', { path: '/repo' }, async () => undefined)).toBe(true)
+    const refreshBroke = deps(async () => undefined)
+    expect(await runGitOp(refreshBroke.d, 'checkout', { path: '/repo' }, async () => { throw 'x' })).toBe(true)
+    const failed = deps(async () => { throw 'nope' })
+    expect(await runGitOp(failed.d, 'checkout', { path: '/repo' }, async () => undefined)).toBe(false)
+    const ended = deps(async () => { throw { code: 'git_cancelled', message: 'x' } })
+    expect(await runGitOp(ended.d, 'pull', { path: '/repo' }, async () => undefined)).toBe(false)
   })
 })
