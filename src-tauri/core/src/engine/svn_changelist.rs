@@ -21,7 +21,7 @@
 //!
 //! 记录不放 journal：journal 在收尾的好几个地方被删（`svn_sync_in::restore_step_with`），而 recheck
 //! 发生在 journal 删掉之后。停在冲突上时不补挂：文件可能仍是原版，挂上也会被 IDE 再摘掉。放在
-//! `.git/mygitclient/` 底下：watcher 不把那里的写入当成仓库变化（`commands/watch.rs::is_relevant`）。
+//! `.git/mygitclient/` 底下：watcher 不把那里的写入当成仓库变化（`engine::repo_watch::is_relevant`）。
 //!
 //! # 过期
 //!

@@ -30,7 +30,6 @@ log = "0.4"
 tauri = { version = "2.12.5", features = ["tray-icon"] }
 tauri-plugin-log = "2"
 git2 = "0.20"
-notify = "7"
 tauri-plugin-dialog = "2.7.2"
 # git / SVN 引擎（engine、vcs、error），不依赖 Tauri；lib.rs 把它们 re-export 回 crate 根，
 # 所以 `crate::engine::…`、测试里的 `app_lib::engine::…` 路径都照旧
@@ -51,6 +50,8 @@ windows = { version = "0.62", features = ["Win32_Globalization"] }
 
 [dev-dependencies]
 tempfile = "3.14"
+# tests/watch.rs、tests/svn_follow.rs 直接起监听；应用代码走 jkk-core 的 engine::repo_watch
+notify = "7"
 # tests/svn_wcdb.rs 直接改 wc.db 造场景；版本与 jkk-core 一致，不会多编一份
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
