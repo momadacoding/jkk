@@ -1,4 +1,4 @@
-//! jkk 的 GPUI 前端（迁移阶段 1b：只读的提交图）。
+//! jkk 的 GPUI 前端（迁移阶段 1c：只读的提交图与提交详情）。
 //!
 //! 用法：`jkk-gpui [仓库路径]`。不给路径时弹出目录选择框；工具栏「打开…」随时换仓库。
 //! 读图走 jkk-core 的 `graph::load`（libgit2，只读），布局走 jkk-view（与 Tauri 版同一套算法）。
@@ -6,21 +6,29 @@
 // 不弹控制台窗口：与 Tauri 版一致（src-tauri/src/main.rs）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod detail;
 mod fatal;
 mod paint;
+mod prepare;
 mod text;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use detail::DetailView;
+use gpui_kit::component::resizable::{resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::scroll::ScrollbarMode;
+use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
-use jkk_core::engine::graph;
+use jkk_core::engine::{diff, graph};
+use jkk_view::commit::detail::workdir_label;
+use jkk_view::graph::lane_branch::format_lane_branch;
 use jkk_view::graph::model::{GraphModel, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, lane_tint};
 use jkk_view::graph::ref_pills::{build_ref_pills, gone_upstream_tooltip};
-use jkk_view::graph::workdir::{unborn_graph_hint, GraphState};
+use jkk_view::graph::workdir::{unborn_graph_hint, GraphState, WORKDIR_ID};
 
 /// 配色与字体，取自 Tauri 版 `src/styles.css`（深色主题）。
 mod theme {
@@ -54,18 +62,33 @@ struct JkkWindow {
     load: Load,
     scroll: UniformListScrollHandle,
     tz: TimeZone,
+    /// 选中的提交
+    selected: Option<String>,
+    detail: Entity<DetailView>,
+    /// 上下分栏的高度；换仓库时也保留
+    split: Entity<ResizableState>,
+    /// 工作区改动的文件数；没读回来或读失败时为 None
+    change_count: Option<usize>,
+    _status_task: Option<Task<()>>,
     /// 正在读的那一次；换仓库时旧任务随之丢弃
     _task: Option<Task<()>>,
 }
 
 impl JkkWindow {
     fn new(repo: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        // 读不到系统时区时退回 UTC，不让窗口起不来
+        let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
+        let detail = cx.new(|cx| DetailView::new(tz.clone(), cx));
         let mut this = JkkWindow {
             repo: None,
             load: Load::Idle,
             scroll: UniformListScrollHandle::new(),
-            // 读不到系统时区时退回 UTC，不让窗口起不来
-            tz: TimeZone::try_system().unwrap_or(TimeZone::UTC),
+            tz,
+            selected: None,
+            detail,
+            split: cx.new(|_| ResizableState::default()),
+            change_count: None,
+            _status_task: None,
             _task: None,
         };
         match repo {
@@ -97,6 +120,10 @@ impl JkkWindow {
         self.repo = Some(path.clone());
         self.load = Load::Loading;
         self.scroll = UniformListScrollHandle::new();
+        self.selected = None;
+        self.change_count = None;
+        self.detail.update(cx, |detail, cx| detail.clear(cx));
+        self.load_status(&path, cx);
         let work = cx.background_executor().spawn(async move {
             let Some(p) = path.to_str() else {
                 return Err("仓库路径不是有效的 UTF-8".to_string());
@@ -114,6 +141,47 @@ impl JkkWindow {
                 cx.notify();
             });
         }));
+        cx.notify();
+    }
+
+    /// 数工作区改动。与读图分开：大工作副本上要一秒多，图不该等它。
+    fn load_status(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(path) = path.to_str().map(str::to_string) else {
+            self._status_task = None;
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            diff::read_status(&path).map(|s| s.staged.len() + s.unstaged.len())
+        });
+        self._status_task = Some(cx.spawn(async move |this, cx| {
+            // 读失败时保持 None，伪行只写「Local Changes」，不谎称没有改动
+            let count = work.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                this.change_count = count;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Load::Loaded(model) = &self.load else {
+            return;
+        };
+        let (Some(commit), Some(repo)) = (
+            model.commits.get(ix),
+            self.repo.as_ref().and_then(|p| p.to_str()),
+        ) else {
+            return;
+        };
+        // 工作区伪行不是提交；它的文件列表在阶段 2 和暂存一起做
+        if commit.id == WORKDIR_ID || self.selected.as_deref() == Some(commit.id.as_str()) {
+            return;
+        }
+        let (commit, repo) = (commit.clone(), repo.to_string());
+        let branch = model.lane_branches.get(&commit.id).map(format_lane_branch);
+        self.selected = Some(commit.id.clone());
+        self.detail
+            .update(cx, |detail, cx| detail.show(repo, commit, branch, cx));
         cx.notify();
     }
 
@@ -160,7 +228,7 @@ impl JkkWindow {
         model.lane_count.clamp(2, MAX_VISIBLE_LANES) as f32 * LANE_WIDTH
     }
 
-    fn row(&self, model: &GraphModel, ix: usize) -> Stateful<Div> {
+    fn row(&self, model: &GraphModel, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let graph_w = Self::graph_width(model);
         let base = div()
             .id(ix)
@@ -175,9 +243,19 @@ impl JkkWindow {
             return base;
         };
         if ix == 0 && model.head.is_some() {
-            // 工作区伪行。改动数要读工作区状态，1c 接入 diff 时一起做
-            return base.child(div().text_color(rgb(theme::WORKDIR)).child("Local Changes"));
+            return base.child(
+                div()
+                    .text_color(rgb(theme::WORKDIR))
+                    .child(workdir_label(self.change_count)),
+            );
         }
+
+        let base = base
+            .cursor_pointer()
+            .when(self.selected.as_deref() == Some(c.id.as_str()), |d| {
+                d.bg(rgba(theme::HOVER_BG))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)));
 
         let lane = model.rows.get(ix).map(|r| r.lane).unwrap_or(0);
         let lane_rgb = lane_color(lane);
@@ -322,12 +400,12 @@ impl JkkWindow {
                 uniform_list(
                     "graph",
                     model.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _window, _cx| {
+                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         let Load::Loaded(model) = &this.load else {
                             return Vec::new();
                         };
                         let model = model.clone();
-                        range.map(|ix| this.row(&model, ix)).collect::<Vec<_>>()
+                        range.map(|ix| this.row(&model, ix, cx)).collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.scroll)
@@ -407,7 +485,28 @@ impl Render for JkkWindow {
                     Some(hint) => centered(hint, theme::META),
                     None => {
                         let model = model.clone();
-                        self.graph(&model, cx)
+                        // v_resizable 的面板是横向 flex，图要自己撑满宽高
+                        let graph = div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .child(self.graph(&model, cx));
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                v_resizable("main")
+                                    .with_state(&self.split)
+                                    .child(resizable_panel().child(graph))
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(380.))
+                                            .size_range(px(120.)..px(1600.))
+                                            .fixed()
+                                            .child(self.detail.clone()),
+                                    ),
+                            )
+                            .into_any_element()
                     }
                 }
             }
@@ -430,6 +529,16 @@ fn main() {
     let repo = std::env::args_os().nth(1).map(PathBuf::from);
     application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        // 配色写死深色（与 Tauri 版一致），控件的主题也要跟着固定，不随系统变
+        Theme::change(ThemeMode::Dark, None, cx);
+        Theme::update(cx, |t| {
+            t.colors.background = rgb(theme::BG).into();
+            t.colors.foreground = rgb(theme::FG).into();
+            t.mono_font_family = theme::MONO_FONT.into();
+            t.mono_font_size = px(12.);
+            // 常显：滚动时才出现的话，被截断的长说明看不出下面还有内容
+            t.scrollbar_mode = ScrollbarMode::Always;
+        });
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
