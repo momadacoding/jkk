@@ -171,3 +171,22 @@
 - README「SVN 按组提交」补了三档结果、怎么设置 LuaJIT、为什么不用 PATH 上的 luajit、已知会漏的情况。
 - **待用户机器（Windows）**：MSVC 编三个 crate；`pnpm tauri dev` 里 `svn_set_luajit` 的参数真的通、选文件框、在临时 fixture 混合仓库上走用例 17、18；
   冷编译多出的时间；Windows 上 LuaJIT stderr 的编码；`pnpm test:layout` 在 Windows Edge 上再跑一次。
+
+## Task 7 独立 review（`/code-review high`，2026-12-22）
+
+在实现会话里发起，reviewer 是另起的 agent，读的是 PR #261 的 diff。8 条（2 条重要、6 条小），全部已修并补了回归测试；
+前三条 reviewer 用真 git / 真 LuaJIT 复现过，修之前跑过对应的新用例，确认它们会红。
+
+| # | 级别 | 问题 | 处理 |
+|---|---|---|---|
+| 1 | 重要 | 用户 git 配了 `grep.lineNumber` / `grep.column` / `color.grep` 时 `git grep -z -o` 的输出多出字段，所有候选都数成 0 处，提示全变成警告 | grep 加 `--no-line-number --no-column --no-color`；用例 `the_users_grep_config_does_not_turn_hints_into_warnings` |
+| 2 | 重要 | 路径超过约 59 字节时 LuaJIT 把 chunk 名截断，报错对不上，整次预检退回 tree-sitter；Windows 上 `os.getenv` 按 ANSI 代码页给出中文路径同样对不上 | chunk 名固定为 `jkk`，路径由调用方记；用例 `a_long_path_keeps_its_issue`（路径含中文） |
+| 3 | 小 | 树里有二进制的 `.lua` / `.cs` 且含候选名字时，`git grep` 打 `Binary file … matches`，解析失败，整层没查 | 加 `-I`；用例 `a_binary_lua_file_does_not_switch_the_check_off` |
+| 4 | 小 | 用户环境有 `LUA_INIT` 时 LuaJIT 每次检查都执行它，违背「不执行」 | 加 `-E`；用例 `lua_init_is_not_run` |
+| 5 | 小 | 组里有 Lua 也有 C#、配了 LuaJIT 时，通过那一行写「（LuaJIT）」，C# 其实是 tree-sitter 查的 | 前端 `syntaxOkText` 在有 `.cs` 时写「LuaJIT / tree-sitter」；vitest 补一条 |
+| 6 | 小 | 语法问题的说法可能重复（同一行两处 ERROR），React key 撞车 | key 带上位置 |
+| 7 | 小 | `set_luajit` 收裸名字（每次去 PATH 上找，与「不用 PATH 上的 luajit」矛盾）与相对路径（按 jkk 启动目录解析） | 只收已存在文件的绝对路径；`set_luajit_refuses_…` 补两例 |
+| 8 | 小 | 白名单过滤失败时 L2 返回 `Err`，预检与锁内重算整个失败，而 L2 本该只提醒 | 改成写「没有检查」并返回已查到的；用例 `a_failing_whitelist_lookup_is_unchecked_not_an_error` |
+
+- **偏离计划**（由第 7 条引出）：计划写「有效路径保存」，没限定绝对路径。现在只收绝对路径，界面上「选择…」给的就是绝对路径。
+- 是否满足 AGENTS.md §4.1「独立于实现者」：review 由实现会话发起、另一个 agent 执行，请合并前的 reviewer 判断。

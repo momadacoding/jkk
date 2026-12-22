@@ -291,8 +291,9 @@ export function GroupCommitDialog({
                             )}
                             {shown.length > 0 && (
                               <ul className="gc-files">
-                                {shown.map((f) => (
-                                  <li key={f}>{f}</li>
+                                {/* 语法问题的说法可能重复（同一行两处），key 带上位置 */}
+                                {shown.map((f, k) => (
+                                  <li key={`${k}-${f}`}>{f}</li>
                                 ))}
                               </ul>
                             )}

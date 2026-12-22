@@ -335,6 +335,86 @@ fn a_common_name_with_other_definitions_is_only_a_hint() {
 }
 
 #[test]
+fn the_users_grep_config_does_not_turn_hints_into_warnings() {
+    // grep.lineNumber / grep.column / color.grep 会改 `git grep -z -o` 的输出形状（独立 review 第 1 条）
+    let fx = names_fixture();
+    for (k, v) in [
+        ("grep.lineNumber", "true"),
+        ("grep.column", "true"),
+        ("color.grep", "always"),
+    ] {
+        git(&fx, &["config", k, v]);
+    }
+    write(
+        &fx,
+        "Code/B.lua",
+        "local B = {}\n\nfunction B:Show()\nend\n\nreturn B\n",
+    );
+    commit_all(&fx, "[featureB] b view");
+    write(
+        &fx,
+        "Code/main.lua",
+        "local Util = require(\"Util\")\nlocal M = {}\n\nfunction M:open()\n  self.view:Show()\nend\n\nreturn M\n",
+    );
+    let ca = commit_all(&fx, "[featureA] open");
+    let p = preview(&fx, &[&ca]);
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert!(p.hints.iter().any(|h| h.name == "Show"), "{:?}", p.hints);
+}
+
+#[test]
+fn a_binary_lua_file_does_not_switch_the_check_off() {
+    // 二进制文件匹配时 git grep 打 `Binary file … matches`（独立 review 第 3 条）
+    let fx = seeded(&[
+        ("Code/Util.lua", UTIL_BASE),
+        ("Code/main.lua", MAIN_USES_UTIL),
+        ("Code/C.lua", C_BASE),
+        ("Code/blob.lua", "\u{0}\u{1}NewFromB\u{0}\n"),
+    ]);
+    write(
+        &fx,
+        "Code/Util.lua",
+        "local Util = {}\n\nfunction Util.NewFromB()\n  return 1\nend\n\nreturn Util\n",
+    );
+    commit_all(&fx, "[featureB] util");
+    write(
+        &fx,
+        "Code/main.lua",
+        "local Util = require(\"Util\")\nlocal M = {}\nUtil.NewFromB()\n\nreturn M\n",
+    );
+    let ca = commit_all(&fx, "[featureA] use it");
+    let p = preview(&fx, &[&ca]);
+    assert!(p.unchecked.is_empty(), "{:?}", p.unchecked);
+    assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+}
+
+#[test]
+fn a_failing_whitelist_lookup_is_unchecked_not_an_error() {
+    let (fx, ca, _) = uses_a_name_from_b();
+    let p = preview(&fx, &[&ca]);
+    let baseline = git(&fx, &["rev-parse", "svn/base"]);
+    let head = git(&fx, &["rev-parse", "HEAD"]);
+    let tree = p.target_tree.clone().unwrap();
+    let files: Vec<String> = p.files.iter().map(|f| f.path.clone()).collect();
+    let selected = vec![ca.clone()];
+    let broken = |_: &[String]| -> app_lib::error::Result<BTreeSet<String>> {
+        Err(app_lib::error::GitError::new("x", "boom"))
+    };
+    let input = NamesInput {
+        baseline: &baseline,
+        head: &head,
+        target_tree: &tree,
+        files: &files,
+        selected: &selected,
+        inside: &broken,
+    };
+    let r = check_names_with_budget(&fx.wc_str(), &input, GREP_CMDLINE_BUDGET).unwrap();
+    assert!(r.warnings.is_empty());
+    assert_eq!(r.unchecked.len(), 1);
+    assert!(r.unchecked[0].reason.contains("boom"), "{:?}", r.unchecked);
+}
+
+#[test]
 fn the_other_direction_reports_nothing() {
     // featureA 定义、featureB 用：提交 featureA 时不报（只查「S 依赖 U」）
     let fx = names_fixture();

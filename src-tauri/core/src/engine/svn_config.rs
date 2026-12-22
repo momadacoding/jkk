@@ -176,6 +176,17 @@ pub fn set_luajit(repo_root: &str, path: &str) -> Result<Option<String>> {
         })?;
         return Ok(None);
     }
+    // 只收已存在文件的绝对路径：裸名字（`luajit`）会每次去 PATH 上找，与「不用 PATH 上的 luajit」矛盾；
+    // 相对路径按 jkk 的启动目录解析，换个地方启动就变了（独立 review 第 7 条）
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() || !p.is_file() {
+        return Err(GitError::new(
+            "svn_group_luajit",
+            format!(
+                "请填 LuaJIT 可执行文件的完整路径（{path} 不是一个存在的文件的绝对路径）。设置没有改。"
+            ),
+        ));
+    }
     let version = crate::engine::svn_group_luajit::luajit_version(
         path,
         crate::engine::svn_group_luajit::VERSION_TIMEOUT,

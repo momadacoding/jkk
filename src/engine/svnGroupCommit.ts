@@ -309,7 +309,9 @@ export function describeHint(w: NameDependency): string {
 /** 「检查」区里 L1 那一行在没有阻断时的说法；`null`：这一组没改 `.lua` / `.cs`，不显示。 */
 export function syntaxOkText(p: GroupCommitPreview): string | null {
   if (p.syntaxTool === 'notNeeded') return null
-  const tool = p.syntaxTool === 'luajit' ? 'LuaJIT' : 'tree-sitter'
+  // LuaJIT 只查 Lua，C# 文件总是 tree-sitter 查的
+  const hasCs = p.files.some((f) => /\.cs$/i.test(f.path))
+  const tool = p.syntaxTool === 'luajit' ? (hasCs ? 'LuaJIT / tree-sitter' : 'LuaJIT') : 'tree-sitter'
   return `✓ 语法：${p.syntaxChecked} 个文件都能解析（${tool}）`
 }
 

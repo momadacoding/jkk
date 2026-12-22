@@ -1,7 +1,11 @@
 //! 按组提交 L1 的精确检查：用户配置的 LuaJIT（计划 `2026-12-20-svn-group-commit-pr2.md` Task 3，spec §5.2）。
 //!
 //! **绝不让 LuaJIT 执行文件内容**：内容只从 stdin 进，脚本只 `loadstring` 不调用；路径不当位置参数传
-//! （那样 luajit 会执行它），也不用 `-b`。chunk 名走环境变量 `JKK_CHUNK`，不出现在命令行上。
+//! （那样 luajit 会执行它），也不用 `-b`。`-E`：不跑用户环境里 `LUA_INIT` 的代码（独立 review 第 4 条）。
+//!
+//! chunk 名固定为 [`CHUNK`]（经环境变量 `JKK_CHUNK`），不是文件路径（独立 review 第 2 条）：LuaJIT 把 `=` 开头的
+//! chunk 名截到 `LUA_IDSIZE - 1`（约 59 字节），长路径在报错里被截断、对不上；Windows 上 `os.getenv` 按 ANSI
+//! 代码页给出非 ASCII 路径，同样对不上。路径由调用方自己记着。
 //!
 //! **只在用户配了路径时用**，不从 PATH 自动找（偏离 spec §6）：L1 是硬阻断，项目运行时不是 LuaJIT 而
 //! PATH 上恰好有 luajit 时，`//`、`<const>` 会被它判成语法错误，按组提交被误拦。用不用只有用户知道。
@@ -18,6 +22,9 @@ use std::time::{Duration, Instant};
 
 /// spec §5.2 的命令。
 const SCRIPT: &str = r#"local s=io.read("*a") local f,e=loadstring(s,"="..(os.getenv("JKK_CHUNK") or "?")) if not f then io.stderr:write(e) os.exit(1) end"#;
+
+/// 交给 LuaJIT 的 chunk 名，报错的每一行以它开头。
+const CHUNK: &str = "jkk";
 
 /// 每个文件最多等多久。正常一个文件几毫秒，等满了多半是路径指向了别的会挂住的程序。
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -144,15 +151,18 @@ pub fn luajit_check_timeout(
     timeout: Duration,
 ) -> Result<Option<SyntaxIssue>> {
     let mut cmd = proc::hidden_command(&lj.path);
-    cmd.args(["-e", SCRIPT]).env("JKK_CHUNK", chunk);
+    cmd.args(["-E", "-e", SCRIPT]).env("JKK_CHUNK", CHUNK);
     let (status, _stdout, stderr) = run_deadline(cmd, src, timeout)
         .map_err(|e| lj_error(format!("LuaJIT（{}）没跑成：{e}", lj.path)))?;
     match status.code() {
         Some(0) => Ok(None),
         Some(1) => {
             let text = String::from_utf8_lossy(&stderr);
-            parse_message(chunk, text.trim())
-                .map(Some)
+            parse_message(CHUNK, text.trim())
+                .map(|mut i| {
+                    i.path = chunk.to_string();
+                    Some(i)
+                })
                 .ok_or_else(|| lj_error(format!("看不懂 LuaJIT 的输出：{}", text.trim())))
         }
         other => Err(lj_error(format!(

@@ -295,12 +295,19 @@ fn grep_counts(
     };
     let spent: usize = pathspecs.iter().map(|p| p.encode_utf16().count() + 3).sum();
     for batch in name_batches(names, budget.saturating_sub(spent).max(1)) {
+        // 显式关掉会改输出形状的用户配置（`grep.lineNumber`、`grep.column`、`color.grep`）：多出来的行号
+        // 字段会被当成名字的一部分，所有候选都数成 0 处、全变成警告（独立 review 第 1 条）。`-I`：二进制文件
+        // 匹配时 git 打一行 `Binary file … matches`，不是这里认的形状（第 3 条）
         let mut args: Vec<String> = vec![
             "grep".into(),
             "-z".into(),
             "-o".into(),
             "-w".into(),
             "-F".into(),
+            "-I".into(),
+            "--no-line-number".into(),
+            "--no-column".into(),
+            "--no-color".into(),
         ];
         for n in &batch {
             args.push("-e".into());
@@ -355,6 +362,7 @@ pub struct NamesInput<'a> {
 }
 
 /// L2 入口。查不成的部分写进 `unchecked`，不报错（L2 不拦）；只有读对象这一类本该成功的失败才返回 `Err`。
+/// 白名单过滤失败也算「没查成」：L2 只是提醒，不能因为它让预检和锁内重算整个失败（独立 review 第 8 条）。
 pub fn check_names(repo: &str, input: &NamesInput) -> Result<NamesReport> {
     check_names_with_budget(repo, input, GREP_CMDLINE_BUDGET)
 }
@@ -378,9 +386,15 @@ pub fn check_names_with_budget(
         .into_iter()
         .filter(|p| lang_of(p).is_some())
         .collect();
-    let u_files: Vec<String> = {
-        let inside = (input.inside)(&u_files)?;
-        u_files.into_iter().filter(|p| inside.contains(p)).collect()
+    let u_files: Vec<String> = match (input.inside)(&u_files) {
+        Ok(inside) => u_files.into_iter().filter(|p| inside.contains(p)).collect(),
+        Err(e) => {
+            report.unchecked.push(unchecked(
+                format!("核对白名单失败了（{}），名字依赖没查", e.message),
+                Vec::new(),
+            ));
+            return Ok(report);
+        }
     };
     let mut provided: BTreeMap<String, (String, String)> = BTreeMap::new(); // 名字 → (文件, 写法)
     if !u_files.is_empty() {
@@ -508,7 +522,16 @@ pub fn check_names_with_budget(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let inside = (input.inside)(&grep_paths)?;
+    let inside = match (input.inside)(&grep_paths) {
+        Ok(v) => v,
+        Err(e) => {
+            report.unchecked.push(unchecked(
+                format!("核对白名单失败了（{}），名字依赖没查", e.message),
+                Vec::new(),
+            ));
+            return Ok(report);
+        }
+    };
     let s_set: BTreeSet<&str> = s_files.iter().map(String::as_str).collect();
     for name in candidates {
         let mut total: u32 = 0;

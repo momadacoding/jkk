@@ -310,6 +310,14 @@ describe('L1 / L2 的说法', () => {
       '✓ 语法：1 个文件都能解析（LuaJIT）',
     )
     expect(syntaxOkText({ ...preview, syntaxTool: 'notNeeded' })).toBeNull()
+    // LuaJIT 只查 Lua：有 C# 文件时两个都写
+    expect(
+      syntaxOkText({
+        ...preview,
+        syntaxTool: 'luajit',
+        files: [...preview.files, { path: 'Code/A.CS', status: 'M', headBlob: 'x', targetBlob: 'y' }],
+      }),
+    ).toBe('✓ 语法：2 个文件都能解析（LuaJIT / tree-sitter）')
   })
 
   it('语法阻断有它自己的说法', () => {

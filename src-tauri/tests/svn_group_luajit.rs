@@ -54,6 +54,41 @@ fn check_reports_the_function_line_and_passes_good_files() {
 }
 
 #[test]
+fn a_long_path_keeps_its_issue() {
+    // LuaJIT 把 chunk 名截到约 59 字节：路径不能当 chunk 名（独立 review 第 2 条）
+    let Some(p) = real_luajit() else { return };
+    let lj = Luajit { path: p };
+    let path = format!(
+        "Code/{}/中文目录/Main.lua",
+        "VeryLongDirectoryName/".repeat(5)
+    );
+    let i = luajit_check(&lj, &path, MISSING_END).unwrap().unwrap();
+    assert_eq!(i.path, path);
+    assert_eq!(i.line, 2);
+    assert_eq!(i.message, "第 2 行的 function 没有对应的 end");
+}
+
+#[test]
+fn lua_init_is_not_run() {
+    // `-E`：用户环境里的 LUA_INIT 不执行（独立 review 第 4 条）。只在这个测试里设，别的测试也带 -E，不受影响
+    let Some(p) = real_luajit() else { return };
+    let d = TempDir::new().unwrap();
+    let marker = d.path().join("init-ran");
+    std::env::set_var(
+        "LUA_INIT",
+        format!(
+            "io.open({:?},'w'):write('x') io.stderr:write('banner\\n')",
+            marker.to_str().unwrap()
+        ),
+    );
+    let lj = Luajit { path: p };
+    let i = luajit_check(&lj, "main.lua", MISSING_END);
+    std::env::remove_var("LUA_INIT");
+    assert_eq!(i.unwrap().unwrap().line, 2);
+    assert!(!marker.exists());
+}
+
+#[test]
 fn check_never_runs_the_content() {
     let Some(p) = real_luajit() else { return };
     let d = TempDir::new().unwrap();
@@ -202,6 +237,9 @@ fn set_luajit_refuses_things_that_are_not_luajit_and_keeps_the_config() {
     .trim()
     .to_string();
     for bad in [
+        // 裸名字与相对路径：不去 PATH 上找，也不按启动目录解析（独立 review 第 7 条）
+        "luajit".to_string(),
+        "tools/luajit".to_string(),
         git,
         d.path().join("nope").to_str().unwrap().to_string(),
         fake(d.path(), "hang", "sleep 30"),

@@ -503,7 +503,7 @@ SVN 混合仓库里，本地的几个 git 提交可以分组，一次只把一�
 - **没有检查：…**：某一层没查成（LuaJIT 起不来、文件超过 4 MiB、语法有错所以没查名字……），写明原因，不拦。
 
 **语法用什么查**：默认用编进 jkk 的 tree-sitter，它按 Lua 5.4 解析，LuaJIT 项目里 `7 // 2`、`<const>` 这类写法会漏报（只漏，不误拦）。
-项目运行在 LuaJIT 上时，在「检查」区点「设置 LuaJIT…」填 luajit 可执行文件的路径（按仓库保存在 `.git/mygitclient.json` 的 `luajit` 键），
+项目运行在 LuaJIT 上时，在「检查」区点「设置 LuaJIT…」填 luajit 可执行文件的完整路径（按仓库保存在 `.git/mygitclient.json` 的 `luajit` 键），
 之后 Lua 文件以它为准。jkk 只让 LuaJIT 编译、不执行：内容从 stdin 进，只 `loadstring` 不调用。
 **不会自动用 PATH 上的 luajit**：项目不是 LuaJIT 时，它会把 Lua 5.3 起的写法判成错误，把能提交的组拦下。
 
