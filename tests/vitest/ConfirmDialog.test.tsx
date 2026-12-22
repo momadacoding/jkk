@@ -2,6 +2,7 @@
 //
 // 组件测试只在这个文件里切到 jsdom，其余纯逻辑测试仍跑在 node 环境（vitest.config.ts）。
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { describe, expect, it } from 'vitest'
 import { useConfirm, type ConfirmRequest } from '@/components/ConfirmDialog'
 
@@ -280,6 +281,80 @@ describe('正文过长时按钮不能被挤走', () => {
       release()
       await gate
     })
+  })
+})
+
+describe('autoStart：不问，打开就执行（SVN「更新」）', () => {
+  it('不用点就开始，只跑一次（StrictMode 会把 effect 跑两遍），跑完自己关', async () => {
+    let current!: Confirm
+    function Harness() {
+      const { confirm, dialog } = useConfirm()
+      current = confirm
+      return <>{dialog}</>
+    }
+    render(<StrictMode><Harness /></StrictMode>)
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    let runs = 0
+    let result!: Promise<boolean>
+    act(() => {
+      result = current({
+        title: '更新',
+        message: 'm',
+        confirmLabel: '更新',
+        busyLabel: '正在更新…',
+        autoStart: true,
+        action: () => {
+          runs += 1
+          return gate
+        },
+      })
+    })
+    expect(runs).toBe(1)
+    expect(screen.getByText('正在更新…')).toBeTruthy()
+    // 没有可选的东西：不画按钮，也不挂警告图标
+    expect(screen.queryAllByRole('button')).toHaveLength(0)
+    expect(document.querySelector('.dlg-icon')).toBeNull()
+    // 焦点要进框里，不能留在背后的界面上
+    expect(document.querySelector('.dialog')!.contains(document.activeElement)).toBe(true)
+    // 执行中 Esc 关不掉
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByText('正在更新…')).not.toBeNull()
+
+    await act(async () => {
+      release()
+      await gate
+    })
+    await expect(result).resolves.toBe(true)
+    expect(document.querySelector('.dialog')).toBeNull()
+    expect(runs).toBe(1)
+  })
+
+  it('失败：错误留在框里，不会自己重跑；可以重试，也可以关掉', async () => {
+    const { confirm } = mount()
+    let runs = 0
+    let result!: Promise<boolean>
+    act(() => {
+      result = confirm()({
+        title: '更新',
+        message: 'm',
+        confirmLabel: '更新',
+        autoStart: true,
+        action: async () => {
+          runs += 1
+          throw new Error('svn failed')
+        },
+      })
+    })
+    expect(await screen.findByText(/svn failed/)).toBeTruthy()
+    expect(runs).toBe(1)
+    fireEvent.click(button('更新'))
+    await waitFor(() => expect(runs).toBe(2))
+    await waitFor(() => expect(button('Cancel').disabled).toBe(false))
+    fireEvent.click(button('Cancel'))
+    await expect(result).resolves.toBe(false)
   })
 })
 

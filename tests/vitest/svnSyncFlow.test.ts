@@ -950,7 +950,7 @@ describe('新的一次跟进开始时清掉旧的「已自动跟进」提示（E
     return yes
   }
 
-  it('「更新」：确认框弹出之后、执行时才清（更新完会再跟进，旧提示说的是更新前的事）', async () => {
+  it('「更新」：框弹出之后、执行时才清（更新完会再跟进，旧提示说的是更新前的事）', async () => {
     const log: string[] = []
     vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
     vi.mocked(store.svnSyncIn).mockImplementation(async () => {
@@ -963,7 +963,7 @@ describe('新的一次跟进开始时清掉旧的「已自动跟进」提示（E
     expect(i).toBeLessThan(log.indexOf('svnSyncIn'))
   })
 
-  it('「更新」确认框取消：不清', async () => {
+  it('「更新」的框没有执行就结束：不清', async () => {
     const log: string[] = []
     vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
     await createSvnSyncFlow(tracked(log, answer(log, false))).handleSvnUpdate()
@@ -1718,7 +1718,7 @@ describe('handleSvnUpdate', () => {
     expect(store.svnSyncIn).not.toHaveBeenCalled()
   })
 
-  it('确认之后执行、刷新 SVN 侧状态；冲突结局再弹一个「知道了」', async () => {
+  it('执行、刷新 SVN 侧状态；冲突结局再弹一个「知道了」', async () => {
     const log: string[] = []
     vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
     vi.mocked(store.svnSyncIn).mockResolvedValue({ kind: 'rebaseConflict', files: ['Code/A.cs'] })
@@ -1740,7 +1740,22 @@ describe('handleSvnUpdate', () => {
     expect(titles).toEqual(['更新', '知道了'])
   })
 
-  it('结局提示以 notice 弹出（只有一个按钮），确认框本身不是 notice', async () => {
+  it('不再问一次：框打开就执行，只显示进度；结局提示照常等用户点', async () => {
+    vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
+    vi.mocked(store.svnSyncIn).mockResolvedValue({ kind: 'rebaseConflict', files: ['Code/A.cs'] })
+    const auto: (boolean | undefined)[] = []
+    const confirm = async (r: ConfirmRequest) => {
+      auto.push(r.autoStart)
+      await r.action?.()
+      return true
+    }
+
+    await createSvnSyncFlow(deps([], confirm)).handleSvnUpdate()
+
+    expect(auto).toEqual([true, undefined])
+  })
+
+  it('结局提示以 notice 弹出（只有一个按钮），更新的框本身不是 notice', async () => {
     vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
     vi.mocked(store.svnSyncIn).mockResolvedValue({ kind: 'rebaseConflict', files: ['Code/A.cs'] })
     const notices: (string | undefined)[] = []

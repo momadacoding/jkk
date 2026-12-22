@@ -263,10 +263,11 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
   }
 
   /**
-   * 「更新」（spec §7）：预览 → 确认 → 执行。
+   * 「更新」（spec §7）：预览 → 执行，不再问一次（2026-12-22 用户要求）。
    *
-   * 预览失败（前置检查不过）直接报错，一个字节都没动。执行走 `action`：
-   * 它要跑完整的 svn update（网络），确认完就关框的话界面上几秒毫无动静。
+   * 预览失败（前置检查不过）直接报错，一个字节都没动。框还在，
+   * 但打开就执行（`autoStart`）：它显示进度，也挡住界面——更新要收起改动、切分支，这期间
+   * 点提交、丢弃只会被后端的同步锁拒绝。
    * 执行出错时对话框留在原地显示错误——后端的错误文案里已经写了回退的结果。
    *
    * 原来还有「清单变了就关掉旧框、重新预览」的一轮（`sync_in_needs_reconfirm`）。设计 2026-12-05 §5.3
@@ -300,9 +301,10 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
     }
     await d.confirm({
       ...describeSyncInPreview(preview),
+      autoStart: true,
       action: () =>
         watchConflicts(box, async () => {
-          // 确认了才清；前置检查在后端没过时也已经收起了，只收安静的提示，不丢报告
+          // 执行时才清；前置检查在后端没过时也已经收起了，只收安静的提示，不丢报告
           d.clearAutoFollowed()
           try {
             box.outcome = await svnSyncIn(d.repoPath, expectFromPreview(preview))

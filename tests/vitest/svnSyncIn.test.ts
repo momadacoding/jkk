@@ -4,7 +4,6 @@ import {
   describeSyncInPreview,
   describeSyncOutcome,
   expectFromPreview,
-  STAGING_NOTE,
   syncActions,
   type SyncInPreview,
 } from '@/engine/svnSyncIn'
@@ -30,11 +29,10 @@ describe('expectFromPreview', () => {
 })
 
 describe('describeSyncInPreview', () => {
-  it('说清从哪个 revision 更新到哪个、会重放哪个分支', () => {
+  it('只说从哪个 revision 更新到哪个；不用用户决定，不挂警告', () => {
     const m = describeSyncInPreview(preview)
-    expect(m.message).toContain('r1')
-    expect(m.message).toContain('r3')
-    expect(m.message).toContain('work')
+    expect(m.message).toBe('r1 → r3')
+    expect(m.warning).toBeUndefined()
     expect(m.danger).toBeFalsy()
   })
 
@@ -43,40 +41,11 @@ describe('describeSyncInPreview', () => {
     expect(m.message).toContain('没有比 r1 更新的提交')
   })
 
-  it('不再列「git 管不到的文件」，确认按钮不标红（设计 2026-12-05 §5.3）', () => {
-    // svn update 不丢本地改动，白名单外的冲突也不卡更新：那份红色清单只剩「可能要去 TortoiseSVN」的预告
-    const m = describeSyncInPreview(preview)
-    expect(m.danger).toBeFalsy()
-    expect(m.warning).toBe(STAGING_NOTE)
-    expect(m.warning).not.toContain('git 管不到')
-  })
-
-  it('总是说明「已暂存」状态不会保留（计划 A8）', () => {
-    expect(describeSyncInPreview(preview).warning).toContain('重新暂存')
-  })
-
-  it('工作副本被外部整体更新过：先说会把基线跟上、服务器改动与自己的改动会重新分开（计划 A16）', () => {
-    const m = describeSyncInPreview({ ...preview, baselineRev: 1, catchUpRev: 2, targetRev: 3 })
-    expect(m.message).toContain('TortoiseSVN')
-    expect(m.message).toContain('r2')
-    expect(m.message).toContain('重新分开')
-    expect(m.message).toContain('把 r2 更新到 r3')
-    expect(m.danger).toBeFalsy()
-  })
-
-  it('只提交不更新时接管：floor 没动，不说「更新到了 r1」（计划 Task 5）', () => {
-    // 后端 catch_up_rev 是接管之后的 floor：A.cs 提交到 r2、B.cs 还在 r1 时它就是 1
-    const m = describeSyncInPreview({ ...preview, baselineRev: 1, catchUpRev: 1, targetRev: 3 })
-    expect(m.message).not.toContain('更新到了 r1')
-    expect(m.message).toContain('提交过')
-    expect(m.message).toContain('重新分开')
-    expect(m.message).toContain('把 r1 更新到 r3')
-  })
-
-  it('接管之后服务器没有更新的内容：只整理，不说「仍会走一遍流程」那句空话', () => {
-    const m = describeSyncInPreview({ ...preview, baselineRev: 1, catchUpRev: 3, targetRev: 3 })
-    expect(m.message).toContain('没有比 r3 更新的提交')
-    expect(m.message).not.toContain('仍会走一遍流程')
+  it('工作副本被外部更新过：起点是先跟上的那个 revision（计划 A16）', () => {
+    expect(describeSyncInPreview({ ...preview, catchUpRev: 2, targetRev: 3 }).message).toBe('r2 → r3')
+    expect(describeSyncInPreview({ ...preview, catchUpRev: 3, targetRev: 3 }).message).toContain(
+      '没有比 r3 更新的提交',
+    )
   })
 })
 
@@ -193,10 +162,6 @@ describe('describeSyncOutcome', () => {
     const n = describeSyncOutcome({ kind: 'stageLost', newRev: 2, stashOid: null, files: [] })!
     expect(n.detail).toContain('重新暂存')
     expect(n.detail).not.toContain('stash')
-  })
-
-  it('预览就说清暂存版本与磁盘不同的会留在 stash 里', () => {
-    expect(STAGING_NOTE).toContain('stash')
   })
 })
 

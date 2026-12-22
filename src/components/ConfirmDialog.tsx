@@ -32,6 +32,11 @@ export interface ConfirmRequest {
    * 显示错误，用户可以就地重试。
    */
   action?: () => Promise<void>
+  /**
+   * 不问，打开就执行 `action`：执行中只显示标题、说明和进度，没有图标和按钮（没有可选的东西）。
+   * 成功自己关；失败与普通确认框一样停在原地，可以重试或关掉。
+   */
+  autoStart?: boolean
   /** 进度文案，配合 `action`。 */
   busyLabel?: string
   /**
@@ -88,8 +93,15 @@ function Dialog({ request, onDone }: { request: Pending; onDone: () => void }) {
   const confirmRef = useRef<HTMLButtonElement>(null)
   const cancelRef = useRef<HTMLButtonElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
-  const [busy, setBusy] = useState(false)
+  const bodyRef = useRef<HTMLDivElement>(null)
+  // 第一次渲染就是执行中：先画出可点的按钮再变灰会闪一下
+  const [busy, setBusy] = useState(!!request.autoStart && !!request.action)
+  // StrictMode 会把挂载的 effect 跑两遍，更新不能执行两次
+  const started = useRef(false)
   const [error, setError] = useState<string | null>(null)
+
+  /** 只有进度的样子，见 `autoStart`。 */
+  const progressOnly = busy && !!request.autoStart
 
   const finish = (ok: boolean) => {
     request.resolve(ok)
@@ -98,16 +110,11 @@ function Dialog({ request, onDone }: { request: Pending; onDone: () => void }) {
   // 活跑起来之后 Esc 不再关闭，关掉只会让用户以为取消了
   useFocusTrap(boxRef, () => { if (!busy) finish(false) })
 
-  const accept = async () => {
-    if (busy) return
-    if (!request.action) {
-      finish(true)
-      return
-    }
+  const run = async (action: () => Promise<void>) => {
     setBusy(true)
     setError(null)
     try {
-      await request.action()
+      await action()
       finish(true)
     } catch (err) {
       setError(toErrorMessage(err))
@@ -115,8 +122,22 @@ function Dialog({ request, onDone }: { request: Pending; onDone: () => void }) {
     }
   }
 
+  const accept = () => {
+    if (busy) return
+    if (request.action) void run(request.action)
+    else finish(true)
+  }
+
   // 焦点必须落进弹框里，回车和 Esc 才有着落
   useEffect(() => {
+    if (request.autoStart && request.action) {
+      // 按钮这时都禁用着，接不住焦点
+      bodyRef.current?.focus()
+      if (started.current) return
+      started.current = true
+      void run(request.action)
+      return
+    }
     if (request.focusCancel && cancelRef.current) cancelRef.current.focus()
     else confirmRef.current?.focus()
   }, [])
@@ -124,14 +145,16 @@ function Dialog({ request, onDone }: { request: Pending; onDone: () => void }) {
   return (
     // 遮罩只挡点击、不关框：点偏一下框就没了，关框只走按钮和 Esc（见 dialogGuards.test.ts）
     <div className="dialog-overlay">
-      <div ref={boxRef} className="dialog dialog-wide">
+      <div ref={boxRef} className={progressOnly ? 'dialog dialog-wide dialog-progress-only' : 'dialog dialog-wide'}>
         {/* 正文长短由调用方决定，只有这一块滚；按钮、错误、进度在外面，滚到哪都看得见。
             tabIndex：焦点默认在按钮上，不给的话键盘滚不动这里 */}
-        <div className="dialog-body" tabIndex={0}>
+        <div ref={bodyRef} className="dialog-body" tabIndex={0}>
           <div className="dlg-head">
-            <span className={iconClass(request)}>
-              {request.notice === 'ok' ? <CheckGlyph /> : <WarnGlyph />}
-            </span>
+            {!progressOnly && (
+              <span className={iconClass(request)}>
+                {request.notice === 'ok' ? <CheckGlyph /> : <WarnGlyph />}
+              </span>
+            )}
             <div>
               <div className="dialog-title">{request.title}</div>
               <div className="dialog-message">{request.message}</div>
@@ -157,28 +180,30 @@ function Dialog({ request, onDone }: { request: Pending; onDone: () => void }) {
           </div>
         )}
 
-        <div className="dialog-actions">
-          {!request.notice && <button ref={cancelRef} disabled={busy} onClick={() => finish(false)}>Cancel</button>}
-          {request.alternative && (
+        {!progressOnly && (
+          <div className="dialog-actions">
+            {!request.notice && <button ref={cancelRef} disabled={busy} onClick={() => finish(false)}>Cancel</button>}
+            {request.alternative && (
+              <button
+                disabled={busy}
+                onClick={() => {
+                  request.alternative?.onSelect()
+                  finish(false)
+                }}
+              >
+                {request.alternative.label}
+              </button>
+            )}
             <button
+              ref={confirmRef}
+              className={request.danger ? 'primary danger' : 'primary'}
               disabled={busy}
-              onClick={() => {
-                request.alternative?.onSelect()
-                finish(false)
-              }}
+              onClick={accept}
             >
-              {request.alternative.label}
+              {busy ? '…' : request.confirmLabel ?? 'OK'}
             </button>
-          )}
-          <button
-            ref={confirmRef}
-            className={request.danger ? 'primary danger' : 'primary'}
-            disabled={busy}
-            onClick={() => void accept()}
-          >
-            {busy ? '…' : request.confirmLabel ?? 'OK'}
-          </button>
-        </div>
+          </div>
+        )}
       </div>
     </div>
   )
