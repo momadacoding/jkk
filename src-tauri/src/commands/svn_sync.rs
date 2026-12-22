@@ -199,6 +199,14 @@ pub fn svn_group_commit_continue(
     with_watch_suspended(&handle, &path, || resume_group_commit(&path))
 }
 
+/// 按组提交「检查」区里设置 LuaJIT 的路径（计划 2026-12-20 PR2 Task 3）。先跑 `-v` 校验，成功返回版本行；
+/// 空串清除并返回 null。照 `svn_set_user`：只改 `.git/mygitclient.json` 的一个键，不需要暂停文件监听。
+/// JS 侧：`invoke('svn_set_luajit', { path, luajit })`。
+#[tauri::command(async)]
+pub fn svn_set_luajit(path: String, luajit: String) -> Result<Option<String>, GitError> {
+    crate::engine::svn_config::set_luajit(&path, &luajit)
+}
+
 /// graph 右键菜单的「取消仅本地」/「标为仅本地」（使用报告 9.2）：改写当前分支上 `commit` 及之后的
 /// commit，只改这一个的说明，树原样搬，工作区与索引不动。JS 侧：
 /// `invoke('svn_set_local_only', { path, commit, on })`。

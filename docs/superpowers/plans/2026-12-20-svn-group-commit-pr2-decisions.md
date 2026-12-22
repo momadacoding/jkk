@@ -7,12 +7,12 @@
 
 | Task | 状态 | 产出文件 | 验证 |
 |---|---|---|---|
-| 0 实测与依赖接入 | 未开始（写计划时已在 scratch 里先测了一部分，见下） | | |
-| 1 读版本与解析的公共部分 | 未开始 | | |
-| 2 L1 tree-sitter | 未开始 | | |
-| 3 L1 LuaJIT 与路径设置 | 未开始 | | |
-| 4 L2 名字依赖 | 未开始 | | |
-| 5 提交前核对警告 | 未开始 | | |
+| 0 实测与依赖接入 | 完成（Windows 部分待用户机器） | `src-tauri/core/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tests/svn_group_deps_probe.rs`、`svn_group_parse.rs` 里的探针单测 | Linux：探针 5 + 11 条通过 |
+| 1 读版本与解析的公共部分 | 完成 | `src-tauri/core/src/engine/svn_group_parse.rs`、`src-tauri/tests/svn_group_parse.rs` | `cargo test --test svn_group_parse` 4 条通过 |
+| 2 L1 tree-sitter | 完成 | `svn_group_syntax.rs`、`svn_group_commit.rs`（`Blocker::SyntaxError`、接入）、`tests/svn_group_syntax.rs`、`tests/svn_group_commit_checks.rs` | 纯函数 7 条、fixture 用例 17（Lua、C#、HEAD 已坏、整组能解析）通过 |
+| 3 L1 LuaJIT 与路径设置 | 完成 | `svn_group_luajit.rs`、`svn_config.rs`（`luajit`、`set_luajit`）、`commands/svn_sync.rs`、`lib.rs`、`tests/svn_group_luajit.rs` | 9 条 + LuaJIT 裁决的 fixture 1 条通过；`commands_are_async` 通过 |
+| 4 L2 名字依赖 | 完成 | `svn_group_names.rs`、`svn_group_commit.rs`（新字段、接入）、`tests/svn_group_names.rs`、`tests/svn_group_commit_checks.rs` | 纯函数 7 条、fixture 用例 18 的六种情形与白名单外不算通过 |
+| 5 提交前核对警告 | 完成 | `svn_group_commit.rs`（`acknowledged`、`verify_expect`）、`tests/svn_group_commit_checks.rs` | 4 条通过；PR1 的三个测试文件 80 条照旧通过 |
 | 6 前端 | 未开始 | | |
 | 7 收尾 | 未开始 | | |
 
@@ -36,3 +36,102 @@
 | C# 也抽引用（spec 只写了 C# 定义） | S 的 C# 调 U 新加的 C# 方法是同一类依赖；与 N_U 取交集后噪音很小 |
 | Lua 文件顶层 `local x = …` 算定义 | 同文件里 U 加的顶层 local 被 S 用到，拆开后变成未定义的全局 |
 | L1 只报每个文件前 3 个错误 | 后面的多是同一处错误的连锁反应 |
+
+## 接手（2026-12-22）
+
+原会话在 Task 0 之前停在 5 小时额度上，改由另一个会话从最新 `master`（a874811，含 #253、#254、#257、#258、#260）开分支
+`feat/svn-group-commit-pr2` 接着做。环境：Linux 容器，git 2.43、svn 1.14、LuaJIT 2.1（apt 装的）、Rust 1.99.1。
+
+- 会话级切入：这个 agent 没有 `EnterWorktree`，每次命令的工作目录都会被重置回启动目录，没有办法把会话本身放进 worktree。
+  所以每条命令都显式 `cd` 到 `.worktrees/svn-group-commit-pr2` 再跑，主工作区一行没动（AGENTS.md §4.1 的「切入」做不到，如实记下）。
+- master 在这个容器里的基线（改动之前跑的，用来比较）：`tests/svn_recheck_wcdb.rs` 在 Linux 上编不过（用到只在 Windows
+  编译的 fixture），排除；其余有 64 条集成测试 + 5 条 jkk-core 单测失败（root 身份、Windows 专属用例、git 2.43），
+  jkk-core 的 `line_session_*` 两条挂住不返回，跑时 `--skip line_session`。按组提交的三个测试文件（80 条）全过。
+  之后每次全量都与这份清单比，只看新增的失败。
+
+## Task 0 实测与依赖接入
+
+- 新增进 `Cargo.lock` 的包与计划预期一致：tree-sitter 0.27.3、tree-sitter-language 0.1.9、streaming-iterator、
+  tree-sitter-lua 0.5.0、tree-sitter-c-sharp 0.25.0（regex 已在树里）。
+- **偏离计划**：tree-sitter 的形状探针放在 `jkk-core` 的 `svn_group_parse` 单元测试里，不在 `src-tauri/tests/svn_group_deps_probe.rs`。
+  那边要直接用 tree-sitter 的类型（`Node`）就得给 app 也加这三个依赖，否则是 ghost dependency（AGENTS.md §7.1）。
+  探针文件里留 LuaJIT、`git grep`、`git log -S` 三类。
+- **实测（固化在探针里）**：
+  - Lua 少 `end`：MISSING `end` 在下一条语句（例子里第 9 行），父节点 `function_declaration` 起始行 2，与计划一致。
+  - Lua `while … do` 没闭合：没有 MISSING，是一个从第 1 行到文件末尾的 ERROR（与 C# 少 `}` 同形）。计划只说了 C#，Lua 也会这样，
+    文案走「第 a–b 行之间括号或块不配对」。
+  - LuaJIT：`'end' expected (to close 'function' at line 2) near '<eof>'`；`//`、`<const>` 报 `unexpected symbol`；BOM、`#!`、GBK 字节、空文件、
+    只有注释都放行；`os.exit(7)`、`io.open` 不执行（退出码 0、目录里没有新文件）。`luajit -v` 的版本行在 **stdout**。
+  - `git grep -z -o`：每个匹配 `<tree>:<path>\0<名字>\n`（`-z` 只把路径后面的冒号换成 NUL，tree 后面的冒号还在）；
+    `-w` 不匹配 `ShowAll`；同一行两次出两条；没匹配退出 1、无输出。
+  - **计划没写的坑**：pathspec `*.cs` 大小写敏感，`D.CS` 匹配不上；而 `lang_of` 是大小写不敏感的。用 `:(icase)*.lua`、`:(icase)*.cs`。
+  - `git log -S` 只认出现次数变了的提交（加名字的那个），之后在同一行改别处的提交不算；`-G` 两个都算。L2 用 `-S`。
+- **Windows 待用户机器**（Task 7 收尾时补）：MSVC 编三个 crate、`pnpm tauri dev` 冷编译多出的时间、Windows 上 LuaJIT stderr 的编码。
+- **计划没写的坑**：加 crate 之后 `THIRD_PARTY_NOTICES.md` 要用 `node scripts/gen-notices.mjs` 重新生成，release 的预检查它。放在 Task 7 一起做。
+- **为什么安全**：只加依赖，探针只读（临时目录里的 git 仓库与 LuaJIT 子进程）。
+
+## Task 1 读版本与解析的公共部分
+
+- **偏离计划**：函数是 `pub` 而不是 `pub(crate)`：集成测试在 `src-tauri/tests/`，跨 crate 看不见 `pub(crate)`（AGENTS.md §7.3）。
+- `read_blobs` 复用 `svn_follow_disk::parse_batch` 与 `run_git_stdin_bytes`，没有另写 `cat-file --batch` 的解析；oid 去重后只读一次。
+- `blobs_in_tree` 复用 PR1 的 `svn_group_commit::blobs_at`（`--literal-pathspecs ls-tree -z`），外面套 `cmdline_batches` 分批：
+  L2 要对「T 与 HEAD 不同的所有文件」取 blob，可能上千个，`blobs_at` 本身不分批。空路径不起进程（空 pathspec 等于全部）。
+- **为什么安全**：只读；`--literal-pathspecs` 下 `[x].cs` 按字面匹配（有用例）。
+
+## Task 2 L1 tree-sitter
+
+- **计划的错误**：块在**文件末尾**没闭合时（`if a then\n  b()\n` 到文件结束），tree-sitter 给的不是 MISSING `end`，而是一个大范围的
+  ERROR；只有后面还有语句时才是 MISSING。所以「第 a–b 行之间括号或块不配对」这条文案 Lua 也会用到，不只是 C#。用例按实测改。
+- **计划没写的坑**：ERROR 节点的结束位置常常落在下一行行首（换行符算进去了），按 `end_position().row + 1` 会多算一行；结束列为 0 时取上一行。
+- 报错只取先序遍历的前 3 个 ERROR / MISSING，**不进入 ERROR 节点内部**：里面的 MISSING 是同一处错误。
+- **偏离计划**：`SyntaxReport` 多一个 `checked`（查过的文件数），预览多一个 `syntaxChecked`：前端要写「✓ 语法：N 个文件都能解析」。
+- **偏离计划**：`check_syntax` 之外导出纯函数 `check_contents(files, older, luajit)`，`older` 是按下标读 HEAD 与 BASE 的闭包。
+  「T 没错就不读 HEAD 与 BASE」的计数探针数的是这个闭包被调用的次数（读不到就解析不了）。
+- 接入位置：`preview_inner` 在白名单判断之后、`if !blockers.is_empty() { return }`（结构上提交不了就不问 SVN）之前。
+  计划写「`NoChanges` / `Unsupported` 判断之后、基线核对之前」，这里与之一致；有别的阻断时 L1 / L2 照查，一次说全。
+  只查 F 里**在白名单内**的 `.lua` / `.cs`：白名单外的已经被 `OutsideWhitelist` 拦了。
+- HEAD 或 BASE「查不了」（超过 4 MiB）按「原本就坏」算、不拦：方向是少拦。
+- **为什么安全**：只读（`cat-file --batch`、`ls-tree`），fixture 用例核对了预检前后 `git status`、HEAD、SVN HEAD revision、journal 都没变。
+  只拦「T 坏、HEAD 与 BASE 都好」：HEAD 已坏的用例不拦（Review Focus 1）。PR1 的 fixture 里 `Code/A.cs` 的内容是数字行，
+  C# 解析不了，但 HEAD 同样解析不了，所以 PR1 的 80 条用例照旧通过，正好是「项目里原本就解析不了的文件不拦」的现场。
+
+## Task 3 L1 LuaJIT 与路径设置
+
+- 进程：`proc::hidden_command`、`proc::end_with_app`；超时照 `svn_cli::wait_svn_deadline`：stdout / stderr 各一个读线程，
+  stdin 另开线程写（不然内容大于管道缓冲区、LuaJIT 先报错退出时会卡住），主线程 `try_wait` 轮询。每个文件 10 秒，`-v` 5 秒。
+- **偏离计划**：LuaJIT 失败一次之后，这次预检里后面的 Lua 文件不再试 LuaJIT（直接 tree-sitter），「没有检查」只写一条。
+  路径指向一个会挂住的程序时，不会每个文件各等 10 秒。
+- LuaJIT 说 T 有错时，HEAD 与 BASE 也用 LuaJIT 判（同一把尺子）；中途 LuaJIT 失败就退回 tree-sitter。
+- stderr 解析：`<chunk>:<行>: <消息>`；`'X' expected (to close 'Y' at line N)` 译成「第 N 行的 Y 没有对应的 X」，行号取 N；
+  其余写成「第 L 行：<原话>」。看不懂的输出当作 LuaJIT 出问题（`Err`），不拦。
+- `set_luajit` 走 `edit_keys`，只动 `luajit` 一个键（与 `set_svn_user` 同理）；校验不过时配置文件字节不变（用例逐个比）。
+  `git`、不存在的文件、会挂住的脚本、输出 `Lua 5.4.6` 的冒牌货都拒绝。
+- 命令 `svn_set_luajit(path, luajit)` 不包 `with_watch_suspended`：照 `svn_set_user`，只改 `.git/mygitclient.json`。
+- **为什么安全**：内容只从 stdin 进、只 `loadstring` 不调用，用例里 `os.exit(7)`、`io.open(...)` 都没有执行（退出码 0、临时目录与
+  当前目录都没有新文件）。路径不当位置参数传。只在用户配了路径时才起 LuaJIT。
+- Windows 上 LuaJIT stderr 的代码页：按 UTF-8 lossy 读；路径里有中文时 chunk 名可能对不上 → 解析失败 → 退回 tree-sitter（不拦）。待用户机器实测。
+
+## Task 4 L2 名字依赖
+
+- 实现与计划的算法一致（N_U 用「T 与 HEAD 不同的文件」，见上面「偏离 spec」表）。补充：
+  - `git diff-tree` 列出的 U 文件也要过白名单（`WScope::filter`），白名单外的文件不提供名字。
+  - grep 用 `:(icase)*.lua`、`:(icase)*.cs`（Task 0 的坑）；结果再按白名单与 `lang_of` 过滤，白名单外的同名不算「别处有」（有用例）。
+  - BASE 上只对 F 的文件 grep 一次，pathspec 用 `:(literal)`。
+  - grep 输出按字节顺序解析：`<tree>:` 前缀 → 到 NUL 是路径 → 到 `\n` 是名字。路径里有 `:` 也不会切错（有用例）。
+- **偏离计划**：Lua 的「文件顶层」判断是「父节点是 chunk」，`local x = function() local y end` 的 `y`、`if` 里的 `local` 都不算；
+  抽左侧名字时不进入 `expression_list` / `block` / `function_definition`。
+- **偏离计划**：`NamesInput.inside` 是白名单过滤的闭包（`&dyn Fn(&[String]) -> Result<BTreeSet<String>>`），
+  不在 L2 里自己读配置：预检已经建好了 `WScope`，测试也能传「全部在内」。
+- **计划没写的坑**：`grep -o` 也数注释和字符串里的同名（它不懂语法）。这只会让 `elsewhere` 偏大、把警告降成提示，
+  与「低置信」的语义一致；反方向（漏数）不会发生。300 个名字的分批用例里，基线的注释正是用来造「别处有」的。
+- 定义它的提交：`git log --format=%H%x00%s -S<名字> 基线..HEAD -- :(literal)<文件>`，取最新的、不在 S 里的。查不到给 None。
+- 候选为空时不跑 grep（多数预检的情形）。grep 失败（退出码不是 0 / 1）写「没有检查」，不报错、不拦。
+- **为什么安全**：只读；L2 不拦，只影响要不要勾选。
+
+## Task 5 提交前核对警告
+
+- 与计划一致：`GroupCommitExpect.acknowledged`（`#[serde(default)]`，PR1 的前端不传也能反序列化，有用例）；`verify_expect` 在原有核对之后，
+  G0 重算出的每条警告的 `key()`（`名字 + \0 + used_in`）都要在里面，否则 `svn_group_needs_reconfirm`。
+- 错误文案列出没确认的名字与文件，前端照 PR1 的处理回到确认视图重新预检。
+- **为什么安全**：拒绝发生在 G0（锁内、journal 之前），用例核对了磁盘、分支、SVN revision、journal 都没变。不信前端传来的「已勾选」，
+  只认逐条的键（Review Focus 3）。

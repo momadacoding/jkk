@@ -265,6 +265,7 @@ pub fn run() {
             commands::svn_sync::svn_group_commit_preview,
             commands::svn_sync::svn_group_commit,
             commands::svn_sync::svn_group_commit_continue,
+            commands::svn_sync::svn_set_luajit,
             commands::svn_sync::svn_follow,
             commands::svn_sync::svn_follow_continue,
             commands::svn_sync::svn_follow_auto,

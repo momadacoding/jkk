@@ -1,0 +1,229 @@
+#![allow(clippy::unwrap_used, clippy::panic, clippy::print_stderr)] // 测试里 unwrap / panic 即断言；跳过时打印原因
+//! 按组提交 L1 的 LuaJIT 与按仓库的路径设置（计划 `2026-12-20-svn-group-commit-pr2.md` Task 3）。
+//! 用真 LuaJIT 的几条在找不到 `luajit` 时跳过；假可执行文件用 shell 脚本，只在 Unix 上跑。
+
+#[path = "common/svn_fixtures.rs"]
+mod svn_fixtures;
+
+use app_lib::engine::svn_config::{config_path, read_config, set_luajit};
+use app_lib::engine::svn_group_luajit::{
+    luajit_check, luajit_check_timeout, luajit_version, Luajit,
+};
+use app_lib::engine::svn_group_syntax::{check_contents, SyntaxTool};
+use std::process::Command;
+use std::time::Duration;
+use svn_fixtures::hybrid_with_colleague;
+use tempfile::TempDir;
+
+fn real_luajit() -> Option<String> {
+    let out = Command::new("sh")
+        .args(["-c", "command -v luajit"])
+        .output()
+        .ok()?;
+    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if p.is_empty() {
+        eprintln!("跳过：PATH 上没有 luajit");
+        None
+    } else {
+        Some(p)
+    }
+}
+
+#[cfg(unix)]
+fn fake(dir: &std::path::Path, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join(name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.to_str().unwrap().to_string()
+}
+
+const MISSING_END: &[u8] =
+    b"local M = {}\nfunction M.a()\n  if x then\n    y()\n  end\n\nreturn M\n";
+const GOOD: &[u8] = b"local M = {}\nreturn M\n";
+
+#[test]
+fn check_reports_the_function_line_and_passes_good_files() {
+    let Some(p) = real_luajit() else { return };
+    let lj = Luajit { path: p };
+    let i = luajit_check(&lj, "main.lua", MISSING_END).unwrap().unwrap();
+    assert_eq!(i.line, 2);
+    assert_eq!(i.message, "第 2 行的 function 没有对应的 end");
+    assert_eq!(i.source, "luajit");
+    assert!(luajit_check(&lj, "main.lua", GOOD).unwrap().is_none());
+}
+
+#[test]
+fn check_never_runs_the_content() {
+    let Some(p) = real_luajit() else { return };
+    let d = TempDir::new().unwrap();
+    let lj = Luajit { path: p };
+    // 检查时的工作目录是 jkk 的，不是这个临时目录：写文件的代码就算执行了也写到 cwd。两处都看
+    let cwd_before: Vec<_> = std::fs::read_dir(".")
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let src = format!(
+        "os.exit(7)\nio.open({:?},\"w\"):write(\"x\")\nio.open(\"pwned-by-test\",\"w\"):write(\"x\")\n",
+        d.path().join("pwned").to_str().unwrap()
+    );
+    assert!(luajit_check(&lj, "a.lua", src.as_bytes())
+        .unwrap()
+        .is_none());
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+    let cwd_after: Vec<_> = std::fs::read_dir(".")
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(cwd_before.len(), cwd_after.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn odd_exit_codes_hangs_and_unreadable_output_are_errors() {
+    let d = TempDir::new().unwrap();
+    let three = Luajit {
+        path: fake(d.path(), "three", "exit 3"),
+    };
+    assert!(luajit_check(&three, "a.lua", GOOD).is_err());
+    let gibberish = Luajit {
+        path: fake(d.path(), "gib", "cat >/dev/null; echo 'boom' >&2; exit 1"),
+    };
+    assert!(luajit_check(&gibberish, "a.lua", GOOD).is_err());
+    let hang = Luajit {
+        path: fake(d.path(), "hang", "sleep 30"),
+    };
+    let t = std::time::Instant::now();
+    let e = luajit_check_timeout(&hang, "a.lua", GOOD, Duration::from_millis(300)).unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(e.message.contains("没跑成"), "{}", e.message);
+    let missing = Luajit {
+        path: d.path().join("nope").to_str().unwrap().to_string(),
+    };
+    assert!(luajit_check(&missing, "a.lua", GOOD).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failing_luajit_falls_back_to_tree_sitter_and_says_so() {
+    let d = TempDir::new().unwrap();
+    let three = Luajit {
+        path: fake(d.path(), "three", "exit 3"),
+    };
+    let f = vec![("main.lua".to_string(), MISSING_END.to_vec())];
+    let r = check_contents(
+        &f,
+        |_| Ok([Some(GOOD.to_vec()), Some(GOOD.to_vec())]),
+        Some(&three),
+    )
+    .unwrap();
+    assert_eq!(r.issues.len(), 1);
+    assert_eq!(r.issues[0].source, "treeSitter");
+    assert_eq!(r.tool, SyntaxTool::TreeSitter);
+    assert_eq!(r.unchecked.len(), 1);
+    assert_eq!(r.unchecked[0].layer, "syntax");
+    assert!(
+        r.unchecked[0].reason.contains("LuaJIT 没用上"),
+        "{}",
+        r.unchecked[0].reason
+    );
+}
+
+#[test]
+fn a_working_luajit_is_the_judge_for_lua() {
+    let Some(p) = real_luajit() else { return };
+    let lj = Luajit { path: p };
+    // tree-sitter 放行 `//`，LuaJIT 不放行：配了 LuaJIT 时以它为准
+    let f = vec![("a.lua".to_string(), b"local x = 7 // 2\n".to_vec())];
+    let r = check_contents(
+        &f,
+        |_| Ok([Some(GOOD.to_vec()), Some(GOOD.to_vec())]),
+        Some(&lj),
+    )
+    .unwrap();
+    assert_eq!(r.tool, SyntaxTool::LuaJit);
+    assert_eq!(r.issues.len(), 1);
+    assert_eq!(r.issues[0].source, "luajit");
+    // 没配：只用 tree-sitter，漏报（spec 接受）
+    let r = check_contents(&f, |_| panic!(), None).unwrap();
+    assert!(r.issues.is_empty());
+    assert_eq!(r.tool, SyntaxTool::TreeSitter);
+}
+
+#[test]
+fn version_line_comes_from_stdout() {
+    let Some(p) = real_luajit() else { return };
+    let v = luajit_version(&p, Duration::from_secs(5)).unwrap();
+    assert!(v.starts_with("LuaJIT "), "{v}");
+}
+
+// —— 按仓库的设置 ——
+
+fn raw_config(repo: &str) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(config_path(repo)).unwrap()).unwrap()
+}
+
+#[test]
+fn set_luajit_saves_a_valid_path_and_clears_with_empty() {
+    let Some(p) = real_luajit() else { return };
+    let fx = hybrid_with_colleague();
+    let repo = fx.wc_str();
+    let before = raw_config(&repo);
+    let v = set_luajit(&repo, &format!("  {p}  ")).unwrap().unwrap();
+    assert!(v.starts_with("LuaJIT "));
+    assert_eq!(
+        read_config(&repo).unwrap().luajit.as_deref(),
+        Some(p.as_str())
+    );
+    // 原有的键原样留着
+    let after = raw_config(&repo);
+    for (k, v) in before.as_object().unwrap() {
+        assert_eq!(&after[k], v, "{k}");
+    }
+    assert_eq!(set_luajit(&repo, "   ").unwrap(), None);
+    assert!(read_config(&repo).unwrap().luajit.is_none());
+    assert!(raw_config(&repo).get("luajit").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn set_luajit_refuses_things_that_are_not_luajit_and_keeps_the_config() {
+    let fx = hybrid_with_colleague();
+    let repo = fx.wc_str();
+    let before = std::fs::read_to_string(config_path(&repo)).unwrap();
+    let d = TempDir::new().unwrap();
+    let git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    for bad in [
+        git,
+        d.path().join("nope").to_str().unwrap().to_string(),
+        fake(d.path(), "hang", "sleep 30"),
+        fake(d.path(), "liar", "echo 'Lua 5.4.6'"),
+    ] {
+        let t = std::time::Instant::now();
+        assert!(set_luajit(&repo, &bad).is_err(), "{bad}");
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "{bad}: {:?}",
+            t.elapsed()
+        );
+        assert_eq!(
+            std::fs::read_to_string(config_path(&repo)).unwrap(),
+            before,
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn old_configs_without_the_key_read_as_none() {
+    let fx = hybrid_with_colleague();
+    assert!(read_config(&fx.wc_str()).unwrap().luajit.is_none());
+}

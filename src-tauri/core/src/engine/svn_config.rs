@@ -61,6 +61,13 @@ pub struct SvnConfig {
     /// `svn_follow_mark::my_svn_user` 退回 `svn auth`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svn_user: Option<String>,
+    /// LuaJIT 可执行文件的路径：按组提交的 L1 用它精确检查 Lua 语法（计划 2026-12-20 PR2 Task 3）。
+    /// 只认这里配的，不从 PATH 自动找（理由见 `engine::svn_group_luajit` 模块头）。不进 git / svn 的命令行；
+    /// 保存前由 [`set_luajit`] 跑一次 `-v` 校验。
+    ///
+    /// 缺省 `None`，且为 `None` 时不写进文件：已有仓库的配置文件不变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luajit: Option<String>,
 }
 
 /// 一次改名停用：原路径 → 新路径，都是仓库相对路径、正斜杠。
@@ -154,6 +161,29 @@ pub fn set_svn_user(repo_root: &str, user: &str) -> Result<()> {
             fields.insert("svnUser".to_string(), me.into());
         }
     })
+}
+
+/// 改 LuaJIT 的路径（按组提交的「检查」区里设置）。空串或全空白就是清除，键从文件里删掉，返回 None；
+/// 否则先跑 `<path> -v`（5 秒超时），stdout 以 `LuaJIT ` 开头才保存，返回那一行版本。校验不过时配置不变。
+///
+/// 与 [`set_svn_user`] 同一个理由不走 [`write_config`]：只动这一个键。
+pub fn set_luajit(repo_root: &str, path: &str) -> Result<Option<String>> {
+    read_config(repo_root)?;
+    let path = path.trim();
+    if path.is_empty() {
+        edit_keys(repo_root, |fields| {
+            fields.remove("luajit");
+        })?;
+        return Ok(None);
+    }
+    let version = crate::engine::svn_group_luajit::luajit_version(
+        path,
+        crate::engine::svn_group_luajit::VERSION_TIMEOUT,
+    )?;
+    edit_keys(repo_root, |fields| {
+        fields.insert("luajit".to_string(), path.into());
+    })?;
+    Ok(Some(version))
 }
 
 /// 改扩展名清单（「纳入更多扩展名」，计划 2026-12-03）。`extensions` 是**完整的新清单**。
