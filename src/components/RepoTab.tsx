@@ -1448,6 +1448,8 @@ export function RepoTab({
     clearAutoFollowed: () => setAutoFollowed(keepOnNewFollow),
     setHeldBack: setHeldPin,
     offerSvnConflicts,
+    // 新增文件的暂存在不带 `--index` 的 stash apply 之后还在（2026-12-22 真实窗口实测），不用提示
+    stagedPaths: () => state.status.staged.filter((f) => f.status !== 'added').map((f) => f.path),
   })
   autoFollowRef.current = handleAutoFollow
 

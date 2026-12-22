@@ -3,6 +3,7 @@
 //! 对应 Tauri 版 `src/engine/{owners,layout,paths,workdir,laneBranch,refPills}.ts`。
 pub mod lane_branch;
 pub mod layout;
+pub mod model;
 pub mod owners;
 pub mod paths;
 pub mod ref_pills;

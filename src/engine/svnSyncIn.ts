@@ -1,5 +1,5 @@
 /**
- * 更新（sync_in）的纯展示逻辑：预览 → 确认框、结局 → 提示、继续 / 放弃 → 确认框。
+ * 更新（sync_in）的纯展示逻辑：预览 → 进度框（不再确认）、结局 → 提示、继续 / 放弃 → 确认框。
  *
  * 纯函数，无 React / Tauri 依赖（`AGENTS.md` §7.2）。组件把返回值原样展开进
  * `ConfirmDialog` 的请求，所以每句文案只在这里写一份。
@@ -197,11 +197,6 @@ export function describeFollowDrift(o: Extract<SyncInOutcome, { kind: 'followDri
   }
 }
 
-/** 计划 A8：S10 用不带 `--index` 的 stash apply。 */
-export const STAGING_NOTE =
-  '「已暂存」的状态不会保留：改动内容都会放回来，只是需要重新暂存。' +
-  '暂存的版本与磁盘不同的文件，暂存的那一份会留在 stash 里，结束时会告诉你。'
-
 /**
  * 「交付」执行时后端发现：这次会碰到的文件和确认时看到的不一样（2026-11-27 事故报告第 ⑦ 条）。
  *
@@ -220,38 +215,42 @@ export function needsFreshPreview(code: string | null): boolean {
 export const PREVIEW_REFRESHED_NOTE =
   '从你上次确认到现在，这次会碰到的文件变了。下面是重新检查的结果，请再看一遍。'
 
-export function describeSyncInPreview(p: SyncInPreview): SyncConfirmModel {
+/**
+ * 「更新」进度框刚打开时的样子：还在问服务器，不知道会更新到哪。不再问用户
+ * （设计 2026-12-05 §5.3 的 2026-12-22 修订），所以只说在做什么。
+ */
+export const SYNC_IN_CHECKING: SyncConfirmModel = {
+  title: '更新',
+  message: '正在检查 SVN 服务器上的新提交…',
+  confirmLabel: '更新',
+  busyLabel: '正在更新…',
+}
+
+/** 检查完之后进度框里的说明。 */
+export function describeSyncInPreview(p: SyncInPreview): string {
   // 计划 A16：外部整体 update 过时，先跟上的那个 revision 才是这次更新的起点
   const from = p.catchUpRev ?? p.baselineRev
   const catchUp =
-    p.catchUpRev === null
-      ? ''
-      : p.catchUpRev > p.baselineRev
-        ? `工作副本已经在外部（TortoiseSVN）更新到了 r${p.catchUpRev}，基线还停在 r${p.baselineRev}，` +
-          '所以「本地改动」里服务器的改动和你自己的改动现在混在一起。' +
-          `这次会先按服务器 r${p.catchUpRev} 的原版把基线跟上（不碰你的文件），` +
-          '再把你的提交和未提交改动整理到新基线上，两者会重新分开。\n\n'
-        : // 计划 Task 5：只提交不更新、或只更新了部分目录。floor 没动，但有文件已经在更新的
-          // revision 上——说「更新到了 r1」是错的
-          `工作副本里有文件在外部（TortoiseSVN）提交过或单独更新过，基线还停在 r${p.baselineRev}，` +
-          '所以「本地改动」里已经进了 SVN 的内容和你还没提交的改动现在混在一起。' +
-          '这次会先按这些文件在服务器上的原版把基线跟上（不碰你的文件），' +
-          '再把你的提交和未提交改动整理到新基线上，两者会重新分开。\n\n'
-  const update =
-    p.targetRev <= from
-      ? p.catchUpRev === null
-        ? `服务器上没有比 r${from} 更新的提交。仍会走一遍流程，让基线记账与工作副本保持一致。`
-        : `服务器上没有比 r${from} 更新的提交，这次只做上面的整理。`
-      : `把 r${from} 更新到 r${p.targetRev}：未提交的改动先收起来，更新完之后把分支 ${p.origBranch} 重放到新基线上，再把改动放回来。`
-  // 原来这里还列「git 管不到、你本地改过、这次更新又会碰到」的文件，非空就把确认按钮标红。设计
-  // 2026-12-05 §5.3 去掉了：svn update 不丢本地改动，白名单外的冲突也不再卡住更新，更新完有冲突
-  // 会弹一次冲突列表
+    p.catchUpRev === null ? '' : '工作副本在外部（TortoiseSVN）更新或提交过，这次会先把基线跟上。\n'
+  return (
+    catchUp +
+    (p.targetRev <= from
+      ? `服务器上没有比 r${from} 更新的提交，仍会完整走一遍更新，让工作副本与基线保持一致。`
+      : `r${from} → r${p.targetRev}`)
+  )
+}
+
+/**
+ * 更新做完、之前有已暂存的文件：更新用不带 `--index` 的 stash apply 放回改动（计划 A8），除新增文件外
+ * 暂存状态不保留。暂存版本与磁盘不同时后端报 `stageLost`，相同时只报 `done`，这里补上
+ * （PR 262 review 第 2 条）。没有暂存过返回 `null`。
+ */
+export function describeUnstaged(o: SyncInOutcome | null, staged: string[]): OutcomeNotice | null {
+  if (o?.kind !== 'done' || staged.length === 0) return null
   return {
-    title: '更新',
-    message: catchUp + update,
-    warning: STAGING_NOTE,
-    confirmLabel: '更新',
-    busyLabel: '正在更新…',
+    tone: 'ok',
+    title: '更新完成，需要重新暂存',
+    detail: `改动内容都放回来了，但下面这些文件的「已暂存」状态没有保留：\n${listFiles(staged)}`,
   }
 }
 

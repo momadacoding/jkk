@@ -1,0 +1,21 @@
+[package]
+name = "jkk-gpui"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "jkk 的 GPUI 前端（迁移中，见 docs/superpowers/specs/2026-12-19-gpui-migration-design.md）"
+
+[[bin]]
+name = "jkk-gpui"
+path = "src/main.rs"
+
+[dependencies]
+jkk-core = { workspace = true }
+jkk-view = { path = "../view" }
+# 与原型 prototypes/gui-spike/gpui-proto 同一版本：gpui-kit 1.0 锁定 gpui =0.3.0，并带 gpui-component 1.0
+gpui-kit = "1.0.0"
+# 本地时间。gpui-component 已经依赖 jiff 1（默认 feature 含系统时区），不新增 crate
+jiff = "1"
+
+[lints]
+workspace = true

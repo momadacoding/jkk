@@ -953,3 +953,64 @@ fn graph_walks_loose_tips_instead_of_stale_packed_ones_behind_a_long_ref() {
         "rebase 掉的旧 tip 不该在图里"
     );
 }
+
+#[test]
+fn commit_message_returns_the_whole_text() {
+    // 图上的 `message` 只有标题；正文、空行和 trailer 都要能读出来
+    let dir = linear_repo();
+    run_git(
+        dir.path(),
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "标题",
+            "-m",
+            "第一段\n第二行",
+            "-m",
+            "Refs: x",
+        ],
+    );
+    let path = dir.path().to_str().unwrap();
+    let head = &engine::graph::load(path).unwrap().commits[0];
+    assert_eq!(head.message, "标题");
+    assert_eq!(
+        engine::graph::commit_message(path, &head.id).unwrap(),
+        "标题\n\n第一段\n第二行\n\nRefs: x"
+    );
+}
+
+#[test]
+fn commit_message_that_is_not_utf8_is_shown_lossily() {
+    let dir = linear_repo();
+    // 「中」的 GBK 编码，不是合法 UTF-8
+    fs::write(dir.path().join("msg"), b"title\n\n\xd6\xd0 end\n").unwrap();
+    // 不声明编码的话，git 会先把非法字节按 Latin-1 转成 UTF-8 再存，测不到原始字节
+    run_git(
+        dir.path(),
+        &[
+            "-c",
+            "i18n.commitEncoding=GBK",
+            "commit",
+            "--allow-empty",
+            "-F",
+            "msg",
+        ],
+    );
+    let path = dir.path().to_str().unwrap();
+    let head = &engine::graph::load(path).unwrap().commits[0];
+    let text = engine::graph::commit_message(path, &head.id).unwrap();
+    assert!(text.starts_with("title\n\n"), "{text:?}");
+    assert!(
+        text.contains('\u{FFFD}') && text.ends_with(" end"),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn commit_message_of_a_missing_commit_is_an_error() {
+    let dir = linear_repo();
+    let path = dir.path().to_str().unwrap();
+    assert!(engine::graph::commit_message(path, &"0".repeat(40)).is_err());
+    assert!(engine::graph::commit_message(path, "").is_err());
+}
