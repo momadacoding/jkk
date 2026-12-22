@@ -189,6 +189,7 @@ pub fn run() {
             commands::external::open_svn_conflict_merge,
             commands::external::open_external_tools_config,
             commands::external::read_external_tools,
+            commands::external::reveal_in_file_manager,
             commands::diff::read_status,
             commands::diff::read_status_paths,
             commands::graph::load_graph,

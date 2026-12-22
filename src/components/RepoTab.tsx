@@ -116,6 +116,7 @@ import {
   openExternalDiff,
   openExternalMerge,
   openSvnConflictMerge,
+  revealInFileManager,
   useExternalToolExit,
   useExternalTools,
 } from '@/store/externalToolsStore'
@@ -1069,6 +1070,10 @@ export function RepoTab({
     },
     onEditConfig: () => { externalTools.openConfig().catch(reportError) },
   }
+  const revealFile = (file: string) => {
+    if (!state.path) return
+    revealInFileManager(state.path, file).catch(reportError)
+  }
   // 工具里可能改了工作区文件（Unstaged 那一侧是真文件），退出后刷新这个仓库的状态和 diff
   useExternalToolExit(state.path, (exit) => {
     const path = state.path
@@ -1923,6 +1928,7 @@ export function RepoTab({
                     diffScope={commitScope}
                     externalTools={externalToolsMenu}
                     onOpenFileHistory={openFileHistory}
+                    onReveal={revealFile}
                   />
                 </Panel>
               </Group>
@@ -1944,6 +1950,7 @@ export function RepoTab({
                 onResolveDeleteModify={(file, keep) => runAndRefresh('resolve_delete_modify', { file, keep }, () => refreshChanges(state.path!))}
                 onResolveTakeSide={handleTakeSide}
                 onOpenFileHistory={openFileHistory}
+                onReveal={revealFile}
                 repoState={repoState}
                 hasHead={state.headHash !== ''}
               />
