@@ -2,9 +2,10 @@ import { describe, expect, it } from 'vitest'
 import {
   describeSyncAction,
   describeSyncInPreview,
+  describeUnstaged,
+  SYNC_IN_CHECKING,
   describeSyncOutcome,
   expectFromPreview,
-  STAGING_NOTE,
   syncActions,
   type SyncInPreview,
 } from '@/engine/svnSyncIn'
@@ -30,53 +31,30 @@ describe('expectFromPreview', () => {
 })
 
 describe('describeSyncInPreview', () => {
-  it('说清从哪个 revision 更新到哪个、会重放哪个分支', () => {
-    const m = describeSyncInPreview(preview)
-    expect(m.message).toContain('r1')
-    expect(m.message).toContain('r3')
-    expect(m.message).toContain('work')
-    expect(m.danger).toBeFalsy()
+  it('只说从哪个 revision 更新到哪个', () => {
+    expect(describeSyncInPreview(preview)).toBe('r1 → r3')
   })
 
-  it('服务器没有新提交时照实说，不假装有更新', () => {
+  it('服务器没有新提交时照实说：后端照样走完整流程，不能说成只整理基线', () => {
     const m = describeSyncInPreview({ ...preview, targetRev: 1 })
-    expect(m.message).toContain('没有比 r1 更新的提交')
+    expect(m).toContain('没有比 r1 更新的提交')
+    expect(m).toContain('仍会')
   })
 
-  it('不再列「git 管不到的文件」，确认按钮不标红（设计 2026-12-05 §5.3）', () => {
-    // svn update 不丢本地改动，白名单外的冲突也不卡更新：那份红色清单只剩「可能要去 TortoiseSVN」的预告
-    const m = describeSyncInPreview(preview)
-    expect(m.danger).toBeFalsy()
-    expect(m.warning).toBe(STAGING_NOTE)
-    expect(m.warning).not.toContain('git 管不到')
+  it('工作副本被外部更新过：说出会先跟上基线，起点是跟上的那个 revision（计划 A16）', () => {
+    const m = describeSyncInPreview({ ...preview, catchUpRev: 2, targetRev: 3 })
+    expect(m).toContain('先把基线跟上')
+    expect(m).toContain('r2 → r3')
+    expect(describeSyncInPreview({ ...preview, catchUpRev: 3, targetRev: 3 })).toContain('没有比 r3 更新的提交')
   })
+})
 
-  it('总是说明「已暂存」状态不会保留（计划 A8）', () => {
-    expect(describeSyncInPreview(preview).warning).toContain('重新暂存')
-  })
-
-  it('工作副本被外部整体更新过：先说会把基线跟上、服务器改动与自己的改动会重新分开（计划 A16）', () => {
-    const m = describeSyncInPreview({ ...preview, baselineRev: 1, catchUpRev: 2, targetRev: 3 })
-    expect(m.message).toContain('TortoiseSVN')
-    expect(m.message).toContain('r2')
-    expect(m.message).toContain('重新分开')
-    expect(m.message).toContain('把 r2 更新到 r3')
-    expect(m.danger).toBeFalsy()
-  })
-
-  it('只提交不更新时接管：floor 没动，不说「更新到了 r1」（计划 Task 5）', () => {
-    // 后端 catch_up_rev 是接管之后的 floor：A.cs 提交到 r2、B.cs 还在 r1 时它就是 1
-    const m = describeSyncInPreview({ ...preview, baselineRev: 1, catchUpRev: 1, targetRev: 3 })
-    expect(m.message).not.toContain('更新到了 r1')
-    expect(m.message).toContain('提交过')
-    expect(m.message).toContain('重新分开')
-    expect(m.message).toContain('把 r1 更新到 r3')
-  })
-
-  it('接管之后服务器没有更新的内容：只整理，不说「仍会走一遍流程」那句空话', () => {
-    const m = describeSyncInPreview({ ...preview, baselineRev: 1, catchUpRev: 3, targetRev: 3 })
-    expect(m.message).toContain('没有比 r3 更新的提交')
-    expect(m.message).not.toContain('仍会走一遍流程')
+describe('describeUnstaged', () => {
+  it('只在做完、且之前有暂存时提示；stageLost 等结局自己会说', () => {
+    expect(describeUnstaged({ kind: 'done', newRev: 3 }, ['Code/A.cs'])?.detail).toContain('Code/A.cs')
+    expect(describeUnstaged({ kind: 'done', newRev: 3 }, [])).toBeNull()
+    expect(describeUnstaged({ kind: 'stageLost', newRev: 3, stashOid: null, files: [] }, ['Code/A.cs'])).toBeNull()
+    expect(describeUnstaged(null, ['Code/A.cs'])).toBeNull()
   })
 })
 
@@ -194,10 +172,6 @@ describe('describeSyncOutcome', () => {
     expect(n.detail).toContain('重新暂存')
     expect(n.detail).not.toContain('stash')
   })
-
-  it('预览就说清暂存版本与磁盘不同的会留在 stash 里', () => {
-    expect(STAGING_NOTE).toContain('stash')
-  })
 })
 
 describe('syncActions', () => {
@@ -259,9 +233,13 @@ describe('文案按纯文本渲染', () => {
     const texts: string[] = []
     const push = (m: { title: string; message: string; warning?: string }) =>
       texts.push(m.title, m.message, m.warning ?? '')
-    push(describeSyncInPreview(preview))
-    push(describeSyncInPreview({ ...preview, targetRev: 1 }))
-    push(describeSyncInPreview({ ...preview, catchUpRev: 2 }))
+    push(SYNC_IN_CHECKING)
+    texts.push(
+      describeSyncInPreview(preview),
+      describeSyncInPreview({ ...preview, targetRev: 1 }),
+      describeSyncInPreview({ ...preview, catchUpRev: 2 }),
+      describeUnstaged({ kind: 'done', newRev: 3 }, ['A'])!.detail,
+    )
     for (const p of ['start', 'stashed', 'capturing-baseline', 'rebase', 'applying-stash']) {
       push(describeSyncAction('syncContinue', p))
       push(describeSyncAction('syncAbort', p))

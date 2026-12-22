@@ -1217,6 +1217,20 @@ body {
   color: #bbb;
 }
 
+/* 只有进度的框（ConfirmDialog 的 autoStart）：没有图标，不用缩进；没有按钮条，底边距自己补 */
+.dialog-progress-only {
+  padding-bottom: 14px;
+}
+
+.dialog-progress-only .dlg-progress {
+  margin-left: 0;
+}
+
+/* 焦点放进来只为了离开背后的界面，这里没有可操作的东西，不画焦点框 */
+.dialog-progress-only .dialog-body:focus {
+  outline: none;
+}
+
 .dlg-spinner {
   flex-shrink: 0;
   width: 12px;
