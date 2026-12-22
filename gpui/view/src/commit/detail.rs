@@ -32,28 +32,25 @@ pub fn active_file<'a>(files: &'a [FileDiff], picked: Option<&str>) -> Option<&'
         .or_else(|| files.first())
 }
 
-/// 增删行数，从 hunk 现数，与右侧 diff 同一口径。返回（新增，删除）。
-pub fn count_changes(hunks: &[DiffHunk]) -> (usize, usize) {
-    let mut counts = (0, 0);
-    for line in hunks.iter().flat_map(|h| &h.lines) {
-        match line.origin {
-            '+' => counts.0 += 1,
-            '-' => counts.1 += 1,
-            _ => {}
-        }
-    }
-    counts
-}
-
-/// 没有可显示的行时说明原因；有行时返回 None。
-pub fn file_note(file: &FileDiff) -> Option<&'static str> {
+/// 没有可显示的行时说明原因；有行时返回 None。`hunks` 是按开关处理过的，`eol_hidden` = 有改动
+/// 因为只差换行符被藏掉了。
+pub fn file_note(
+    file: &FileDiff,
+    hunks: &[DiffHunk],
+    eol_hidden: bool,
+    ignore_whitespace: bool,
+) -> Option<&'static str> {
     if file.binary {
         Some("二进制文件，无法按行显示")
-    } else if file.hunks.is_empty() {
-        // 改名、只改权限、空的新文件都会走到这里
-        Some("没有文本改动")
-    } else {
+    } else if !hunks.is_empty() {
         None
+    } else if eol_hidden {
+        Some("只有换行符（CRLF / LF）改动，已按设置忽略")
+    } else if ignore_whitespace {
+        // 不说「已忽略空白」：改名、只改权限、空的新文件同样没有 hunk，那里并没有藏掉什么
+        Some("没有文本改动（忽略空白开着，只改了空白的行不显示）")
+    } else {
+        Some("没有文本改动")
     }
 }
 
@@ -153,20 +150,24 @@ mod tests {
     }
 
     #[test]
-    fn changes_are_counted_across_hunks() {
-        assert_eq!(count_changes(&[hunk(" +-+"), hunk("- ")]), (2, 2));
-        assert_eq!(count_changes(&[]), (0, 0));
-    }
-
-    #[test]
     fn a_file_without_lines_says_why() {
         let mut f = file("a");
-        assert_eq!(file_note(&f), Some("没有文本改动"));
+        assert_eq!(file_note(&f, &[], false, false), Some("没有文本改动"));
+        assert_eq!(
+            file_note(&f, &[], true, true),
+            Some("只有换行符（CRLF / LF）改动，已按设置忽略")
+        );
+        assert_eq!(
+            file_note(&f, &[], false, true),
+            Some("没有文本改动（忽略空白开着，只改了空白的行不显示）")
+        );
+        // 藏掉一部分、还剩一部分时照常显示
+        assert_eq!(file_note(&f, &[hunk("+")], true, true), None);
         f.binary = true;
-        assert_eq!(file_note(&f), Some("二进制文件，无法按行显示"));
-        f.binary = false;
-        f.hunks = vec![hunk("+")];
-        assert_eq!(file_note(&f), None);
+        assert_eq!(
+            file_note(&f, &[], false, false),
+            Some("二进制文件，无法按行显示")
+        );
     }
 
     #[test]
