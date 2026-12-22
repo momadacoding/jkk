@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言，见 clippy.toml
 //! 同步期间挂起 watcher（spec §5.2）。
 //!
-//! 挂起状态本身是纯逻辑，单独测得了；「去抖线程真的查了它」由最后那条源码断言
-//! 守着——起一个真 watcher 线程需要 `AppHandle`，那在集成测试里拿不到。
+//! 这里只测挂起状态本身。「监听线程真的查了它」由 `engine::repo_watch` 里起真线程的用例守着
+//! （`nothing_is_reported_while_suspended_and_it_resumes_afterwards`）。
 
 use app_lib::commands::watch::{is_watch_suspended, resume_watch, suspend_watch};
 
@@ -36,27 +36,6 @@ fn resuming_something_never_suspended_is_harmless() {
     // 失败路径会无条件调 resume，可能 suspend 根本没跑到。
     resume_watch("C:/repos/never-suspended");
     assert!(!is_watch_suspended("C:/repos/never-suspended"));
-}
-
-#[test]
-fn the_debounce_loop_actually_checks_the_suspension() {
-    // 上面三条测的是集合本身。集合正确但没人查它，是这个改动最可能的失效方式，
-    // 而它在运行时完全无声——只表现为「同步时界面偶尔闪一下」。
-    let src = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/watch.rs"),
-    )
-    .unwrap();
-    let emit = src
-        .find("emit(\"repo-changed\"")
-        .expect("找不到发事件那一句——改名了？");
-    let window = &src[emit.saturating_sub(400)..emit];
-    assert!(
-        // 断言带上那个 `!`：只查 `is_watch_suspended` 是不够的——去掉取反会让
-        // 事件**只在挂起期间**发出（功能恰好反过来），而那样的代码同样含有这个
-        // 标识符，测试照样绿（2026-09-25 独立 review）。
-        window.contains("!is_watch_suspended"),
-        "发 repo-changed 之前没有查挂起状态，或者判断被写反了（spec §5.2）"
-    );
 }
 
 #[test]

@@ -13,7 +13,7 @@
 //! # 文件
 //!
 //! `.git/mygitclient/group-commits/<opid>.json`，一次提交一个，原子写。watcher 不把 `.git/mygitclient/`
-//! 下的变化当刷新信号（`commands/watch.rs`）。读不懂的文件跳过：它只是线索，缺了跟进照旧按自己的
+//! 下的变化当刷新信号（`engine::repo_watch`）。读不懂的文件跳过：它只是线索，缺了跟进照旧按自己的
 //! 线索推断，冲突时停在冲突框，不会丢改动。
 
 use crate::engine::svn_baseline::git_dir;

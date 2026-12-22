@@ -242,7 +242,7 @@ pub fn restore_locked(repo: &str, paths: &[String]) -> Result<RestoreOutcome> {
 // 横幅不按「当前状态」推断哪些文件缺补丁：用户提交 SVN 前有意去掉补丁时，磁盘 = SVN、分支多出
 // Local-Only，正好满足放回条件，横幅会在他准备提交时让他放回。所以只认跟进记下的文件。
 //
-// 文件在 `.git/mygitclient/` 下，watcher 不把那里的变化当成刷新信号（`commands/watch.rs`）。
+// 文件在 `.git/mygitclient/` 下，watcher 不把那里的变化当成刷新信号（`engine::repo_watch`）。
 
 const PENDING_DIR: &str = "mygitclient";
 const PENDING_FILE: &str = "restore-pending.json";
