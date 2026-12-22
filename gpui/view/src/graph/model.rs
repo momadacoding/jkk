@@ -3,6 +3,7 @@
 //! 对应 Tauri 版 `src/components/GraphView.tsx` 与 `src/engine/svgRenderer.tsx` 里不涉及 DOM 的那部分
 //! （伪行、HEAD、圆点形状、可见行范围）。不依赖 gpui，可以直接单测。
 
+use super::lane_branch::{compute_lane_branches, LaneBranch};
 use super::layout::{compute_layout, LayoutNode};
 use super::owners::WORKDIR_ID;
 use super::paths::{compute_paths, LanePath};
@@ -41,6 +42,8 @@ pub struct GraphModel {
     pub head: Option<String>,
     /// 用到的车道数（最大车道号 + 1，没有行时为 0）
     pub lane_count: usize,
+    /// 提交 → 它所在车道的分支。对全图算一次，点提交时只查表
+    pub lane_branches: HashMap<String, LaneBranch>,
     /// 提交 → `refs` 里指向它的下标（保持输入顺序）
     refs_at: HashMap<String, Vec<usize>>,
 }
@@ -57,6 +60,7 @@ impl GraphModel {
         let commits = with_workdir_row(commits, head.as_deref());
         let rows = compute_layout(&commits, &refs);
         let paths = compute_paths(&rows, ROW_HEIGHT, LANE_WIDTH);
+        let lane_branches = compute_lane_branches(&commits, &refs);
         let lane_count = rows.iter().map(|r| r.lane + 1).max().unwrap_or(0);
         let mut refs_at: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, r) in refs.iter().enumerate() {
@@ -69,6 +73,7 @@ impl GraphModel {
             refs,
             head,
             lane_count,
+            lane_branches,
             refs_at,
         }
     }
