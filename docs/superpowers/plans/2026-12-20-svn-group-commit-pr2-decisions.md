@@ -223,3 +223,13 @@
 |---|---|---|
 | 4 | `luajit_version` 跑 `-v` 没带 `-E`：LuaJIT 打印版本之后照样执行用户环境里的 `LUA_INIT`，违背「不执行」（独立 review 第 4 条只改了语法检查那一处）。并行跑测试时 `lua_init_is_not_run` 因此偶发失败 | 改成 `-E -v`；`lua_init_is_not_run` 在同一个环境里也查 `luajit_version`，修之前必红 |
 | 5 | 带上 `-E` 后，不认它的程序（git）把整段用法说明写进 stderr，全进了错误信息 | 只取第一行；用例 `the_refusal_quotes_only_the_first_line` |
+
+补测（同日，真实窗口 + 临时 fixture，另加跨平台用例）：
+
+- C#：拆开后少 `}` 拦住，写「第 1–9 行之间括号或块不配对（tree-sitter）」；正常文件通过；调用只有别的组定义的方法出警告；
+  配了 LuaJIT 时 C# 仍由 tree-sitter 判。
+- LuaJIT 配好之后被删：退回 tree-sitter，照样拦住第 7 行，并写「LuaJIT 没用上」与原因。
+- 原来的退回用例靠 shell 脚本，只在 Unix 上跑。新增 `a_broken_or_missing_luajit_falls_back_on_every_platform`（冒充 LuaJIT 的是
+  测试程序自己，退出码 101；另一种是程序不存在）与 `a_check_past_its_deadline_is_killed_on_every_platform`（期限给 0）。
+  `luajit_check_timeout` 因此在 Windows 上也用到了，上面第 1 条的 `#[cfg(unix)]` 随之去掉。
+- 已知、没改：退回之后设置行仍写「语法用 LuaJIT 查（路径）」，它显示的是配置，实际用了什么看「没有检查」那一行。

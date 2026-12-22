@@ -6,9 +6,9 @@
 mod svn_fixtures;
 
 use app_lib::engine::svn_config::{config_path, read_config, set_luajit};
-#[cfg(unix)]
-use app_lib::engine::svn_group_luajit::luajit_check_timeout;
-use app_lib::engine::svn_group_luajit::{luajit_check, luajit_version, Luajit};
+use app_lib::engine::svn_group_luajit::{
+    luajit_check, luajit_check_timeout, luajit_version, Luajit,
+};
 use app_lib::engine::svn_group_syntax::{check_contents, SyntaxTool};
 #[cfg(unix)]
 use std::process::Command;
@@ -179,6 +179,57 @@ fn a_failing_luajit_falls_back_to_tree_sitter_and_says_so() {
         "{}",
         r.unchecked[0].reason
     );
+}
+
+/// 上面几条靠 shell 脚本，只在 Unix 上跑；这里不用脚本，Windows 也覆盖得到。冒充 LuaJIT 的是这个测试程序自己：
+/// 它不认 `-E`，退出码 101。另一种是配好之后程序被删了。都要退回 tree-sitter、照样拦住，并写明原因。
+#[test]
+fn a_broken_or_missing_luajit_falls_back_on_every_platform() {
+    let d = TempDir::new().unwrap();
+    let not_luajit = std::env::current_exe().unwrap();
+    let gone = d
+        .path()
+        .join(format!("luajit{}", std::env::consts::EXE_SUFFIX));
+    for (path, why) in [(not_luajit, "退出码是 101"), (gone, "没跑成")] {
+        let lj = Luajit {
+            path: path.to_str().unwrap().to_string(),
+        };
+        let f = vec![
+            ("main.lua".to_string(), MISSING_END.to_vec()),
+            ("other.lua".to_string(), GOOD.to_vec()),
+        ];
+        let r = check_contents(
+            &f,
+            |_| Ok([Some(GOOD.to_vec()), Some(GOOD.to_vec())]),
+            Some(&lj),
+        )
+        .unwrap();
+        assert_eq!(r.tool, SyntaxTool::TreeSitter, "{why}");
+        assert_eq!(r.issues.len(), 1, "{why}");
+        assert_eq!(r.issues[0].path, "main.lua");
+        assert_eq!(r.issues[0].line, 2);
+        assert_eq!(r.issues[0].source, "treeSitter");
+        // 两个文件只写一条：第一次失败之后不再试
+        assert_eq!(r.unchecked.len(), 1, "{why}");
+        assert_eq!(r.unchecked[0].layer, "syntax");
+        let reason = &r.unchecked[0].reason;
+        assert!(reason.contains("LuaJIT 没用上"), "{reason}");
+        assert!(reason.contains(why), "{reason}");
+    }
+}
+
+/// 到点就杀掉并报错。期限给 0：进程刚起来、不可能已经跑完，走的就是超时那条路。
+#[test]
+fn a_check_past_its_deadline_is_killed_on_every_platform() {
+    let lj = Luajit {
+        path: std::env::current_exe()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string(),
+    };
+    let e = luajit_check_timeout(&lj, "a.lua", GOOD, Duration::ZERO).unwrap_err();
+    assert!(e.message.contains("没有结束"), "{}", e.message);
 }
 
 #[test]
