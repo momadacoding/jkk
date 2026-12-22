@@ -35,7 +35,7 @@ function deps(log: string[], confirm?: (r: ConfirmRequest) => Promise<boolean>):
     confirm ??
     (async (r: ConfirmRequest) => {
       log.push(`confirm:${r.title}`)
-      await r.action?.()
+      await r.action?.(() => {})
       return true
     })
   return {
@@ -110,6 +110,7 @@ function deps(log: string[], confirm?: (r: ConfirmRequest) => Promise<boolean>):
     setHeldBack: () => {},
     // 不记日志，理由同上；要看它的用例在「冲突列表」那一组里自己接
     offerSvnConflicts: () => {},
+    stagedPaths: () => [],
   }
 }
 
@@ -946,7 +947,7 @@ describe('新的一次跟进开始时清掉旧的「已自动跟进」提示（E
   /** 确认框：记下弹出，再按 `yes` 决定执不执行 action。 */
   const answer = (log: string[], yes: boolean) => async (r: ConfirmRequest) => {
     log.push(`confirm:${r.title}`)
-    if (yes) await r.action?.()
+    if (yes) await r.action?.(() => {})
     return yes
   }
 
@@ -1321,7 +1322,7 @@ describe('handleFollow', () => {
     await createSvnSyncFlow(
       deps(log, async (r) => {
         seen.push(r)
-        await r.action?.()
+        await r.action?.(() => {})
         return true
       }),
     ).handleFollow()
@@ -1457,7 +1458,7 @@ describe('跟进冲突框：用磁盘上的内容跟进（设计 2026-11-25-foll
     const { d } = picking(log, ['manual'])
     d.confirm = async (r) => {
       asked.push(r)
-      await r.action?.()
+      await r.action?.(() => {})
       return true
     }
 
@@ -1477,7 +1478,7 @@ describe('跟进冲突框：用磁盘上的内容跟进（设计 2026-11-25-foll
     const asked: string[] = []
     d.confirm = async (r) => {
       asked.push(r.title)
-      await r.action?.()
+      await r.action?.(() => {})
       return true
     }
 
@@ -1508,7 +1509,7 @@ describe('handleCheckoutBehind', () => {
       log.push(`confirm:${r.title}`)
       // 第二个框是手动跟进自己的确认
       if (seen.length > 1 || pick === 'confirm') {
-        await r.action?.()
+        await r.action?.(() => {})
         return true
       }
       if (pick === 'alternative') r.alternative?.onSelect()
@@ -1592,7 +1593,7 @@ describe('切换之后的手动跟进（只经由「切换并手动跟进」发�
     }
   const accept = (log: string[]) => async (r: ConfirmRequest) => {
     log.push(`confirm:${r.title}`)
-    await r.action?.()
+    await r.action?.(() => {})
     return true
   }
 
@@ -1714,7 +1715,7 @@ describe('handleSvnUpdate', () => {
 
     await createSvnSyncFlow(deps(log)).handleSvnUpdate()
 
-    expect(log).toEqual(['clearError', 'guardMerge', 'reportError:sync_in_merge_in_range'])
+    expect(log).toEqual(['clearError', 'guardMerge', 'confirm:更新', 'reportError:sync_in_merge_in_range'])
     expect(store.svnSyncIn).not.toHaveBeenCalled()
   })
 
@@ -1725,7 +1726,7 @@ describe('handleSvnUpdate', () => {
     const titles: (string | undefined)[] = []
     const confirm = async (r: ConfirmRequest) => {
       titles.push(r.confirmLabel)
-      await r.action?.()
+      await r.action?.(() => {})
       return true
     }
 
@@ -1740,13 +1741,58 @@ describe('handleSvnUpdate', () => {
     expect(titles).toEqual(['更新', '知道了'])
   })
 
+  it('检查服务器也在进度框里做：那几秒界面有框挡着，点不开别的确认框（PR 262 review 第 1 条）', async () => {
+    const log: string[] = []
+    vi.mocked(store.svnSyncInPreview).mockImplementation(async () => {
+      log.push('preview')
+      return preview
+    })
+    vi.mocked(store.svnSyncIn).mockResolvedValue({ kind: 'done', newRev: 2 })
+    await createSvnSyncFlow(deps(log)).handleSvnUpdate()
+    expect(log.indexOf('confirm:更新')).toBeGreaterThan(-1)
+    expect(log.indexOf('confirm:更新')).toBeLessThan(log.indexOf('preview'))
+  })
+
+  it('检查完把说明换成从哪更新到哪', async () => {
+    vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
+    vi.mocked(store.svnSyncIn).mockResolvedValue({ kind: 'done', newRev: 2 })
+    const said: string[] = []
+    const confirm = async (r: ConfirmRequest) => {
+      said.push(r.message)
+      await r.action?.((m) => said.push(m))
+      return true
+    }
+    await createSvnSyncFlow(deps([], confirm)).handleSvnUpdate()
+    expect(said).toEqual([expect.stringContaining('检查'), 'r1 → r2'])
+  })
+
+  it('更新前有已暂存的文件：做完提示重新暂存，列出是哪几个（PR 262 review 第 2 条）', async () => {
+    vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
+    vi.mocked(store.svnSyncIn).mockResolvedValue({ kind: 'done', newRev: 2 })
+    const seen: ConfirmRequest[] = []
+    const confirm = async (r: ConfirmRequest) => {
+      seen.push(r)
+      await r.action?.(() => {})
+      return true
+    }
+    await createSvnSyncFlow({ ...deps([], confirm), stagedPaths: () => ['Code/A.cs'] }).handleSvnUpdate()
+    expect(seen).toHaveLength(2)
+    expect(seen[1].notice).toBe('ok')
+    expect(seen[1].message).toContain('Code/A.cs')
+
+    // 没有暂存就不打扰
+    seen.length = 0
+    await createSvnSyncFlow(deps([], confirm)).handleSvnUpdate()
+    expect(seen).toHaveLength(1)
+  })
+
   it('不再问一次：框打开就执行，只显示进度；结局提示照常等用户点', async () => {
     vi.mocked(store.svnSyncInPreview).mockResolvedValue(preview)
     vi.mocked(store.svnSyncIn).mockResolvedValue({ kind: 'rebaseConflict', files: ['Code/A.cs'] })
     const auto: (boolean | undefined)[] = []
     const confirm = async (r: ConfirmRequest) => {
       auto.push(r.autoStart)
-      await r.action?.()
+      await r.action?.(() => {})
       return true
     }
 
@@ -1761,7 +1807,7 @@ describe('handleSvnUpdate', () => {
     const notices: (string | undefined)[] = []
     const confirm = async (r: ConfirmRequest) => {
       notices.push(r.notice)
-      await r.action?.()
+      await r.action?.(() => {})
       return true
     }
 
@@ -1814,7 +1860,7 @@ describe('收尾之后的刷新失败（3a 最终 review 第 3 条在「更新�
     async (r: ConfirmRequest): Promise<boolean> => {
       log.push(`confirm:${r.title}`)
       try {
-        await r.action?.()
+        await r.action?.(() => {})
       } catch (e) {
         log.push(`dialogError:${(e as { code?: string }).code}`)
         return false
@@ -2020,7 +2066,7 @@ describe('更新之后弹 SVN 冲突列表（设计 2026-11-28-update-conflict-r
     async (r: ConfirmRequest): Promise<boolean> => {
       log.push(`confirm:${r.title}`)
       try {
-        await r.action?.()
+        await r.action?.(() => {})
       } catch (e) {
         log.push(`dialogError:${(e as { code?: string }).code}`)
         return false
@@ -2059,7 +2105,13 @@ describe('更新之后弹 SVN 冲突列表（设计 2026-11-28-update-conflict-r
 
     await createSvnSyncFlow(watched(log)).handleSvnUpdate()
 
-    expect(log).toEqual(['clearError', 'guardMerge', 'reportError:sync_in_svn_conflicted', 'offerSvnConflicts'])
+    expect(log).toEqual([
+      'clearError',
+      'guardMerge',
+      'confirm:更新',
+      'reportError:sync_in_svn_conflicted',
+      'offerSvnConflicts',
+    ])
   })
 
   it('预检的其他错误：不弹', async () => {
@@ -2192,7 +2244,7 @@ describe('跟进记录的「继续」', () => {
     await createSvnSyncFlow(
       deps([], async (r) => {
         seen.push(r)
-        await r.action?.()
+        await r.action?.(() => {})
         return true
       }),
     ).handleSyncAction('followContinue')
@@ -2386,7 +2438,7 @@ describe('「更新」执行出错时不重新预览（设计 2026-12-05 §5.3�
   const dialog = (asked: ConfirmRequest[]) => async (r: ConfirmRequest) => {
     asked.push(r)
     try {
-      await r.action?.()
+      await r.action?.(() => {})
     } catch {
       return false
     }
@@ -2412,7 +2464,7 @@ describe('确认框里执行失败之后也刷新（第 75 号 issue，PR 第 49
     async (r: ConfirmRequest): Promise<boolean> => {
       log.push(`confirm:${r.title}`)
       try {
-        await r.action?.()
+        await r.action?.(() => {})
       } catch (e) {
         log.push(`dialogError:${(e as { code?: string }).code}`)
         return false

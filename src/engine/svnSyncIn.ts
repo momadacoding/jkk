@@ -216,20 +216,41 @@ export const PREVIEW_REFRESHED_NOTE =
   '从你上次确认到现在，这次会碰到的文件变了。下面是重新检查的结果，请再看一遍。'
 
 /**
- * 「更新」进度框的文案。不再问用户（设计 2026-12-05 §5.3 的 2026-12-22 修订），所以只说在做什么；
- * 需要用户知道的结果（冲突、暂存的版本没保住）由 {@link describeSyncOutcome} 在结束时说。
+ * 「更新」进度框刚打开时的样子：还在问服务器，不知道会更新到哪。不再问用户
+ * （设计 2026-12-05 §5.3 的 2026-12-22 修订），所以只说在做什么。
  */
-export function describeSyncInPreview(p: SyncInPreview): SyncConfirmModel {
+export const SYNC_IN_CHECKING: SyncConfirmModel = {
+  title: '更新',
+  message: '正在检查 SVN 服务器上的新提交…',
+  confirmLabel: '更新',
+  busyLabel: '正在更新…',
+}
+
+/** 检查完之后进度框里的说明。 */
+export function describeSyncInPreview(p: SyncInPreview): string {
   // 计划 A16：外部整体 update 过时，先跟上的那个 revision 才是这次更新的起点
   const from = p.catchUpRev ?? p.baselineRev
+  const catchUp =
+    p.catchUpRev === null ? '' : '工作副本在外部（TortoiseSVN）更新或提交过，这次会先把基线跟上。\n'
+  return (
+    catchUp +
+    (p.targetRev <= from
+      ? `服务器上没有比 r${from} 更新的提交，仍会完整走一遍更新，让工作副本与基线保持一致。`
+      : `r${from} → r${p.targetRev}`)
+  )
+}
+
+/**
+ * 更新做完、之前有已暂存的文件：更新用不带 `--index` 的 stash apply 放回改动（计划 A8），除新增文件外
+ * 暂存状态不保留。暂存版本与磁盘不同时后端报 `stageLost`，相同时只报 `done`，这里补上
+ * （PR 262 review 第 2 条）。没有暂存过返回 `null`。
+ */
+export function describeUnstaged(o: SyncInOutcome | null, staged: string[]): OutcomeNotice | null {
+  if (o?.kind !== 'done' || staged.length === 0) return null
   return {
-    title: '更新',
-    message:
-      p.targetRev <= from
-        ? `服务器上没有比 r${from} 更新的提交，只整理本地基线。`
-        : `r${from} → r${p.targetRev}`,
-    confirmLabel: '更新',
-    busyLabel: '正在更新…',
+    tone: 'ok',
+    title: '更新完成，需要重新暂存',
+    detail: `改动内容都放回来了，但下面这些文件的「已暂存」状态没有保留：\n${listFiles(staged)}`,
   }
 }
 

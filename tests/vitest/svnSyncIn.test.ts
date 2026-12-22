@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   describeSyncAction,
   describeSyncInPreview,
+  describeUnstaged,
+  SYNC_IN_CHECKING,
   describeSyncOutcome,
   expectFromPreview,
   syncActions,
@@ -29,23 +31,30 @@ describe('expectFromPreview', () => {
 })
 
 describe('describeSyncInPreview', () => {
-  it('只说从哪个 revision 更新到哪个；不用用户决定，不挂警告', () => {
-    const m = describeSyncInPreview(preview)
-    expect(m.message).toBe('r1 → r3')
-    expect(m.warning).toBeUndefined()
-    expect(m.danger).toBeFalsy()
+  it('只说从哪个 revision 更新到哪个', () => {
+    expect(describeSyncInPreview(preview)).toBe('r1 → r3')
   })
 
-  it('服务器没有新提交时照实说，不假装有更新', () => {
+  it('服务器没有新提交时照实说：后端照样走完整流程，不能说成只整理基线', () => {
     const m = describeSyncInPreview({ ...preview, targetRev: 1 })
-    expect(m.message).toContain('没有比 r1 更新的提交')
+    expect(m).toContain('没有比 r1 更新的提交')
+    expect(m).toContain('仍会')
   })
 
-  it('工作副本被外部更新过：起点是先跟上的那个 revision（计划 A16）', () => {
-    expect(describeSyncInPreview({ ...preview, catchUpRev: 2, targetRev: 3 }).message).toBe('r2 → r3')
-    expect(describeSyncInPreview({ ...preview, catchUpRev: 3, targetRev: 3 }).message).toContain(
-      '没有比 r3 更新的提交',
-    )
+  it('工作副本被外部更新过：说出会先跟上基线，起点是跟上的那个 revision（计划 A16）', () => {
+    const m = describeSyncInPreview({ ...preview, catchUpRev: 2, targetRev: 3 })
+    expect(m).toContain('先把基线跟上')
+    expect(m).toContain('r2 → r3')
+    expect(describeSyncInPreview({ ...preview, catchUpRev: 3, targetRev: 3 })).toContain('没有比 r3 更新的提交')
+  })
+})
+
+describe('describeUnstaged', () => {
+  it('只在做完、且之前有暂存时提示；stageLost 等结局自己会说', () => {
+    expect(describeUnstaged({ kind: 'done', newRev: 3 }, ['Code/A.cs'])?.detail).toContain('Code/A.cs')
+    expect(describeUnstaged({ kind: 'done', newRev: 3 }, [])).toBeNull()
+    expect(describeUnstaged({ kind: 'stageLost', newRev: 3, stashOid: null, files: [] }, ['Code/A.cs'])).toBeNull()
+    expect(describeUnstaged(null, ['Code/A.cs'])).toBeNull()
   })
 })
 
@@ -224,9 +233,13 @@ describe('文案按纯文本渲染', () => {
     const texts: string[] = []
     const push = (m: { title: string; message: string; warning?: string }) =>
       texts.push(m.title, m.message, m.warning ?? '')
-    push(describeSyncInPreview(preview))
-    push(describeSyncInPreview({ ...preview, targetRev: 1 }))
-    push(describeSyncInPreview({ ...preview, catchUpRev: 2 }))
+    push(SYNC_IN_CHECKING)
+    texts.push(
+      describeSyncInPreview(preview),
+      describeSyncInPreview({ ...preview, targetRev: 1 }),
+      describeSyncInPreview({ ...preview, catchUpRev: 2 }),
+      describeUnstaged({ kind: 'done', newRev: 3 }, ['A'])!.detail,
+    )
     for (const p of ['start', 'stashed', 'capturing-baseline', 'rebase', 'applying-stash']) {
       push(describeSyncAction('syncContinue', p))
       push(describeSyncAction('syncAbort', p))

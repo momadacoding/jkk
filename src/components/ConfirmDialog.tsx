@@ -30,8 +30,10 @@ export interface ConfirmRequest {
    * 涉及网络的操作必须走这条路：`git push --delete` 到 GitHub 实测四五秒，
    * 确认完就关框的话界面上这几秒毫无动静，看着像卡死。抛出异常则留在原地
    * 显示错误，用户可以就地重试。
+   *
+   * `setMessage` 换掉标题下面的说明：有的内容要执行到一半才知道（更新到哪个 revision）。
    */
-  action?: () => Promise<void>
+  action?: (setMessage: (message: string) => void) => Promise<void>
   /**
    * 不问，打开就执行 `action`：执行中只显示标题、说明和进度，没有图标和按钮（没有可选的东西）。
    * 成功自己关；失败与普通确认框一样停在原地，可以重试或关掉。
@@ -99,6 +101,7 @@ function Dialog({ request, onDone }: { request: Pending; onDone: () => void }) {
   // StrictMode 会把挂载的 effect 跑两遍，更新不能执行两次
   const started = useRef(false)
   const [error, setError] = useState<string | null>(null)
+  const [message, setMessage] = useState(request.message)
 
   /** 只有进度的样子，见 `autoStart`。 */
   const progressOnly = busy && !!request.autoStart
@@ -110,11 +113,11 @@ function Dialog({ request, onDone }: { request: Pending; onDone: () => void }) {
   // 活跑起来之后 Esc 不再关闭，关掉只会让用户以为取消了
   useFocusTrap(boxRef, () => { if (!busy) finish(false) })
 
-  const run = async (action: () => Promise<void>) => {
+  const run = async (action: NonNullable<ConfirmRequest['action']>) => {
     setBusy(true)
     setError(null)
     try {
-      await action()
+      await action(setMessage)
       finish(true)
     } catch (err) {
       setError(toErrorMessage(err))
@@ -157,7 +160,7 @@ function Dialog({ request, onDone }: { request: Pending; onDone: () => void }) {
             )}
             <div>
               <div className="dialog-title">{request.title}</div>
-              <div className="dialog-message">{request.message}</div>
+              <div className="dialog-message">{message}</div>
             </div>
           </div>
 
@@ -218,11 +221,24 @@ function Dialog({ request, onDone }: { request: Pending; onDone: () => void }) {
 export function useConfirm() {
   const [pending, setPending] = useState<Pending | null>(null)
   const seq = useRef(0)
+  const current = useRef<Pending | null>(null)
+  const waiting = useRef<Pending[]>([])
+
+  const show = useCallback((p: Pending | null) => {
+    current.current = p
+    setPending(p)
+  }, [])
 
   const confirm = useCallback(
     (request: ConfirmRequest) =>
-      new Promise<boolean>((resolve) => setPending({ ...request, resolve, id: ++seq.current })),
-    [],
+      new Promise<boolean>((resolve) => {
+        const p = { ...request, resolve, id: ++seq.current }
+        // 已经有框开着就排队，不顶替：被顶掉的框 Promise 永远不结束，它的调用方（更新、提交）从此卡住；
+        // `autoStart` 的框还会在用户回答别的问题时自己跑起来（PR 262 review 第 1、5 条）
+        if (current.current) waiting.current.push(p)
+        else show(p)
+      }),
+    [show],
   )
 
   // key 不能省：一个框带着 `action` 跑完、紧接着 `await confirm(...)` 弹下一个（更新结束后
@@ -235,13 +251,14 @@ export function useConfirm() {
   // 只写编号时两个框会撞 key，React 每渲染一次就多留一层旧框、关不掉（2026-12-01 jkk 0.10.6 现场）。
   // 新加弹框 hook 也要带前缀，tests/vitest/dialogKeys.test.tsx 盯着这一条。
   //
-  // 关框只关自己：旧框执行中被新请求顶替时，它的 action 跑完仍会调 onDone，
-  // 无条件清空会把新框一起关掉、新框的 Promise 永远不结束（PR #49 Codex review #5）
+  // 关框只关自己（PR #49 Codex review #5），关掉之后轮到排队的下一个
   const dialog = pending ? (
     <Dialog
       key={`confirm-${pending.id}`}
       request={pending}
-      onDone={() => setPending((p) => (p?.id === pending.id ? null : p))}
+      onDone={() => {
+        if (current.current?.id === pending.id) show(waiting.current.shift() ?? null)
+      }}
     />
   ) : null
 
