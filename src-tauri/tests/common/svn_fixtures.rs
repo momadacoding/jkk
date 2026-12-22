@@ -62,6 +62,21 @@ pub fn file_url(p: &Path) -> String {
     }
 }
 
+/// 在 `path`（`PATH` 的写法）列出的目录里找 LuaJIT，返回本机形式的绝对路径。
+/// 不借 `sh` 的 `command -v`：Windows 上它给出 `/c/...`，`Command` 起不来。
+pub fn luajit_in(path: &std::ffi::OsStr) -> Option<String> {
+    let name = format!("luajit{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(path)
+        .map(|d| d.join(&name))
+        .find(|p| p.is_absolute() && p.is_file())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// PATH 上的 LuaJIT；没装返回 `None`，用真 LuaJIT 的用例据此跳过。
+pub fn luajit_on_path() -> Option<String> {
+    luajit_in(&std::env::var_os("PATH")?)
+}
+
 impl SvnFixture {
     pub fn path(&self) -> &Path {
         self.dir.path()

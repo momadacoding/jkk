@@ -406,6 +406,35 @@ describe('GroupCommitDialog：语法与名字依赖', () => {
     await waitFor(() => expect(vi.mocked(request.preview).mock.calls.length).toBe(before + 1))
   })
 
+  it('设置 LuaJIT 失败：错误滚进视野；换组后旧错误不留着', async () => {
+    // jsdom 没有实现 scrollIntoView，挂一个桩记下谁被滚到了
+    const proto = Element.prototype as { scrollIntoView?: (this: Element) => void }
+    const original = proto.scrollIntoView
+    const seen: Element[] = []
+    proto.scrollIntoView = function () {
+      seen.push(this)
+    }
+    try {
+      setup({
+        setLuajit: vi.fn(async () => {
+          throw new Error('git.exe 不像是 LuaJIT')
+        }),
+      })
+      fireEvent.click(await screen.findByRole('button', { name: '设置 LuaJIT…' }))
+      fireEvent.change(screen.getByLabelText('LuaJIT 路径'), { target: { value: 'C:/git.exe' } })
+      fireEvent.click(screen.getByRole('button', { name: '保存' }))
+      expect(seen).toContain(await screen.findByText(/不像是 LuaJIT/))
+      // 换组会重新预检、重新挂载这一段：旧错误还在的话会把新一组的「检查」滚走
+      fireEvent.click(group('featureB'))
+      await screen.findByText('✓ 文本依赖：没有冲突')
+      expect(screen.queryByText(/不像是 LuaJIT/)).toBeNull()
+      expect((screen.getByLabelText('LuaJIT 路径') as HTMLInputElement).value).toBe('C:/git.exe')
+    } finally {
+      if (original) proto.scrollIntoView = original
+      else delete proto.scrollIntoView
+    }
+  })
+
   it('已配 LuaJIT：写出路径，可以清除', async () => {
     const setLuajit = vi.fn(async () => null)
     setup({

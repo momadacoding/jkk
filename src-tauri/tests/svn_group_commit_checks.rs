@@ -18,7 +18,7 @@ use app_lib::engine::svn_group_names::{check_names_with_budget, NamesInput, GREP
 use app_lib::engine::svn_journal;
 use app_lib::engine::tsvn_hooks::HookHealth;
 use std::collections::BTreeSet;
-use svn_fixtures::{hybrid_with_colleague_exts, svn_cmd, SvnFixture};
+use svn_fixtures::{hybrid_with_colleague_exts, luajit_on_path, svn_cmd, SvnFixture};
 
 fn git(fx: &SvnFixture, args: &[&str]) -> String {
     run_git(&fx.wc_str(), args).unwrap().trim().to_string()
@@ -232,14 +232,9 @@ fn a_split_that_breaks_csharp_reports_a_line_range() {
 
 #[test]
 fn luajit_is_the_judge_when_configured() {
-    let lj = std::process::Command::new("sh")
-        .args(["-c", "command -v luajit"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    if lj.is_empty() {
+    let Some(lj) = luajit_on_path() else {
         return; // 没装 LuaJIT 的机器跳过（svn_group_luajit.rs 里有不依赖它的用例）
-    }
+    };
     let (fx, ca, _) = split_breaks_lua();
     app_lib::engine::svn_config::set_luajit(&fx.wc_str(), &lj).unwrap();
     let p = preview(&fx, &[&ca]);

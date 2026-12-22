@@ -6,27 +6,39 @@
 mod svn_fixtures;
 
 use app_lib::engine::svn_config::{config_path, read_config, set_luajit};
-use app_lib::engine::svn_group_luajit::{
-    luajit_check, luajit_check_timeout, luajit_version, Luajit,
-};
+#[cfg(unix)]
+use app_lib::engine::svn_group_luajit::luajit_check_timeout;
+use app_lib::engine::svn_group_luajit::{luajit_check, luajit_version, Luajit};
 use app_lib::engine::svn_group_syntax::{check_contents, SyntaxTool};
+#[cfg(unix)]
 use std::process::Command;
 use std::time::Duration;
-use svn_fixtures::hybrid_with_colleague;
+use svn_fixtures::{hybrid_with_colleague, luajit_in, luajit_on_path};
 use tempfile::TempDir;
 
 fn real_luajit() -> Option<String> {
-    let out = Command::new("sh")
-        .args(["-c", "command -v luajit"])
-        .output()
-        .ok()?;
-    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if p.is_empty() {
+    let p = luajit_on_path();
+    if p.is_none() {
         eprintln!("跳过：PATH 上没有 luajit");
-        None
-    } else {
-        Some(p)
     }
+    p
+}
+
+/// 找到的路径要能直接交给 `set_luajit`：本机形式的绝对路径。原先用 `sh -c "command -v luajit"`，
+/// Windows 上给的是 `/c/...`，起不来也不算绝对路径，装了 LuaJIT 反而会红。
+#[test]
+fn the_lookup_gives_a_native_absolute_path() {
+    let d = TempDir::new().unwrap();
+    let (empty, bin) = (d.path().join("empty"), d.path().join("bin 目录"));
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join(format!("luajit{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&exe, "").unwrap();
+    let path = std::env::join_paths([&empty, &bin]).unwrap();
+    let found = luajit_in(&path).unwrap();
+    assert_eq!(std::path::Path::new(&found), exe);
+    assert!(std::path::Path::new(&found).is_absolute());
+    assert_eq!(luajit_in(empty.as_os_str()), None);
 }
 
 #[cfg(unix)]

@@ -133,6 +133,8 @@ export function GroupCommitDialog({
       setExpanded(new Set())
       setAcknowledged(false)
       setPreviewError(null)
+      // 「检查」区会重新挂载：上次保存 LuaJIT 的错误留着的话，会再滚过去一次，把新的检查结果滚走
+      setLuajitEdit((e) => (e.error === null ? e : { ...e, error: null }))
       if (commits.length === 0) return
       request
         .preview(commits)
@@ -615,7 +617,8 @@ function LuajitSetting({
             )}
           </div>
           {edit.version && <div className="gc-ok">{edit.version}</div>}
-          {edit.error && <div className="dlg-warning">{edit.error}</div>}
+          {/* 上面有警告、提示时设置行常停在可视区底边，错误不滚过来就看不到 */}
+          {edit.error && <Reveal className="dlg-warning">{edit.error}</Reveal>}
           <div className="dlg-note">
             只在项目运行在 LuaJIT 上时设置：jkk 不会自己用 PATH 上的 luajit，Lua 5.3 起的写法会被它判成错误。
           </div>

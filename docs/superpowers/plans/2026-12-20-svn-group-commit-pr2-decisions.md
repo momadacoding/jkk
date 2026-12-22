@@ -190,3 +190,24 @@
 
 - **偏离计划**（由第 7 条引出）：计划写「有效路径保存」，没限定绝对路径。现在只收绝对路径，界面上「选择…」给的就是绝对路径。
 - 是否满足 AGENTS.md §4.1「独立于实现者」：review 由实现会话发起、另一个 agent 执行，请合并前的 reviewer 判断。
+
+## Windows 实机验证（2026-12-22）
+
+在 Windows 11 上补上面「待用户机器」的各项，用提交 e705344：
+
+- MSVC 编三个 tree-sitter crate 通过；全部测试冷编译 4 分 10 秒（`-j 4`，机器上同时有别的编译）。没有量 master，「多出的时间」仍不知道。
+- `cargo test` 全量：149 个测试程序，3028 条通过、1 条失败、6 条忽略。失败的是 `svn_group_commit_probe` 的
+  `step3_info_and_status_in_a_mixed_working_copy`：Windows 的 svn XML 写 `Code\A.cs`，断言找 `Code/A.cs`。本 PR 没改这个文件，这里不修。
+- `pnpm test:layout` 在 Windows Edge 上 329 条通过。
+- `pnpm tauri dev` + 临时 fixture 混合仓库：用例 17、18、勾选后提交、提交后自动跟进都对；`svn_set_luajit` 参数对得上，
+  四种坏路径都拒绝且配置不变；选文件框能弹出、能取消。
+- 性能（debug 构建）：L1 约 0.17 秒，L2 约 2.74 秒，合计约 2.9 秒。
+- **仍未验证**：真 LuaJIT 在 Windows 上的检查（含 stderr 的编码），机器上没装。
+
+验证发现三处，已修：
+
+| # | 问题 | 处理 |
+|---|---|---|
+| 1 | `luajit_check_timeout` 只有 Unix 用例用，Windows 上 clippy 报未使用的导入 | 导入加 `#[cfg(unix)]` |
+| 2 | 找 LuaJIT 用 `sh -c "command -v luajit"`，Windows 上得到 `/c/...`，装了 LuaJIT 反而会红 | 改成自己按 PATH 找，返回本机绝对路径（`svn_fixtures::luajit_in`）；用例 `the_lookup_gives_a_native_absolute_path` |
+| 3 | 有警告、提示时，保存 LuaJIT 失败的错误落在右栏可视区外 | 错误用 `Reveal` 滚进视野；重新预检时清掉旧错误，免得换组后又滚过去。组件测试一条，`tests/layout/luajit.layout.ts` 两条，都先确认会红 |
