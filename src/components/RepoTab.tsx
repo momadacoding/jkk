@@ -146,7 +146,7 @@ import { useAutoFetch } from './useAutoFetch'
 import type { TabStatus } from '../engine/autoFetch'
 import { mergeRiskConfirm, triggersMerge } from '@/engine/mergeDrivers'
 import { useConfirm } from './ConfirmDialog'
-import { save } from '@tauri-apps/plugin-dialog'
+import { open as openFileDialog, save } from '@tauri-apps/plugin-dialog'
 import type { CommitNode, Worktree } from '../engine/types'
 import { commitBeforeFollowWarning } from '@/engine/svnCommitGuard'
 import {
@@ -1523,6 +1523,10 @@ export function RepoTab({
       }
     },
     show: (request) => setGroupCommit({ id: ++groupCommitSeq.current, request }),
+    pickFile: async () => {
+      const picked = await openFileDialog({ directory: false, multiple: false, title: '选择 LuaJIT 可执行文件' })
+      return typeof picked === 'string' ? picked : null
+    },
   })
   groupCommitRef.current = (group) => void openGroupCommit(group)
 

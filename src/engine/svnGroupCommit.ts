@@ -23,6 +23,38 @@ export interface GroupFile {
   targetBlob: string
 }
 
+/** 后端 `SyntaxIssue`：L1 发现拆开后解析不了的一处。 */
+export interface SyntaxIssue {
+  path: string
+  /** 1 起。`endLine > line` 时 tree-sitter 只给得出一个范围（括号或块不配对）。 */
+  line: number
+  endLine: number
+  /** 不含路径：「第 2 行的 function 没有对应的 end」。 */
+  message: string
+  source: 'luajit' | 'treeSitter'
+}
+
+/** 后端 `NameDependency`：L2 发现这一组新用到的名字只在（或也在）别的组里定义。 */
+export interface NameDependency {
+  name: string
+  /** 定义处的写法（`Util.NewFromB`），只用于显示。 */
+  qualified: string
+  usedIn: string
+  usedLine: number
+  definedIn: string
+  /** 加它的那个留在本地的提交。只有高置信的才查，查不到为 null。 */
+  definedBy: { oid: string; summary: string } | null
+  /** 除这一组新加的之外还有几处同名：0 是警告，否则是提示。 */
+  elsewhere: number
+}
+
+/** 后端 `Unchecked`：某一层没查成。 */
+export interface Unchecked {
+  layer: 'syntax' | 'names' | string
+  reason: string
+  files: string[]
+}
+
 /** 后端 `Blocker`（`tag = "kind"`，变体名 camelCase）。 */
 export type Blocker =
   | { kind: 'textConflict'; commit: string; files: string[] }
@@ -33,6 +65,7 @@ export type Blocker =
   | { kind: 'baselineBehind'; files: string[] }
   | { kind: 'stale'; files: string[] }
   | { kind: 'eolRuleMissing' }
+  | { kind: 'syntaxError'; issues: SyntaxIssue[] }
 
 /** 后端 `GroupCommitPreview`。`blockers` 空 = 可以提交。 */
 export interface GroupCommitPreview {
@@ -43,6 +76,17 @@ export interface GroupCommitPreview {
   targetTree: string | null
   files: GroupFile[]
   blockers: Blocker[]
+  /** L2 高置信：要勾「我确认没有依赖」才能提交。 */
+  warnings: NameDependency[]
+  /** L2 低置信：只提示。 */
+  hints: NameDependency[]
+  unchecked: Unchecked[]
+  /** L1 用什么查的；`notNeeded`：这一组没改 `.lua` / `.cs`，不显示这一层。 */
+  syntaxTool: 'luajit' | 'treeSitter' | 'notNeeded'
+  /** L1 查过的文件数。 */
+  syntaxChecked: number
+  /** 这个仓库配的 LuaJIT 路径，没配为 null。 */
+  luajit: string | null
 }
 
 /** 后端 `GroupCommitExpect`：用户确认时看到的事实，锁内重算后逐项比。 */
@@ -54,6 +98,8 @@ export interface GroupCommitExpect {
   /** 与预览的 `files` 同序的路径。 */
   files: string[]
   message: string
+  /** 勾「我确认没有依赖」时看到的警告（{@link warningKey}）；后端在锁内重算后逐条核对。 */
+  acknowledged: string[]
 }
 
 export interface NotRestored {
@@ -214,7 +260,62 @@ export function describeBlocker(b: Blocker): BlockerView {
         text: '这个仓库还没装行尾规则，按组提交写文件、核对磁盘都依赖它。先按横幅重建基线。',
         files: [],
       }
+    case 'syntaxError':
+      return {
+        text:
+          `${SYNTAX_BLOCKED}：只含这一组改动的版本解析不了（分支上的完整版本没问题），` +
+          '多半是这一组用到了别的组补上的代码。把相关的提交并到这一组，或者先提交另一组。',
+        files: [],
+      }
   }
+}
+
+/** L1 拦住时的标题。 */
+export const SYNTAX_BLOCKED = '语法：拆开后有文件解析不了'
+/** L2 警告的标题。 */
+export const DEPENDENCY_TITLE = '可能依赖别的组'
+/** L2 警告的勾选框。 */
+export const ACK_LABEL = '我确认没有依赖'
+/** 未检查的前缀。 */
+export const UNCHECKED_PREFIX = '没有检查：'
+
+/** 与后端 `NameDependency::key` 一致：`名字 + \0 + usedIn`。 */
+export function warningKey(w: NameDependency): string {
+  return `${w.name}\0${w.usedIn}`
+}
+
+function sourceLabel(source: SyntaxIssue['source']): string {
+  return source === 'luajit' ? 'LuaJIT' : 'tree-sitter'
+}
+
+/** 「main.lua 第 2 行的 function 没有对应的 end（LuaJIT）」。 */
+export function describeSyntaxIssue(i: SyntaxIssue): string {
+  return `${i.path} ${i.message}（${sourceLabel(i.source)}）`
+}
+
+/** 「main.lua 第 12 行用了 Util.NewFromB，它在 5d6e7f8「[featureB] …」里定义」。 */
+export function describeDependency(w: NameDependency): string {
+  const where = w.definedBy
+    ? `${shortOid(w.definedBy.oid)}「${w.definedBy.summary}」`
+    : `${w.definedIn} `
+  return `${w.usedIn} 第 ${w.usedLine} 行用了 ${w.qualified}，它在 ${where}里定义`
+}
+
+/** 提示（低置信）一行：在依赖的说法后面补上别处有几处同名。 */
+export function describeHint(w: NameDependency): string {
+  return `${w.usedIn} 第 ${w.usedLine} 行用了 ${w.qualified}（${w.definedIn} 里有定义），别处另有 ${w.elsewhere} 处同名`
+}
+
+/** 「检查」区里 L1 那一行在没有阻断时的说法；`null`：这一组没改 `.lua` / `.cs`，不显示。 */
+export function syntaxOkText(p: GroupCommitPreview): string | null {
+  if (p.syntaxTool === 'notNeeded') return null
+  const tool = p.syntaxTool === 'luajit' ? 'LuaJIT' : 'tree-sitter'
+  return `✓ 语法：${p.syntaxChecked} 个文件都能解析（${tool}）`
+}
+
+/** 没有阻断，且有警告时已勾选。 */
+export function canSubmit(p: GroupCommitPreview, acknowledged: boolean): boolean {
+  return p.blockers.length === 0 && (p.warnings.length === 0 || acknowledged)
 }
 
 /**
@@ -224,20 +325,26 @@ export function commitBlockedReason(
   preview: GroupCommitPreview | null,
   selected: number,
   message: string,
+  acknowledged = false,
 ): string | null {
   if (selected === 0) return '至少选一个提交'
   if (!preview) return '正在检查…'
   if (preview.blockers.length > 0) return '先处理「检查」里的问题'
+  if (!canSubmit(preview, acknowledged)) return `先确认「${DEPENDENCY_TITLE}」`
   if (!preview.targetTree || preview.files.length === 0) return '没有要提交的文件'
   if (message.trim() === '') return '写一句提交说明'
   return null
 }
 
-/** 确认时交给后端的 `expect`。调用方先用 {@link commitBlockedReason} 确认可以提交。 */
+/**
+ * 确认时交给后端的 `expect`。调用方先用 {@link commitBlockedReason} 确认可以提交。
+ * `acknowledged`：用户勾了「我确认没有依赖」，把当前全部警告的键交上去。
+ */
 export function expectFromPreview(
   commits: string[],
   preview: GroupCommitPreview,
   message: string,
+  acknowledged = false,
 ): GroupCommitExpect {
   return {
     commits,
@@ -246,6 +353,7 @@ export function expectFromPreview(
     targetTree: preview.targetTree ?? '',
     files: preview.files.map((f) => f.path),
     message,
+    acknowledged: acknowledged ? preview.warnings.map(warningKey) : [],
   }
 }
 

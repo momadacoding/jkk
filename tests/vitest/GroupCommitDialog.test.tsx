@@ -6,6 +6,7 @@ import type {
   GroupCandidate,
   GroupCommitOutcome,
   GroupCommitPreview,
+  NameDependency,
 } from '@/engine/svnGroupCommit'
 
 const oid = (s: string) => s.padEnd(40, '0')
@@ -34,6 +35,12 @@ const ok = (commits: string[]): GroupCommitPreview => ({
     { path: 'Code/A.lua', status: 'A', headBlob: 'h2', targetBlob: 't2' },
   ],
   blockers: [],
+  warnings: [],
+  hints: [],
+  unchecked: [],
+  syntaxTool: 'treeSitter',
+  syntaxChecked: 2,
+  luajit: null,
 })
 
 function deferred<T>() {
@@ -58,6 +65,8 @@ function setup(over: Partial<GroupCommitRequest> = {}) {
     })),
     follow: vi.fn(async () => {}),
     compare: vi.fn(() => null),
+    setLuajit: vi.fn(async () => 'LuaJIT 2.1.1703358377'),
+    pickLuajit: vi.fn(async () => null),
     ...over,
   }
   const onClose = vi.fn()
@@ -169,6 +178,7 @@ describe('GroupCommitDialog', () => {
       targetTree: oid('tree-2'),
       files: ['Code/main.lua', 'Code/A.lua'],
       message: '[featureA]\n- 加入口按钮\n- 入口按钮文案',
+      acknowledged: [],
     })
     expect(screen.getAllByText('正在提交…').length).toBeGreaterThan(0)
     expect((screen.getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(true)
@@ -278,5 +288,141 @@ describe('GroupCommitDialog：长阻断清单', () => {
     expect(screen.queryByText('Code/F8.lua')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '展开其余 12 个' }))
     expect(screen.getByText('Code/F19.lua')).toBeTruthy()
+  })
+})
+
+// —— PR2：L1 / L2 与 LuaJIT 设置 ——
+
+const dep = (name: string, over: Partial<NameDependency> = {}): NameDependency => ({
+  name,
+  qualified: `Util.${name}`,
+  usedIn: 'Code/main.lua',
+  usedLine: 12,
+  definedIn: 'Code/Util.lua',
+  definedBy: { oid: oid('5d6e7f8'), summary: '[featureB] 工具函数' },
+  elsewhere: 0,
+  ...over,
+})
+
+describe('GroupCommitDialog：语法与名字依赖', () => {
+  it('语法阻断：主按钮不可用，列出文件与行号', async () => {
+    setup({
+      preview: vi.fn(async (c: string[]) => ({
+        ...ok(c),
+        blockers: [
+          {
+            kind: 'syntaxError' as const,
+            issues: [
+              {
+                path: 'Code/main.lua',
+                line: 2,
+                endLine: 2,
+                message: '第 2 行的 function 没有对应的 end',
+                source: 'luajit' as const,
+              },
+            ],
+          },
+        ],
+        unchecked: [{ layer: 'names', reason: '语法有错，名字依赖没查', files: [] }],
+      })),
+    })
+    await screen.findByText('Code/main.lua 第 2 行的 function 没有对应的 end（LuaJIT）')
+    expect(screen.getByText(/语法：拆开后有文件解析不了/)).toBeTruthy()
+    expect(screen.getByText('没有检查：语法有错，名字依赖没查')).toBeTruthy()
+    expect(screen.queryByText(/✓ 语法/)).toBeNull()
+    expect(commitButton().disabled).toBe(true)
+  })
+
+  it('有警告：勾选前不能提交，勾选后可以；提交时带上警告的键；重新预检后勾选清空', async () => {
+    const preview = vi.fn(async (c: string[]) => ({ ...ok(c), warnings: [dep('NewFromB')] }))
+    const { request } = setup({ preview })
+    await screen.findByText('Code/main.lua 第 12 行用了 Util.NewFromB，它在 5d6e7f8「[featureB] 工具函数」里定义')
+    expect(screen.getByText(/可能依赖别的组（1）/)).toBeTruthy()
+    expect(commitButton().disabled).toBe(true)
+    expect(screen.getByText('先确认「可能依赖别的组」')).toBeTruthy()
+    const ack = screen.getByRole('checkbox', { name: '我确认没有依赖' }) as HTMLInputElement
+    fireEvent.click(ack)
+    expect(commitButton().disabled).toBe(false)
+    // 改勾选 → 重新预检 → 勾选清空
+    fireEvent.click(screen.getByRole('checkbox', { name: /入口按钮文案/ }))
+    await waitFor(() => expect(preview).toHaveBeenCalledTimes(2))
+    await screen.findByText(/可能依赖别的组（1）/)
+    expect((screen.getByRole('checkbox', { name: '我确认没有依赖' }) as HTMLInputElement).checked).toBe(false)
+    fireEvent.click(screen.getByRole('checkbox', { name: '我确认没有依赖' }))
+    fireEvent.click(commitButton())
+    await waitFor(() => expect(request.commit).toHaveBeenCalled())
+    expect(vi.mocked(request.commit).mock.calls[0][0].acknowledged).toEqual(['NewFromB\u0000Code/main.lua'])
+  })
+
+  it('提示默认折叠只显示条数，展开后逐条列出；不需要勾选', async () => {
+    setup({
+      preview: vi.fn(async (c: string[]) => ({
+        ...ok(c),
+        hints: [dep('Show', { qualified: 'B:Show', definedIn: 'Code/B.lua', elsewhere: 2, definedBy: null })],
+      })),
+    })
+    const toggle = await screen.findByRole('button', { name: /另有 1 处同名，多半无关/ })
+    expect(screen.queryByText(/B:Show/)).toBeNull()
+    expect(commitButton().disabled).toBe(false)
+    fireEvent.click(toggle)
+    expect(screen.getByText('Code/main.lua 第 12 行用了 B:Show（Code/B.lua 里有定义），别处另有 2 处同名')).toBeTruthy()
+  })
+
+  it('语法通过时写用什么查的；每条没检查都显示', async () => {
+    setup({
+      preview: vi.fn(async (c: string[]) => ({
+        ...ok(c),
+        unchecked: [
+          { layer: 'syntax', reason: 'LuaJIT 没用上（起不来），Lua 文件的语法只用 tree-sitter 查了', files: [] },
+          { layer: 'names', reason: '文件超过 4 MiB，没有解析', files: ['Code/Big.lua'] },
+        ],
+      })),
+    })
+    await screen.findByText('✓ 语法：2 个文件都能解析（tree-sitter）')
+    expect(screen.getByText('没有检查：LuaJIT 没用上（起不来），Lua 文件的语法只用 tree-sitter 查了')).toBeTruthy()
+    expect(screen.getByText(/没有检查：文件超过 4 MiB/)).toBeTruthy()
+    expect(screen.getByText('Code/Big.lua')).toBeTruthy()
+  })
+
+  it('设置 LuaJIT：保存成功显示版本并重新预检；失败显示后端的话、不收起', async () => {
+    const setLuajit = vi
+      .fn<(p: string) => Promise<string | null>>()
+      .mockRejectedValueOnce({ code: 'svn_group_luajit', message: '/usr/bin/git 不像是 LuaJIT' })
+      .mockResolvedValueOnce('LuaJIT 2.1.1703358377')
+    const pickLuajit = vi.fn(async () => '/opt/luajit/bin/luajit')
+    const { request } = setup({ setLuajit, pickLuajit })
+    fireEvent.click(await screen.findByRole('button', { name: '设置 LuaJIT…' }))
+    const input = screen.getByLabelText('LuaJIT 路径') as HTMLInputElement
+    fireEvent.change(input, { target: { value: '/usr/bin/git' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await screen.findByText(/不像是 LuaJIT/)
+    expect(screen.getByLabelText('LuaJIT 路径')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '选择…' }))
+    await waitFor(() => expect(input.value).toBe('/opt/luajit/bin/luajit'))
+    const before = vi.mocked(request.preview).mock.calls.length
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await screen.findByText('LuaJIT 2.1.1703358377')
+    expect(setLuajit).toHaveBeenLastCalledWith('/opt/luajit/bin/luajit')
+    await waitFor(() => expect(vi.mocked(request.preview).mock.calls.length).toBe(before + 1))
+  })
+
+  it('已配 LuaJIT：写出路径，可以清除', async () => {
+    const setLuajit = vi.fn(async () => null)
+    setup({
+      setLuajit,
+      preview: vi.fn(async (c: string[]) => ({ ...ok(c), syntaxTool: 'luajit' as const, luajit: '/opt/luajit' })),
+    })
+    await screen.findByText('✓ 语法：2 个文件都能解析（LuaJIT）')
+    expect(screen.getByText(/语法用 LuaJIT 查（\/opt\/luajit）/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '更改 LuaJIT…' }))
+    fireEvent.click(screen.getByRole('button', { name: '清除' }))
+    await waitFor(() => expect(setLuajit).toHaveBeenCalledWith(''))
+  })
+
+  it('这一组没改 .lua / .cs：不显示语法那一行与 LuaJIT 设置', async () => {
+    setup({ preview: vi.fn(async (c: string[]) => ({ ...ok(c), syntaxTool: 'notNeeded' as const, syntaxChecked: 0 })) })
+    await screen.findByText('✓ 文本依赖：没有冲突')
+    expect(screen.queryByText(/✓ 语法/)).toBeNull()
+    expect(screen.queryByRole('button', { name: '设置 LuaJIT…' })).toBeNull()
   })
 })

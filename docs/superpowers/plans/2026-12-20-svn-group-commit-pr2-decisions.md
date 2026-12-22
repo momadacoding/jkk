@@ -13,8 +13,8 @@
 | 3 L1 LuaJIT 与路径设置 | 完成 | `svn_group_luajit.rs`、`svn_config.rs`（`luajit`、`set_luajit`）、`commands/svn_sync.rs`、`lib.rs`、`tests/svn_group_luajit.rs` | 9 条 + LuaJIT 裁决的 fixture 1 条通过；`commands_are_async` 通过 |
 | 4 L2 名字依赖 | 完成 | `svn_group_names.rs`、`svn_group_commit.rs`（新字段、接入）、`tests/svn_group_names.rs`、`tests/svn_group_commit_checks.rs` | 纯函数 7 条、fixture 用例 18 的六种情形与白名单外不算通过 |
 | 5 提交前核对警告 | 完成 | `svn_group_commit.rs`（`acknowledged`、`verify_expect`）、`tests/svn_group_commit_checks.rs` | 4 条通过；PR1 的三个测试文件 80 条照旧通过 |
-| 6 前端 | 未开始 | | |
-| 7 收尾 | 未开始 | | |
+| 6 前端 | 完成 | `src/engine/svnGroupCommit.ts`、`src/store/repoStore.ts`、`src/components/GroupCommitDialog.tsx`、`svnGroupCommitFlow.ts`、`RepoTab.tsx`、`src/styles.css`、`tests/layout/{scenarios.ts,harness.tsx}`、三个 vitest 文件 | `pnpm build` 通过；`pnpm test` 2644 条通过；`pnpm test:layout` 329 条通过（Linux 上的有头 Edge，见下） |
+| 7 收尾 | 完成（Windows 实机待用户） | `tests/svn_group_checks_perf.rs`、`README.md`、`THIRD_PARTY_NOTICES.md`、本文件 | 两侧全量见下；Windows 上的 MSVC 编译与 `pnpm tauri dev` 待用户机器 |
 
 ## 写计划时（2026-12-20）
 
@@ -135,3 +135,39 @@
 - 错误文案列出没确认的名字与文件，前端照 PR1 的处理回到确认视图重新预检。
 - **为什么安全**：拒绝发生在 G0（锁内、journal 之前），用例核对了磁盘、分支、SVN revision、journal 都没变。不信前端传来的「已勾选」，
   只认逐条的键（Review Focus 3）。
+
+## Task 6 前端
+
+- 与计划一致：类型逐字对应后端；`warningKey`、`describeSyntaxIssue`、`describeDependency`、`canSubmit`；`svnSetLuajit` 的参数名 `luajit`
+  与后端 `svn_set_luajit(path, luajit)` 对齐（AGENTS.md §7.3，Tauri 命令签名的实机验证见 Task 7）。
+- **偏离计划**：另加 `describeHint`（提示一行要多写「别处另有 N 处同名」）与 `syntaxOkText`（「✓ 语法：N 个文件都能解析（…）」）。
+  `commitBlockedReason`、`expectFromPreview` 加一个可选参数 `acknowledged`（默认 false），PR1 的调用不变。
+- **偏离计划**：「选择…」用 `@tauri-apps/plugin-dialog` 的 `open`，但不在 `svnGroupCommitFlow` 里直接调：流程是不依赖 Tauri 的纯模块（有 node 环境的测试），
+  所以 `pickFile` 从 `RepoTab` 注入，`GroupCommitRequest` 多 `setLuajit` / `pickLuajit` 两个字段。`dialog:allow-open` 已在 capabilities 里。
+- **计划没写的坑**：保存 LuaJIT 成功后要重新预检，而预检期间「检查」区整个收起（`preview` 置空），设置行的状态（展开、路径、版本行、错误）放在行里会丢。
+  组件测试抓到了：状态提到框里（`luajitEdit`），行只负责显示。
+- 勾选「我确认没有依赖」每次重新预检都清空（警告可能变了）；提交时把**当前全部**警告的键交上去，后端逐条核对。
+- 语法阻断复用 PR1 的阻断清单：清单下面列的是「文件 第几行 …（LuaJIT / tree-sitter）」而不是文件名，同样先列 8 条、其余折起。
+- 布局：新增两个超长场景 `group-commit-checks-long`（20 条语法问题、30 条警告、200 条提示点开、5 条没检查、超长路径与名字）、
+  `group-commit-luajit-long`（30 条警告、超长 LuaJIT 路径、设置行点开）。后端在语法有错时不查名字，前一个场景两样同时铺满只为量最坏的长度。
+- **验证环境**：`pnpm test:layout` 在 Linux 容器里跑的是 Linux 版 Microsoft Edge（`playwright install msedge`），有头窗口开在 `xvfb-run` 的虚拟显示上，
+  不是 headless。与 Windows 上的 Edge / WebView2 字体、滚动条可能不同，Windows 上再跑一次为准。另截了两张新场景的图人工看过：
+  警告、勾选框、提示、没检查、LuaJIT 设置行都在右栏里滚得到，按钮条与说明不被挤走。
+
+## Task 7 收尾
+
+- **性能**（`cargo test --test svn_group_checks_perf -- --ignored --nocapture`，6000 个 `.lua`、F = 20、U = 30、20 条警告，Linux 容器，**debug 构建**）：
+  L1 约 0.09 秒；L2 约 2.6 秒，其中整棵 T 上的一条 `git grep` 约 0.34 秒；合计约 2.7 秒，在计划的 3 秒预算内。
+  L2 的大头是给 20 条警告各跑一次 `git log -S` 找「是谁加的」（逐个名字，`-S` 只收一个字符串）。实际预检多半 0–3 条警告，这部分随之缩小。
+  release 构建：L1 约 0.09 秒，L2 约 2.2 秒（一条 `git grep` 约 0.43 秒），合计约 2.3 秒；时间都花在起 git 进程上，不在解析。
+  在预算内，算法没有改。
+- 两侧全量（Linux 容器）：
+  - 前端：`pnpm build` 通过；`pnpm test` 136 个文件 2644 条通过；`pnpm test:layout` 329 条通过。
+  - Rust：`cargo fmt --check` 通过；`cargo clippy`（排除 Linux 上编不过的 `svn_recheck_wcdb`）只剩 master 原有的 Linux 告警
+    （`git_remote.rs`、`external_launch.rs`、`svn_sync_check.rs` 里只在 Windows 用到的测试函数）；`cargo test` 与 master 基线比：
+    没有新增失败。全量第一遍抓到 `no_console_window::every_output_goes_through_the_timed_wrapper`（LuaJIT 的 `spawn()` 没走 `ProcTimer`），
+    已改：`run_deadline` 用 `ProcTimer` 从 spawn 计到 wait，并登记进 `SPAWN_ALLOWED`。
+- `THIRD_PARTY_NOTICES.md` 用 `node scripts/gen-notices.mjs` 重新生成（按 `x86_64-pc-windows-msvc` 过滤），257 → 262 个组件，多出的正是这 5 个 crate。
+- README「SVN 按组提交」补了三档结果、怎么设置 LuaJIT、为什么不用 PATH 上的 luajit、已知会漏的情况。
+- **待用户机器（Windows）**：MSVC 编三个 crate；`pnpm tauri dev` 里 `svn_set_luajit` 的参数真的通、选文件框、在临时 fixture 混合仓库上走用例 17、18；
+  冷编译多出的时间；Windows 上 LuaJIT stderr 的编码；`pnpm test:layout` 在 Windows Edge 上再跑一次。

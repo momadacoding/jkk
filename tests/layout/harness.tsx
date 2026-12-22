@@ -11,7 +11,7 @@ import { SplitLocalOnlyDialog } from '@/components/SplitLocalOnlyDialog'
 import { DeleteWorktreeDialog } from '@/components/DeleteWorktreeDialog'
 import { useDeliverDialog } from '@/components/DeliverDialog'
 import { GroupCommitDialog, type GroupCommitRequest } from '@/components/GroupCommitDialog'
-import type { Blocker, GroupCandidate, GroupCommitOutcome } from '@/engine/svnGroupCommit'
+import type { Blocker, GroupCandidate, GroupCommitOutcome, NameDependency } from '@/engine/svnGroupCommit'
 import { useFollowReportDialog } from '@/components/FollowReportDialog'
 import { useFollowConflictDialog } from '@/components/FollowConflictDialog'
 import { useSvnConflictsDialog } from '@/components/SvnConflictsDialog'
@@ -188,9 +188,12 @@ function Deliver({ fail = false }: { fail?: boolean }) {
  */
 function GroupCommit({
   blocked = false,
+  checks,
   outcome,
 }: {
   blocked?: boolean
+  /** PR2 的「检查」区铺满：`syntax` 时再加 20 条语法问题。 */
+  checks?: { syntax: boolean }
   outcome?: GroupCommitOutcome
 }) {
   const long = `${'featureLongGroupName'.repeat(4)}End`
@@ -214,6 +217,30 @@ function GroupCommit({
         { kind: 'stale', files: files.slice(160) },
       ]
     : []
+  const longName = `NewFrom${'VeryLongFeatureName'.repeat(6)}`
+  const dep = (i: number, elsewhere: number): NameDependency => ({
+    name: `${longName}${i}`,
+    qualified: `Util.${longName}${i}`,
+    usedIn: files[i % files.length],
+    usedLine: 100 + i,
+    definedIn: files[(i + 7) % files.length],
+    definedBy: elsewhere === 0 ? { oid: '5d6e7f8'.padEnd(40, '0'), summary: `[${long}] 加工具函数 ${i}` } : null,
+    elsewhere,
+  })
+  const checkBlockers: Blocker[] = checks?.syntax
+    ? [
+        {
+          kind: 'syntaxError',
+          issues: files.slice(0, 20).map((path, i) => ({
+            path,
+            line: i + 1,
+            endLine: i % 2 ? i + 40 : i + 1,
+            message: i % 2 ? `第 ${i + 1}–${i + 40} 行之间括号或块不配对` : `第 ${i + 1} 行的 function 没有对应的 end`,
+            source: i % 3 ? 'treeSitter' : 'luajit',
+          })),
+        },
+      ]
+    : []
   const request: GroupCommitRequest = {
     outcome,
     loadCandidates: () => Promise.resolve(candidates),
@@ -224,11 +251,25 @@ function GroupCommit({
         branch: 'work',
         targetTree: blocked ? null : `t${commits.length}`.padEnd(40, '0'),
         files: files.map((path, i) => ({ path, status: i % 7 ? 'M' : 'A', headBlob: 'x', targetBlob: 'y' })),
-        blockers,
+        blockers: [...blockers, ...checkBlockers],
+        warnings: checks ? Array.from({ length: 30 }, (_, i) => dep(i, 0)) : [],
+        hints: checks ? Array.from({ length: 200 }, (_, i) => dep(i + 30, (i % 5) + 1)) : [],
+        unchecked: checks
+          ? Array.from({ length: 5 }, (_, i) => ({
+              layer: i % 2 ? 'names' : 'syntax',
+              reason: `LuaJIT 没用上（${LONG_ERROR.slice(0, 120)}），Lua 文件的语法只用 tree-sitter 查了 ${i}`,
+              files: files.slice(i * 3, i * 3 + 3),
+            }))
+          : [],
+        syntaxTool: checks ? 'luajit' : 'treeSitter',
+        syntaxChecked: files.length,
+        luajit: checks ? `C:/Tools/${'very-long-directory-name/'.repeat(8)}luajit.exe` : null,
       }),
     commit: () => Promise.reject(new Error(LONG_ERROR)),
     follow: () => Promise.resolve(),
     compare: () => ({ label: 'Beyond Compare', open: () => Promise.resolve() }),
+    setLuajit: () => Promise.reject(new Error(LONG_ERROR)),
+    pickLuajit: () => Promise.resolve(null),
   }
   return <GroupCommitDialog request={request} onClose={noop} />
 }
@@ -550,6 +591,8 @@ const SCENES: Record<string, () => ReactNode> = {
   'deliver-short-error': () => <Deliver fail />,
   'group-commit-long-error': () => <GroupCommit />,
   'group-commit-blocked-long': () => <GroupCommit blocked />,
+  'group-commit-checks-long': () => <GroupCommit checks={{ syntax: true }} />,
+  'group-commit-luajit-long': () => <GroupCommit checks={{ syntax: false }} />,
   'group-commit-result-long': () => (
     <GroupCommit
       outcome={{

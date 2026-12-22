@@ -9,8 +9,8 @@
 //! LuaJIT 自己出问题（起不来、超时、退出码不是 0 / 1、stderr 看不懂）一律返回 `Err`，调用方退回
 //! tree-sitter 并写进「没有检查」，**不拦**。
 
-use crate::engine::proc;
 use crate::engine::svn_group_syntax::{SyntaxIssue, SOURCE_LUAJIT};
+use crate::engine::{perf, proc};
 use crate::error::{GitError, Result};
 use std::io::{Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
@@ -32,6 +32,7 @@ pub struct Luajit {
 
 /// 起 `cmd`，stdin 写入 `input` 后关闭，最多等 `timeout`，到点杀掉并报错。照 `svn_cli::wait_svn_deadline`：
 /// 读管道各开一个线程（不然输出写满管道缓冲区时双方互等），写 stdin 也单开线程。子进程随 jkk 一起结束。
+/// 要能中途结束进程，`proc::output` 做不到，所以自己 spawn，用 `ProcTimer` 从 spawn 计到 wait（记录模式看得到它）。
 fn run_deadline(
     mut cmd: Command,
     input: &[u8],
@@ -40,6 +41,7 @@ fn run_deadline(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let timer = perf::ProcTimer::start(&cmd);
     let mut child = cmd.spawn()?;
     proc::end_with_app(&child);
     let stdin = child.stdin.take();
@@ -79,13 +81,20 @@ fn run_deadline(
         if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(std::io::Error::new(
+            let e = std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("等了 {} 秒没有结束", timeout.as_secs()),
-            ));
+            );
+            if let Some(timer) = timer {
+                timer.finish(Err(&e));
+            }
+            return Err(e);
         }
         std::thread::sleep(Duration::from_millis(5));
     };
+    if let Some(timer) = timer {
+        timer.finish(Ok(&status));
+    }
     let _ = writer.join();
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
