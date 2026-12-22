@@ -42,6 +42,21 @@ pub fn reveal_target(root: &str, rel: &str) -> Result<Reveal> {
     Ok(Reveal::Open(folder))
 }
 
+/// macOS / Linux 上要启动的命令。不按平台条件编译，三个平台都能编译和测试到它。
+///
+/// macOS 一律用 `-R`（在 Finder 里选中，不打开）：`open Foo.app` 会运行这个程序，而
+/// `Foo.app` 在文件系统上只是个文件夹，可能来自别人的仓库。xdg-open 没有「选中」，打开所在的文件夹。
+pub fn unix_command(target: &Reveal, macos: bool) -> (&'static str, Vec<String>) {
+    let text = |path: &Path| path.display().to_string();
+    match target {
+        Reveal::Select(path) | Reveal::Open(path) if macos => {
+            ("open", vec!["-R".to_string(), text(path)])
+        }
+        Reveal::Select(path) => ("xdg-open", vec![text(path.parent().unwrap_or(path))]),
+        Reveal::Open(path) => ("xdg-open", vec![text(path)]),
+    }
+}
+
 /// 在文件管理器里定位 `root` 下的 `rel`，不等窗口关闭。
 pub fn reveal_in_file_manager(root: &str, rel: &str) -> Result<()> {
     let target = reveal_target(root, rel)?;
@@ -51,20 +66,7 @@ pub fn reveal_in_file_manager(root: &str, rel: &str) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let (program, args) = match &target {
-            #[cfg(target_os = "macos")]
-            Reveal::Select(path) => ("open", vec!["-R".to_string(), path.display().to_string()]),
-            #[cfg(target_os = "macos")]
-            Reveal::Open(path) => ("open", vec![path.display().to_string()]),
-            // xdg-open 没有「选中」：打开所在的文件夹
-            #[cfg(not(target_os = "macos"))]
-            Reveal::Select(path) => (
-                "xdg-open",
-                vec![path.parent().unwrap_or(path).display().to_string()],
-            ),
-            #[cfg(not(target_os = "macos"))]
-            Reveal::Open(path) => ("xdg-open", vec![path.display().to_string()]),
-        };
+        let (program, args) = unix_command(&target, cfg!(target_os = "macos"));
         crate::engine::launcher::spawn_detached(program, &args, None)
     }
 }

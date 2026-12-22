@@ -2,7 +2,7 @@
 //! 「在文件管理器中打开」：选中哪个路径。
 //! 不真的弹出文件管理器窗口，只测到启动之前。
 
-use app_lib::engine::reveal::{reveal_target, Reveal};
+use app_lib::engine::reveal::{reveal_target, unix_command, Reveal};
 use std::fs;
 
 #[test]
@@ -73,6 +73,33 @@ fn missing_repo_folder_is_an_error() {
     let gone = dir.path().join("gone");
     let err = reveal_target(gone.to_str().unwrap(), "a.txt").unwrap_err();
     assert_eq!(err.code, "reveal");
+}
+
+/// macOS 上 `open Foo.app` 会运行它：删掉的文件原来在 .app 里时，退到的「文件夹」就是这个程序。
+#[test]
+fn macos_never_opens_an_app_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("Foo.app");
+    fs::create_dir(&app).unwrap();
+
+    let target = reveal_target(dir.path().to_str().unwrap(), "Foo.app/gone.txt").unwrap();
+    assert_eq!(target, Reveal::Open(app.clone()));
+    let (program, args) = unix_command(&target, true);
+    assert_eq!(program, "open");
+    assert_eq!(args, ["-R".to_string(), app.display().to_string()]);
+}
+
+#[test]
+fn linux_opens_the_containing_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let root = dir.path().to_str().unwrap();
+
+    for file in ["a.txt", "gone.txt"] {
+        let (program, args) = unix_command(&reveal_target(root, file).unwrap(), false);
+        assert_eq!(program, "xdg-open");
+        assert_eq!(args, [dir.path().display().to_string()], "{file}");
+    }
 }
 
 /// 仓库路径来自 git，用的是正斜杠；Windows 的 shell API 只认反斜杠。
