@@ -1385,8 +1385,7 @@ fn abort_while_applying_the_stash_keeps_the_stash_for_the_user() {
 /// `checkout -f` 不碰它）挡住了放回你那份同名未跟踪文件。回退停在 `applying-stash`。
 ///
 /// 冲突用工作副本根（白名单的上级目录）上的属性冲突：git 不管的文件上的内容冲突从设计 2026-11-28 起
-/// 不再回退，白名单外目录上的冲突从 2026-12-05 起也不再回退。不用白名单目录本身：本地改它的属性
-/// 会先被 S4 当成「基线记的内容不对」拦下，走不到 update。
+/// 不再回退，白名单外目录上的冲突从 2026-12-05 起也不再回退。
 fn a_rollback_blocked_by_a_server_added_file(fx: &SvnFixture) -> String {
     property_conflict_on(fx, ".");
     fx.colleague_commits("Code/N.cs", "server\n");
@@ -3268,4 +3267,83 @@ fn a_server_add_after_confirmation_is_caught_by_the_in_lock_recheck() {
     assert_refused_as_collision(&fx, &err, "Code/New.cs", &head, 1);
     assert_eq!(read(&fx, "Code/New.cs"), "mine\n");
     assert!(!svn_lock::is_held(&fx.wc_str()), "锁已释放");
+}
+
+// —— 目录上的纯属性修改：目录没有内容，属性不进基线，不是「基线对不上」——
+
+fn svn_prop(fx: &SvnFixture, name: &str, rel: &str) -> String {
+    let out = std::process::Command::new("svn")
+        .current_dir(fx.wc())
+        .args(["propget", name, "--", rel])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn a_property_change_on_a_whitelisted_directory_does_not_stop_the_update() {
+    let fx = hybrid_with_colleague();
+    svn_fixtures::svn_cmd(&fx.wc(), &["propset", "svn:ignore", "*.tmp", "Code"]);
+    fx.colleague_commits("Code/A.cs", "a2\n");
+    write(&fx, "Code/B.cs", "b-wip\n");
+
+    assert_eq!(sync(&fx), SyncInOutcome::Done { new_rev: 2 });
+
+    assert_eq!(read(&fx, "Code/A.cs"), "a2\n", "服务器的改动到了磁盘上");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
+    assert_eq!(
+        svn_prop(&fx, "svn:ignore", "Code"),
+        "*.tmp",
+        "没提交的属性改动还在"
+    );
+    assert_eq!(baseline_rev(&fx), 2);
+    assert_eq!(phase(&fx), None);
+    assert_eq!(our_stashes(&fx), 0);
+}
+
+#[test]
+fn a_property_conflict_on_a_whitelisted_directory_rolls_back() {
+    // S4 放过目录属性之后，与服务器撞上的由 S5 的冲突判定接住；回退时的核对也不能再被它拦下
+    let fx = hybrid_with_colleague();
+    property_conflict_on(&fx, "Code");
+    write(&fx, "Code/B.cs", "b-wip\n");
+
+    let err = run_sync_in(&fx.wc_str(), &expect(&fx)).unwrap_err();
+
+    assert_eq!(err.code, "sync_in_update_conflict", "{}", err.message);
+    assert_eq!(git(&fx, &["symbolic-ref", "--short", "HEAD"]), "work");
+    assert_eq!(read(&fx, "Code/B.cs"), "b-wip\n");
+    assert_eq!(baseline_rev(&fx), 1, "基线不推进");
+    assert_eq!(phase(&fx), None);
+    assert_eq!(our_stashes(&fx), 0);
+}
+
+#[test]
+fn a_directory_property_change_does_not_hide_a_lying_file() {
+    // 只放过目录自己那一条：同一目录里内容对不上的文件照旧拦下，清单里也只有它
+    let fx = hybrid_with_colleague();
+    let root = fx.wc_str();
+    svn_fixtures::svn_cmd(&fx.wc(), &["propset", "svn:ignore", "*.tmp", "Code"]);
+    let old = git(&fx, &["rev-parse", "svn/base"]);
+    let idx = TempIndex::from_head(&root).unwrap();
+    idx.replace_blob(&root, "Code/A.cs", b"lie\n").unwrap();
+    let tree = idx.write_tree(&root).unwrap();
+    let t = parse_trailer(&git(&fx, &["log", "-1", "--format=%B", "svn/base"])).unwrap();
+    let lie = create_baseline_commit(&root, &tree, Some(&old), &(&t).into()).unwrap();
+    git(&fx, &["update-ref", "refs/heads/svn/base", &lie, &old]);
+
+    let err = run_sync_in(&root, &expect(&fx)).unwrap_err();
+
+    assert_eq!(err.code, "sync_in_baseline_stale", "{}", err.message);
+    assert!(err.message.contains("Code/A.cs"), "{}", err.message);
+    assert!(
+        !err.message.lines().any(|l| l.trim().ends_with("Code")),
+        "目录不该列进来：{}",
+        err.message
+    );
 }

@@ -1652,7 +1652,7 @@ fn dirty_w_entries(repo: &str, cfg: &SvnConfig) -> Result<(Vec<StatusEntry>, Vec
     let dirty: Vec<StatusEntry> = entries
         .into_iter()
         .filter(|e| w_files.contains(&e.path))
-        .filter(s4_counts_as_modified)
+        .filter(|e| s4_counts_as_modified(e, Path::new(repo).join(&e.path).is_dir()))
         .collect();
     Ok((dirty, targets))
 }
@@ -1673,11 +1673,23 @@ fn dirty_w_entries(repo: &str, cfg: &SvnConfig) -> Result<(Vec<StatusEntry>, Vec
 ///
 /// 磁盘上还在的 `added` 照旧拦：切到基线之后 git 管的新文件只可能不在磁盘上，
 /// 还在说明它不是分支带来的，来源不明。
-fn s4_counts_as_modified(e: &StatusEntry) -> bool {
+///
+/// # 目录上的纯属性修改不算
+///
+/// 目录没有内容，它的属性（`svn:ignore`、`svn:externals` 等）从不进基线，谈不上「基线记的内容不对」，
+/// 体检和重建基线也消不掉它。没提交的属性改动由 S5 的 `svn update` 原样留着；与服务器撞上时是目录
+/// 属性冲突，由 S5 之后的冲突判定（`stops_update`）接住。目录里的文件各有自己的状态行，照常判断。
+///
+/// `is_dir`：磁盘上是不是目录（`svn status` 的 XML 不带节点种类）。文件的属性修改照旧拦：
+/// `svn:eol-style`、`svn:keywords` 会改变文件的字节。
+fn s4_counts_as_modified(e: &StatusEntry, is_dir: bool) -> bool {
     // `incomplete` 是 svn update 没跑完留下的**目录**标记，目录条目本身没有内容；目录里的每个文件
     // 都有自己的状态行，照常判断（2026-11-30 事故）。写锁还在时不放过：被占期间没换成的文件会显示
     // `M`，必须先 Clean up 才判断得了，见 [`settle_interrupted_update`]
-    if e.item == "incomplete" && !e.wc_locked && e.props != "modified" {
+    if e.item == "incomplete" && !e.wc_locked {
+        return false;
+    }
+    if e.item == "normal" && is_dir && !e.wc_locked {
         return false;
     }
     let added_and_away =
@@ -2735,22 +2747,42 @@ mod tests {
     #[test]
     fn an_incomplete_directory_is_not_a_change_once_its_lock_is_gone() {
         // 2026-11-30 事故：svn update 没跑完留下的 incomplete 目录被当成「不知道是谁改的」
-        assert!(!s4_counts_as_modified(&locked_dir("incomplete", false)));
+        assert!(!s4_counts_as_modified(
+            &locked_dir("incomplete", false),
+            true
+        ));
     }
 
     #[test]
-    fn an_incomplete_directory_still_counts_while_locked_or_with_property_changes() {
-        // 写锁在时没换成的文件显示 M，要先 Clean up 才判断得了；目录属性改动照旧算
-        assert!(s4_counts_as_modified(&locked_dir("incomplete", true)));
-        let mut e = locked_dir("incomplete", false);
+    fn an_incomplete_directory_still_counts_while_locked() {
+        // 写锁在时没换成的文件显示 M，要先 Clean up 才判断得了
+        assert!(s4_counts_as_modified(&locked_dir("incomplete", true), true));
+    }
+
+    #[test]
+    fn a_property_change_counts_on_a_file_but_not_on_a_directory() {
+        for item in ["normal", "incomplete"] {
+            let mut e = locked_dir(item, false);
+            e.props = "modified".into();
+            assert!(!s4_counts_as_modified(&e, true), "{item} 目录");
+        }
+        let mut e = locked_dir("normal", false);
         e.props = "modified".into();
-        assert!(s4_counts_as_modified(&e));
+        assert!(s4_counts_as_modified(&e, false), "文件照旧拦");
+    }
+
+    #[test]
+    fn a_replaced_directory_still_counts() {
+        // 换掉的目录不是「只改了属性」
+        let mut e = locked_dir("replaced", false);
+        e.props = "modified".into();
+        assert!(s4_counts_as_modified(&e, true));
     }
 
     #[test]
     fn missing_and_modified_still_count() {
-        assert!(s4_counts_as_modified(&locked_dir("missing", false)));
-        assert!(s4_counts_as_modified(&locked_dir("modified", false)));
+        assert!(s4_counts_as_modified(&locked_dir("missing", false), false));
+        assert!(s4_counts_as_modified(&locked_dir("modified", false), false));
     }
 
     #[test]
@@ -2937,27 +2969,34 @@ mod tests {
     /// 2026-11-26 现场：已 `svn add` 的新文件被切到基线删掉，不是基线失同步。
     #[test]
     fn s4_lets_an_added_file_that_left_the_disk_through() {
-        assert!(!s4_counts_as_modified(&entry(
-            "missing",
-            Some(-1),
-            Some("add")
-        )));
+        assert!(!s4_counts_as_modified(
+            &entry("missing", Some(-1), Some("add")),
+            false
+        ));
     }
 
     /// 放过的只有「add 后不见了」。其余几种 `missing` 都可能是服务器上的内容丢了，照旧拦。
     #[test]
     fn s4_still_stops_on_every_other_kind_of_missing() {
         // 受版本控制的文件被删
-        assert!(s4_counts_as_modified(&entry("missing", Some(1), None)));
+        assert!(s4_counts_as_modified(
+            &entry("missing", Some(1), None),
+            false
+        ));
         // `svn rm X` 后同名再加、又删掉：服务器上有旧内容
-        assert!(s4_counts_as_modified(&entry(
-            "missing",
-            Some(-1),
-            Some("replace")
-        )));
+        assert!(s4_counts_as_modified(
+            &entry("missing", Some(-1), Some("replace")),
+            false
+        ));
         // `svn info` 没说清
-        assert!(s4_counts_as_modified(&entry("missing", Some(-1), None)));
+        assert!(s4_counts_as_modified(
+            &entry("missing", Some(-1), None),
+            false
+        ));
         // 磁盘上还在的已添加文件：不是分支带来的
-        assert!(s4_counts_as_modified(&entry("added", Some(-1), None)));
+        assert!(s4_counts_as_modified(
+            &entry("added", Some(-1), None),
+            false
+        ));
     }
 }
