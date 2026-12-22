@@ -435,6 +435,23 @@ describe('GroupCommitDialog：语法与名字依赖', () => {
     }
   })
 
+  it('保存 LuaJIT 期间换了组：重新预检的是现在这一组', async () => {
+    const saving = deferred<string | null>()
+    const { request } = setup({ setLuajit: vi.fn(() => saving.promise) })
+    fireEvent.click(await screen.findByRole('button', { name: '设置 LuaJIT…' }))
+    fireEvent.change(screen.getByLabelText('LuaJIT 路径'), { target: { value: 'C:/luajit.exe' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    fireEvent.click(group('featureB'))
+    await waitFor(() => expect(request.preview).toHaveBeenLastCalledWith([oid('b1')]))
+    const before = vi.mocked(request.preview).mock.calls.length
+    await act(async () => {
+      saving.resolve('LuaJIT 2.1.1703358377')
+      await saving.promise
+    })
+    await waitFor(() => expect(vi.mocked(request.preview).mock.calls.length).toBe(before + 1))
+    expect(request.preview).toHaveBeenLastCalledWith([oid('b1')])
+  })
+
   it('已配 LuaJIT：写出路径，可以清除', async () => {
     const setLuajit = vi.fn(async () => null)
     setup({

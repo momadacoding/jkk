@@ -100,7 +100,23 @@ fn verdict(
     }
 }
 
+/// 旧版本（HEAD、BASE）是不是都没错。原本就坏（或查不了）的不是拆分造成的，不拦。
+fn older_clean(
+    lang: Lang,
+    path: &str,
+    olds: &[Option<Vec<u8>>; 2],
+    luajit: Option<&Luajit>,
+    lj_failed: &mut Option<String>,
+) -> bool {
+    olds.iter()
+        .flatten()
+        .all(|old| matches!(verdict(lang, path, old, luajit, lj_failed), Verdict::Clean))
+}
+
 /// 只看「T 出错、HEAD 与 BASE 都没错」。`older` 只在 T 出错时才调用（读 HEAD 与 BASE 的内容）。
+///
+/// 三个版本用同一把尺子：LuaJIT 判完 T、查旧版本时才出问题的，T 的结论作废，三个都由 tree-sitter 重判。
+/// 不然 T 按严的、旧版本按松的，文件里原本就有的写法（`//`）会被当成拆分造成的而误拦。
 fn judge(
     lang: Lang,
     path: &str,
@@ -109,18 +125,25 @@ fn judge(
     luajit: Option<&Luajit>,
     lj_failed: &mut Option<String>,
 ) -> Result<Verdict> {
-    let issues = match verdict(lang, path, target, luajit, lj_failed) {
+    let mut issues = match verdict(lang, path, target, luajit, lj_failed) {
         Verdict::Broken(i) => i,
         other => return Ok(other),
     };
-    for old in older()?.into_iter().flatten() {
-        match verdict(lang, path, &old, luajit, lj_failed) {
-            Verdict::Clean => {}
-            // 原本就坏（或查不了）：不是拆分造成的，不拦
-            _ => return Ok(Verdict::Clean),
-        }
+    let olds = older()?;
+    let failed_before = lj_failed.is_some();
+    let mut clean = older_clean(lang, path, &olds, luajit, lj_failed);
+    if !failed_before && lj_failed.is_some() {
+        issues = match verdict(lang, path, target, None, lj_failed) {
+            Verdict::Broken(i) => i,
+            other => return Ok(other),
+        };
+        clean = older_clean(lang, path, &olds, None, lj_failed);
     }
-    Ok(Verdict::Broken(issues))
+    Ok(if clean {
+        Verdict::Broken(issues)
+    } else {
+        Verdict::Clean
+    })
 }
 
 /// 内容都已在手的版本，测试与 [`check_syntax`] 共用。`older` 按文件下标读 HEAD 与 BASE。

@@ -9,7 +9,8 @@
 //! 2. S 新引用的名字 R_S：F 里每个文件 T 版本的**引用**减去 BASE 版本的。
 //! 3. 候选 = R_S ∩ N_U。
 //! 4. 置信度：一条 `git grep -o -w -F` 在 T 上数每个候选出现了几处，减去 S 自己新加的那几处
-//!    （F 里每个文件 T 比 BASE 多出来的），剩下的是「别处还有几处同名」。0 → 警告，否则 → 提示。
+//!    （F 里每个文件 T 比 BASE 多出来的），剩下的是「别处还有几处同名」。S 自己新加了同名定义的也算一处
+//!    （两组各加一个 `Refresh`，S 调的多半是自己的）。0 → 警告，否则 → 提示。
 
 use crate::engine::git_cli::{run_git, run_git_code, run_git_code_bytes};
 use crate::engine::svn_group_parse::{
@@ -43,7 +44,7 @@ pub struct NameDependency {
     pub defined_in: String,
     /// 加它的那个留在本地的提交。只有高置信的才查，低置信的为 None；查不到也是 None。
     pub defined_by: Option<CommitRef>,
-    /// T 里除 S 新加的之外还有几处同名（0 = 高置信）。
+    /// T 里除 S 新加的之外还有几处同名，S 自己新定义了它时再加 1（0 = 高置信）。
     pub elsewhere: u32,
 }
 
@@ -231,6 +232,52 @@ fn named_children_by_field<'t>(
     let mut c = n.walk();
     let v: Vec<_> = n.children_by_field_name(field, &mut c).collect();
     v
+}
+
+/// 一段内容自己定义的名字，**不含别名**：`local X = Util.X`、`{ X = Util.X }` 的值就取自别处，不算自己有。
+/// 判断方法是定义的右边（不进入函数体）又出现了同名。
+fn own_defs(lang: Lang, src: &[u8]) -> BTreeSet<String> {
+    let mut own = BTreeSet::new();
+    let Some(tree) = parse(lang, src) else {
+        return own;
+    };
+    let root = tree.root_node();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let mut add = |seg: tree_sitter::Node, _: tree_sitter::Node| {
+            let name = text(seg, src);
+            let has_value = matches!(
+                n.kind(),
+                "variable_declaration" | "assignment_statement" | "field" | "field_declaration"
+            );
+            if !(has_value && mentions(n, seg.start_byte(), &name, src)) {
+                own.insert(name);
+            }
+        };
+        match lang {
+            Lang::Lua => lua_def(n, root, &mut add),
+            Lang::CSharp => csharp_def(n, &mut add),
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+    }
+    own
+}
+
+/// `n` 里除了起始字节是 `skip` 的那个，还有没有叫 `name` 的 identifier。不进入函数体。
+fn mentions(n: tree_sitter::Node, skip: usize, name: &str, src: &[u8]) -> bool {
+    let mut stack = vec![n];
+    while let Some(x) = stack.pop() {
+        if x.kind() == "identifier" && x.start_byte() != skip && text(x, src) == name {
+            return true;
+        }
+        if x.kind() == "function_definition" {
+            continue;
+        }
+        let mut c = x.walk();
+        stack.extend(x.children(&mut c));
+    }
+    false
 }
 
 /// 一段内容的定义与引用。解析不了（超过上限）返回 None。
@@ -442,6 +489,7 @@ pub fn check_names_with_budget(
         .cloned()
         .collect();
     let mut wanted: BTreeMap<String, (String, u32)> = BTreeMap::new(); // 名字 → (文件, 行)
+    let mut own: BTreeSet<String> = BTreeSet::new(); // S 自己新定义的名字
     if !s_files.is_empty() && !provided.is_empty() {
         let refs: Vec<&str> = s_files.iter().map(String::as_str).collect();
         let in_t = blobs_in_tree(repo, input.target_tree, &refs)?;
@@ -469,6 +517,11 @@ pub fn check_names_with_budget(
                 },
                 None => Refs::new(),
             };
+            let base_own = blobs[2 * i + 1]
+                .as_ref()
+                .map(|b| own_defs(lang, b))
+                .unwrap_or_default();
+            own.extend(own_defs(lang, t_src).difference(&base_own).cloned());
             for (name, line) in t_refs {
                 if !base_refs.contains_key(&name) {
                     wanted.entry(name).or_insert((p.clone(), line));
@@ -558,7 +611,7 @@ pub fn check_names_with_budget(
             used_line,
             defined_in,
             defined_by: None,
-            elsewhere: total.saturating_sub(s_new),
+            elsewhere: total.saturating_sub(s_new) + u32::from(own.contains(name)),
         };
         if dep.elsewhere == 0 {
             dep.defined_by = defined_by(repo, input, &dep.name, &dep.defined_in);
@@ -575,7 +628,8 @@ pub fn check_names_with_budget(
     Ok(report)
 }
 
-/// 加了这个名字的那个提交：`git log -S<名字> 基线..HEAD -- <定义文件>`，取最新的、不在 S 里的。
+/// 加了这个名字的那个提交：`git log -S<名字> 基线..HEAD -- <定义文件>`，不在 S 里的。`-S` 认的是出现次数，
+/// 后来只多调用一次的提交也在里面，所以有好几个时取最新的、真正加了**定义**的那个；都认不出时取最新的。
 /// 查不到或 git 失败都给 None（前端只写文件）。
 fn defined_by(repo: &str, input: &NamesInput, name: &str, path: &str) -> Option<CommitRef> {
     let range = format!("{}..{}", input.baseline, input.head);
@@ -589,11 +643,44 @@ fn defined_by(repo: &str, input: &NamesInput, name: &str, path: &str) -> Option<
     if code != 0 {
         return None;
     }
-    out.lines()
+    let found: Vec<(&str, &str)> = out
+        .lines()
         .filter_map(|l| l.split_once('\0'))
-        .find(|(oid, _)| !input.selected.iter().any(|s| s == oid))
-        .map(|(oid, s)| CommitRef {
-            oid: oid.to_string(),
-            summary: s.to_string(),
-        })
+        .filter(|(oid, _)| !input.selected.iter().any(|s| s == oid))
+        .collect();
+    let (oid, summary) = match found.as_slice() {
+        // 多数情况只有一个：不用再读内容
+        [only] => *only,
+        many => *many
+            .iter()
+            .find(|(oid, _)| adds_definition(repo, oid, name, path).unwrap_or(false))
+            .or(many.first())?,
+    };
+    Some(CommitRef {
+        oid: oid.to_string(),
+        summary: summary.to_string(),
+    })
+}
+
+/// `commit` 是不是在 `path` 里加了 `name` 的定义：这个提交里有、它的第一父提交里没有。
+fn adds_definition(repo: &str, commit: &str, name: &str, path: &str) -> Result<bool> {
+    let Some(lang) = lang_of(path) else {
+        return Ok(false);
+    };
+    let parent = format!("{commit}^");
+    let now = blobs_in_tree(repo, commit, &[path])?;
+    let before = blobs_in_tree(repo, &parent, &[path])?;
+    let blobs = read_blobs(
+        repo,
+        &[
+            now.get(path).map(String::as_str),
+            before.get(path).map(String::as_str),
+        ],
+    )?;
+    let defines = |b: &Option<Vec<u8>>| {
+        b.as_ref()
+            .and_then(|b| collect(lang, b))
+            .is_some_and(|(defs, _)| defs.contains_key(name))
+    };
+    Ok(defines(&blobs[0]) && !defines(&blobs[1]))
 }

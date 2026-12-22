@@ -125,6 +125,9 @@ export function GroupCommitDialog({
     [group, excluded],
   )
   const selectedKey = selected.map((c) => c.oid).join(',')
+  // 保存 LuaJIT 要等几秒，期间可以换组：回来后重新预检的必须是当时选着的，不是点「保存」那一刻的
+  const selectedNow = useRef(selected)
+  selectedNow.current = selected
 
   const runPreview = useCallback(
     (commits: string[]) => {
@@ -323,7 +326,7 @@ export function GroupCommitDialog({
                     onLuajitEdit={setLuajitEdit}
                     setLuajit={request.setLuajit}
                     pickLuajit={request.pickLuajit}
-                    onLuajitSaved={() => runPreview(selected.map((c) => c.oid))}
+                    onLuajitSaved={() => runPreview(selectedNow.current.map((c) => c.oid))}
                   />
                 </>
               )}

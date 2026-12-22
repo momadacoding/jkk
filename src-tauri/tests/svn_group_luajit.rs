@@ -218,6 +218,71 @@ fn a_broken_or_missing_luajit_falls_back_on_every_platform() {
     }
 }
 
+/// 一个查得出 `//`、随时可以删掉的 LuaJIT：有真的就拷一份（Windows 上连 `lua51.dll`），没有时 Unix 上用脚本冒充。
+fn removable_luajit(dir: &std::path::Path) -> Option<String> {
+    if let Some(real) = luajit_on_path() {
+        let real = std::path::PathBuf::from(real);
+        let to = dir.join(real.file_name().unwrap());
+        std::fs::copy(&real, &to).unwrap();
+        let dll = real.with_file_name("lua51.dll");
+        if dll.is_file() {
+            std::fs::copy(&dll, dir.join("lua51.dll")).unwrap();
+        }
+        return Some(to.to_str().unwrap().to_string());
+    }
+    #[cfg(unix)]
+    return Some(fake(
+        dir,
+        "lj",
+        "cat >/dev/null; echo \"jkk:1: unexpected symbol near '/'\" >&2; exit 1",
+    ));
+    #[cfg(not(unix))]
+    {
+        eprintln!("跳过：PATH 上没有 luajit");
+        None
+    }
+}
+
+/// LuaJIT 判完 T 才坏：T 与 HEAD / BASE 必须用同一把尺子。三个版本都有 `//`（原本就有，不是拆分造成的），
+/// 留着 LuaJIT 对 T 的结论、旧版本却由放行 `//` 的 tree-sitter 判，就会误拦。
+#[test]
+fn luajit_breaking_after_the_target_does_not_mix_judges() {
+    const DIV: &[u8] = b"local x = 7 // 2\n";
+    let d = TempDir::new().unwrap();
+    let Some(path) = removable_luajit(d.path()) else {
+        return;
+    };
+    let lj = Luajit { path: path.clone() };
+    let f = vec![("a.lua".to_string(), DIV.to_vec())];
+    let mut asked = 0;
+    let r = check_contents(
+        &f,
+        |_| {
+            // 走到这里说明 LuaJIT 判 T 有错；读旧版本时它没了
+            asked += 1;
+            std::fs::remove_file(&path).unwrap();
+            Ok([Some(DIV.to_vec()), Some(DIV.to_vec())])
+        },
+        Some(&lj),
+    )
+    .unwrap();
+    assert_eq!(asked, 1);
+    assert!(r.issues.is_empty(), "{:?}", r.issues);
+    assert_eq!(r.tool, SyntaxTool::TreeSitter);
+    assert_eq!(r.unchecked.len(), 1);
+}
+
+/// Windows 的 stdin 默认是文本模式，读到 0x1A 就当文件结束：后面的错误漏掉，合法文件反而缺 `end`。
+#[test]
+fn a_ctrl_z_byte_does_not_cut_the_file_short() {
+    let Some(p) = real_luajit() else { return };
+    let lj = Luajit { path: p };
+    let good = b"local function f()\r\n  -- \x1a\r\n  return 1\r\nend\r\nreturn f\r\n";
+    assert_eq!(luajit_check(&lj, "a.lua", good).unwrap(), None);
+    let bad = b"-- \x1a\r\nlocal x = = 1\r\n";
+    assert_eq!(luajit_check(&lj, "a.lua", bad).unwrap().unwrap().line, 2);
+}
+
 /// 到点就杀掉并报错。期限给 0：进程刚起来、不可能已经跑完，走的就是超时那条路。
 #[test]
 fn a_check_past_its_deadline_is_killed_on_every_platform() {

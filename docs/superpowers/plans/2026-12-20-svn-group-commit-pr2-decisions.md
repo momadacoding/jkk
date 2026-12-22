@@ -233,3 +233,23 @@
   测试程序自己，退出码 101；另一种是程序不存在）与 `a_check_past_its_deadline_is_killed_on_every_platform`（期限给 0）。
   `luajit_check_timeout` 因此在 Windows 上也用到了，上面第 1 条的 `#[cfg(unix)]` 随之去掉。
 - 已知、没改：退回之后设置行仍写「语法用 LuaJIT 查（路径）」，它显示的是配置，实际用了什么看「没有检查」那一行。
+
+## 合并前独立 review（2026-12-23）
+
+reviewer 是另起的 agent，没有参与实现，读的是整个 PR（c0bcd93）。4 条重要、2 条小，逐条核实都成立，全部已修；
+第 2–6 条的回归用例在修之前都确认会红。
+
+| # | 级别 | 问题 | 处理 |
+|---|---|---|---|
+| 1 | 重要 | `gpui/` 是独立 workspace，按 path 依赖 jkk-core，`gpui/Cargo.lock` 没有新增的 crate，`--locked` 直接失败 | 合进最新 master 后更新锁文件（多 5 个包），`gpui/` 下 fmt、clippy、test 都跑过 |
+| 2 | 重要 | 保存 LuaJIT 的几秒里换了组，回来后用旧组的提交重跑预检，检查结果盖到新组上（后端核对 `target_tree`，不会交错） | 从 ref 取当时选着的提交；组件测试一条 |
+| 3 | 重要 | LuaJIT 判完 T、查 HEAD / BASE 时才出错：T 按 LuaJIT、旧版本按 tree-sitter，原本就有的 `//` 被误拦 | T 的结论作废，三个版本都由 tree-sitter 重判；用例 `luajit_breaking_after_the_target_does_not_mix_judges` |
+| 4 | 重要 | S 自己定义并使用的名字，U 碰巧也加了同名的，出高置信警告 | 见下面「偏离计划」；用例两条 |
+| 5 | 小 | `-S` 认出现次数，后来只多调用一次的提交被当成定义者 | 见下面「偏离计划」；用例一条 |
+| 6 | 小 | Windows 的 stdin 是文本模式，LuaJIT 读到 0x1A 就停：漏报，或把合法文件判成缺 `end` | 脚本开头用 ffi 的 `_setmode` 改成二进制（没有 ffi 时照旧）；用例 `a_ctrl_z_byte_does_not_cut_the_file_short` |
+
+- **偏离计划**（第 4 条）：置信度多一个条件，S 自己新加了同名**定义**时算「别处有一处」，警告降成提示，不是完全不报：按名字匹配分不出
+  调的是谁的。`local X = Util.X`、`{ X = Util.X }` 这种别名不算自己的定义（右边又出现同名），仍出警告。
+- **偏离计划**（第 5 条）：计划写「取最新的、不在 S 里的提交」。有好几个时改成取最新的、真正加了定义的那个（比较该提交与父提交的定义集合），
+  都认不出时才取最新的；只有一个时不多读。
+- **已知、没改**（master 上就有）：`svn_group_commit::blobs_at` 不分批，一组几百个长路径时可能超过 Windows 的命令行上限。

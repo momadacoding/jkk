@@ -20,8 +20,9 @@ use std::io::{Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-/// spec §5.2 的命令。
-const SCRIPT: &str = r#"local s=io.read("*a") local f,e=loadstring(s,"="..(os.getenv("JKK_CHUNK") or "?")) if not f then io.stderr:write(e) os.exit(1) end"#;
+/// spec §5.2 的命令。开头把 stdin 改成二进制模式（只在 Windows 上）：文本模式读到 0x1A 就当文件结束，
+/// 后面的错误会漏掉，合法文件反而缺 `end`。没有 ffi 或找不到 `_setmode` 时照旧用文本模式。
+const SCRIPT: &str = r#"pcall(function() local f=require("ffi") if f.os=="Windows" then f.cdef("int _setmode(int,int);") f.C._setmode(0,0x8000) end end) local s=io.read("*a") local f,e=loadstring(s,"="..(os.getenv("JKK_CHUNK") or "?")) if not f then io.stderr:write(e) os.exit(1) end"#;
 
 /// 交给 LuaJIT 的 chunk 名，报错的每一行以它开头。
 const CHUNK: &str = "jkk";

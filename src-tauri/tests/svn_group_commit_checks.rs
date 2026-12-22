@@ -460,6 +460,72 @@ fn defining_and_using_in_the_same_group_reports_nothing() {
 }
 
 #[test]
+fn a_name_the_group_defines_itself_is_only_a_hint_when_another_group_adds_the_same_name() {
+    // 两组各加一个面板，方法同名：featureA 调的是自己的 `Refresh`，不能说它「在 featureB 里定义」
+    let fx = names_fixture();
+    write(
+        &fx,
+        "Code/PanelA.lua",
+        "local A = {}\n\nfunction A:Refresh()\nend\n\nfunction A:Open()\n  self:Refresh()\nend\n\nreturn A\n",
+    );
+    let ca = commit_all(&fx, "[featureA] panel a");
+    write(
+        &fx,
+        "Code/PanelB.lua",
+        "local B = {}\n\nfunction B:Refresh()\nend\n\nreturn B\n",
+    );
+    commit_all(&fx, "[featureB] panel b");
+    let p = preview(&fx, &[&ca]);
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let h = p.hints.iter().find(|h| h.name == "Refresh").unwrap();
+    assert!(h.elsewhere >= 1, "{h:?}");
+}
+
+#[test]
+fn a_local_alias_of_the_other_groups_name_is_still_a_warning() {
+    // `local NewFromB = Util.NewFromB` 也是一处「定义」，但值就取自别的组：仍是真依赖
+    let fx = names_fixture();
+    write(
+        &fx,
+        "Code/Util.lua",
+        "local Util = {}\n\nfunction Util.NewFromB()\n  return 1\nend\n\nreturn Util\n",
+    );
+    commit_all(&fx, "[featureB] util");
+    write(
+        &fx,
+        "Code/main.lua",
+        "local Util = require(\"Util\")\nlocal NewFromB = Util.NewFromB\nlocal M = { NewFromB = Util.NewFromB }\nNewFromB()\n\nreturn M\n",
+    );
+    let ca = commit_all(&fx, "[featureA] alias");
+    let p = preview(&fx, &[&ca]);
+    assert_eq!(p.warnings.len(), 1, "{:?} {:?}", p.warnings, p.hints);
+    assert_eq!(p.warnings[0].name, "NewFromB");
+}
+
+#[test]
+fn the_defining_commit_is_named_not_a_later_one_that_only_calls_it() {
+    let fx = names_fixture();
+    let def = "local Util = {}\n\nfunction Util.NewFromB()\n  return 1\nend\n";
+    write(&fx, "Code/Util.lua", &format!("{def}\nreturn Util\n"));
+    let cb = commit_all(&fx, "[featureB] util");
+    write(
+        &fx,
+        "Code/Util.lua",
+        &format!("{def}\nUtil.NewFromB()\n\nreturn Util\n"),
+    );
+    commit_all(&fx, "[featureC] only calls it");
+    write(
+        &fx,
+        "Code/main.lua",
+        "local Util = require(\"Util\")\nlocal M = {}\nUtil.NewFromB()\n\nreturn M\n",
+    );
+    let ca = commit_all(&fx, "[featureA] use it");
+    let p = preview(&fx, &[&ca]);
+    assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+    assert_eq!(p.warnings[0].defined_by.as_ref().unwrap().oid, cb);
+}
+
+#[test]
 fn a_name_from_a_local_only_commit_is_a_warning_too() {
     let fx = names_fixture();
     write(
