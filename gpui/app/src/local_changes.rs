@@ -194,13 +194,14 @@ impl LocalChanges {
 
     /// 换仓库。之前那个仓库还没回来的结果作废。
     pub fn set_repo(&mut self, repo: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_box
+        let failure = self
+            .commit_box
             .switch(self.sync.repo(), repo.as_deref(), window, cx);
         self.sync.open(repo);
         self.too_soon = None;
         self.loaded = None;
         self.read_error = None;
-        self.write_error = None;
+        self.write_error = failure;
         self.selection = Selection::default();
         self.drag = None;
         self.last_click = None;
@@ -256,6 +257,7 @@ impl LocalChanges {
 
     fn install(&mut self, result: Result<Loaded, String>, cx: &mut Context<Self>) {
         cx.notify();
+        self.too_soon = None;
         let loaded = match result {
             Ok(loaded) => loaded,
             // 已经有的列表留着：git 正在写的那一瞬间读不到是常事
@@ -265,7 +267,6 @@ impl LocalChanges {
             }
         };
         self.read_error = None;
-        self.too_soon = None;
         let selection = std::mem::take(&mut self.selection);
         self.selection = match self.sync.take_acted() {
             Some(acted) => loaded.changes.after_action(selection, &acted),

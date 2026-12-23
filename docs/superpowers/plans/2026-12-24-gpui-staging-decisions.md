@@ -13,7 +13,7 @@
 | 5 PR 1 验证与 review | 完成 | `gpui/view/src/changes/sync.rs` | 独立 review 8 条全部处理，见「Task 5」 |
 | 6 提交门槛与说明 | 完成 | `gpui/view/src/changes/commit.rs` | 9 个用例，移植 `commitGate`、`commitKeys`、`buildCommitMessage` 的用例 |
 | 7 提交框 | 完成 | `gpui/app/src/commit_box.rs`、`local_changes.rs`、`main.rs` | 4 个临时仓库用例；真窗口见 Task 8 |
-| 8 PR 2 验证与 review | 未开始 | | |
+| 8 PR 2 验证与 review | 完成 | | 独立 review 1 条必修、4 条其他已改；界面流程的自动测试没补，见「Task 8」 |
 | 9 丢弃 | 未开始 | | |
 | 10 PR 3 验证与 review | 未开始 | | |
 
@@ -63,7 +63,7 @@ PR 1 复核留下的三条，在 PR 2 开头处理：
 
 ### Task 6
 
-- **Staged 为空时按钮不可用，与正式版不同**。git 把 `nothing to commit` 写在 stdout，`run_git` 失败时只取 stderr，放过去用户看到的是一条空白报错（临时仓库实测）。merge、单个 cherry-pick / revert 收尾和 Amend 照旧允许为空。
+- **Staged 为空时只提示，不拦**，与正式版一样能点。先做成了禁用，review 指出会挡住合法提交：列表不显示类型变化，`rebase -r` 停在合并上时也允许为空（临时仓库实测）。git 把 `nothing to commit` 写在 stdout，引擎只取 stderr，所以空报错由提交这一侧补上说明。
 - **没搬「仅本地，不交付」**：它只对 SVN 混合仓库有意义，那类仓库在这个窗口里还不能提交。
 - **没有组字判断**：组字时 Windows 发的是 `VK_PROCESSKEY`，gpui 翻不出按键，输入框收不到 Enter。
 - **说明里的 `\r\n` 换成 `\n`**：WebView 的文本框自己会换，这里的不会。
@@ -77,3 +77,10 @@ PR 1 复核留下的三条，在 PR 2 开头处理：
 - **提交不登记成自己的 index 写入**：提交图靠监听看到新提交。
 - **引擎给出空报错时补一句可能的原因**，例如钩子什么都没说就拒绝了。
 - **提交框下面的提示行始终占位**：时有时无时整个提交框会上下跳，按钮会在鼠标下面移走（真窗口实测）。
+
+### Task 8：独立 review 之后
+
+- **等结果时改过的说明，提交成功后完全不碰输入框**。原来内容虽然留着，但重设了一遍，光标会跳走、组字会被打断。
+- **切走之后才失败的提交，切回来时显示原因**，原来错误直接丢了。
+- **组字判断还是加上了**（`is_composing`）：Ctrl+Enter 是否被每种输入法吃掉没有验证过。
+- **界面流程没有自动测试**（提交途中改说明、切走再切回）：靠真窗口核对，纯逻辑部分有用例。

@@ -5,11 +5,14 @@
 //!
 //! 不登记成自己的 index 写入：提交图要靠监听看到新提交。
 
+use std::collections::HashMap;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
+use jkk_core::engine::path::normalize;
 use jkk_core::error::GitError;
 use jkk_core::vcs;
 use jkk_view::changes::commit::{
@@ -25,6 +28,8 @@ pub(super) struct CommitBox {
     amend: bool,
     /// 换走的仓库里还没提交的说明
     drafts: Drafts,
+    /// 换走之后才失败的提交，切回来时说
+    failures: HashMap<String, String>,
     /// 正在提交的仓库
     committing: Vec<String>,
 }
@@ -50,6 +55,7 @@ impl CommitBox {
             description,
             amend: false,
             drafts: Drafts::default(),
+            failures: HashMap::new(),
             committing: Vec::new(),
         }
     }
@@ -70,20 +76,29 @@ impl CommitBox {
             .update(cx, |s, cx| s.set_value(draft.description, window, cx));
     }
 
-    /// 收起 `from` 的说明，摆出 `to` 的。
+    /// 收起 `from` 的说明，摆出 `to` 的。返回 `to` 上次没提交上的原因。
     pub(super) fn switch(
         &mut self,
         from: Option<&str>,
         to: Option<&str>,
         window: &mut Window,
         cx: &mut Context<LocalChanges>,
-    ) {
+    ) -> Option<String> {
         if let Some(from) = from {
             let draft = self.draft(cx);
             self.drafts.put(from, draft);
         }
         let draft = to.map(|to| self.drafts.take(to)).unwrap_or_default();
         self.fill(draft, window, cx);
+        self.failures.remove(&normalize(to?))
+    }
+
+    /// 输入法正在组字。这时的 Enter 是选字。
+    fn composing(&self, field: Field, cx: &App) -> bool {
+        match field {
+            Field::Subject => self.subject.read(cx).is_composing(),
+            Field::Description => self.description.read(cx).is_composing(),
+        }
     }
 }
 
@@ -131,6 +146,7 @@ impl LocalChanges {
         match event {
             // 标题从空变成有字，按钮要跟着亮
             InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } if self.commit_box.composing(field, cx) => {}
             InputEvent::PressEnter { secondary, shift } => {
                 match enter_action(field, *secondary, *shift, self.can_commit(cx)) {
                     EnterAction::Commit => self.commit(window, cx),
@@ -175,8 +191,12 @@ impl LocalChanges {
                 // 没提交上的，写好的说明留着
                 if result.is_ok() {
                     if here {
-                        let left = this.commit_box.draft(cx).after_commit(&sent);
-                        this.commit_box.fill(left, window, cx);
+                        // 等结果时又在写的不能碰：重设内容会让光标跳走、打断组字
+                        let now = this.commit_box.draft(cx);
+                        let left = now.clone().after_commit(&sent);
+                        if left != now {
+                            this.commit_box.fill(left, window, cx);
+                        }
                     } else {
                         this.commit_box.drafts.committed(&repo, &sent);
                     }
@@ -184,6 +204,10 @@ impl LocalChanges {
                 if here {
                     this.write_error = result.err().map(|e| e.message);
                     this.refresh(cx);
+                } else if let Err(e) = result {
+                    this.commit_box
+                        .failures
+                        .insert(normalize(&repo), format!("上次提交：{}", e.message));
                 }
             });
         })

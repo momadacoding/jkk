@@ -6,6 +6,7 @@ use super::commit_box::commit;
 use super::{index, read, write_index, Loaded, Section};
 use crate::test_repo::Repo;
 use jkk_core::engine::conflicts::ConflictCase;
+use jkk_core::vcs::{self, RepoKind};
 use jkk_view::changes::commit::commit_gate;
 use jkk_view::changes::confirm::stage_conflicts;
 
@@ -146,8 +147,7 @@ fn a_commit_that_fails_says_why() {
     repo.write("a.txt", b"1\n");
     repo.commit();
     let l = read(repo.path()).unwrap();
-    assert!(commit_gate(l.facts(), false).blocked.is_some());
-    // 界面上的列表是旧的，Staged 其实已经空了
+    assert!(commit_gate(l.facts(), false).note.is_some());
     let e = commit(repo.path(), "x", false).unwrap_err();
     assert!(e.message.contains("没有东西可提交"), "{}", e.message);
 
@@ -212,6 +212,11 @@ fn an_svn_working_copy_is_never_committed_from_here() {
     repo.git(&["add", "a.txt"]);
     // 界面读完状态之后才变成 SVN 工作副本，也要拦住
     std::fs::create_dir(repo.0.join(".svn")).unwrap();
+    let e = commit(repo.path(), "x", false).unwrap_err();
+    assert!(e.message.contains("正式版"), "{}", e.message);
+    // 初始化过的混合仓库：引擎自己肯提交，只有这里拦
+    repo.write(".git/mygitclient.json", b"{}");
+    assert_eq!(vcs::detect_repo_kind(repo.path()), RepoKind::SvnHybrid);
     let e = commit(repo.path(), "x", false).unwrap_err();
     assert!(e.message.contains("正式版"), "{}", e.message);
     assert_eq!(repo.read_git(&["rev-list", "--count", "HEAD"]), "1");

@@ -69,13 +69,10 @@ pub fn commit_gate(facts: Facts, amend: bool) -> Gate {
         ))
     } else if amend && !facts.has_head {
         Some("还没有提交，没有可以 Amend 的提交，取消勾选后再提交".to_string())
-    } else if let Some(name) = no_amend.filter(|_| amend) {
-        Some(format!("{name} 进行中不能 Amend，取消勾选后再提交"))
-    } else if facts.staged == 0 && !amend && finishing.is_none() {
-        // git 把 nothing to commit 写在 stdout，引擎只取 stderr，放过去就是一条空白的报错
-        Some("Staged 里没有文件，先暂存要提交的改动".to_string())
     } else {
-        None
+        no_amend
+            .filter(|_| amend)
+            .map(|name| format!("{name} 进行中不能 Amend，取消勾选后再提交"))
     };
     let note = match finishing {
         Some((name, _)) if facts.staged == 0 && blocked.is_none() => Some(if name == "merge" {
@@ -83,6 +80,10 @@ pub fn commit_gate(facts: Facts, amend: bool) -> Gate {
         } else {
             format!("结果与当前 HEAD 相同，提交会记一个没有改动的 {name} 提交。")
         }),
+        // 只提示不拦：列表不显示类型变化，`rebase -r` 的合并也允许为空，数出 0 不等于没东西可提交
+        None if facts.staged == 0 && !amend && blocked.is_none() => {
+            Some("Staged 里没有文件，先暂存要提交的改动".to_string())
+        }
         _ => None,
     };
     Gate {
@@ -247,16 +248,19 @@ mod tests {
     }
 
     #[test]
-    fn nothing_staged_is_said_before_git_fails_without_a_reason() {
+    fn nothing_staged_is_pointed_out_but_not_refused() {
         for state in ["normal", "rebase", "am", "cherry-pick-sequence"] {
             assert_eq!(
-                blocked(facts(state, 0, 0), false).as_deref(),
-                Some("Staged 里没有文件，先暂存要提交的改动"),
+                commit_gate(facts(state, 0, 0), false),
+                open("Commit", Some("Staged 里没有文件，先暂存要提交的改动")),
                 "{state}"
             );
         }
         // 只改上一个提交的说明
-        assert_eq!(blocked(facts("normal", 0, 0), true), None);
+        assert_eq!(
+            commit_gate(facts("normal", 0, 0), true),
+            open("Commit", None)
+        );
     }
 
     #[test]
