@@ -244,6 +244,18 @@ impl Changes {
         }
     }
 
+    /// 在窗口里暂存 / 取消暂存成功之后的选中。`acted` 是动手时的选中。
+    ///
+    /// 动过的那批清空，不跟到另一个区：跟过去的话，下一次点按钮就把刚做的整批撤了。
+    /// 只有外部（终端里 `git add`）引起的移动才跟（[`Self::reconcile`]）。
+    pub fn after_action(&self, current: Selection, acted: &Selection) -> Selection {
+        if current == *acted {
+            Selection::default()
+        } else {
+            self.reconcile(current)
+        }
+    }
+
     /// 右侧显示哪一项：最后点的那个；没有选中时取第一个文件，先 Unstaged 后 Staged。
     /// 默认项只决定显示什么，不算选中。`selection` 要先对齐过（[`Self::reconcile`]）。
     pub fn active(&self, selection: &Selection) -> Option<Active> {
@@ -598,6 +610,25 @@ mod tests {
         assert_eq!(c.reconcile(Selection::default()), Selection::default());
         let same = sel(Unstaged, &["u1"]);
         assert_eq!(c.reconcile(same.clone()), same);
+    }
+
+    #[test]
+    fn staging_in_the_window_clears_the_selection_it_acted_on() {
+        let c = changes(&["x"], &["a", "b"]);
+        let acted = sel(Unstaged, &["a", "b"]);
+        assert_eq!(c.after_action(acted.clone(), &acted), Selection::default());
+        // 部分暂存过的文件两边都有，同样不留
+        let both = changes(&["a"], &["a", "b"]);
+        assert_eq!(
+            both.after_action(acted.clone(), &acted),
+            Selection::default()
+        );
+        // 等结果的时候又选了别的：那是新的选中，照常对齐
+        let newer = sel(Unstaged, &["x"]);
+        assert_eq!(c.after_action(newer.clone(), &acted), newer);
+        // 动的是 Unstaged，Staged 里的选中不受影响
+        let other = sel(Staged, &["a"]);
+        assert_eq!(c.after_action(other.clone(), &acted), other);
     }
 
     #[test]

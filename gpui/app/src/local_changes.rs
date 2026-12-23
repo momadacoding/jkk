@@ -67,6 +67,8 @@ pub struct LocalChanges {
     /// 完成过的写入次数：读到一半时写完了，读回来的可能是写之前的样子，不能用
     writes: u64,
     selection: Selection,
+    /// 刚成功的那次写入动的是哪些选中；下一次读回来时清掉它们
+    acted: Option<Selection>,
     sections: [SectionView; 2],
     /// 按住拖动的起点
     drag: Option<(Section, String)>,
@@ -155,6 +157,7 @@ impl LocalChanges {
             writing: false,
             writes: 0,
             selection: Selection::default(),
+            acted: None,
             sections: [section(cx), section(cx)],
             drag: None,
             last_click: None,
@@ -177,6 +180,7 @@ impl LocalChanges {
         self.stale = false;
         self.writing = false;
         self.selection = Selection::default();
+        self.acted = None;
         self.drag = None;
         self.last_click = None;
         for s in &mut self.sections {
@@ -243,9 +247,11 @@ impl LocalChanges {
             }
         };
         self.read_error = None;
-        self.selection = loaded
-            .changes
-            .reconcile(std::mem::take(&mut self.selection));
+        let selection = std::mem::take(&mut self.selection);
+        self.selection = match self.acted.take() {
+            Some(acted) => loaded.changes.after_action(selection, &acted),
+            None => loaded.changes.reconcile(selection),
+        };
         for section in [Section::Unstaged, Section::Staged] {
             let collapsed = &mut self.sections[index(section)].collapsed;
             if !collapsed.is_empty() {
@@ -452,6 +458,8 @@ impl LocalChanges {
         self.writing = true;
         self.write_error = None;
         let session = self.session;
+        // 动的是另一个区时，这边的选中不受影响
+        let acted = (self.selection.section == Some(section)).then(|| self.selection.clone());
         let work = cx
             .background_executor()
             .spawn(async move { write_index(&repo, section, &paths) });
@@ -463,6 +471,8 @@ impl LocalChanges {
                 }
                 this.writing = false;
                 this.writes += 1;
+                // 失败时选中留着，好直接再试
+                this.acted = acted.filter(|_| result.is_ok());
                 this.write_error = result.err().map(|e| e.message);
                 // 失败也要重读：git 可能写了一部分
                 this.refresh(cx);
