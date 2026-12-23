@@ -47,6 +47,7 @@ enum Pane {
     Note(SharedString),
     Diff {
         state: Entity<DiffState>,
+        patch: String,
         rows: Vec<Row>,
         /// 标了不可见字符时用的符号，复制时还原
         marks: Option<Marks>,
@@ -136,9 +137,22 @@ impl DiffPane {
     }
 
     fn install(&mut self, result: Result<Prepared, String>, cx: &mut Context<Self>) {
+        // 换过文件的话 `pane` 已经是「正在读取」，走到这里的一定是同一个文件
+        if let (Ok(Prepared::Files { patch: new, .. }), Pane::Diff { patch, .. }) =
+            (&result, &self.pane)
+        {
+            if new == patch {
+                return;
+            }
+        }
         self.pane = match result {
             Ok(Prepared::Note(note)) => Pane::Note(note.into()),
-            Ok(Prepared::Files { files, rows, marks }) => {
+            Ok(Prepared::Files {
+                files,
+                patch,
+                rows,
+                marks,
+            }) => {
                 let at = match &self.pane {
                     Pane::Diff { state, rows, .. } => reading_position(state.read(cx), rows),
                     Pane::Note(_) => None,
@@ -157,7 +171,12 @@ impl DiffPane {
                     }
                     state
                 });
-                Pane::Diff { state, rows, marks }
+                Pane::Diff {
+                    state,
+                    patch,
+                    rows,
+                    marks,
+                }
             }
             Err(e) => Pane::Note(format!("读取改动失败：{e}").into()),
         };

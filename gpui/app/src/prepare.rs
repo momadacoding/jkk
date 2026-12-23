@@ -16,6 +16,8 @@ pub enum Prepared {
     Note(&'static str),
     Files {
         files: Vec<DiffFile>,
+        /// 显示的内容。重读后一字不差时，面板不重建，用户选中的文字才留得住
+        patch: String,
         /// 每一行在两侧的行号，切换开关后靠它回到原来那一行
         rows: Vec<Row>,
         /// 标了不可见字符时用的符号，复制时要还原
@@ -34,9 +36,11 @@ pub fn prepare(file: &FileDiff, prefs: &DiffPrefs) -> Result<Prepared, String> {
         return Ok(Prepared::Note(note));
     }
     let marks = prefs.show_invisibles.then(|| Marks::for_hunks(&file.hunks));
-    DiffFile::parse(&patch_text(&file, marks.as_ref()))
+    let patch = patch_text(&file, marks.as_ref());
+    DiffFile::parse(&patch)
         .map(|files| Prepared::Files {
             files,
+            patch,
             rows: rows(&file.hunks),
             marks,
         })

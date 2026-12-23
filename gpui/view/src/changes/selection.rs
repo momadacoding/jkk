@@ -249,10 +249,32 @@ impl Changes {
     /// 动过的那批清空，不跟到另一个区：跟过去的话，下一次点按钮就把刚做的整批撤了。
     /// 只有外部（终端里 `git add`）引起的移动才跟（[`Self::reconcile`]）。
     pub fn after_action(&self, current: Selection, acted: &Selection) -> Selection {
-        if current == *acted {
-            Selection::default()
-        } else {
-            self.reconcile(current)
+        if current.section != acted.section {
+            return self.reconcile(current);
+        }
+        // 结果回来之前可能又点过别的：只去掉动过的那些
+        let done = as_set(&acted.rows);
+        let dirs: Vec<&str> = acted
+            .rows
+            .iter()
+            .filter(|r| is_dir_row(r))
+            .map(String::as_str)
+            .collect();
+        let touched = |row: &str| {
+            done.contains(row) || {
+                let plain = row.replace('\\', "/");
+                dirs.iter().any(|dir| plain.starts_with(dir))
+            }
+        };
+        let Selection {
+            section,
+            rows,
+            anchor,
+        } = current;
+        let rows: Vec<String> = rows.into_iter().filter(|r| !touched(r)).collect();
+        match section {
+            Some(section) if !rows.is_empty() => self.reconcile(selected(section, rows, anchor)),
+            _ => Selection::default(),
         }
     }
 
@@ -626,6 +648,20 @@ mod tests {
         // 等结果的时候又选了别的：那是新的选中，照常对齐
         let newer = sel(Unstaged, &["x"]);
         assert_eq!(c.after_action(newer.clone(), &acted), newer);
+        // 又点了刚动过的其中一个：也不跟过去
+        assert_eq!(
+            c.after_action(sel(Unstaged, &["a"]), &acted),
+            Selection::default()
+        );
+        assert_eq!(
+            c.after_action(sel(Unstaged, &["a", "x"]), &acted),
+            sel(Unstaged, &["x"])
+        );
+        let folder = changes(&["x"], &["src/a.ts"]);
+        assert_eq!(
+            folder.after_action(sel(Unstaged, &["src/a.ts"]), &sel(Unstaged, &["src/"])),
+            Selection::default()
+        );
         // 动的是 Unstaged，Staged 里的选中不受影响
         let other = sel(Staged, &["a"]);
         assert_eq!(c.after_action(other.clone(), &acted), other);

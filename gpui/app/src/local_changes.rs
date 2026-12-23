@@ -22,6 +22,7 @@ use jkk_view::changes::selection::{
     self, dir_row_key, is_dir_row, marks, row_path, Active, Changes, Click, Mark, Section,
     Selection,
 };
+use jkk_view::changes::sync::{Landed, Sync};
 use jkk_view::commit::file_tree::{visible_rows, RowKind, TreeRow};
 use jkk_view::diff::prefs::DiffPrefs;
 
@@ -53,22 +54,12 @@ struct SectionView {
 }
 
 pub struct LocalChanges {
-    repo: Option<String>,
-    /// 换一次仓库加一：旧仓库迟到的结果靠它认出来
-    session: u64,
+    /// 当前仓库，以及读写的先后
+    sync: Sync,
     loaded: Option<Loaded>,
     read_error: Option<String>,
     write_error: Option<String>,
-    /// 正在读状态。读的时候又要求刷新，记在 `stale` 里，读完再读一次
-    reading: bool,
-    stale: bool,
-    /// 正在写 index。同时只跑一个
-    writing: bool,
-    /// 完成过的写入次数：读到一半时写完了，读回来的可能是写之前的样子，不能用
-    writes: u64,
     selection: Selection,
-    /// 刚成功的那次写入动的是哪些选中；下一次读回来时清掉它们
-    acted: Option<Selection>,
     sections: [SectionView; 2],
     /// 按住拖动的起点
     drag: Option<(Section, String)>,
@@ -147,17 +138,11 @@ impl LocalChanges {
             focus: cx.focus_handle(),
         };
         LocalChanges {
-            repo: None,
-            session: 0,
+            sync: Sync::default(),
             loaded: None,
             read_error: None,
             write_error: None,
-            reading: false,
-            stale: false,
-            writing: false,
-            writes: 0,
             selection: Selection::default(),
-            acted: None,
             sections: [section(cx), section(cx)],
             drag: None,
             last_click: None,
@@ -171,16 +156,11 @@ impl LocalChanges {
 
     /// 换仓库。之前那个仓库还没回来的结果作废。
     pub fn set_repo(&mut self, repo: Option<String>, cx: &mut Context<Self>) {
-        self.repo = repo;
-        self.session += 1;
+        self.sync.open(repo);
         self.loaded = None;
         self.read_error = None;
         self.write_error = None;
-        self.reading = false;
-        self.stale = false;
-        self.writing = false;
         self.selection = Selection::default();
-        self.acted = None;
         self.drag = None;
         self.last_click = None;
         for s in &mut self.sections {
@@ -207,28 +187,25 @@ impl LocalChanges {
 
     /// 重读状态。正在读时不另起一个，读完再补一次。
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.repo.clone() else {
+        let Some(repo) = self.sync.repo().map(str::to_string) else {
             return;
         };
-        if self.reading {
-            self.stale = true;
+        let Some(ticket) = self.sync.begin_read() else {
             return;
-        }
-        self.reading = true;
-        let (session, writes) = (self.session, self.writes);
+        };
         let work = cx.background_executor().spawn(async move { read(&repo) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.session != session {
-                    return;
-                }
-                this.reading = false;
-                let outdated = this.writes != writes;
-                if !outdated {
-                    this.install(result, cx);
-                }
-                if std::mem::take(&mut this.stale) || outdated {
+                let again = match this.sync.end_read(ticket) {
+                    Landed::Ignore => return,
+                    Landed::Reread => true,
+                    Landed::Use { again } => {
+                        this.install(result, cx);
+                        again
+                    }
+                };
+                if again {
                     this.refresh(cx);
                 }
             });
@@ -248,7 +225,7 @@ impl LocalChanges {
         };
         self.read_error = None;
         let selection = std::mem::take(&mut self.selection);
-        self.selection = match self.acted.take() {
+        self.selection = match self.sync.take_acted() {
             Some(acted) => loaded.changes.after_action(selection, &acted),
             None => loaded.changes.reconcile(selection),
         };
@@ -267,6 +244,12 @@ impl LocalChanges {
         }
         self.loaded = Some(loaded);
         self.rebuild_rows();
+        // 终端里 `git add` 会让选中跟到另一个区，落在收起的目录里就看不见了
+        for section in [Section::Unstaged, Section::Staged] {
+            let keys = &self.sections[index(section)].keys;
+            self.selection = selection::prune_hidden(&self.selection, section, keys);
+        }
+        self.rebuild_marks();
         self.show_diff(cx);
     }
 
@@ -319,7 +302,8 @@ impl LocalChanges {
         if !self.visible {
             return;
         }
-        let (Some(loaded), Some(repo)) = (&self.loaded, self.repo.clone()) else {
+        let (Some(loaded), Some(repo)) = (&self.loaded, self.sync.repo().map(str::to_string))
+        else {
             self.pane.update(cx, |pane, cx| pane.clear(cx));
             return;
         };
@@ -382,7 +366,7 @@ impl LocalChanges {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || self.writing {
+        if paths.is_empty() || self.sync.busy() {
             return;
         }
         let confirm = match (section, &self.loaded) {
@@ -406,7 +390,7 @@ impl LocalChanges {
         cx: &mut Context<Self>,
     ) {
         let this = cx.weak_entity();
-        let session = self.session;
+        let session = self.sync.session();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, paths) = (this.clone(), paths.clone());
             alert
@@ -437,7 +421,7 @@ impl LocalChanges {
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ = this.update(cx, |this, cx| {
-                                        if this.session == session {
+                                        if this.sync.session() == session {
                                             this.write(section, paths.clone(), cx);
                                         }
                                     });
@@ -449,33 +433,29 @@ impl LocalChanges {
 
     fn write(&mut self, section: Section, paths: Vec<String>, cx: &mut Context<Self>) {
         // 空路径在 git 里是「全部」，引擎也拦，这里先不发
-        if paths.is_empty() || self.writing {
+        if paths.is_empty() {
             return;
         }
-        let Some(repo) = self.repo.clone() else {
+        let Some(repo) = self.sync.repo().map(str::to_string) else {
             return;
         };
-        self.writing = true;
-        self.write_error = None;
-        let session = self.session;
         // 动的是另一个区时，这边的选中不受影响
         let acted = (self.selection.section == Some(section)).then(|| self.selection.clone());
+        let Some(ticket) = self.sync.begin_write(acted) else {
+            return;
+        };
+        self.write_error = None;
         let work = cx
             .background_executor()
             .spawn(async move { write_index(&repo, section, &paths) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.session != session {
-                    return;
-                }
-                this.writing = false;
-                this.writes += 1;
-                // 失败时选中留着，好直接再试
-                this.acted = acted.filter(|_| result.is_ok());
-                this.write_error = result.err().map(|e| e.message);
                 // 失败也要重读：git 可能写了一部分
-                this.refresh(cx);
+                if this.sync.end_write(ticket, result.is_ok()) {
+                    this.write_error = result.err().map(|e| e.message);
+                    this.refresh(cx);
+                }
                 cx.notify();
             });
         })
@@ -492,10 +472,10 @@ impl LocalChanges {
         cx: &mut Context<Self>,
     ) {
         let m = event.modifiers();
-        let how = if m.shift {
-            Click::Range
-        } else if m.control {
+        let how = if m.control {
             Click::Toggle
+        } else if m.shift {
+            Click::Range
         } else {
             Click::Plain
         };
@@ -574,7 +554,7 @@ impl LocalChanges {
             0
         };
         let scope = if selected > 0 { "Selected" } else { "All" };
-        let writing = self.writing;
+        let writing = self.sync.busy();
         let button = div()
             .id(name)
             .flex_none()
@@ -773,6 +753,11 @@ impl Render for LocalChanges {
             .overflow_hidden()
             .bg(rgb(theme::BG))
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag = None),
+            )
+            // 拖到提交图上再松开，也得结束拖动
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.drag = None),
             );
