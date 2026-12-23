@@ -1663,10 +1663,27 @@ fn snapshot_todo(
     let rule = SnapshotRule::new(repo, new);
     let mut any = false;
     let mut todo = Vec::with_capacity(commits.len());
+    let mut kept: BTreeSet<String> = BTreeSet::new();
     for c in &commits {
         let mut hits = rule.paths(scope, c);
         hits.extend(replaced.get(&c.oid).into_iter().flatten().cloned());
-        let oid = commit_without(repo, c, &hits, &FOLLOW_CODES)?;
+        hits.retain(|p| !kept.contains(p));
+        let oid = match commit_without(repo, c, &hits, &FOLLOW_CODES) {
+            Ok(oid) => oid,
+            // 对象层停在更早的冲突上，没走到这个提交，这里才发现换不了（比如那条路径原来是目录）。
+            // 不能让手动跟进起不来：这个提交原样重放，撞上了 rebase 会停下来让人判断
+            Err(e) if !hits.is_empty() => {
+                log::warn!(
+                    "手动跟进：{} 换不成 SVN 版本，照原样重放：{}",
+                    short(&c.oid),
+                    e.message
+                );
+                // 这些路径上的改动照常重放了，后面的提交也不能再换：换了等于丢掉后面的改动
+                kept.append(&mut hits);
+                c.oid.clone()
+            }
+            Err(e) => return Err(e),
+        };
         if oid == c.oid {
             todo.push(oid);
             continue;
@@ -2943,7 +2960,16 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     let (group_sources, only) = group_record_sources(repo, &ext.changes, &new_base, &old_head);
     sources.extend(group_sources);
     // 换之前逐个提交核对，改动不全在 SVN 版本里就不换（2026-11-26 使用报告第 6.2 节）
-    let plan = supersede_plan(repo, &sources, &only, &new_base, &branch, &old_head);
+    let mut plan = supersede_plan(repo, &sources, &only, &new_base, &branch, &old_head);
+    // 上一次冲突框之后又点了一次「跟进」：这期间失焦会盖掉快照，重算可能认不出上次换掉的。分支、HEAD、
+    // 新基线都没变，上次核对过的结论照样成立
+    if new_base == old_base {
+        for (oid, paths) in svn_follow_superseded::load(repo, &branch, &old_head, &new_base) {
+            let check = plan.entry(oid).or_default();
+            check.refused.retain(|p| !paths.contains(p));
+            check.safe.extend(paths);
+        }
+    }
     // 事后排查要的输入与结论（2026-11-30 使用报告方案 D：现场只能从 reflog 和收件箱倒推当时的快照）
     // 性能记录不带路径、分支名、错误原文（设计 2026-11-12-performance-monitor-design §4.5）：只记数量、
     // revision 号、毫秒时刻和 10 位 oid。oid 不是仓库内容，现场倒推要拿它对 reflog

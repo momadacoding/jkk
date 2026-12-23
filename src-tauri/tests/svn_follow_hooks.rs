@@ -2111,3 +2111,60 @@ fn a_broken_superseded_record_does_not_stop_manual_follow() {
 
     assert_eq!(manual_conflicts(&fx), vec![A.to_string()]);
 }
+
+#[test]
+fn following_again_keeps_what_the_first_conflict_box_superseded() {
+    // 关掉冲突框、切出去看一眼（失焦重写快照）、再点「跟进」：重算认不出 A，但第一次的结论还适用
+    let fx = hybrid_with_colleague();
+    let _h = conflict_on_b_with_a_superseded(&fx);
+    write_mark(&fx.wc_str()).unwrap();
+
+    let (files, _, _) = dialog(follow(&fx.wc_str(), "op2").unwrap());
+
+    assert_eq!(files, vec![B.to_string()]);
+    assert_eq!(manual_conflicts(&fx), vec![B.to_string()]);
+}
+
+/// B 的冲突之后，分支上还有「目录换成同名文件」的提交，那个文件已经用 TortoiseSVN 提交。对象层停在 B，
+/// 没走到它；手动跟进造 C' 时才发现换不了，要退回原样 pick，不能整个报错、每次都起不来。
+/// `committed` 是 git 里提交的内容，交上 SVN 的总是 `f-final`。
+fn manual_follow_past_a_directory_turned_file(committed: &str) {
+    const F: &str = "Code/F.cs";
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, B);
+    write(&fx, B, "mine\n2\n3\n4\n5\n6\n7\n8\n");
+    commit_all(&fx, "改 B");
+    svn_cmd(&fx.wc(), &["revert", "--non-interactive", "--", B]);
+    // 撤回只在磁盘上，别让后面的 `git add -A` 把它提交进去
+    git(&fx, &["update-index", "--assume-unchanged", "--", B]);
+    std::fs::create_dir_all(fx.wc().join(F)).unwrap();
+    write(&fx, "Code/F.cs/inner.cs", "inner\n");
+    commit_all(&fx, "先是目录");
+    std::fs::remove_dir_all(fx.wc().join(F)).unwrap();
+    write(&fx, F, committed);
+    commit_all(&fx, "目录换成文件");
+    write(&fx, F, "f-final\n");
+    git(&fx, &["update-index", "--no-assume-unchanged", "--", B]);
+    mark_at(&fx, 1_000);
+    svn_cmd(&fx.wc(), &["add", "--non-interactive", "--", F]);
+    hook_commit(&fx, F, 2_000, 2_100);
+    fx.colleague_commits(B, "svn\n2\n3\n4\n5\n6\n7\n8\n");
+    svn_update(&fx, B);
+    let _h = healthy();
+    let (files, _, _) = dialog(follow(&fx.wc_str(), "op1").unwrap());
+    assert!(files.contains(&B.to_string()), "{files:?}");
+
+    assert_eq!(manual_conflicts(&fx), vec![B.to_string()]);
+}
+
+#[test]
+fn a_directory_turned_into_an_intermediate_file_does_not_block_manual_follow() {
+    // 只有 F2 ① 命中
+    manual_follow_past_a_directory_turned_file("f-mid\n");
+}
+
+#[test]
+fn a_directory_turned_into_the_svn_file_does_not_block_manual_follow() {
+    // 内容等于 SVN 版本：快照规则也命中
+    manual_follow_past_a_directory_turned_file("f-final\n");
+}
