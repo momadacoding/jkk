@@ -6,6 +6,8 @@
 // 不弹控制台窗口：与 Tauri 版一致（src-tauri/src/main.rs）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(feature = "scroll-bench")]
+mod bench;
 mod changes;
 mod detail;
 mod fatal;
@@ -77,6 +79,8 @@ struct JkkWindow {
     refresh_error: Option<String>,
     /// 监听出了问题：可能要重新打开才看得到新变化
     watch_problem: Option<String>,
+    #[cfg(feature = "scroll-bench")]
+    bench: Option<bench::Bench>,
     /// 读取与监听当前仓库
     _task: Option<Task<()>>,
 }
@@ -97,6 +101,8 @@ impl JkkWindow {
             change_count: None,
             refresh_error: None,
             watch_problem: None,
+            #[cfg(feature = "scroll-bench")]
+            bench: bench::Bench::from_env(),
             _task: None,
         };
         match repo {
@@ -565,6 +571,9 @@ fn centered(message: impl Into<SharedString>, color: u32) -> AnyElement {
 
 impl Render for JkkWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "scroll-bench")]
+        self.bench_tick(window, cx);
+
         let title = match &self.repo {
             Some(p) => format!(
                 "jkk（GPUI 预览） — {}",
@@ -648,6 +657,8 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            #[cfg(feature = "scroll-bench")]
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let opening = open_window(options, cx, move |_window, cx| {

@@ -9,6 +9,10 @@ description = "jkk 的 GPUI 前端（迁移中，见 docs/superpowers/specs/2026
 name = "jkk-gpui"
 path = "src/main.rs"
 
+[features]
+# 滚动帧率测量模式，只给 scripts/gpui-scroll-bench.ps1 用
+scroll-bench = []
+
 [dependencies]
 jkk-core = { workspace = true }
 jkk-view = { path = "../view" }
