@@ -3,12 +3,17 @@
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use jkk_core::engine::graph::CommitNode;
+use jkk_view::commit::detail::shown_time;
 
 /// 提交图里的时间：作者时间优先（跟进重放过的提交，提交时间是跟进那一刻），见 `commitTime.ts` 的 `shownTime`。
 ///
 /// 格式对齐 Tauri 版 `toLocaleString()` 在中文系统上的样子：`2026/12/21 08:03:07`，月、日不补零。
 pub fn commit_date_text(c: &CommitNode, tz: &TimeZone) -> String {
-    let secs = c.author_time.unwrap_or(c.time);
+    time_text(shown_time(c), tz)
+}
+
+/// 秒级时间戳 → 本地时间文字。
+pub fn time_text(secs: i64, tz: &TimeZone) -> String {
     match Timestamp::from_second(secs) {
         Ok(ts) => ts
             .to_zoned_datetime(tz.clone())

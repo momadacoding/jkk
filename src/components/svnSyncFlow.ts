@@ -48,6 +48,8 @@ import {
   continueNeedsConfirm,
   describeSyncAction,
   describeSyncInPreview,
+  describeUnstaged,
+  SYNC_IN_CHECKING,
   describeSyncOutcome,
   expectFromPreview,
   type SyncActionId,
@@ -194,6 +196,8 @@ export interface SvnSyncFlowDeps {
    * 全量 `svn status`，不该拖住 `running`。
    */
   offerSvnConflicts: () => void
+  /** 此刻已暂存、更新后会变成未暂存的文件（不含新增的）。做完据此提示。 */
+  stagedPaths: () => string[]
 }
 
 /**
@@ -263,10 +267,13 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
   }
 
   /**
-   * 「更新」（spec §7）：预览 → 确认 → 执行。
+   * 「更新」（spec §7）：预览 → 执行，不再问一次（2026-12-22 用户要求）。
    *
-   * 预览失败（前置检查不过）直接报错，一个字节都没动。执行走 `action`：
-   * 它要跑完整的 svn update（网络），确认完就关框的话界面上几秒毫无动静。
+   * 框还在，但打开就执行（`autoStart`），预览也在里面做：预览要问服务器，没有框挡着的那几秒里
+   * 用户能点开别的确认框（PR 262 review 第 1 条）。它显示进度，也挡住界面——更新要收起改动、切分支，
+   * 这期间点提交、丢弃只会被后端的同步锁拒绝。
+   *
+   * 预览失败（前置检查不过）时一个字节都没动：关掉框，进顶部错误条。
    * 执行出错时对话框留在原地显示错误——后端的错误文案里已经写了回退的结果。
    *
    * 原来还有「清单变了就关掉旧框、重新预览」的一轮（`sync_in_needs_reconfirm`）。设计 2026-12-05 §5.3
@@ -279,30 +286,35 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
     d.clearError()
     // 先于预览：预览要走网络，用户在这里取消的话那几秒白等
     if (!(await d.guardMerge())) return
-    let preview
-    try {
-      preview = await svnSyncInPreview(d.repoPath)
-    } catch (err) {
-      d.reportError(err)
-      if (opensConflictList(err)) d.offerSvnConflicts()
-      return
-    }
+    // 更新会清掉暂存状态，做完要告诉用户是哪些，现在就得记下
+    const staged = d.stagedPaths()
     // 用盒子而不是 `let outcome`：闭包里的赋值 TS 的控制流分析看不见，
     // `if (outcome)` 会被收窄成 never
     const box: {
       outcome: SyncInOutcome | null
       conflicted: boolean
       stranded: boolean
+      refused: { err: unknown } | null
     } = {
       outcome: null,
       conflicted: false,
       stranded: false,
+      refused: null,
     }
     await d.confirm({
-      ...describeSyncInPreview(preview),
-      action: () =>
+      ...SYNC_IN_CHECKING,
+      autoStart: true,
+      action: (setMessage) =>
         watchConflicts(box, async () => {
-          // 确认了才清；前置检查在后端没过时也已经收起了，只收安静的提示，不丢报告
+          let preview
+          try {
+            preview = await svnSyncInPreview(d.repoPath)
+          } catch (err) {
+            box.refused = { err }
+            return
+          }
+          setMessage(describeSyncInPreview(preview))
+          // 执行时才清；前置检查在后端没过时也已经收起了，只收安静的提示，不丢报告
           d.clearAutoFollowed()
           try {
             box.outcome = await svnSyncIn(d.repoPath, expectFromPreview(preview))
@@ -310,7 +322,7 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
             // 失败也可能动过东西（接管之后才失败），理由同 `runThenRefresh`
             await afterSync()
             // 停在服务器原版上、记录留着（2026-11-30 事故）：这个框不能留在原地——再点「更新」
-            // 只会带着旧预览被「上次同步还没有收尾」拒掉。收起它，交给恢复框（`needsRecovery`）。
+            // 只会被「上次同步还没有收尾」拒掉。收起它，交给恢复框（`needsRecovery`）。
             // `d.syncState()` 读的是本次渲染的快照，刷新之后的状态要重新问后端
             let now: SyncState | null = null
             try {
@@ -330,7 +342,13 @@ export function createSvnSyncFlow(d: SvnSyncFlowDeps) {
     // 恢复框接手，原因与下一步都在那里。停在冲突上时它自己列出要处理的冲突、切回窗口时重读，
     // 不再叠一个冲突列表（设计 2026-12-05 §5.4）。jkk 里能解决的那些，「继续」走完后照常弹
     if (box.stranded) return
+    if (box.refused) {
+      d.reportError(box.refused.err)
+      if (box.conflicted || opensConflictList(box.refused.err)) d.offerSvnConflicts()
+      return
+    }
     await showOutcome(box.outcome)
+    await showOutcomeNotice(d.confirm, describeUnstaged(box.outcome, staged))
     if (offerAfterOutcome(box.outcome?.kind ?? null) || box.conflicted) d.offerSvnConflicts()
   }
 

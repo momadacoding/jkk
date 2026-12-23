@@ -2,7 +2,7 @@ use crate::error::Result;
 use git2::Repository;
 use serde::Serialize;
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitNode {
     pub id: String,
@@ -164,4 +164,16 @@ pub fn load(path: &str) -> Result<GraphData> {
     }
 
     Ok(GraphData { commits, refs })
+}
+
+/// 一个提交的完整说明（标题 + 正文，结尾的空白去掉）。
+///
+/// 图里的 `CommitNode::message` 只有标题，详情面板要看正文时按需读这一个。
+/// 不是 UTF-8 的说明按有损方式转，不报错：能看清大半比什么都不显示有用。
+pub fn commit_message(path: &str, id: &str) -> Result<String> {
+    let repo = Repository::open(path)?;
+    let commit = repo.find_commit(git2::Oid::from_str(id)?)?;
+    Ok(String::from_utf8_lossy(commit.message_bytes())
+        .trim_end()
+        .to_string())
 }

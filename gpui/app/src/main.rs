@@ -1,4 +1,4 @@
-//! jkk 的 GPUI 前端（迁移阶段 1b：只读的提交图）。
+//! jkk 的 GPUI 前端（迁移阶段 1：只读的提交图与提交详情，仓库有变化时自动刷新）。
 //!
 //! 用法：`jkk-gpui [仓库路径]`。不给路径时弹出目录选择框；工具栏「打开…」随时换仓库。
 //! 读图走 jkk-core 的 `graph::load`（libgit2，只读），布局走 jkk-view（与 Tauri 版同一套算法）。
@@ -6,21 +6,33 @@
 // 不弹控制台窗口：与 Tauri 版一致（src-tauri/src/main.rs）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod changes;
+mod detail;
 mod fatal;
 mod paint;
+mod prefs_file;
+mod prepare;
 mod text;
 
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use changes::Changes;
+use detail::DetailView;
+use gpui_kit::component::resizable::{resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::scroll::ScrollbarMode;
+use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
-use jkk_core::engine::graph;
+use jkk_core::engine::{diff, graph};
+use jkk_view::commit::detail::workdir_label;
+use jkk_view::graph::keep_scroll::kept_scroll;
+use jkk_view::graph::lane_branch::format_lane_branch;
 use jkk_view::graph::model::{GraphModel, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, lane_tint};
 use jkk_view::graph::ref_pills::{build_ref_pills, gone_upstream_tooltip};
-use jkk_view::graph::workdir::{unborn_graph_hint, GraphState};
+use jkk_view::graph::workdir::{unborn_graph_hint, GraphState, WORKDIR_ID};
 
 /// 配色与字体，取自 Tauri 版 `src/styles.css`（深色主题）。
 mod theme {
@@ -54,18 +66,37 @@ struct JkkWindow {
     load: Load,
     scroll: UniformListScrollHandle,
     tz: TimeZone,
-    /// 正在读的那一次；换仓库时旧任务随之丢弃
+    /// 选中的提交
+    selected: Option<String>,
+    detail: Entity<DetailView>,
+    /// 上下分栏的高度；换仓库时也保留
+    split: Entity<ResizableState>,
+    /// 工作区改动的文件数；没读回来或读失败时为 None
+    change_count: Option<usize>,
+    /// 最近一次刷新没成功的原因；图还是之前的
+    refresh_error: Option<String>,
+    /// 监听出了问题：可能要重新打开才看得到新变化
+    watch_problem: Option<String>,
+    /// 读取与监听当前仓库
     _task: Option<Task<()>>,
 }
 
 impl JkkWindow {
     fn new(repo: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        // 读不到系统时区时退回 UTC，不让窗口起不来
+        let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
+        let detail = cx.new(|cx| DetailView::new(tz.clone(), cx));
         let mut this = JkkWindow {
             repo: None,
             load: Load::Idle,
             scroll: UniformListScrollHandle::new(),
-            // 读不到系统时区时退回 UTC，不让窗口起不来
-            tz: TimeZone::try_system().unwrap_or(TimeZone::UTC),
+            tz,
+            selected: None,
+            detail,
+            split: cx.new(|_| ResizableState::default()),
+            change_count: None,
+            refresh_error: None,
+            watch_problem: None,
             _task: None,
         };
         match repo {
@@ -95,25 +126,115 @@ impl JkkWindow {
 
     fn start_load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.repo = Some(path.clone());
-        self.load = Load::Loading;
         self.scroll = UniformListScrollHandle::new();
-        let work = cx.background_executor().spawn(async move {
-            let Some(p) = path.to_str() else {
-                return Err("仓库路径不是有效的 UTF-8".to_string());
-            };
-            // 读图与布局都在后台线程：5000 个提交的布局也要几十毫秒，不卡界面
-            graph::load(p).map(GraphModel::build).map_err(|e| e.message)
-        });
+        self.selected = None;
+        self.change_count = None;
+        self.refresh_error = None;
+        self.watch_problem = None;
+        self.detail.update(cx, |detail, cx| detail.clear(cx));
+        let Some(path) = path.to_str().map(str::to_string) else {
+            self._task = None;
+            self.load = Load::Failed("仓库路径不是有效的 UTF-8".to_string());
+            cx.notify();
+            return;
+        };
+        self.load = Load::Loading;
+        // 一个仓库一条任务，从头管到尾：换仓库时它连同监听一起丢弃，旧仓库的结果不会再送到
         self._task = Some(cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.load = match result {
-                    Ok(model) => Load::Loaded(Rc::new(model)),
-                    Err(msg) => Load::Failed(msg),
-                };
-                cx.notify();
-            });
+            // 先开监听再读：读的过程中有变化多半会再读一遍。监听要一小会儿才挂好，
+            // 恰好落在那之前、又在读完之后的变化要等下一次才看得到
+            let changes = Changes::watch(&path);
+            loop {
+                if read_repo(&path, &this, cx).await.is_none() {
+                    return;
+                }
+                // 读的时候来的变化攒成一次，不会越积越多
+                loop {
+                    let batch = changes.next().await;
+                    if let Some(problem) = batch.problem {
+                        let shown = this.update(cx, |this, cx| {
+                            this.watch_problem = Some(problem);
+                            cx.notify();
+                        });
+                        if shown.is_err() {
+                            return;
+                        }
+                    }
+                    if batch.changed {
+                        break;
+                    }
+                }
+            }
         }));
+        cx.notify();
+    }
+
+    /// 换上刚读回来的图，用户正在看的东西尽量不动。
+    fn show_graph(&mut self, result: Result<GraphModel, String>, cx: &mut Context<Self>) {
+        cx.notify();
+        let model = match result {
+            Ok(model) => model,
+            Err(msg) => {
+                // 已经有图就留着：git 正在写的那一瞬间读不到是常事，下一次变化会再读
+                if matches!(self.load, Load::Loaded(_)) {
+                    self.refresh_error = Some(msg);
+                } else {
+                    self.load = Load::Failed(msg);
+                }
+                return;
+            }
+        };
+        self.refresh_error = None;
+        if let Load::Loaded(old) = &self.load {
+            let list = &self.scroll.0.borrow().base_handle;
+            let mut offset = list.offset();
+            let top = kept_scroll(
+                &old.commits,
+                &model.commits,
+                -f32::from(offset.y),
+                ROW_HEIGHT,
+            );
+            offset.y = px(-top);
+            list.set_offset(offset);
+        }
+        if let Some(id) = &self.selected {
+            // 提交本身不会变，不重读；变的是它在哪条分支上。
+            // 不在图上了（被改写、分支删了、挤出条数上限）就收起详情
+            match model.commits.iter().find(|c| &c.id == id) {
+                Some(_) => {
+                    let branch = model.lane_branches.get(id).map(format_lane_branch);
+                    self.detail
+                        .update(cx, |detail, cx| detail.set_branch(branch, cx));
+                }
+                None => {
+                    self.selected = None;
+                    self.detail.update(cx, |detail, cx| detail.deselect(cx));
+                }
+            }
+        }
+        self.load = Load::Loaded(Rc::new(model));
+    }
+
+    /// 按 id 选，不按行号：点下去到处理之间图可能刚刷新过，同一行已经是别的提交。
+    fn select(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Load::Loaded(model) = &self.load else {
+            return;
+        };
+        let (Some(commit), Some(repo)) = (
+            model.commits.iter().find(|c| c.id == id),
+            self.repo.as_ref().and_then(|p| p.to_str()),
+        ) else {
+            return;
+        };
+        // 工作区伪行不是提交；它的文件列表在阶段 2 和暂存一起做
+        if commit.id == WORKDIR_ID || self.selected.as_deref() == Some(commit.id.as_str()) {
+            return;
+        }
+        let (commit, repo) = (commit.clone(), repo.to_string());
+        let branch = model.lane_branches.get(&commit.id).map(format_lane_branch);
+        self.selected = Some(commit.id.clone());
+        self.detail
+            .update(cx, |detail, cx| detail.show(repo, commit, branch, cx));
         cx.notify();
     }
 
@@ -121,6 +242,10 @@ impl JkkWindow {
         let repo_text: SharedString = match &self.repo {
             Some(p) => p.display().to_string().into(),
             None => "未打开仓库".into(),
+        };
+        let problem = match &self.refresh_error {
+            Some(e) => Some(format!("刷新失败，显示的是之前的内容：{e}")),
+            None => self.watch_problem.clone(),
         };
         div()
             .h(px(36.))
@@ -152,6 +277,21 @@ impl JkkWindow {
                     .text_color(rgb(theme::META))
                     .child(repo_text),
             )
+            .children(problem.map(|text| {
+                let text = SharedString::from(text);
+                let tip = text.clone();
+                div()
+                    .id("problem")
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .max_w(relative(0.6))
+                    .truncate()
+                    .text_color(rgb(theme::ERROR))
+                    .child(text)
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+            }))
     }
 
     /// Tauri 版 `laneCount = Math.max(1, ...lanes) + 1`（GraphView.tsx）：至少两列宽，
@@ -160,10 +300,15 @@ impl JkkWindow {
         model.lane_count.clamp(2, MAX_VISIBLE_LANES) as f32 * LANE_WIDTH
     }
 
-    fn row(&self, model: &GraphModel, ix: usize) -> Stateful<Div> {
+    fn row(&self, model: &GraphModel, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let graph_w = Self::graph_width(model);
+        let row_id: SharedString = match model.commits.get(ix) {
+            Some(c) => c.id.clone().into(),
+            None => ix.to_string().into(),
+        };
         let base = div()
-            .id(ix)
+            // 用提交 id 认行：按下到松开之间刷新了，也不会把点击算到新来的提交头上
+            .id(row_id)
             .h(px(ROW_HEIGHT))
             .w_full()
             .flex()
@@ -175,9 +320,22 @@ impl JkkWindow {
             return base;
         };
         if ix == 0 && model.head.is_some() {
-            // 工作区伪行。改动数要读工作区状态，1c 接入 diff 时一起做
-            return base.child(div().text_color(rgb(theme::WORKDIR)).child("Local Changes"));
+            return base.child(
+                div()
+                    .text_color(rgb(theme::WORKDIR))
+                    .child(workdir_label(self.change_count)),
+            );
         }
+
+        let base = base
+            .cursor_pointer()
+            .when(self.selected.as_deref() == Some(c.id.as_str()), |d| {
+                d.bg(rgba(theme::HOVER_BG))
+            })
+            .on_click(cx.listener({
+                let id = c.id.clone();
+                move |this, _, _, cx| this.select(&id, cx)
+            }));
 
         let lane = model.rows.get(ix).map(|r| r.lane).unwrap_or(0);
         let lane_rgb = lane_color(lane);
@@ -322,12 +480,12 @@ impl JkkWindow {
                 uniform_list(
                     "graph",
                     model.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _window, _cx| {
+                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         let Load::Loaded(model) = &this.load else {
                             return Vec::new();
                         };
                         let model = model.clone();
-                        range.map(|ix| this.row(&model, ix)).collect::<Vec<_>>()
+                        range.map(|ix| this.row(&model, ix, cx)).collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.scroll)
@@ -350,6 +508,32 @@ impl JkkWindow {
             )
             .into_any_element()
     }
+}
+
+/// 读一遍仓库并显示。窗口已经没了时返回 `None`。
+///
+/// 改动数与图分开送到：大工作副本上数改动要一秒多，图不该等它。
+async fn read_repo(path: &str, this: &WeakEntity<JkkWindow>, cx: &mut AsyncApp) -> Option<()> {
+    let (graph_path, status_path) = (path.to_string(), path.to_string());
+    // 读图与布局都在后台线程：5000 个提交的布局也要几十毫秒，不卡界面
+    let graph = cx.background_executor().spawn(async move {
+        graph::load(&graph_path)
+            .map(GraphModel::build)
+            .map_err(|e| e.message)
+    });
+    let status = cx.background_executor().spawn(async move {
+        diff::read_status(&status_path).map(|s| s.staged.len() + s.unstaged.len())
+    });
+    let graph = graph.await;
+    this.update(cx, |this, cx| this.show_graph(graph, cx))
+        .ok()?;
+    // 读失败时为 None，伪行只写「Local Changes」，不谎称没有改动
+    let count = status.await.ok();
+    this.update(cx, |this, cx| {
+        this.change_count = count;
+        cx.notify();
+    })
+    .ok()
 }
 
 fn pill(label: SharedString) -> Div {
@@ -407,7 +591,28 @@ impl Render for JkkWindow {
                     Some(hint) => centered(hint, theme::META),
                     None => {
                         let model = model.clone();
-                        self.graph(&model, cx)
+                        // v_resizable 的面板是横向 flex，图要自己撑满宽高
+                        let graph = div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .child(self.graph(&model, cx));
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                v_resizable("main")
+                                    .with_state(&self.split)
+                                    .child(resizable_panel().child(graph))
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(380.))
+                                            .size_range(px(120.)..px(1600.))
+                                            .fixed()
+                                            .child(self.detail.clone()),
+                                    ),
+                            )
+                            .into_any_element()
                     }
                 }
             }
@@ -430,6 +635,16 @@ fn main() {
     let repo = std::env::args_os().nth(1).map(PathBuf::from);
     application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        // 配色写死深色（与 Tauri 版一致），控件的主题也要跟着固定，不随系统变
+        Theme::change(ThemeMode::Dark, None, cx);
+        Theme::update(cx, |t| {
+            t.colors.background = rgb(theme::BG).into();
+            t.colors.foreground = rgb(theme::FG).into();
+            t.mono_font_family = theme::MONO_FONT.into();
+            t.mono_font_size = px(12.);
+            // 常显：滚动时才出现的话，被截断的长说明看不出下面还有内容
+            t.scrollbar_mode = ScrollbarMode::Always;
+        });
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
