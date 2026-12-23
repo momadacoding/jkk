@@ -79,6 +79,7 @@ use crate::engine::svn_follow_index::{
 use crate::engine::svn_follow_mark::{
     my_svn_user, read_mark, renew_mark_after_follow, FollowMark, Landed,
 };
+use crate::engine::svn_follow_superseded::{self, Superseded};
 use crate::engine::svn_group_record::{
     now_ms as group_now_ms, prune_records as prune_group_records,
     read_records as read_group_records,
@@ -405,6 +406,13 @@ fn follow_carrying(
         fault::reach(fault::Point::Prepared, None);
         // 分支跟进入口上重放冲突：基线本来就在那里，没有要发布的东西
         if let (true, Target::Conflict(m)) = (plan.old_base == plan.new_base, &plan.target) {
+            svn_follow_superseded::save(
+                repo,
+                &plan.branch,
+                &plan.old_head,
+                &plan.new_base,
+                &m.superseded,
+            );
             return Ok((needs_manual(m), None));
         }
         // 同步锁活到 publish 返回：冲突出口这种提前返回也在 Drop 里放掉
@@ -1594,8 +1602,12 @@ pub fn manual_follow(repo: &str, opid: &str) -> Result<SyncInOutcome> {
     })?;
 
     let floor = read_base_map(repo, &scope)?.floor;
-    let two_end = manual_two_end(repo, &branch, &scope, &head, &base);
-    let rebase_todo = snapshot_todo(repo, &scope, &head, &base, &two_end)?;
+    // 冲突框那次 F2 ① 换掉的，这里照样换：冲突框没列的文件，rebase 不该停在上面
+    let mut replaced = svn_follow_superseded::load(repo, &branch, &head, &base);
+    for (oid, paths) in manual_two_end(repo, &branch, &scope, &head, &base, &replaced) {
+        replaced.entry(oid).or_default().extend(paths);
+    }
+    let rebase_todo = snapshot_todo(repo, &scope, &head, &base, &replaced)?;
     let mut j = Journal {
         opid: opid.to_string(),
         flow: Flow::FollowManual,
@@ -1631,13 +1643,14 @@ pub fn manual_follow(repo: &str, opid: &str) -> Result<SyncInOutcome> {
 /// 列表放在环境变量里交给 rebase（见 `svn_sync_in::rebase_with_todo`）。放不下时（[`too_many_for_todo`]）
 /// 退回原样 rebase，并记日志（独立 review 第 9 条）。
 ///
-/// `two_end`：两端判定（档 1）认出的路径（[`manual_two_end`]），与快照规则命中的一起换掉。
+/// `replaced`：冲突框那次 F2 ① 换掉的（[`svn_follow_superseded`]）与两端判定（档 1）认出的
+/// （[`manual_two_end`]）路径，与快照规则命中的一起换掉。
 fn snapshot_todo(
     repo: &str,
     scope: &str,
     head: &str,
     new: &str,
-    two_end: &TwoEnd,
+    replaced: &Superseded,
 ) -> Result<Vec<String>> {
     let commits = commits_between(repo, scope, head, &FOLLOW_CODES)?;
     if too_many_for_todo(commits.len()) {
@@ -1652,7 +1665,7 @@ fn snapshot_todo(
     let mut todo = Vec::with_capacity(commits.len());
     for c in &commits {
         let mut hits = rule.paths(scope, c);
-        hits.extend(two_end.get(&c.oid).into_iter().flatten().cloned());
+        hits.extend(replaced.get(&c.oid).into_iter().flatten().cloned());
         let oid = commit_without(repo, c, &hits, &FOLLOW_CODES)?;
         if oid == c.oid {
             todo.push(oid);
@@ -1685,12 +1698,19 @@ fn snapshot_todo(
 /// 手动跟进的 rebase 要换掉的档 1 路径（第二轮 review 第 1 条）。
 ///
 /// 对象层跟进冲突时，档 1 已经把认出的文件换掉，冲突框只列剩下的；rebase 原样 pick 的话会先在那些
-/// 文件上停住，冲突框说 B、合并工具里打开的却是 A。这里在对象层按 rebase 会用的规则（只有快照规则，
-/// 手动跟进不走 F2 ①）重放一遍并做两端判定，认出的路径交给 [`snapshot_todo`] 造 C'。
+/// 文件上停住，冲突框说 B、合并工具里打开的却是 A。这里在对象层按 rebase 会用的规则（快照规则，
+/// 加上冲突框那次 F2 ① 的结论 `superseded`）重放一遍并做两端判定，认出的路径交给 [`snapshot_todo`] 造 C'。
 ///
-/// 只读对象，不写磁盘、不动 ref；重放用自己的 memo。出错只记日志，退回原来的做法（只按快照规则）：
+/// 只读对象，不写磁盘、不动 ref；重放用自己的 memo。出错只记日志，退回只按快照规则与 `superseded`：
 /// rebase 照样会在这些文件上停住，和改动前一样，不会多丢东西。
-fn manual_two_end(repo: &str, branch: &str, scope: &str, head: &str, new: &str) -> TwoEnd {
+fn manual_two_end(
+    repo: &str,
+    branch: &str,
+    scope: &str,
+    head: &str,
+    new: &str,
+    superseded: &Superseded,
+) -> TwoEnd {
     if fault::two_end_off() {
         return BTreeMap::new();
     }
@@ -1706,7 +1726,11 @@ fn manual_two_end(repo: &str, branch: &str, scope: &str, head: &str, new: &str) 
         return BTreeMap::new();
     }
     let rule = SnapshotRule::new(repo, new);
-    let sup = |c: &ReplayCommit| rule.paths(scope, c);
+    let sup = |c: &ReplayCommit| {
+        let mut p = rule.paths(scope, c);
+        p.extend(superseded.get(&c.oid).into_iter().flatten().cloned());
+        p
+    };
     let ctx = TwoEndCtx {
         branch,
         scope,
@@ -1803,6 +1827,8 @@ struct ManualNeeded {
     base: String,
     disk_ready: bool,
     commit_subjects: BTreeMap<String, String>,
+    /// F2 ① 在当前分支上换掉的路径。不进冲突框，存给手动跟进用（[`svn_follow_superseded`]）。
+    superseded: Superseded,
 }
 
 /// 准备阶段对「用磁盘上的内容跟进」做什么（设计 2026-11-25-follow-resolve-with-disk）。
@@ -3080,6 +3106,13 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         Replayed::Moved { tip, .. } => stale_disk_paths(repo, &scope, &old_base, &old_head, tip)?,
         Replayed::Conflict { .. } => Vec::new(),
     };
+    let superseded_all = || -> Superseded {
+        commits
+            .iter()
+            .map(|c| (c.oid.clone(), superseded(c)))
+            .filter(|(_, p)| !p.is_empty())
+            .collect()
+    };
     let mut overlap_err = None;
     let (target, others) = match replayed {
         Replayed::Conflict {
@@ -3114,6 +3147,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                     base: new_base.clone(),
                     disk_ready,
                     commit_subjects,
+                    superseded: superseded_all(),
                 }),
                 Vec::new(),
             )
@@ -3138,6 +3172,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                     base: new_base.clone(),
                     disk_ready: false,
                     commit_subjects,
+                    superseded: superseded_all(),
                 }),
                 Vec::new(),
             )
@@ -4780,7 +4815,10 @@ fn publish(repo: &str, opid: &str, plan: Plan) -> Result<FollowOutcome> {
         // 当前分支冲突：只发布基线，等用户手动跟进。快照留着，这条分支还没跟上
         svn_journal::remove(repo)?;
         return Ok(match target {
-            Target::Conflict(m) => needs_manual(&m),
+            Target::Conflict(m) => {
+                svn_follow_superseded::save(repo, &branch, &old_head, &new_base, &m.superseded);
+                needs_manual(&m)
+            }
             Target::Tip(_) => unreachable!("tip 取自 target"),
         });
     };

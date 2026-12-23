@@ -15,12 +15,13 @@ use app_lib::engine::git_cli::run_git;
 use app_lib::engine::svn_config::{read_config, write_config};
 use app_lib::engine::svn_follow::fault;
 use app_lib::engine::svn_follow::{
-    follow, follow_auto, follow_with_disk, resume_follow, AutoFollowOutcome, ConflictDetail,
-    DiskVerdict, Evidence, FollowOutcome, FollowReport,
+    follow, follow_auto, follow_with_disk, manual_follow, resume_follow, AutoFollowOutcome,
+    ConflictDetail, DiskVerdict, Evidence, FollowOutcome, FollowReport,
 };
 use app_lib::engine::svn_follow_index::StageDecision;
 use app_lib::engine::svn_follow_mark::{mark_path, read_mark, write_mark};
 use app_lib::engine::svn_leak::Leak;
+use app_lib::engine::svn_sync_in::{continue_sync, SyncInOutcome};
 use app_lib::engine::tsvn_hook_cli::{parse_hook_args, run_hook};
 use app_lib::engine::tsvn_hooks::HookHealth;
 use app_lib::engine::tsvn_inbox::{inbox_dir, write_event, TsvnEvent, WarnedHunk};
@@ -2027,4 +2028,86 @@ fn a_file_deleted_on_disk_and_in_svn_still_follows() {
     assert!(rep.dropped.contains(&c1), "{:?}", rep.dropped);
     assert_eq!(git(&fx, &["ls-tree", "HEAD", "--", D]), "");
     assert_eq!(wc_files(&fx), before);
+}
+
+// ---- 手动跟进沿用冲突框那次 F2 ① 的结论 ----
+
+/// A：git 里只提交了中间版，最终版从工作区直接用 TortoiseSVN 提交（两端判定认不出，只有 F2 ①
+/// 认得）。B：与同事真冲突。跟一次，冲突框只列 B。
+fn conflict_on_b_with_a_superseded(fx: &SvnFixture) -> fault::Armed {
+    seed_lines(fx, A);
+    seed_lines(fx, B);
+    write(fx, A, "1\n2\n3\n4\n5\n6\n7\nmid\n");
+    commit_all(fx, "中间版本");
+    write(fx, B, "mine\n2\n3\n4\n5\n6\n7\n8\n");
+    commit_all(fx, "改 B");
+    svn_cmd(&fx.wc(), &["revert", "--non-interactive", "--", B]);
+    write(fx, A, FINAL);
+    mark_at(fx, 1_000);
+    hook_commit(fx, A, 2_000, 2_100);
+    fx.colleague_commits(B, "svn\n2\n3\n4\n5\n6\n7\n8\n");
+    svn_update(fx, B);
+    // `seed_lines` 里的注入释放时会清掉外层的，所以造完现场才注入
+    let h = healthy();
+    let (files, _, _) = dialog(follow(&fx.wc_str(), "op1").unwrap());
+    assert_eq!(files, vec![B.to_string()]);
+    h
+}
+
+fn manual_conflicts(fx: &SvnFixture) -> Vec<String> {
+    match manual_follow(&fx.wc_str(), "mf1").unwrap() {
+        SyncInOutcome::RebaseConflict { files } => files,
+        other => panic!("手动跟进的 rebase 应当停住：{other:?}"),
+    }
+}
+
+#[test]
+fn manual_follow_keeps_what_the_conflict_box_already_superseded() {
+    let fx = hybrid_with_colleague();
+    let _h = conflict_on_b_with_a_superseded(&fx);
+    // 基线已发布，jkk 再失焦一次：新快照盖掉旧的，此刻重算 F2 ① 已经认不出 A
+    write_mark(&fx.wc_str()).unwrap();
+
+    assert_eq!(manual_conflicts(&fx), vec![B.to_string()]);
+
+    write(&fx, B, "svn\n2\n3\n4\n5\n6\n7\n8\n");
+    git(&fx, &["add", "--", B]);
+    match continue_sync(&fx.wc_str()).unwrap() {
+        SyncInOutcome::Done { .. } => {}
+        other => panic!("应当完成：{other:?}"),
+    }
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), FINAL.trim());
+    assert_eq!(show(&fx, "HEAD:Code/B.cs"), "svn\n2\n3\n4\n5\n6\n7\n8");
+    assert_eq!(std::fs::read_to_string(fx.wc().join(A)).unwrap(), FINAL);
+}
+
+#[test]
+fn manual_follow_ignores_the_superseded_record_after_a_new_commit() {
+    // 冲突框之后又提交了：那次的结论不再适用，退回原样 pick，让人在 A 上判断
+    let fx = hybrid_with_colleague();
+    let _h = conflict_on_b_with_a_superseded(&fx);
+    git(&fx, &["commit", "--allow-empty", "-qm", "之后的提交"]);
+
+    assert_eq!(manual_conflicts(&fx), vec![A.to_string()]);
+}
+
+#[test]
+fn manual_follow_ignores_the_superseded_record_on_another_branch() {
+    // 同一个 HEAD、换了分支名：分支是核对的一部分
+    let fx = hybrid_with_colleague();
+    let _h = conflict_on_b_with_a_superseded(&fx);
+    git(&fx, &["checkout", "-qb", "other"]);
+
+    assert_eq!(manual_conflicts(&fx), vec![A.to_string()]);
+}
+
+#[test]
+fn a_broken_superseded_record_does_not_stop_manual_follow() {
+    let fx = hybrid_with_colleague();
+    let _h = conflict_on_b_with_a_superseded(&fx);
+    let p = fx.wc().join(".git/mygitclient/follow-superseded.json");
+    assert!(p.is_file(), "冲突框应当记下替换清单");
+    std::fs::write(p, "{坏的").unwrap();
+
+    assert_eq!(manual_conflicts(&fx), vec![A.to_string()]);
 }

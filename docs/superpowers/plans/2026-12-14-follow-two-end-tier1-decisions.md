@@ -119,3 +119,13 @@ Task 记进度与决策。
 修复后重跑：`cargo fmt --check`、`cargo clippy --all-targets` 干净；`cargo test --lib` 277 过；`svn_follow_two_end` 14、
 `svn_follow` 155、`svn_follow_hooks` 57、`svn_follow_snapshot` 12、`svn_follow_auto` 44、`svn_follow_resolve_with_disk` 10、
 `svn_follow_squash_with_disk` 3、`svn_follow_manual_scan_budget` 1、`svn_backend` 37 及其余 `svn_follow_*` 全过。没动前端。
+
+## 手动跟进接 F2 ①（2026-12-23）
+
+- **现象**：A 在 git 里只提交了中间版，最终版从工作区直接用 TortoiseSVN 提交；B 与同事真冲突。冲突框只列 B，
+  手动跟进的 rebase 却先停在 A。档 1 认不出 A（分支顶端是中间版，设计 §5 的 S4）。
+- **做法**：弹冲突框时存下 F2 ① 的结论，手动跟进核对分支、HEAD、新基线都一致后沿用（设计 §4.4）。
+- **为什么不重算**：jkk 失焦会换掉快照，回归用例在两步之间重写了一次快照来钉住这一点。
+- **为什么是安全的**：换掉的正是对象层那次已经核对过（`supersede_safe`）的路径，Local-Only 提交照旧不参与；
+  原提交仍在 reflog 里。清单对不上时等于没有这份清单，也就是改动之前的行为。
+- **没做的**：「切换并手动跟进」没有先弹冲突框，没有清单可用；冲突框里没有另外列出会被换掉的 A。
