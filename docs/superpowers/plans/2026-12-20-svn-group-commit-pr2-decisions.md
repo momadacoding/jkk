@@ -244,12 +244,15 @@ reviewer 是另起的 agent，没有参与实现，读的是整个 PR（c0bcd93�
 | 1 | 重要 | `gpui/` 是独立 workspace，按 path 依赖 jkk-core，`gpui/Cargo.lock` 没有新增的 crate，`--locked` 直接失败 | 合进最新 master 后更新锁文件（多 5 个包），`gpui/` 下 fmt、clippy、test 都跑过 |
 | 2 | 重要 | 保存 LuaJIT 的几秒里换了组，回来后用旧组的提交重跑预检，检查结果盖到新组上（后端核对 `target_tree`，不会交错） | 从 ref 取当时选着的提交；组件测试一条 |
 | 3 | 重要 | LuaJIT 判完 T、查 HEAD / BASE 时才出错：T 按 LuaJIT、旧版本按 tree-sitter，原本就有的 `//` 被误拦 | T 的结论作废，三个版本都由 tree-sitter 重判；用例 `luajit_breaking_after_the_target_does_not_mix_judges` |
-| 4 | 重要 | S 自己定义并使用的名字，U 碰巧也加了同名的，出高置信警告 | 见下面「偏离计划」；用例两条 |
+| 4 | 重要 | S 自己定义并使用的名字，U 碰巧也加了同名的，出高置信警告 | 见下面「偏离计划」；用例四条 |
 | 5 | 小 | `-S` 认出现次数，后来只多调用一次的提交被当成定义者 | 见下面「偏离计划」；用例一条 |
-| 6 | 小 | Windows 的 stdin 是文本模式，LuaJIT 读到 0x1A 就停：漏报，或把合法文件判成缺 `end` | 脚本开头用 ffi 的 `_setmode` 改成二进制（没有 ffi 时照旧）；用例 `a_ctrl_z_byte_does_not_cut_the_file_short` |
+| 6 | 小 | Windows 的 stdin 是文本模式，LuaJIT 读到 0x1A 就停：漏报，或把合法文件判成缺 `end` | 脚本开头用 ffi 的 `_setmode` 改成二进制（没有 ffi 时照旧，且先看 `package.preload.ffi`，免得 `require` 执行当前目录的 `ffi.lua`）；用例 `a_ctrl_z_byte_does_not_cut_the_file_short` |
 
 - **偏离计划**（第 4 条）：置信度多一个条件，S 自己新加了同名**定义**时算「别处有一处」，警告降成提示，不是完全不报：按名字匹配分不出
-  调的是谁的。`local X = Util.X`、`{ X = Util.X }` 这种别名不算自己的定义（右边又出现同名），仍出警告。
+  调的是谁的。`local X = Util.X`、`{ X = Util.X }` 这种别名不算自己的定义，仍出警告。
+  首版只对变量、赋值、字段认别名，复查指出 C# 属性与类型同名（`public Data Data { get; set; }`）、`=>` 转发、Lua 转发函数
+  这几种真依赖被降成了提示；现在定义的其余部分（类型、值、函数体）只要又出现同名就不算自己的，类型声明除外（构造函数与类同名）。
+  代价：S 的递归函数遇上 U 的同名定义仍出警告。
 - **偏离计划**（第 5 条）：计划写「取最新的、不在 S 里的提交」。有好几个时改成取最新的、真正加了定义的那个（比较该提交与父提交的定义集合），
   都认不出时才取最新的；只有一个时不多读。
 - **已知、没改**（master 上就有）：`svn_group_commit::blobs_at` 不分批，一组几百个长路径时可能超过 Windows 的命令行上限。

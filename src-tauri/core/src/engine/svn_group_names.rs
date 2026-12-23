@@ -234,8 +234,9 @@ fn named_children_by_field<'t>(
     v
 }
 
-/// 一段内容自己定义的名字，**不含别名**：`local X = Util.X`、`{ X = Util.X }` 的值就取自别处，不算自己有。
-/// 判断方法是定义的右边（不进入函数体）又出现了同名。
+/// 一段内容自己定义的名字，**不含用到同名东西的定义**：`local X = Util.X`、`public Data Data { get; set; }`、
+/// `function M.X() return Util.X() end` 用的正是别处的，不算自己有。判断方法是定义的其余部分（类型、值、函数体）
+/// 又出现了同名。递归函数因此也不算，多出一条警告，方向是多提醒。类型声明不看里面：构造函数与类同名。
 fn own_defs(lang: Lang, src: &[u8]) -> BTreeSet<String> {
     let mut own = BTreeSet::new();
     let Some(tree) = parse(lang, src) else {
@@ -246,11 +247,15 @@ fn own_defs(lang: Lang, src: &[u8]) -> BTreeSet<String> {
     while let Some(n) = stack.pop() {
         let mut add = |seg: tree_sitter::Node, _: tree_sitter::Node| {
             let name = text(seg, src);
-            let has_value = matches!(
+            let is_type = matches!(
                 n.kind(),
-                "variable_declaration" | "assignment_statement" | "field" | "field_declaration"
+                "class_declaration"
+                    | "struct_declaration"
+                    | "interface_declaration"
+                    | "enum_declaration"
+                    | "record_declaration"
             );
-            if !(has_value && mentions(n, seg.start_byte(), &name, src)) {
+            if is_type || !mentions(n, seg.start_byte(), &name, src) {
                 own.insert(name);
             }
         };
@@ -264,15 +269,12 @@ fn own_defs(lang: Lang, src: &[u8]) -> BTreeSet<String> {
     own
 }
 
-/// `n` 里除了起始字节是 `skip` 的那个，还有没有叫 `name` 的 identifier。不进入函数体。
+/// `n` 里除了起始字节是 `skip` 的那个，还有没有叫 `name` 的 identifier。
 fn mentions(n: tree_sitter::Node, skip: usize, name: &str, src: &[u8]) -> bool {
     let mut stack = vec![n];
     while let Some(x) = stack.pop() {
         if x.kind() == "identifier" && x.start_byte() != skip && text(x, src) == name {
             return true;
-        }
-        if x.kind() == "function_definition" {
-            continue;
         }
         let mut c = x.walk();
         stack.extend(x.children(&mut c));

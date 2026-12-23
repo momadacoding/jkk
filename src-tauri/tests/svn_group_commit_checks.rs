@@ -502,6 +502,75 @@ fn a_local_alias_of_the_other_groups_name_is_still_a_warning() {
     assert_eq!(p.warnings[0].name, "NewFromB");
 }
 
+/// 自己的定义用的正是别的组的同名东西（类型、`=>` 转发、转发函数）：是真依赖，不能当成「自己有」降成提示。
+#[test]
+fn an_own_definition_built_on_the_other_groups_name_is_still_a_warning() {
+    let util_lua = "local Util = {}\n\nfunction Util.NewFromB()\n  return 1\nend\n\nreturn Util\n";
+    let util_cs = "class Util\n{\n    public static int Total;\n}\n";
+    for (name, theirs, mine) in [
+        (
+            "Data",
+            ("Code/Data.cs", "class Data { }\n"),
+            ("Code/Holder.cs", "class Holder\n{\n    public Data Data { get; set; }\n}\n"),
+        ),
+        (
+            "Data",
+            ("Code/Data.cs", "class Data { }\n"),
+            ("Code/Maker.cs", "class Maker\n{\n    public Data Data() { return null; }\n}\n"),
+        ),
+        (
+            "Total",
+            ("Code/Util.cs", util_cs),
+            ("Code/Sum.cs", "class Sum\n{\n    public int Total => Util.Total;\n}\n"),
+        ),
+        (
+            "NewFromB",
+            ("Code/Util.lua", util_lua),
+            ("Code/main.lua", "local Util = require(\"Util\")\nlocal M = {}\n\nfunction M.NewFromB()\n  return Util.NewFromB()\nend\n\nreturn M\n"),
+        ),
+        (
+            "NewFromB",
+            ("Code/Util.lua", util_lua),
+            ("Code/main.lua", "local Util = require(\"Util\")\nlocal M = {}\nM.NewFromB = function()\n  return Util.NewFromB()\nend\n\nreturn M\n"),
+        ),
+    ] {
+        let fx = names_fixture();
+        write(&fx, theirs.0, theirs.1);
+        commit_all(&fx, "[featureB] theirs");
+        write(&fx, mine.0, mine.1);
+        let ca = commit_all(&fx, "[featureA] mine");
+        let p = preview(&fx, &[&ca]);
+        assert!(
+            p.warnings.iter().any(|w| w.name == name),
+            "{}: 警告 {:?}，提示 {:?}",
+            mine.1,
+            p.warnings,
+            p.hints
+        );
+    }
+}
+
+/// 两组各加一个类，方法同名、互不相干：C# 也只出提示。
+#[test]
+fn unrelated_csharp_methods_with_the_same_name_are_only_a_hint() {
+    let fx = names_fixture();
+    write(
+        &fx,
+        "Code/PanelA.cs",
+        "class PanelA\n{\n    public PanelA() { Refresh(); }\n    void Refresh() { }\n}\n",
+    );
+    let ca = commit_all(&fx, "[featureA] panel a");
+    write(
+        &fx,
+        "Code/PanelB.cs",
+        "class PanelB\n{\n    void Refresh() { }\n}\n",
+    );
+    commit_all(&fx, "[featureB] panel b");
+    let p = preview(&fx, &[&ca]);
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert!(p.hints.iter().any(|h| h.name == "Refresh"), "{:?}", p.hints);
+}
+
 #[test]
 fn the_defining_commit_is_named_not_a_later_one_that_only_calls_it() {
     let fx = names_fixture();
