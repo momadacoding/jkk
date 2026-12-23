@@ -71,6 +71,7 @@ pub fn prepare_on_demand(
 #[allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言
 mod tests {
     use super::*;
+    use crate::test_repo::Repo;
     use gpui_kit::component::diff::DiffSide;
     use jkk_core::engine::diff::{DiffHunk, DiffLine};
 
@@ -209,51 +210,6 @@ mod tests {
         ));
     }
 
-    /// 临时 fixture 仓库，用完删掉。不为一个测试给这个 crate 加 tempfile 依赖。
-    struct Repo(std::path::PathBuf);
-
-    impl Repo {
-        fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("jkk-prepare-{}-{name}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let repo = Repo(dir);
-            repo.git(&["init", "-q"]);
-            repo.git(&["config", "user.name", "Test"]);
-            repo.git(&["config", "user.email", "test@test.com"]);
-            repo.git(&["config", "core.autocrlf", "false"]);
-            repo
-        }
-
-        fn git(&self, args: &[&str]) {
-            let ok = std::process::Command::new("git")
-                .current_dir(&self.0)
-                .args(args)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "git {args:?}");
-        }
-
-        fn write(&self, path: &str, content: &[u8]) {
-            std::fs::write(self.0.join(path), content).unwrap();
-        }
-
-        fn commit(&self) -> String {
-            self.git(&["add", "-A"]);
-            self.git(&["commit", "-q", "-m", "c"]);
-            let path = self.0.to_str().unwrap();
-            let graph = jkk_core::engine::graph::load(path).unwrap();
-            format!("commit:{}", graph.commits[0].id)
-        }
-    }
-
-    impl Drop for Repo {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn real_diffs_from_a_repository_parse() {
         let repo = Repo::new("real");
@@ -271,7 +227,7 @@ mod tests {
         repo.write("new.txt", b"n\n");
         let scope = repo.commit();
 
-        let path = repo.0.to_str().unwrap();
+        let path = repo.path();
         let prefs = DiffPrefs {
             ignore_eol: false,
             ..Default::default()
@@ -327,7 +283,7 @@ mod tests {
         repo.write("both.txt", &numbered("\r\n", "new\t10"));
         repo.write("space.txt", b"a  b\n");
         let scope = repo.commit();
-        let path = repo.0.to_str().unwrap();
+        let path = repo.path();
 
         // 走「单独读一个文件」那条路，与整个提交一起读的结果相同由上一个用例保证
         let show = |name: &str, prefs: DiffPrefs| -> String {

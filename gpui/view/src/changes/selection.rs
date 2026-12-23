@@ -412,6 +412,40 @@ pub fn prune_hidden(current: &Selection, section: Section, visible: &[String]) -
     }
 }
 
+/// 一行该怎么标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    None,
+    Selected,
+    /// 自己没被选，但上层文件夹被选了，动作会连它一起动
+    Covered,
+}
+
+/// 看得见的每一行的标记，与 `visible` 一一对应。
+pub fn marks(visible: &[String], selected: &[String]) -> Vec<Mark> {
+    let wanted = as_set(selected);
+    let mut cover: Option<&str> = None;
+    visible
+        .iter()
+        .map(|row| {
+            // 文件行可能带反斜杠，文件夹行一律是正斜杠
+            if cover.is_some_and(|dir| !row.replace('\\', "/").starts_with(dir)) {
+                cover = None;
+            }
+            let picked = wanted.contains(row.as_str());
+            let mark = match (picked, cover) {
+                (true, _) => Mark::Selected,
+                (false, Some(_)) => Mark::Covered,
+                (false, None) => Mark::None,
+            };
+            if picked && cover.is_none() && is_dir_row(row) {
+                cover = Some(row);
+            }
+            mark
+        })
+        .collect()
+}
+
 /// 第 `i` 行是不是展开着的文件夹：它下一行就是它的内容。
 fn is_expanded_dir_at(rows: &[String], i: usize) -> bool {
     let (Some(key), Some(next)) = (rows.get(i), rows.get(i + 1)) else {
@@ -715,6 +749,36 @@ mod tests {
             range(Unstaged, &rows, "lib\\y.ts", "a.txt").rows,
             v(&["lib\\y.ts", "src\\x.ts", "a.txt"])
         );
+    }
+
+    #[test]
+    fn rows_under_a_selected_folder_are_marked_as_covered() {
+        use Mark::{Covered, None, Selected};
+        let c = changes(&["src/lib/x.ts", "src/b.ts", "srcs/c.ts", "a.txt"], &[]);
+        let rows = c.unstaged.visible_rows(&|_| true);
+        assert_eq!(
+            rows,
+            v(&[
+                "src/",
+                "src/lib/",
+                "src/lib/x.ts",
+                "src/b.ts",
+                "srcs/",
+                "srcs/c.ts",
+                "a.txt"
+            ])
+        );
+        // 名字只是开头相同的文件夹不算在里面
+        assert_eq!(
+            marks(&rows, &v(&["src/", "src/b.ts"])),
+            [Selected, Covered, Covered, Selected, None, None, None]
+        );
+        // 里层的文件夹也被选了，外层盖住的范围不能提前结束
+        assert_eq!(
+            marks(&rows, &v(&["src/", "src/lib/"])),
+            [Selected, Selected, Covered, Covered, None, None, None]
+        );
+        assert_eq!(marks(&rows, &[]), [None; 7]);
     }
 
     #[test]
