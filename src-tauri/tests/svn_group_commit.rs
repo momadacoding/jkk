@@ -670,6 +670,7 @@ fn expect_from(p: &GroupCommitPreview, sel: &[&str], msg: &str) -> GroupCommitEx
         target_tree: p.target_tree.clone().unwrap_or_default(),
         files: p.files.iter().map(|f| f.path.clone()).collect(),
         message: msg.into(),
+        acknowledged: Vec::new(),
     }
 }
 fn commit_group(fx: &SvnFixture, sel: &[&str]) -> GroupCommitOutcome {
@@ -1349,13 +1350,20 @@ fn json_shapes_match_the_frontend_types() {
             target_blob: "y".into(),
         }],
         blockers: vec![],
+        warnings: vec![],
+        hints: vec![],
+        unchecked: vec![],
+        syntax_tool: "notNeeded".into(),
+        syntax_checked: 0,
+        luajit: None,
     };
     assert_eq!(
         serde_json::to_value(&preview).unwrap(),
         json!({
             "baselineOid": "b", "head": "h", "branch": "work", "targetTree": null,
             "files": [{ "path": "Code/A.lua", "status": "A", "headBlob": "x", "targetBlob": "y" }],
-            "blockers": []
+            "blockers": [], "warnings": [], "hints": [], "unchecked": [],
+            "syntaxTool": "notNeeded", "syntaxChecked": 0, "luajit": null
         })
     );
     let outcome = GroupCommitOutcome::Committed {

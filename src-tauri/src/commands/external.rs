@@ -1,6 +1,6 @@
 use crate::engine::external_diff::{self, DiffTarget};
 use crate::engine::external_launch::exit_event;
-use crate::engine::{external_merge, external_tools_config, launcher, svn_conflict};
+use crate::engine::{external_merge, external_tools_config, launcher, reveal, svn_conflict};
 use crate::error::{GitError, Result};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager};
@@ -38,6 +38,14 @@ pub fn open_external_tools_config(app: AppHandle) -> Result<()> {
         .to_str()
         .ok_or_else(|| GitError::new(CODE, "配置路径不是合法的 UTF-8"))?;
     launcher::open_in_default_app(text)
+}
+
+/// 在系统的文件管理器里选中工作区中的一个文件或文件夹；已经不在时打开最近的上级文件夹。
+///
+/// `file` 只能是仓库内的相对路径，前端拼不出仓库外的位置。
+#[tauri::command(async)]
+pub fn reveal_in_file_manager(path: String, file: String) -> Result<()> {
+    reveal::reveal_in_file_manager(&path, &file)
 }
 
 /// 用外部工具对比一个文件。立即返回；工具退出后发 `external-tool-exited`。

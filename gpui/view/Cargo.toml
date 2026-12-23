@@ -7,10 +7,8 @@ description = "GPUI 前端的纯视图逻辑（提交图布局等），不依赖
 
 [dependencies]
 jkk-core = { workspace = true }
+# diff 开关的存档。jkk-core 已经依赖它，不是新引入的第三方 crate
+serde_json = "1"
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-# 只给 examples/layout_dump.rs 用；jkk-core 已经依赖它，不是新引入的第三方 crate
-serde_json = "1"

@@ -62,7 +62,7 @@
 
 ### 计划没写的坑
 
-- 不能用白名单目录本身的属性冲突造「停住」：本地改 `Code` 的属性，S4（`dirty_w_files`）先把它当成「基线记的内容不对」拦下（`sync_in_baseline_stale`），走不到 update。白名单目录本身的冲突用「服务器删掉整个 `Code`、本地改过里面的非 W 文件」造（`a_tree_conflict_on_the_whitelist_root_itself_stops_the_update`）。
+- 不能用白名单目录本身的属性冲突造「停住」：本地改 `Code` 的属性，S4（`dirty_w_files`）先把它当成「基线记的内容不对」拦下（`sync_in_baseline_stale`），走不到 update。白名单目录本身的冲突用「服务器删掉整个 `Code`、本地改过里面的非 W 文件」造（`a_tree_conflict_on_the_whitelist_root_itself_stops_the_update`）。（2026-12-22 起不再成立：目录上的纯属性修改不算「基线记的内容不对」，S4 放过，属性冲突由 S5 之后的冲突判定接住并回退；文件的属性修改照旧拦。）
 
 ### 为什么这么改是安全的
 

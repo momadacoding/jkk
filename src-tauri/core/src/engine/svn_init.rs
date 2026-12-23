@@ -2563,6 +2563,7 @@ fn build_config(
         respect_gitignore: false,
         disabled_gitignores: Vec::new(),
         svn_user: None,
+        luajit: None,
     };
     crate::engine::svn_config::validate(&cfg)?;
     // 放在 `git init` 之前：坏扩展名在这里被拒时什么都还没建。`write_config` 里

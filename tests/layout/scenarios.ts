@@ -60,6 +60,19 @@ export const SCENARIOS: LayoutScenario[] = [
     component: 'GroupCommitDialog',
     clickFirst: { selector: '.gc-group.active', thenShows: '先处理「检查」里的问题' },
   },
+  // PR2 的「检查」区：20 条语法问题、30 条警告、200 条提示（点开）、5 条没检查、超长路径与名字。
+  // 后端在语法有错时不查名字，这里两样同时铺满只为量最坏的长度
+  {
+    id: 'group-commit-checks-long',
+    component: 'GroupCommitDialog',
+    clickFirst: { selector: '.gc-hints .gc-link', thenShows: '另有 200 处同名，多半无关' },
+  },
+  // 有警告时主按钮置灰；LuaJIT 设置行点开（超长路径、选择 / 保存 / 清除三个按钮）
+  {
+    id: 'group-commit-luajit-long',
+    component: 'GroupCommitDialog',
+    clickFirst: { selector: '.gc-luajit .gc-link', thenShows: '只在项目运行在 LuaJIT 上时设置' },
+  },
   // 结果视图：拿不准有没有提交，SVN 原话很长，50 个没写回的文件各带「对比」
   { id: 'group-commit-result-long', component: 'GroupCommitDialog' },
   { id: 'follow-report-long', component: 'FollowReportDialog' },

@@ -62,6 +62,14 @@ export function openExternalDiff(path: string, toolId: string, target: DiffTarge
 }
 
 /**
+ * 在系统的文件管理器里选中工作区中的一个文件或文件夹（`file` 相对仓库根）。
+ * 已经不在工作区时，后端改为打开最近的、还在的上级文件夹。
+ */
+export function revealInFileManager(path: string, file: string): Promise<void> {
+  return invoke('reveal_in_file_manager', { path, file })
+}
+
+/**
  * 用外部工具解决一个冲突文件。立即返回；工具退出后后端发 `external-tool-exited`。
  * 退出后不暂存，冲突是否解决由用户看过结果后自己 Stage。
  */

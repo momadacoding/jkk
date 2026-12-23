@@ -131,6 +131,7 @@ fn expect(fx: &SvnFixture, sel: &[&str]) -> GroupCommitExpect {
         target_tree: p.target_tree.clone().unwrap(),
         files: p.files.iter().map(|f| f.path.clone()).collect(),
         message: "featureA".into(),
+        acknowledged: Vec::new(),
     }
 }
 fn committed(o: GroupCommitOutcome) -> u64 {

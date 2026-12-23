@@ -116,6 +116,7 @@ import {
   openExternalDiff,
   openExternalMerge,
   openSvnConflictMerge,
+  revealInFileManager,
   useExternalToolExit,
   useExternalTools,
 } from '@/store/externalToolsStore'
@@ -150,7 +151,7 @@ import { BaselineCheckDialog, type BaselineCheckState } from './BaselineCheckDia
 import { copyWithToast } from './FeedbackLayer'
 import { feedback, scopedFeedback } from '../store/feedbackStore'
 import { defaultWorktreeName, worktreeNameProblem } from '../engine/worktreeName'
-import { save } from '@tauri-apps/plugin-dialog'
+import { open as openFileDialog, save } from '@tauri-apps/plugin-dialog'
 import type { CommitNode, Worktree } from '../engine/types'
 import { commitBeforeFollowWarning } from '@/engine/svnCommitGuard'
 import {
@@ -1109,6 +1110,10 @@ export function RepoTab({
     },
     onEditConfig: () => { externalTools.openConfig().catch(reportError) },
   }
+  const revealFile = (file: string) => {
+    if (!state.path) return
+    revealInFileManager(state.path, file).catch(reportError)
+  }
   // 工具里可能改了工作区文件（Unstaged 那一侧是真文件），退出后刷新这个仓库的状态和 diff
   useExternalToolExit(state.path, (exit) => {
     const path = state.path
@@ -1488,6 +1493,8 @@ export function RepoTab({
     clearAutoFollowed: () => setAutoFollowed(keepOnNewFollow),
     setHeldBack: setHeldPin,
     offerSvnConflicts,
+    // 新增文件的暂存在不带 `--index` 的 stash apply 之后还在（2026-12-22 真实窗口实测），不用提示
+    stagedPaths: () => state.status.staged.filter((f) => f.status !== 'added').map((f) => f.path),
   })
   autoFollowRef.current = handleAutoFollow
 
@@ -1563,6 +1570,10 @@ export function RepoTab({
       }
     },
     show: (request) => setGroupCommit({ id: ++groupCommitSeq.current, request }),
+    pickFile: async () => {
+      const picked = await openFileDialog({ directory: false, multiple: false, title: '选择 LuaJIT 可执行文件' })
+      return typeof picked === 'string' ? picked : null
+    },
   })
   groupCommitRef.current = (group) => void openGroupCommit(group)
 
@@ -2055,6 +2066,7 @@ export function RepoTab({
                     diffScope={commitScope}
                     externalTools={externalToolsMenu}
                     onOpenFileHistory={openFileHistory}
+                    onReveal={revealFile}
                   />
                 </Panel>
               </Group>
@@ -2076,6 +2088,7 @@ export function RepoTab({
                 onResolveDeleteModify={(file, keep) => runAndRefresh('resolve_delete_modify', { file, keep }, () => refreshChanges(state.path!))}
                 onResolveTakeSide={handleTakeSide}
                 onOpenFileHistory={openFileHistory}
+                onReveal={revealFile}
                 repoState={repoState}
                 hasHead={state.headHash !== ''}
               />

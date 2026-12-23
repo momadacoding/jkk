@@ -2,6 +2,7 @@
 //
 // 组件测试只在这个文件里切到 jsdom，其余纯逻辑测试仍跑在 node 环境（vitest.config.ts）。
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { describe, expect, it } from 'vitest'
 import { useConfirm, type ConfirmRequest } from '@/components/ConfirmDialog'
 
@@ -115,7 +116,83 @@ describe('useConfirm', () => {
     expect(screen.queryByText('推送')).toBeNull()
   })
 
-  it('旧框的 action 跑完不能把后来顶替它的新框一起关掉（PR #49 Codex review #5）', async () => {
+  it('一个框还开着时来了新的：排队，前一个不会被顶掉、Promise 也会结束（PR 262 review 第 1、5 条）', async () => {
+    const { confirm } = mount()
+    let first!: Promise<boolean>
+    let second!: Promise<boolean>
+    act(() => {
+      first = confirm()({ title: '丢弃', message: 'm', confirmLabel: '丢弃它' })
+    })
+    let runs = 0
+    act(() => {
+      second = confirm()({
+        title: '更新',
+        message: 'm',
+        autoStart: true,
+        action: async () => {
+          runs += 1
+        },
+      })
+    })
+    // 用户还在回答前一个框：更新不能先跑起来
+    expect(screen.queryByText('丢弃')).not.toBeNull()
+    expect(runs).toBe(0)
+    fireEvent.click(button('丢弃它'))
+    await expect(first).resolves.toBe(true)
+    await act(async () => {
+      await second
+    })
+    expect(runs).toBe(1)
+    expect(document.querySelector('.dialog')).toBeNull()
+  })
+
+  it('进度框执行中来了新的框，随后执行失败：错误看得见，关掉之后才轮到新框', async () => {
+    const { confirm } = mount()
+    let fail!: (e: Error) => void
+    const gate = new Promise<void>((_, r) => {
+      fail = r
+    })
+    let update!: Promise<boolean>
+    act(() => {
+      update = confirm()({ title: '更新', message: 'm', autoStart: true, action: () => gate })
+      void confirm()({ title: '第二个', message: 'm', confirmLabel: '知道了' })
+    })
+    await act(async () => {
+      fail(new Error('svn failed'))
+      await gate.catch(() => {})
+    })
+    expect(screen.queryByText(/svn failed/)).not.toBeNull()
+    fireEvent.click(button('Cancel'))
+    await expect(update).resolves.toBe(false)
+    expect(await screen.findByText('第二个')).toBeTruthy()
+  })
+
+  it('action 可以中途换说明', async () => {
+    const { confirm } = mount()
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    act(() => {
+      void confirm()({
+        title: '更新',
+        message: '正在检查',
+        autoStart: true,
+        action: async (setMessage) => {
+          setMessage('r1 → r2')
+          await gate
+        },
+      })
+    })
+    expect(await screen.findByText('r1 → r2')).toBeTruthy()
+    expect(screen.queryByText('正在检查')).toBeNull()
+    await act(async () => {
+      release()
+      await gate
+    })
+  })
+
+  it('旧框的 action 跑完不能把后来的新框一起关掉（PR #49 Codex review #5）', async () => {
     // 两个请求重叠：第一个框执行中，第二个 confirm 顶替了它。第一个的 action 跑完调
     // onDone 时原先无条件清空 pending，把第二个框也关了，第二个 Promise 永远不结束
     const { confirm } = mount()
@@ -280,6 +357,80 @@ describe('正文过长时按钮不能被挤走', () => {
       release()
       await gate
     })
+  })
+})
+
+describe('autoStart：不问，打开就执行（SVN「更新」）', () => {
+  it('不用点就开始，只跑一次（StrictMode 会把 effect 跑两遍），跑完自己关', async () => {
+    let current!: Confirm
+    function Harness() {
+      const { confirm, dialog } = useConfirm()
+      current = confirm
+      return <>{dialog}</>
+    }
+    render(<StrictMode><Harness /></StrictMode>)
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    let runs = 0
+    let result!: Promise<boolean>
+    act(() => {
+      result = current({
+        title: '更新',
+        message: 'm',
+        confirmLabel: '更新',
+        busyLabel: '正在更新…',
+        autoStart: true,
+        action: () => {
+          runs += 1
+          return gate
+        },
+      })
+    })
+    expect(runs).toBe(1)
+    expect(screen.getByText('正在更新…')).toBeTruthy()
+    // 没有可选的东西：不画按钮，也不挂警告图标
+    expect(screen.queryAllByRole('button')).toHaveLength(0)
+    expect(document.querySelector('.dlg-icon')).toBeNull()
+    // 焦点要进框里，不能留在背后的界面上
+    expect(document.querySelector('.dialog')!.contains(document.activeElement)).toBe(true)
+    // 执行中 Esc 关不掉
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByText('正在更新…')).not.toBeNull()
+
+    await act(async () => {
+      release()
+      await gate
+    })
+    await expect(result).resolves.toBe(true)
+    expect(document.querySelector('.dialog')).toBeNull()
+    expect(runs).toBe(1)
+  })
+
+  it('失败：错误留在框里，不会自己重跑；可以重试，也可以关掉', async () => {
+    const { confirm } = mount()
+    let runs = 0
+    let result!: Promise<boolean>
+    act(() => {
+      result = confirm()({
+        title: '更新',
+        message: 'm',
+        confirmLabel: '更新',
+        autoStart: true,
+        action: async () => {
+          runs += 1
+          throw new Error('svn failed')
+        },
+      })
+    })
+    expect(await screen.findByText(/svn failed/)).toBeTruthy()
+    expect(runs).toBe(1)
+    fireEvent.click(button('更新'))
+    await waitFor(() => expect(runs).toBe(2))
+    await waitFor(() => expect(button('Cancel').disabled).toBe(false))
+    fireEvent.click(button('Cancel'))
+    await expect(result).resolves.toBe(false)
   })
 })
 

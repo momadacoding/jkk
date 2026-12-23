@@ -93,16 +93,18 @@ fn every_subprocess_goes_through_hidden_command() {
 /// 做不到）同样用 `ProcTimer` 手工计时。按次数而不是按文件放行：同一文件里再加一个 `spawn()`
 /// 也要过这里（review 第 7 条）。`proc.rs` 的 `output_ending_with_app`（第 205 条：先 spawn 拿到
 /// 句柄才能放进 Job）同样用 `ProcTimer` 从 spawn 计到 wait；`output_watched`（远程命令的无输出超时与
-/// 停止，要能中途结束整棵进程树）也是。
+/// 停止，要能中途结束整棵进程树）也是。`svn_group_luajit.rs` 的 `run_deadline`（按组提交 L1 用 LuaJIT 查语法，
+/// 每个文件 10 秒超时，同样要能中途结束进程）也用 `ProcTimer` 从 spawn 计到 wait。
 ///
 /// 已知盲区：`Command::status()` 不在扫描范围内——libgit2 的 `delta.status()` 同名，按行匹配会误报。
 /// 目前 src 里非测试代码没有 `Command::status()`。
-const SPAWN_ALLOWED: [(&str, usize); 5] = [
+const SPAWN_ALLOWED: [(&str, usize); 6] = [
     ("git_cli.rs", 2),
     ("launcher.rs", 1),
     ("external_launch.rs", 1),
     ("svn_cli.rs", 1),
     ("proc.rs", 2),
+    ("svn_group_luajit.rs", 1),
 ];
 
 /// 记录模式（`--perf`）要看到每个子进程：`output()` 一律走 `engine::proc::output`，

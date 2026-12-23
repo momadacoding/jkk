@@ -6,6 +6,7 @@ vi.mock('@/store/repoStore', () => ({
   svnGroupCommitCandidates: vi.fn(),
   svnGroupCommitContinue: vi.fn(),
   svnGroupCommitPreview: vi.fn(),
+  svnSetLuajit: vi.fn(),
 }))
 
 import * as store from '@/store/repoStore'
@@ -24,6 +25,7 @@ const expectArg: GroupCommitExpect = {
   targetTree: 't',
   files: ['Code/main.lua'],
   message: '[featureA] x',
+  acknowledged: [],
 }
 const committed: GroupCommitOutcome = { kind: 'committed', rev: 1251, files: ['Code/main.lua'], notRestored: [] }
 
@@ -50,6 +52,7 @@ function deps(log: string[], over: Partial<GroupCommitFlowDeps> = {}) {
       log.push(`follow:running=${d.running.current}`)
     },
     compare: () => null,
+    pickFile: async () => null,
     show: (r) => {
       log.push(`show:${r.outcome?.kind ?? 'confirm'}:${r.initialGroup ?? ''}`)
       shown.push(r)

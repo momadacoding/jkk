@@ -13,7 +13,7 @@ dev-dependencies 与 build-dependencies），npm 侧为 production 依赖
 
 ## 组件清单
 
-共 257 个组件。
+共 262 个组件。
 
 | 来源 | 组件 | 版本 | 许可 |
 |---|---|---|---|
@@ -183,6 +183,7 @@ dev-dependencies 与 build-dependencies），npm 侧为 production 依赖
 | cargo | socket2 | 0.6.5 | MIT OR Apache-2.0 |
 | cargo | softbuffer | 0.4.8 | MIT OR Apache-2.0 |
 | cargo | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 |
+| cargo | streaming-iterator | 0.1.9 | MIT OR Apache-2.0 |
 | cargo | string_cache | 0.9.0 | MIT OR Apache-2.0 |
 | cargo | strsim | 0.11.1 | MIT |
 | cargo | syn | 2.0.119 | MIT OR Apache-2.0 |
@@ -218,6 +219,10 @@ dev-dependencies 与 build-dependencies），npm 侧为 production 依赖
 | cargo | tracing-attributes | 0.1.31 | MIT |
 | cargo | tracing-core | 0.1.36 | MIT |
 | cargo | tray-icon | 0.25.1 | MIT OR Apache-2.0 |
+| cargo | tree-sitter | 0.27.3 | MIT |
+| cargo | tree-sitter-c-sharp | 0.25.0 | MIT |
+| cargo | tree-sitter-language | 0.1.9 | MIT |
+| cargo | tree-sitter-lua | 0.5.0 | MIT |
 | cargo | typeid | 1.0.3 | MIT OR Apache-2.0 |
 | cargo | typenum | 1.20.1 | MIT OR Apache-2.0 |
 | cargo | unicode-ident | 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 |
@@ -2805,7 +2810,7 @@ DEALINGS IN THE SOFTWARE.
 </details>
 
 <details>
-<summary>13 个组件共用此许可正文：crc32fast 1.5.0 (cargo) 等</summary>
+<summary>14 个组件共用此许可正文：crc32fast 1.5.0 (cargo) 等</summary>
 
 适用于：
 - crc32fast 1.5.0 (cargo)
@@ -2816,6 +2821,7 @@ DEALINGS IN THE SOFTWARE.
 - hex 0.4.3 (cargo)
 - json-patch 4.2.0 (cargo)
 - serde_spanned 1.1.1 (cargo)
+- streaming-iterator 0.1.9 (cargo)
 - tao 0.37.2 (cargo)
 - toml 1.1.4+spec-1.1.0 (cargo)
 - toml_datetime 1.1.1+spec-1.1.0 (cargo)
@@ -11113,6 +11119,36 @@ DEALINGS IN THE SOFTWARE.
 </details>
 
 <details>
+<summary>1 个组件共用此许可正文：streaming-iterator 0.1.9 (cargo)</summary>
+
+适用于：
+- streaming-iterator 0.1.9 (cargo)
+
+```text
+Copyright (c) 2016 Steven Fackler
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+</details>
+
+<details>
 <summary>1 个组件共用此许可正文：string_cache 0.9.0 (cargo)</summary>
 
 适用于：
@@ -11689,6 +11725,103 @@ PackageDownloadLocation: git://github.com/tauri-apps/tray-icon
 PackageDownloadLocation: git+https://github.com/tauri-apps/tray-icon.git
 PackageDownloadLocation: git+ssh://github.com/tauri-apps/tray-icon.git
 Creator: Person: Daniel Thompson-Yvetot
+```
+
+</details>
+
+<details>
+<summary>2 个组件共用此许可正文：tree-sitter 0.27.3 (cargo) 等</summary>
+
+适用于：
+- tree-sitter 0.27.3 (cargo)
+- tree-sitter-language 0.1.9 (cargo)
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2018 Max Brunsfeld
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+</details>
+
+<details>
+<summary>1 个组件共用此许可正文：tree-sitter-c-sharp 0.25.0 (cargo)</summary>
+
+适用于：
+- tree-sitter-c-sharp 0.25.0 (cargo)
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2014-2023 Max Brunsfeld, Damien Guard, Amaan Qureshi, and contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+</details>
+
+<details>
+<summary>1 个组件共用此许可正文：tree-sitter-lua 0.5.0 (cargo)</summary>
+
+适用于：
+- tree-sitter-lua 0.5.0 (cargo)
+
+```text
+MIT License
+
+Copyright (c) Munif Tanjim <hello@muniftanjim.dev>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 </details>
@@ -12889,6 +13022,7 @@ Creator: Person: Daniel Thompson-Yvetot
 
 - alloc-stdlib 0.3.0 (cargo) — BSD-3-Clause — https://github.com/dropbox/rust-alloc-no-stdlib
 - selectors 0.38.0 (cargo) — MPL-2.0 — https://github.com/servo/stylo
+- tree-sitter-lua 0.5.0 (cargo) — MIT — https://github.com/tree-sitter-grammars/tree-sitter-lua
 - webview2-com 0.39.1 (cargo) — MIT — https://github.com/wravery/webview2-rs
 - webview2-com-macros 0.8.1 (cargo) — MIT — https://github.com/wravery/webview2-rs
 - webview2-com-sys 0.39.1 (cargo) — MIT — https://github.com/wravery/webview2-rs

@@ -636,6 +636,14 @@ export function svnGroupCommitPreview(path: string, commits: string[]): Promise<
   return invoke<GroupCommitPreview>('svn_group_commit_preview', { path, commits })
 }
 
+/**
+ * 按组提交「检查」区里设置 LuaJIT 的路径。后端先跑 `-v` 校验，成功返回版本行；空串清除并返回 null。
+ * 参数名 `luajit` 与后端 `svn_set_luajit(path, luajit)` 对齐（AGENTS.md §7.3）。
+ */
+export function svnSetLuajit(path: string, luajit: string): Promise<string | null> {
+  return invoke<string | null>('svn_set_luajit', { path, luajit })
+}
+
 /** 按组提交。`expect` 的字段名是 camelCase，与后端 `GroupCommitExpect` 对齐（AGENTS.md §7.3）。 */
 export function svnGroupCommit(path: string, expect: GroupCommitExpect): Promise<GroupCommitOutcome> {
   return invoke<GroupCommitOutcome>('svn_group_commit', { path, expect })

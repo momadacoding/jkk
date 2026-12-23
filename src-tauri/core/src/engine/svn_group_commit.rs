@@ -15,9 +15,13 @@ use crate::engine::svn_changelist;
 use crate::engine::svn_cli::{run_svn_code, run_svn_targets};
 use crate::engine::svn_config::{read_config, BASELINE_BRANCH};
 use crate::engine::svn_follow::attached_branch;
+use crate::engine::svn_group_luajit::Luajit;
+use crate::engine::svn_group_names::{check_names, NameDependency, NamesInput};
+use crate::engine::svn_group_parse::Unchecked;
 use crate::engine::svn_group_record::{
     now_ms as record_now_ms, write_record, GroupRecord, RECORD_VERSION,
 };
+use crate::engine::svn_group_syntax::{check_syntax, SyntaxInput, SyntaxIssue};
 use crate::engine::svn_journal::{self, Flow, GroupJournal, GroupJournalFile, Journal, Phase};
 use crate::engine::svn_lock;
 use crate::engine::svn_preflight::{find_operation_in_progress, svn_targets, InProgress};
@@ -303,6 +307,8 @@ pub enum Blocker {
     Stale { files: Vec<String> },
     /// 仓库没装换行规则：写文件与核对磁盘都依赖它。
     EolRuleMissing,
+    /// L1：拆开之后只含这一组改动的文件解析不了（HEAD 与基线版本都能解析）。
+    SyntaxError { issues: Vec<SyntaxIssue> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -316,6 +322,19 @@ pub struct GroupCommitPreview {
     pub files: Vec<GroupFile>,
     /// 空 = 可以提交。
     pub blockers: Vec<Blocker>,
+    /// L2 高置信：这一组新用到的名字只在留在本地的提交里定义。要用户勾「我确认没有依赖」才能提交，
+    /// 提交时在锁内重算、逐条核对（[`GroupCommitExpect::acknowledged`]）。
+    pub warnings: Vec<NameDependency>,
+    /// L2 低置信：别处还有同名，多半无关。只提示，不用确认。
+    pub hints: Vec<NameDependency>,
+    /// L1 / L2 没查成的部分（LuaJIT 起不来、文件太大、语法有错所以没查名字……）。
+    pub unchecked: Vec<Unchecked>,
+    /// L1 用什么查的：`"luajit"` / `"treeSitter"` / `"notNeeded"`（F 里没有 `.lua` / `.cs`）。
+    pub syntax_tool: String,
+    /// L1 查过的文件数（`.lua` / `.cs`，且没进「没有检查」的）。
+    pub syntax_checked: usize,
+    /// 这个仓库配的 LuaJIT 路径，没配是 None。前端据此显示「设置 LuaJIT…」。
+    pub luajit: Option<String>,
 }
 
 /// 预检（设计 §4.2）。**只读**：不写磁盘、不动 ref、不发 SVN 写命令；`svn status -u` 会连服务器。
@@ -352,6 +371,12 @@ fn preview_inner(repo: &str, selected: &[String]) -> Result<GroupCommitPreview> 
         target_tree: None,
         files: Vec::new(),
         blockers: Vec::new(),
+        warnings: Vec::new(),
+        hints: Vec::new(),
+        unchecked: Vec::new(),
+        syntax_tool: "notNeeded".into(),
+        syntax_checked: 0,
+        luajit: None,
     };
     if !has_eol_rule(repo) {
         preview.blockers.push(Blocker::EolRuleMissing);
@@ -397,7 +422,9 @@ fn preview_inner(repo: &str, selected: &[String]) -> Result<GroupCommitPreview> 
             .push(Blocker::Unsupported { files: unsupported });
     }
     let cfg = read_config(repo)?;
-    let inside = WScope::for_repo(repo, &cfg)?.filter(paths.iter().map(String::as_str))?;
+    preview.luajit = cfg.luajit.clone();
+    let scope = WScope::for_repo(repo, &cfg)?;
+    let inside = scope.filter(paths.iter().map(String::as_str))?;
     let outside: Vec<String> = paths
         .iter()
         .filter(|p| !inside.contains(*p))
@@ -408,6 +435,15 @@ fn preview_inner(repo: &str, selected: &[String]) -> Result<GroupCommitPreview> 
             .blockers
             .push(Blocker::OutsideWhitelist { files: outside });
     }
+    // L1 / L2（PR2）：只读、只在对象层，走网络之前做。有别的阻断也照查，一次告诉用户全部原因
+    dependency_checks(
+        repo,
+        &e,
+        &tree,
+        selected,
+        &mut preview,
+        &|ps: &[String]| scope.filter(ps.iter().map(String::as_str)),
+    )?;
     if !preview.blockers.is_empty() {
         // 结构上就提交不了：不再去问 SVN
         return Ok(preview);
@@ -434,6 +470,75 @@ fn preview_inner(repo: &str, selected: &[String]) -> Result<GroupCommitPreview> 
         preview.blockers.push(Blocker::Stale { files: stale });
     }
     Ok(preview)
+}
+
+/// L1（语法）与 L2（名字依赖）。只看 F 里在白名单内的 `.lua` / `.cs`。L1 有错时不跑 L2：拆开后解析不了的文件
+/// 抽不出可靠的引用，而且用户先得处理 L1。
+fn dependency_checks(
+    repo: &str,
+    e: &Ends,
+    tree: &str,
+    selected: &[String],
+    preview: &mut GroupCommitPreview,
+    inside: &dyn Fn(&[String]) -> Result<BTreeSet<String>>,
+) -> Result<()> {
+    let candidates: Vec<String> = preview
+        .files
+        .iter()
+        .filter(|f| crate::engine::svn_group_parse::lang_of(&f.path).is_some())
+        .map(|f| f.path.clone())
+        .collect();
+    let in_scope = inside(&candidates)?;
+    let files: Vec<&GroupFile> = preview
+        .files
+        .iter()
+        .filter(|f| in_scope.contains(&f.path))
+        .collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+    let base_blobs = blobs_at(repo, &e.baseline, &paths)?;
+    let inputs: Vec<SyntaxInput> = files
+        .iter()
+        .map(|f| SyntaxInput {
+            path: f.path.clone(),
+            target: f.target_blob.clone(),
+            head: Some(f.head_blob.clone()),
+            base: base_blobs.get(&f.path).cloned(),
+        })
+        .collect();
+    let lj = preview.luajit.clone().map(|path| Luajit { path });
+    let syntax = check_syntax(repo, &inputs, lj.as_ref())?;
+    preview.syntax_tool = syntax.tool.as_str().to_string();
+    preview.syntax_checked = syntax.checked;
+    preview.unchecked.extend(syntax.unchecked);
+    if !syntax.issues.is_empty() {
+        preview.blockers.push(Blocker::SyntaxError {
+            issues: syntax.issues,
+        });
+        preview.unchecked.push(Unchecked {
+            layer: "names".into(),
+            reason: "语法有错，名字依赖没查".into(),
+            files: Vec::new(),
+        });
+        return Ok(());
+    }
+    let names = check_names(
+        repo,
+        &NamesInput {
+            baseline: &e.baseline,
+            head: &e.head,
+            target_tree: tree,
+            files: &paths,
+            selected,
+            inside,
+        },
+    )?;
+    preview.warnings = names.warnings;
+    preview.hints = names.hints;
+    preview.unchecked.extend(names.unchecked);
+    Ok(())
 }
 
 /// 磁盘内容与 HEAD 不同的文件（含磁盘上没有的）。走 `git hash-object --stdin-paths`：按路径跑过滤器，
@@ -586,6 +691,10 @@ pub struct GroupCommitExpect {
     /// F 的路径，与预览的 `files` 同序。
     pub files: Vec<String>,
     pub message: String,
+    /// 用户勾「我确认没有依赖」时看到的高置信警告（[`NameDependency::key`]：`名字 + \0 + used_in`）。
+    /// 没有警告时为空；PR1 的前端不传，按空算。
+    #[serde(default)]
+    pub acknowledged: Vec<String>,
 }
 
 /// 写回时没写回去的文件。完整内容在分支 HEAD 里（`head_blob`），前端据此给「对比」。
@@ -990,6 +1099,26 @@ fn verify_expect(p: &GroupCommitPreview, e: &GroupCommitExpect) -> Result<()> {
             "svn_group_blocked",
             "确认之后情况变了，现在有拦住提交的原因（例如服务器上有了更新、文件被改动）。\
              什么都没有改动，请重新打开按组提交看原因。",
+        ));
+    }
+    // 锁内重算出的每条高置信警告都要是用户确认过的。不信前端传来的「已勾选」：L2 只取决于三棵树与白名单，
+    // 前面已经钉住了 head、基线与 T，正常情况下重算结果与预览相同；真不同时拒绝是安全的方向
+    let unconfirmed: Vec<&NameDependency> = p
+        .warnings
+        .iter()
+        .filter(|w| !e.acknowledged.contains(&w.key()))
+        .collect();
+    if !unconfirmed.is_empty() {
+        return Err(GitError::new(
+            "svn_group_needs_reconfirm",
+            format!(
+                "这一组可能依赖别的组，还没有确认：{}。什么都没有改动，请重新确认一次。",
+                unconfirmed
+                    .iter()
+                    .map(|w| format!("{}（{}）", w.qualified, w.used_in))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
         ));
     }
     Ok(())
