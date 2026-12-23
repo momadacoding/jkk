@@ -420,9 +420,10 @@ fn backend_stash_drop_removes_entry() {
     let backend = backend_for(&path).unwrap();
 
     backend.stash_push(None, false).unwrap();
-    assert_eq!(backend.list_stashes().unwrap().len(), 1);
+    let stashes = backend.list_stashes().unwrap();
+    assert_eq!(stashes.len(), 1);
 
-    backend.stash_drop(0).unwrap();
+    backend.stash_drop(0, &stashes[0].hash).unwrap();
     assert!(backend.list_stashes().unwrap().is_empty());
     // drop 不恢复改动，工作区应仍是 HEAD 内容
     assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "2\n");

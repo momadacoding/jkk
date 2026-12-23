@@ -114,7 +114,8 @@ export function ToastLayer({
   return (
     <div className="fb-toasts" aria-live="polite">
       {toasts.map((t) => {
-        const elsewhere = t.scope !== undefined && activeScope !== undefined && !samePath(t.scope, activeScope)
+        // 没有当前标签（全关了）也算「别处」：不然会去动已经卸载的标签，点了没反应
+        const elsewhere = t.scope !== undefined && (activeScope === undefined || !samePath(t.scope, activeScope))
         return (
         <div key={t.id} className={`fb-toast ${t.tone}`} role={t.tone === 'error' ? 'alert' : 'status'}>
           <span className="fb-toast-icon" aria-hidden>
@@ -133,7 +134,7 @@ export function ToastLayer({
               onClick={() => {
                 feedback.dismiss(t.id)
                 // 标签已经关了：动作作用在已卸载的标签上，点了等于没点，要说出来
-                if (elsewhere && onActivateScope && !onActivateScope(t.scope!)) {
+                if (elsewhere && !t.action?.standalone && onActivateScope && !onActivateScope(t.scope!)) {
                   feedback.toast({ tone: 'info', text: `${basename(t.scope!)} 的标签已经关了，打开它再看` })
                   return
                 }

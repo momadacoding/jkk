@@ -165,7 +165,7 @@ fn drop_removes_the_entry_without_touching_the_working_tree() {
     fs::write(dir.path().join("a.txt"), "changed").unwrap();
     cmd::stash_push(p.clone(), None, false).unwrap();
 
-    cmd::stash_drop(p.clone(), 0).unwrap();
+    cmd::stash_drop(p.clone(), 0, oid_at(&p, 0)).unwrap();
     assert!(stash::list(&p).unwrap().is_empty());
     assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "1");
 }
@@ -364,7 +364,7 @@ fn a_dropped_stash_can_be_stored_back_with_the_same_message_and_content() {
     let before = stash::list(&p).unwrap();
     let gone = before.iter().find(|e| e.index == 1).unwrap();
     let (oid, message) = (gone.hash.clone(), gone.message.clone());
-    cmd::stash_drop(p.clone(), 1).unwrap();
+    cmd::stash_drop(p.clone(), 1, oid_at(&p, 1)).unwrap();
     assert_eq!(stash::list(&p).unwrap().len(), 1);
 
     cmd::stash_store(p.clone(), oid.clone(), message.clone()).unwrap();
@@ -413,13 +413,43 @@ fn stash_store_with_an_empty_message_puts_the_entry_back_with_a_fixed_message() 
     fs::write(dir.path().join("a.txt"), "changed").unwrap();
     cmd::stash_push(p.clone(), Some("x".into()), false).unwrap();
     let oid = stash::list(&p).unwrap()[0].hash.clone();
-    cmd::stash_drop(p.clone(), 0).unwrap();
+    cmd::stash_drop(p.clone(), 0, oid_at(&p, 0)).unwrap();
 
     for empty in ["", "   "] {
         cmd::stash_store(p.clone(), oid.clone(), empty.to_string()).unwrap();
         let after = stash::list(&p).unwrap();
         assert_eq!(after[0].hash, oid);
         assert_eq!(after[0].message, stash::EMPTY_STORE_MESSAGE);
-        cmd::stash_drop(p.clone(), 0).unwrap();
+        cmd::stash_drop(p.clone(), 0, oid_at(&p, 0)).unwrap();
     }
+}
+
+fn oid_at(p: &str, index: usize) -> String {
+    stash::list(p).unwrap()[index].hash.clone()
+}
+
+/// 界面上的列表过期（连点两次 ✕、外部刚压了一条）：序号对应的已经是另一条，不能删。
+/// 删了的话「撤销」放回的是界面上那条，真正丢的那条没人提起（PR 266 独立 review 第 1 条）。
+#[test]
+fn drop_refuses_when_the_index_now_holds_another_stash() {
+    let dir = repo();
+    let p = dir.path().to_str().unwrap().to_string();
+    for m in ["older", "newer"] {
+        fs::write(dir.path().join("a.txt"), m).unwrap();
+        cmd::stash_push(p.clone(), Some(m.into()), false).unwrap();
+    }
+    let (newer, older) = (oid_at(&p, 0), oid_at(&p, 1));
+
+    cmd::stash_drop(p.clone(), 0, newer.clone()).unwrap();
+    // 第二次点击拿的还是旧列表：0 号位上已经是 older
+    let err = cmd::stash_drop(p.clone(), 0, newer.clone()).unwrap_err();
+    assert_eq!(err.code, "stash_changed", "{}", err.message);
+    assert_eq!(oid_at(&p, 0), older, "另一条没有被删");
+
+    // 列表空了、oid 为空也一样拒绝
+    let err = cmd::stash_drop(p.clone(), 0, String::new()).unwrap_err();
+    assert_eq!(err.code, "stash_changed");
+    cmd::stash_drop(p.clone(), 0, older.clone()).unwrap();
+    let err = cmd::stash_drop(p.clone(), 0, older).unwrap_err();
+    assert_eq!(err.code, "stash_changed", "{}", err.message);
 }

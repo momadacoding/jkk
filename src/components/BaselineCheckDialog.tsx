@@ -1,18 +1,10 @@
 import { useRef } from 'react'
-import { describeHealth, healthNeedsRebuild, type Health } from '../engine/svnInit'
+import { describeHealth, healthNeedsRebuild } from '../engine/svnInit'
+import type { BaselineCheckState } from '../store/baselineCheckStore'
 import { elapsedText } from '../store/feedbackStore'
 import { CheckGlyph, WarnGlyph } from './ConfirmDialog'
 import { Spinner, useNow } from './FeedbackLayer'
 import { useFocusTrap } from './useFocusTrap'
-
-/**
- * 体检基线框的三段：核对中、有结论、没能核对。`visible` 为假是「放到后台」：还在跑，框收起，
- * 工具栏胶囊里看得到；做完由右下角提示的「查看」再打开。
- */
-export type BaselineCheckState =
-  | { phase: 'running'; started: number; visible: boolean }
-  | { phase: 'done'; health: Health; visible: boolean }
-  | { phase: 'failed'; message: string; visible: boolean }
 
 interface Props {
   state: BaselineCheckState

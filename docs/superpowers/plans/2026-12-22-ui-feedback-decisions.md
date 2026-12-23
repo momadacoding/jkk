@@ -71,3 +71,13 @@
 - `pnpm tauri dev` 真实窗口（临时 fixture 仓库、隔离的 identifier）：体检基线（前台、放到后台再「查看」、服务器不可达）、右键 Checkout、删 stash 再撤销（两条，oid 不变）、WORKTREES「+」（`a/b`、`CON`、已有分支名都拦下）都正常。
 - Rust 全量：142 个测试程序，2971 条通过、5 条忽略、1 条失败：`svn_group_commit_probe::step3_info_and_status_in_a_mixed_working_copy`。它按 `Code/A.cs` 查找，而 Windows 的 svn 输出 `Code\A.cs`，与本分支无关（`2026-12-22-gpui-commit-detail-decisions.md` 记过同一条），没有混在这里修。
 - **真实窗口里发现的缺陷，已修**：没连上服务器时结论框说「基线未经体检」，工具栏胶囊却闪绿勾「✓ 体检完成」——`handleCheckBaseline` 不看结论一律报完成。改成由 `healthDoneText` 决定，只有体检通过才闪；没核对成、基线与服务器不符时不闪，由结论框或右下角提示来说。`svnInit.test.ts` 补了 3 条；真实窗口复验了通过、不可达、不可达且放到后台三种，「与服务器不符」只有单元测试。
+
+### 第三轮 review（2026-12-23，`/code-review medium`，报 6 条，全部已修）
+- **删 stash 可能删错一条（重要）**：`stash_drop` 只认序号，界面列表过期时（连点两次 ✕、外部刚压了一条）删掉的是另一条，「撤销」放回的却是界面上那条，真正丢的没人提起。命令加必填参数 `oid`：位置上不是它就拒绝（`stash_changed`）。选必填而不是可选：参数名写错时可选会静默变成不核对。核对与删除之间还有一次 git 调用的缝，删完按 git 报出的 OID 再认一次，删错了放回（做法与 `svn_sync_stash::drop_wip_seen` 一致；这个竞态没有单独造测试）。前端在删除进行中不发第二次，被拒绝后重读列表。
+- **「撤销」失败后没有退路（重要）**：oid 只记在那条提示里，点了就关。改为 `store/stashUndo.ts`：失败给一条不自动消失、带「重试」的提示；动作标 `standalone`，标签关了也能放回。**偏离规则 3**（失败沿用原出口）：这里失败在提示里报、不进顶部红条，因为标签可能已经关了，红条没人看得到。
+- **标签关掉重开后「查看」打不开框（重要）**：体检状态从 `RepoTab` 的 state 挪到 `store/baselineCheckStore.ts`，按仓库路径存。标签卸载时当作放到后台。
+- **旧的体检提示点了没反应、或打开别的结论（重要）**：再体检一次、关掉结论框时，上一条提示作废。
+- **要紧的提示被普通提示挤掉（重要）**：超过 `MAX_TOASTS` 时只挤普通提示，报错的、带动作的留着。取舍：全是要紧的时会超过 4 条。
+- **最后一个标签关了之后「查看」没反应（重要）**：没有当前标签也算「别处」，照样说「标签已经关了」。
+- **验证**：`pnpm build`；`pnpm test` 142 个文件 2696 条全过；`cargo fmt --all --check`、`cargo clippy --workspace --all-targets` 无告警；Rust 全量 2972 条通过、5 条忽略、1 条失败（仍是上面那条 `step3_info_and_status_in_a_mixed_working_copy`）；布局 329 条全过；真实窗口验了连点两次 ✕、关标签后撤销、关标签重开后「查看」、没有标签时「查看」。
+- **计划没写的坑**：编译过 Rust 之后 `pnpm test:layout` 首个场景会超时、`pnpm tauri dev` 白屏一两分钟，因为 vite 监视 `src-tauri/target`（2.4 万个文件，首个模块 97 秒未返回；排除后 2.9 秒）。上面的布局结果是用排除了该目录的临时 vite 配置跑的。`vite.config.ts` 没在本分支改，另开 PR。
