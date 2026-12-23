@@ -2028,3 +2028,63 @@ fn a_file_deleted_on_disk_and_in_svn_still_follows() {
     assert_eq!(git(&fx, &["ls-tree", "HEAD", "--", D]), "");
     assert_eq!(wc_files(&fx), before);
 }
+
+// ---- Local-Only 提交与它的 Local-Only Revert 相互抵消 ----
+
+const REVERT_MSG: &str = "Revert \"本地补丁\"\n\nLocal-Only: true";
+
+#[test]
+fn check_commit_passes_a_reverted_local_only_patch() {
+    let fx = hybrid_with_colleague();
+    local_only_on_a(&fx);
+    write(&fx, A, "a1\n");
+    commit_all(&fx, REVERT_MSG);
+    write(&fx, A, "a1\nfeature\n");
+    assert_eq!(hook_check(&fx, &[A], 1_000), 0);
+    // 对照：补丁还在磁盘上，照样拦
+    write(&fx, A, "a-log\nfeature\n");
+    assert_eq!(hook_check(&fx, &[A], 2_000), 1);
+}
+
+#[test]
+fn check_commit_does_not_trust_a_baseline_older_than_the_working_copy() {
+    // 同事改了 A，svn update 拿到磁盘上，还没跟进：svn/base 仍是 a1。Local-Only 提交把同事的改动一起
+    // 收了进去，它的 Revert 就把 a1 写了回来，提交上去会撤销同事的改动
+    let fx = hybrid_with_colleague();
+    fx.colleague_commits(A, "a2\n");
+    svn_update(&fx, A);
+    write(&fx, A, "a2-log\n");
+    commit_all(&fx, L_MSG);
+    write(&fx, A, "a1\n");
+    commit_all(&fx, REVERT_MSG);
+    write(&fx, A, "a1\nfeature\n");
+    assert_eq!(hook_check(&fx, &[A], 1_000), 1);
+}
+
+#[test]
+fn auto_follow_is_not_stopped_by_a_reverted_local_only_patch() {
+    let fx = hybrid_with_colleague();
+    // 多行：功能与补丁离得远，重放本身不冲突
+    let base: String = (1..=9).map(|i| format!("a{i}\n")).collect();
+    fx.colleague_commits(A, &base);
+    svn_update(&fx, A);
+    let _h = healthy();
+    auto_done(&fx);
+
+    write(&fx, A, &base.replace("a1\n", "a1-log\n"));
+    commit_all(&fx, L_MSG);
+    write(&fx, A, &base);
+    commit_all(&fx, REVERT_MSG);
+    write(&fx, A, &base.replace("a9\n", "a9 feature\n"));
+    commit_all(&fx, "F: 功能");
+    assert_eq!(hook_check(&fx, &[A], 500), 0);
+    hook_commit(&fx, A, 1_000, 2_000);
+
+    let rep = auto_done(&fx);
+    assert!(rep.leaks.is_empty(), "{:?}", rep.leaks);
+    assert!(
+        rep.acknowledged_leaks.is_empty(),
+        "{:?}",
+        rep.acknowledged_leaks
+    );
+}

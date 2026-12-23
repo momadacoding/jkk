@@ -647,6 +647,41 @@ pub fn changelists(
     Ok(out)
 }
 
+/// 文件 `path`（仓库相对）在工作副本 BASE 里的最后修改 revision；BASE 里没有它时是 `None`。
+/// 外层 `None`：它不在任何 svn 工作副本里。
+///
+/// 只看 `op_depth = 0`（服务器那一侧），本地的增删不算。
+pub fn base_changed_rev(
+    repo_root: &str,
+    path: &str,
+) -> std::result::Result<Option<Option<u64>>, String> {
+    let abs = format!("{}/{}", norm(repo_root), norm(path));
+    let Some(wc_root) = find_wc_root(&abs) else {
+        return Ok(None);
+    };
+    let rel = within(&abs, &wc_root).unwrap_or_default();
+    let db = open(&Path::new(&wc_root).join(".svn").join("wc.db"))?;
+    let failed = |e: rusqlite::Error| format!("查询 wc.db 失败：{e}");
+    let format: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(failed)?;
+    if format != FORMAT {
+        return Err(format!("wc.db 的格式号是 {format}，只认得 {FORMAT}"));
+    }
+    let rev = db
+        .query_row(
+            "SELECT changed_revision FROM NODES \
+         WHERE local_relpath = ?1 AND op_depth = 0 AND presence = 'normal'",
+            [&rel],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(failed)?;
+    rev.map(|r| u64::try_from(r).map_err(|_| format!("`{path}` 的 changed_revision 是 {r}")))
+        .transpose()
+        .map(Some)
+}
+
 /// 从 `abs` 往上第一个有 `.svn/wc.db` 的目录（svn 1.7 起只有工作副本根有 `.svn`；目录 external
 /// 是独立的工作副本，有它自己的）。`abs` 是文件或不存在时也照样往上找。
 ///

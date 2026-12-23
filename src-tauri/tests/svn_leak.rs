@@ -1378,3 +1378,35 @@ fn feature_next_to_the_restored_lines_does_not_bring_the_false_alarm_back() {
         vec![]
     );
 }
+
+#[test]
+fn deletion_that_slides_along_repeated_lines_still_leaks() {
+    // S→L 的删除被 git 滑到相同行的末尾，碰不到 L 的 hunk：位置对不上不能当作没改
+    let got = judge_chain(
+        Some(b"log()\nlog()\nlog()\nz\n"),
+        &[
+            (Some(b"//log()\nlog()\nlog()\nz\n"), LOCAL_ONLY_MSG),
+            (Some(b"log()\nlog()\nz\n"), LOCAL_ONLY_MSG),
+        ],
+        b"log()\nlog()\nz\n",
+    );
+    assert_eq!(got, vec![(1, vec![(1, 1, LeakVerdict::Present)])]);
+}
+
+#[test]
+fn undoing_a_feature_in_two_local_only_steps_still_leaks() {
+    // 功能加了一行，Local-Only 先注释掉它、再删掉：每一步的行都对不上功能加的那一行
+    let s = ten();
+    let fe = s.replace("l5\n", "l5\nX\n");
+    let off = s.replace("l5\n", "l5\n//X\n");
+    let got = judge_chain(
+        Some(s.as_bytes()),
+        &[
+            (Some(fe.as_bytes()), "F: 功能"),
+            (Some(off.as_bytes()), LOCAL_ONLY_MSG),
+            (Some(s.as_bytes()), LOCAL_ONLY_MSG),
+        ],
+        s.replace("l9\n", "l9 feature\n").as_bytes(),
+    );
+    assert_eq!(got, vec![(2, vec![(6, 1, LeakVerdict::Present)])]);
+}
