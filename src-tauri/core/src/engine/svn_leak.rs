@@ -31,9 +31,15 @@
 //! # 还要和基线比（S）
 //!
 //! B 是 L 的父提交，不是服务器上的内容。Local-Only 提交后面跟着它的 Local-Only Revert 时，Revert 的
-//! B 是打了补丁的版本，它加回的行在 B→NEW 里看着像「带上去了」，其实基线 S 里本来就有。这次提交真正
-//! 送上去的是 S→NEW，所以上面判出来的 hunk 还要过一遍 [`uploads`]：S→NEW 在同一片区域里既没有加上
-//! L 的 `+` 行、也没有删掉 L 的 `-` 行，就不是泄漏。
+//! B 是打了补丁的版本，它加回的行在 B→NEW 里看着像「带上去了」，其实基线 S 里本来就有。上面判出来的
+//! hunk 同时满足两条才放过（[`restores_base`]）：
+//!
+//! - L 在这一处的结果就是基线的样子：S→L 没有碰到它；
+//! - 它撤销的不是功能提交的改动。`svn/base` 只在跟进时前进，那个功能可能已经提交到 SVN 上了，
+//!   改回基线再提交等于在服务器上撤销它。
+//!
+//! 不能改用 S→NEW 里有没有 L 的行来认：L 删的行可能在基线之后被改写过，挪了位置的块在 S→NEW 里
+//! 也可能显示成别的行在动，两种都会漏报。
 //!
 //! 全程只读对象（读取走 libgit2 是本项目的既定分工），不写任何东西。
 //!
@@ -142,8 +148,14 @@ pub fn local_only_leaks(
     let repo = Repository::open(repo)?;
     let old_tree = repo.find_commit(Oid::from_str(old_base)?)?.tree()?;
     let new_tree = repo.find_commit(Oid::from_str(new_base)?)?.tree()?;
-    for c in commits.iter().filter(|c| c.local_only) {
+    // 走到当前 commit 之前的功能提交
+    let mut features: Vec<git2::Commit> = Vec::new();
+    for c in commits {
         let commit = repo.find_commit(Oid::from_str(&c.oid)?)?;
+        if !c.local_only {
+            features.push(commit);
+            continue;
+        }
         let l_tree = commit.tree()?;
         let b_tree = match commit.parent_ids().next() {
             Some(p) => Some(repo.find_commit(p)?.tree()?),
@@ -157,7 +169,8 @@ pub fn local_only_leaks(
             let l = entry(Some(&l_tree), &path);
             let n = entry(Some(&new_tree), &path);
             let s = entry(Some(&old_tree), &path);
-            if carries_nothing(b, l, n, s) {
+            let edits = feature_edits(&repo, &features, &path)?;
+            if carries_nothing(b, l, n, s, &edits) {
                 continue;
             }
             let hunks = judge_sides(
@@ -165,6 +178,7 @@ pub fn local_only_leaks(
                 side_of_entry(&repo, l)?,
                 side_of_entry(&repo, n)?,
                 side_of_entry(&repo, s)?,
+                &edits,
             )?;
             if !hunks.is_empty() {
                 out.push(Leak {
@@ -218,9 +232,12 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
     walk.hide(base.id())?;
     // 同一路径的磁盘内容只读一次
     let mut disk: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    // 走到当前 commit 之前的功能提交
+    let mut features: Vec<git2::Commit> = Vec::new();
     for oid in walk {
         let commit = git.find_commit(oid?)?;
         if !parse_local_only(&String::from_utf8_lossy(commit.message_bytes())) {
+            features.push(commit);
             continue;
         }
         let l_tree = commit.tree()?;
@@ -252,7 +269,8 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
                 )),
                 None => None,
             };
-            if carries_nothing(b, l, n, s) {
+            let edits = feature_edits(&git, &features, &path)?;
+            if carries_nothing(b, l, n, s, &edits) {
                 continue;
             }
             let hunks = judge_sides(
@@ -260,6 +278,7 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
                 side_of_entry(&git, l)?,
                 side_of_bytes(n_bytes),
                 side_of_entry(&git, s)?,
+                &edits,
             )?;
             if !hunks.is_empty() {
                 out.push(Leak {
@@ -419,16 +438,36 @@ fn side_of_bytes(b: Option<&[u8]>) -> Side {
     }
 }
 
+/// 一个功能提交对某个文件的改动：(改之前, 改之后)。
+type Edit = (Side, Side);
+
+/// `features` 里改过 `path` 的提交各自的改动。
+fn feature_edits(repo: &Repository, features: &[git2::Commit], path: &str) -> Result<Vec<Edit>> {
+    let mut out = Vec::new();
+    for c in features {
+        let old = match c.parent_ids().next() {
+            Some(p) => entry(Some(&repo.find_commit(p)?.tree()?), path),
+            None => None,
+        };
+        let new = entry(Some(&c.tree()?), path);
+        if old != new {
+            out.push((side_of_entry(repo, old)?, side_of_entry(repo, new)?));
+        }
+    }
+    Ok(out)
+}
+
 /// 不用比内容就知道 L 在这个路径上什么都没带上去。
 ///
 /// - NEW 与 B 相同：NEW 没碰它；
-/// - NEW 与基线 S 相同：这次提交没改它；
-/// - L 与 S 相同：L 只是把文件改回基线的样子（整文件 Revert），它的内容服务器上本来就有。
-fn carries_nothing(b: Entry, l: Entry, n: Entry, s: Entry) -> bool {
-    n == b || n == s || l == s
+/// - L 之前没有功能提交改过这个文件（`edits` 为空），并且 NEW 与基线 S 相同（这次提交没改它），
+///   或者 L 与 S 相同（整文件 Revert，内容服务器上本来就有）。有功能提交时 S 可能落后于服务器，
+///   要逐个 hunk 看，见 [`restores_base`]。
+fn carries_nothing(b: Entry, l: Entry, n: Entry, s: Entry, edits: &[Edit]) -> bool {
+    n == b || (edits.is_empty() && (n == s || l == s))
 }
 
-fn judge_sides(b: Side, l: Side, n: Side, s: Side) -> Result<Vec<HunkLeak>> {
+fn judge_sides(b: Side, l: Side, n: Side, s: Side, edits: &[Edit]) -> Result<Vec<HunkLeak>> {
     let (l, n) = match (l, n) {
         // L 删了文件：NEW 也删了才是「删除」泄漏；NEW 只是改了内容，删除没上去。
         // NEW 删了文件而 L 是改 / 增：L 的内容不可能在 NEW 里
@@ -451,12 +490,8 @@ fn judge_sides(b: Side, l: Side, n: Side, s: Side) -> Result<Vec<HunkLeak>> {
         Side::Binary => None,
         Side::Text(t) => Some(t),
     };
-    // S→NEW：这次提交真正送上去的改动。绝大多数 L 没有命中，用到时才算
-    let mut sent: Option<Vec<Span>> = None;
-    let s_lines: Vec<&[u8]> = s_bytes
-        .iter()
-        .flat_map(|t| t.split_inclusive(|c| *c == b'\n'))
-        .collect();
+    // S→L，绝大多数 L 没有命中，用到时才算
+    let mut since_base: Option<Vec<Span>> = None;
     let l_hunks = spans(&b_bytes, &l_bytes)?;
     let n_hunks = spans(&b_bytes, &n_bytes)?;
     let b_lines: Vec<&[u8]> = b_bytes.split_inclusive(|c| *c == b'\n').collect();
@@ -472,13 +507,13 @@ fn judge_sides(b: Side, l: Side, n: Side, s: Side) -> Result<Vec<HunkLeak>> {
         };
         // L 的 `-` 行：B 中从 start 起的 oc 行
         let minus = slice(&b_lines, i64::from(h.start), h.oc as usize).unwrap_or(&[]);
-        if let Some((verdict, region)) = judge_hunk(h, &n_hunks, &n_lines, plus) {
+        if let Some(verdict) = judge_hunk(h, &n_hunks, &n_lines, plus) {
             if let Some(s_bytes) = &s_bytes {
-                let sent = match &mut sent {
-                    Some(sent) => sent,
-                    none => none.insert(spans(s_bytes, &n_bytes)?),
+                let since_base = match &mut since_base {
+                    Some(v) => v,
+                    none => none.insert(spans(s_bytes, &l_bytes)?),
                 };
-                if !uploads(sent, &s_lines, &n_lines, region, plus, minus) {
+                if restores_base(h, since_base) && !undoes_feature(edits, plus, minus)? {
                     continue;
                 }
             }
@@ -547,40 +582,53 @@ fn slice<'a, 'b>(lines: &'b [&'a [u8]], start: i64, len: usize) -> Option<&'b [&
     lines.get(from..from.checked_add(len)?)
 }
 
-/// 判出来的 hunk 是不是真由这次提交送上去：`sent`（S→NEW）里碰到 `region` 的改动，加上了 L 的某条
-/// `+` 行，或者删掉了 L 的某条 `-` 行。
+/// L 的 hunk `h`（B→L）在 L 里的那几行，是不是与基线逐行相同：`since_base`（S→L）没有碰到它。
 ///
-/// 只要有一条对得上就算：同一片区域里功能改动恰好加了一条相同的行（`end`、`}`）时会多报，
-/// 方向是安全的。碰到边界也算碰到，理由同 [`judge_hunk`]。
-fn uploads(
-    sent: &[Span],
-    s_lines: &[&[u8]],
-    n_lines: &[&[u8]],
-    region: (i64, i64),
-    plus: &[&[u8]],
-    minus: &[&[u8]],
-) -> bool {
-    let shares = |a: &[&[u8]], b: &[&[u8]]| a.iter().any(|x| b.iter().any(|y| body(x) == body(y)));
-    sent.iter()
-        .filter(|k| {
-            let (from, to) = k.new_range();
-            from <= region.1 && region.0 <= to
-        })
-        .any(|k| {
-            let added = slice(n_lines, k.new_range().0, k.nc as usize).unwrap_or(&[]);
-            let removed = slice(s_lines, i64::from(k.start), k.oc as usize).unwrap_or(&[]);
-            shares(added, plus) || shares(removed, minus)
-        })
+/// 碰到边界也算碰到：L 删掉的行、挪了位置的块，在 S→L 里就是紧贴着的一处纯删除或纯插入。例外是
+/// 两边都没改变行数、只是相邻（功能改了紧邻的一行）：各改各的，没有藏着增删。
+fn restores_base(h: &Span, since_base: &[Span]) -> bool {
+    let (from, to) = h.new_range();
+    !since_base.iter().any(|k| {
+        let (kf, kt) = k.new_range();
+        let adjacent = kf == to || kt == from;
+        let in_place = h.oc == h.nc && k.oc == k.nc;
+        kf <= to && from <= kt && !(adjacent && in_place)
+    })
 }
 
-/// 判定 L 的一个 hunk `h`；`None` 表示没泄漏，否则带上它在 NEW 里牵涉的行区间（给 [`uploads`] 用）。
-/// 规则与 W21 的原型（hunkcheck.pl）一致，只在纯删除上收紧（见下）。
-fn judge_hunk(
-    h: &Span,
-    news: &[Span],
-    n_lines: &[&[u8]],
-    plus: &[&[u8]],
-) -> Option<(LeakVerdict, (i64, i64))> {
+/// L 的 hunk 有没有撤销某个功能提交的改动：删掉了它加的行，或者加回了它删的行。按行内容比，
+/// 恰好有相同的行（`end`、`}`）时会多报，方向是安全的。有一侧是二进制时比不了，当作撤销了。
+fn undoes_feature(edits: &[Edit], plus: &[&[u8]], minus: &[&[u8]]) -> Result<bool> {
+    let shares = |a: &[&[u8]], b: &[&[u8]]| a.iter().any(|x| b.iter().any(|y| body(x) == body(y)));
+    for (old, new) in edits {
+        let (Some(old), Some(new)) = (text_of(old), text_of(new)) else {
+            return Ok(true);
+        };
+        let old_lines: Vec<&[u8]> = old.split_inclusive(|c| *c == b'\n').collect();
+        let new_lines: Vec<&[u8]> = new.split_inclusive(|c| *c == b'\n').collect();
+        for k in spans(old, new)? {
+            let removed = slice(&old_lines, i64::from(k.start), k.oc as usize).unwrap_or(&[]);
+            let added = slice(&new_lines, k.new_range().0, k.nc as usize).unwrap_or(&[]);
+            if shares(added, minus) || shares(removed, plus) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// 没有这个文件时当空文件；二进制返回 `None`。
+fn text_of(s: &Side) -> Option<&[u8]> {
+    match s {
+        Side::Absent => Some(&[]),
+        Side::Binary => None,
+        Side::Text(t) => Some(t),
+    }
+}
+
+/// 判定 L 的一个 hunk `h`；`None` 表示没泄漏。规则与 W21 的原型（hunkcheck.pl）一致，
+/// 只在纯删除上收紧（见下）。
+fn judge_hunk(h: &Span, news: &[Span], n_lines: &[&[u8]], plus: &[&[u8]]) -> Option<LeakVerdict> {
     let (s, e) = (h.start, h.end());
     // B→NEW 在 h 之前累计的行数变化：把 h 的起点映射到 NEW
     let mut delta: i64 = 0;
@@ -591,8 +639,6 @@ fn judge_hunk(
     let mut net: i64 = 0;
     // 重叠的 NEW hunk 带进来的全部行
     let mut carried: Vec<&[u8]> = Vec::new();
-    // 它们在 NEW 里合起来的区间
-    let mut region = (i64::MAX, i64::MIN);
     for k in news {
         let (ks, ke) = (k.start, k.end());
         let change = i64::from(k.nc) - i64::from(k.oc);
@@ -615,8 +661,6 @@ fn judge_hunk(
             continue;
         }
         overlap = true;
-        let (from, to) = k.new_range();
-        region = (region.0.min(from), region.1.max(to));
         if !before && ks < s && k.nc != k.oc {
             // NEW 从更早的地方开始改，并改变了行数：h 的起点落在 NEW 里哪一行说不准
             unknown = true;
@@ -633,32 +677,28 @@ fn judge_hunk(
         return None;
     }
     if unknown {
-        return Some((LeakVerdict::Unknown, region));
+        return Some(LeakVerdict::Unknown);
     }
     if plus.is_empty() {
         // 纯删除：原型拿空的 `+` 行去比，永远相等，NEW 把这几行改成别的也会判成泄漏。
         // 这里要求 NEW 的改动都在 h 的区间内、且净删掉的正好是这几行；其余拿不准
-        let verdict = if contained && i64::from(h.oc) + net == 0 {
+        return Some(if contained && i64::from(h.oc) + net == 0 {
             LeakVerdict::Present
         } else {
             LeakVerdict::Unknown
-        };
-        return Some((verdict, region));
+        });
     }
-    let at = i64::from(s) + delta;
-    if slice(n_lines, at, plus.len()) == Some(plus) {
-        // 映射位置可能伸出重叠的 hunk（L 的行有一部分 B 里原样就有），一并算进区间
-        let region = (region.0.min(at), region.1.max(at + plus.len() as i64));
-        return Some((LeakVerdict::Present, region));
+    if slice(n_lines, i64::from(s) + delta, plus.len()) == Some(plus) {
+        return Some(LeakVerdict::Present);
     }
     // 映射位置对不上不等于没泄漏。按条消费：`+` 里有两条相同的行、NEW 只带上去一条时是半个 hunk
     let hits = plus.iter().filter(|l| take(&mut carried, l)).count();
     if hits == 0 {
         None
     } else if hits == plus.len() {
-        Some((LeakVerdict::Present, region))
+        Some(LeakVerdict::Present)
     } else {
-        Some((LeakVerdict::Unknown, region))
+        Some(LeakVerdict::Unknown)
     }
 }
 

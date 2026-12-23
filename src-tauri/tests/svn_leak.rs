@@ -1292,3 +1292,89 @@ fn local_only_revert_of_an_unsubmitted_feature_is_judged_against_base() {
     );
     assert_eq!(got, vec![(2, vec![(10, 0, Present)])]);
 }
+
+#[test]
+fn deleting_a_line_rewritten_after_base_still_leaks() {
+    // S 有 l5；先改写它、再用 Local-Only 删掉。提交上去的是「删掉 l5」，与改写成什么无关
+    let s = ten();
+    let edited = s.replace("l5\n", "//l5\n");
+    let l = s.replace("l5\n", "");
+    for first in [LOCAL_ONLY_MSG, "F: 功能"] {
+        let got = judge_chain(
+            Some(s.as_bytes()),
+            &[
+                (Some(edited.as_bytes()), first),
+                (Some(l.as_bytes()), LOCAL_ONLY_MSG),
+            ],
+            l.as_bytes(),
+        );
+        assert_eq!(
+            got,
+            vec![(1, vec![(5, 1, LeakVerdict::Present)])],
+            "{first}"
+        );
+    }
+}
+
+#[test]
+fn local_only_commit_undoing_a_feature_still_leaks() {
+    // 功能可能已经用 TortoiseSVN 提交、只是还没跟进（svn/base 落后）：把它改回基线的样子再提交，
+    // 会在服务器上撤销这个功能。整个文件与基线相同、或磁盘与基线相同也一样
+    let s = ten();
+    let fe = s.replace("l5\n", "l5(2)\n");
+    let chain = [
+        (Some(fe.as_bytes()), "F: 功能"),
+        (Some(s.as_bytes()), LOCAL_ONLY_MSG),
+    ];
+    for n in [s.replace("l9\n", "l9 feature\n"), s.clone()] {
+        assert_eq!(
+            judge_chain(Some(s.as_bytes()), &chain, n.as_bytes()),
+            vec![(1, vec![(5, 1, LeakVerdict::Present)])]
+        );
+    }
+}
+
+#[test]
+fn block_readded_at_another_position_still_leaks() {
+    let s = "h\nx1\nx2\nx3\nm\nt\n";
+    let fe = "h\nm\nt\n";
+    let l = "h\nm\nx1\nx2\nx3\nt\n";
+    for first in [LOCAL_ONLY_MSG, "F: 功能"] {
+        let got = judge_chain(
+            Some(s.as_bytes()),
+            &[
+                (Some(fe.as_bytes()), first),
+                (Some(l.as_bytes()), LOCAL_ONLY_MSG),
+            ],
+            l.as_bytes(),
+        );
+        assert_eq!(
+            got,
+            vec![(1, vec![(2, 0, LeakVerdict::Present)])],
+            "{first}"
+        );
+    }
+}
+
+#[test]
+fn feature_next_to_the_restored_lines_does_not_bring_the_false_alarm_back() {
+    let s = y4(&[], false);
+    let l = y4(&[(5, LOG_OFF)], false);
+    let fe = y4(&[(5, LOG_OFF), (6, "work(2)")], false);
+    let rv = y4(&[(6, "work(2)")], false);
+    let chain = [
+        (Some(l.as_bytes()), LOCAL_ONLY_MSG),
+        (Some(fe.as_bytes()), "F: 紧邻的一行"),
+        (Some(rv.as_bytes()), REVERT_MSG),
+    ];
+    assert_eq!(
+        judge_chain(Some(s.as_bytes()), &chain, rv.as_bytes()),
+        vec![]
+    );
+    // 还没进 git 的功能改动紧贴着恢复的行，又加了一条相同的行
+    let n = rv.replace("work(2)\n", &format!("{LOG}\nwork(2)\n"));
+    assert_eq!(
+        judge_chain(Some(s.as_bytes()), &chain, n.as_bytes()),
+        vec![]
+    );
+}
