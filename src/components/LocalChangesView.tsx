@@ -50,6 +50,7 @@ import {
 import { toolFor } from '@/engine/externalTools'
 import { ConflictNotice } from './ConflictNotice'
 import { useConfirm } from './ConfirmDialog'
+import { copyWithToast } from './FeedbackLayer'
 
 interface FileSectionProps {
   title: string
@@ -505,7 +506,7 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
       },
       {
         label: copied.length > 1 ? `Copy paths (${copied.length})` : 'Copy path',
-        onSelect: () => { void navigator.clipboard.writeText(copied.join('\n')) },
+        onSelect: () => { void copyWithToast(copied.join('\n'), copied.length > 1 ? ` ${copied.length} 个路径` : '路径') },
       },
       // 只定位右键点中的那一项，不跟随多选：一次弹出一堆窗口没有用
       ...revealItems(onReveal, rowPath(path)),

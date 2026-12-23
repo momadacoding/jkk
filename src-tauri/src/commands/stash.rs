@@ -23,6 +23,12 @@ pub fn stash_pop(path: String, index: usize) -> Result<()> {
 }
 
 #[tauri::command(async)]
-pub fn stash_drop(path: String, index: usize) -> Result<()> {
-    backend_for(&path)?.stash_drop(index)
+pub fn stash_drop(path: String, index: usize, oid: String) -> Result<()> {
+    backend_for(&path)?.stash_drop(index, &oid)
+}
+
+/// 删除 stash 后的「撤销」：按提交 oid 放回列表最上面。
+#[tauri::command(async)]
+pub fn stash_store(path: String, oid: String, message: String) -> Result<()> {
+    backend_for(&path)?.stash_store(&oid, &message)
 }

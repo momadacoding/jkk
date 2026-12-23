@@ -193,8 +193,11 @@ pub trait Vcs: Send + Sync {
     /// 应用第 index 条 stash 并删除它。
     fn stash_pop(&self, index: usize) -> Result<()>;
 
-    /// 删除第 index 条 stash，不应用。
-    fn stash_drop(&self, index: usize) -> Result<()>;
+    /// 删除第 index 条 stash，不应用。那个位置上已经不是 `oid` 时拒绝。
+    fn stash_drop(&self, index: usize, oid: &str) -> Result<()>;
+
+    /// 把删掉的 stash（按提交 oid）放回列表最上面，说明用 `message`。
+    fn stash_store(&self, oid: &str, message: &str) -> Result<()>;
 }
 
 /// 为某个工作目录挑一个后端。

@@ -1286,14 +1286,14 @@ fn the_app_does_not_drop_the_sync_backup_while_the_sync_is_unfinished() {
     let root = fx.wc_str();
 
     let i = stash_index(&fx, &oid);
-    let err = app_lib::commands::stash::stash_drop(root.clone(), i).unwrap_err();
+    let err = app_lib::commands::stash::stash_drop(root.clone(), i, oid.clone()).unwrap_err();
     assert_eq!(err.code, "sync_in_unfinished", "{}", err.message);
     let err = app_lib::commands::stash::stash_pop(root.clone(), i).unwrap_err();
     assert_eq!(err.code, "sync_in_unfinished", "{}", err.message);
     assert_eq!(our_stashes(&fx), 1, "本次的备份还在");
 
     // 别的 stash 照常能删
-    app_lib::commands::stash::stash_drop(root, stash_index(&fx, &other)).unwrap();
+    app_lib::commands::stash::stash_drop(root, stash_index(&fx, &other), other.clone()).unwrap();
     assert_eq!(git(&fx, &["stash", "list"]).lines().count(), 1);
 }
 

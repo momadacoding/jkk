@@ -287,6 +287,7 @@ pub fn run() {
             commands::stash::read_stashes,
             commands::stash::stash_apply,
             commands::stash::stash_drop,
+            commands::stash::stash_store,
             commands::stash::stash_pop,
             commands::stash::stash_push,
             commands::tree::list_tree,

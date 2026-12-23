@@ -35,6 +35,7 @@ import { describeHealth } from '@/engine/svnInit'
 import { describeDeliverPreview } from '@/engine/svnSyncOut'
 import type { HookEntry } from '@/engine/tsvnHooks'
 import type { WorktreeHolder } from '@/engine/worktreeHolders'
+import { BaselineCheckDialog } from '@/components/BaselineCheckDialog'
 
 const paths = (n: number) =>
   Array.from({ length: n }, (_, i) => `Assets/Scripts/Aaaaaaaa/Bbbbbb/Ccccc/Ddddddddddd${i}.cs`)
@@ -463,8 +464,19 @@ function hookEntries(n: number): HookEntry[] {
 }
 
 const SCENES: Record<string, () => ReactNode> = {
+  'baseline-check-lying-long': () => (
+    <BaselineCheckDialog
+      state={{ phase: 'done', health: { status: 'lying', files: paths(300) }, visible: true }}
+      onHide={noop}
+      onClose={noop}
+      onRebuild={noop}
+    />
+  ),
+  'baseline-check-failed-long': () => (
+    <BaselineCheckDialog state={{ phase: 'failed', message: LONG_ERROR, visible: true }} onHide={noop} onClose={noop} onRebuild={noop} />
+  ),
   'confirm-long-warning': () => {
-    // RepoTab.handleCheckBaseline 的形状
+    // 原来 RepoTab.handleCheckBaseline 的形状（现在体检基线用 BaselineCheckDialog），留作长警告条的场景
     const d = describeHealth({ status: 'lying', files: paths(300) })
     return (
       <Confirm

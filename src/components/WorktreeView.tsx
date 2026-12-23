@@ -19,7 +19,8 @@ interface WorktreeViewProps {
    * 并把「有未提交改动」升级成「仍要删除」。
    */
   onDelete: (worktreePath: string, force: boolean) => Promise<void>
-  onCreate: (name: string) => void
+  /** 「+」：名字由 RepoTab 问（预填 `wt-<时间>`）。 */
+  onCreate: () => void
   /**
    * 单击：把 graph 定位到该 worktree 的 HEAD。
    *
@@ -52,7 +53,7 @@ export function WorktreeView({
       title="WORKTREES"
       count={worktrees.length}
       memoryKey="worktrees"
-      action={{ title: 'New worktree', onClick: () => onCreate(`wt-${Date.now()}`) }}
+      action={{ title: 'New worktree', onClick: () => onCreate() }}
     >
       {worktrees.map((wt) => {
         const isCurrent = samePath(wt.path, currentPath)

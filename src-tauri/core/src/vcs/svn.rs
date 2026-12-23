@@ -165,10 +165,15 @@ impl Vcs for SvnGitBackend {
         assert_not_sync_backup(&self.root, index)?;
         self.git.stash_pop(index)
     }
-    fn stash_drop(&self, index: usize) -> Result<()> {
+    fn stash_drop(&self, index: usize, oid: &str) -> Result<()> {
         assert_not_syncing(&self.root)?;
         assert_not_sync_backup(&self.root, index)?;
-        self.git.stash_drop(index)
+        self.git.stash_drop(index, oid)
+    }
+    fn stash_store(&self, oid: &str, message: &str) -> Result<()> {
+        // 同步中栈顶可能是同步自己的 WIP 备份，此时插一条上去会让它找错（同 stash_drop 的门）
+        assert_not_syncing(&self.root)?;
+        self.git.stash_store(oid, message)
     }
 }
 
