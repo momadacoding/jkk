@@ -39,7 +39,8 @@
 //! 来历，PR 274 的三轮 review 每轮都找出漏报。对不上一律照报，例如只撤了一部分的 Revert。
 //!
 //! 还有一个前提：A 收进去的只是本地改动。`svn update` 之后还没跟进时，A 可能把同事的改动也收了
-//! 进去，R 就会撤销它，所以工作副本此刻的 SVN BASE 必须与 `svn/base` 相同（[`base_is_current`]）。
+//! 进去，R 就会撤销它，所以工作副本此刻的 SVN BASE 必须与分支分叉点上的内容相同（[`base_is_current`]；
+//! 分支落后时分叉点比 `svn/base` 早）。
 //! 这只有提交那一刻的钩子看得到，所以只有 [`check_on_disk`] 做这个认定，结论随 Check-commit 事件
 //! 交给跟进（`TsvnEvent::cleared`）。
 //!
@@ -220,7 +221,12 @@ pub fn check_on_disk(repo: &str, abs_paths: &[String]) -> Result<DiskCheck> {
     let base = git
         .revparse_single(&format!("refs/heads/{BASELINE_BRANCH}"))?
         .peel_to_commit()?;
-    let base_tree = base.tree()?;
+    // 历史从分叉点重演；分支落后时它比 `svn/base` 早。
+    // 没有共同祖先时是 `None`：不认定抵消，但也不能报错，钩子出错是放行的
+    let fork_tree = match git.merge_base(head_oid, base.id()) {
+        Ok(fork) => Some(git.find_commit(fork)?.tree()?),
+        Err(_) => None,
+    };
     let mut walk = git.revwalk()?;
     walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::REVERSE)?;
     walk.push(head_oid)?;
@@ -285,9 +291,13 @@ pub fn check_on_disk(repo: &str, abs_paths: &[String]) -> Result<DiskCheck> {
             let l = side_of_entry(&git, entry(Some(&l_tree), &path))?;
             let hunks = judge_sides(b, l, n)?;
             if !hunks.is_empty() {
-                let to = if reverts
-                    && base_is_current(&git, repo, &path, entry(Some(&base_tree), &path))?
-                {
+                let cancelled = match &fork_tree {
+                    Some(fork) if reverts => {
+                        base_is_current(&git, repo, &path, entry(Some(fork), &path))?
+                    }
+                    _ => false,
+                };
+                let to = if cancelled {
                     &mut out.cleared
                 } else {
                     &mut out.leaks
@@ -411,12 +421,12 @@ fn merge(base: &Content, ours: &Content, theirs: &Content) -> Result<Option<Cont
         .map(|t| Some(t.to_vec())))
 }
 
-/// 工作副本此刻的 SVN BASE 里，`path` 的内容是不是与 `svn/base` 相同。行尾不算
+/// 工作副本此刻的 SVN BASE 里，`path` 的内容是不是与分支的分叉点（`at_fork`）相同。行尾不算
 /// （`svn:eol-style` 的文件 pristine 里是 LF）；展开过关键字的文件对不上，照旧报。
 ///
-/// 不同说明有 `svn update`、提交或 switch 还没跟进。读不出来当作不同。不在工作副本里就没有别的
-/// BASE 可比，当作相同。
-fn base_is_current(git: &Repository, repo: &str, path: &str, in_base: Entry) -> Result<bool> {
+/// 不同说明有 `svn update`、提交或 switch 还没跟进，
+/// 或者分支落后于 `svn/base`。读不出来当作不同。不在工作副本里就没有别的 BASE 可比，当作相同。
+fn base_is_current(git: &Repository, repo: &str, path: &str, at_fork: Entry) -> Result<bool> {
     use crate::engine::svn_dirty_verify::to_lf;
     let pristine = match crate::engine::svn_wcdb::base_content(repo, path) {
         Ok(None) => return Ok(true),
@@ -426,7 +436,7 @@ fn base_is_current(git: &Repository, repo: &str, path: &str, in_base: Entry) -> 
             return Ok(false);
         }
     };
-    Ok(match (pristine, content_of(git, in_base)?) {
+    Ok(match (pristine, content_of(git, at_fork)?) {
         (None, None) => true,
         (Some(a), Some(b)) => a == b || to_lf(&a) == to_lf(&b),
         _ => false,

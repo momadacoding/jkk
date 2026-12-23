@@ -2113,3 +2113,22 @@ fn revert_is_blocked_when_the_working_copy_base_is_older_than_the_baseline() {
     write(&fx, A, &base.replace("a9\n", "a9 feature\n"));
     assert_eq!(hook_check(&fx, &[A], 500), 1);
 }
+
+#[test]
+fn revert_on_a_branch_behind_the_baseline_is_blocked_when_it_undoes_a_colleague_change() {
+    // 跟进只发布了基线、分支没动（例如别的文件重放冲突）：SVN BASE 与 svn/base 一致，都有同事的改动，
+    // 但分支是从更早的基线分出来的。补丁把同事的改动收了进去，Revert 又写回旧内容
+    let (fx, base) = nine_line_a();
+    let theirs = base.replace("a5\n", "a5 colleague\n");
+    fx.colleague_commits(A, &theirs);
+    svn_update(&fx, A);
+    let work = git(&fx, &["symbolic-ref", "--short", "HEAD"]);
+    git(&fx, &["checkout", "-q", "--detach", "svn/base"]);
+    write(&fx, A, &theirs);
+    let new_base = commit_all(&fx, "新基线");
+    git(&fx, &["update-ref", "refs/heads/svn/base", &new_base]);
+    git(&fx, &["checkout", "-q", &work]);
+
+    patch_revert_feature(&fx, &base);
+    assert_eq!(hook_check(&fx, &[A], 500), 1);
+}

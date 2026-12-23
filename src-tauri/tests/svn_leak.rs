@@ -1373,3 +1373,23 @@ fn check_on_disk_writes_nothing_to_the_repository() {
     assert_eq!((got.leaks.len(), got.cleared.len()), (0, 1));
     assert_eq!(r.git(&["count-objects", "-v"]), before);
 }
+
+#[test]
+fn unrelated_baseline_still_reports_instead_of_failing() {
+    // 钩子出错是放行的：算不出分叉点只能让 Revert 照旧报，不能让整个检查出错
+    let s = y4(&[], false);
+    let l = y4(&[(5, LOG_OFF)], false);
+    let r = Repo::new();
+    let root = commit_on(&r, None, &[Ch::Put(F, s.as_bytes())], "root");
+    let patch = commit_on(&r, Some(&root), &[Ch::Put(F, l.as_bytes())], LOCAL_ONLY_MSG);
+    let head = commit_on(&r, Some(&patch), &[Ch::Put(F, s.as_bytes())], REVERT_MSG);
+    let other = commit_on(&r, None, &[Ch::Put(F, s.as_bytes())], "另一段历史");
+    r.git(&["update-ref", "refs/heads/svn/base", &other]);
+    r.git(&["update-ref", "refs/heads/main", &head]);
+    r.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::create_dir_all(r.dir.path().join("Code")).unwrap();
+    std::fs::write(r.dir.path().join(F), y4(&[(20, "feature")], false)).unwrap();
+    let got = check_on_disk(&r.s(), &[abs(&r, F)]).unwrap();
+    assert_eq!((got.leaks.len(), got.cleared.len()), (1, 0));
+    assert_eq!(got.leaks[0].commit, head);
+}
