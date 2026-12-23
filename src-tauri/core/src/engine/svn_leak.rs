@@ -28,20 +28,20 @@
 //! 只比映射位置不够（Review 2）：`git commit` 时功能改动和本地补丁落在同一个 hunk 里，L 的行
 //! 在 NEW 里往往不在映射位置上（同一点先插了功能行、一个 hunk 只上去一半）。
 //!
-//! # 还要和基线比（S）
+//! # 抵消掉的 Local-Only Revert
 //!
-//! B 是 L 的父提交，不是服务器上的内容。Local-Only 提交后面跟着它的 Local-Only Revert 时，Revert 的
-//! B 是打了补丁的版本，它加回的行在 B→NEW 里看着像「带上去了」，其实基线 S 里本来就有。上面判出来的
-//! hunk 同时满足三条才放过：
+//! Local-Only 提交 A 后面跟着它的 Local-Only Revert R 时，R 的父提交是打了补丁的版本，R 加回的行在
+//! B→NEW 里看着像「带上去了」，其实服务器上本来就有。认定的办法是把 A 和 R 都从历史里拿掉、重演
+//! 中间的提交，结果与 R 逐字节相同（[`cancels`]）：这两个提交合起来什么都没改，磁盘上的每一行都
+//! 来自别的提交或基线，由它们各自的判定负责。A 自己照常判定，补丁还在磁盘上就照报。
 //!
-//! - 它正好撤销了更早一个 Local-Only 提交的一处改动，增删的行两相对调（[`undoes_local_only`]）。
-//!   这是正面的证据；只看「没发现不同」不行：相同的行连成一片时 git 会把改动滑到别处显示；
-//! - L 在这一处的结果就是基线的样子：S→L 没有碰到它（[`restores_base`]），挡住挪了位置的块；
-//! - 它撤销的不是功能提交的改动（[`undoes_feature`]）。`svn/base` 只在跟进时前进，那个功能可能已经
-//!   提交到 SVN 上了，改回基线再提交等于在服务器上撤销它。
+//! 不按 hunk 的文本或位置去对：相同的行连成一片时 git 会把改动滑到别处显示，同样的行又可能另有
+//! 来历，PR 274 的三轮 review 每轮都找出漏报。对不上一律照报，例如只撤了一部分的 Revert。
 //!
-//! 工作副本的 SVN BASE 比 `svn/base` 新时（`svn update` 之后还没跟进），S 不是这次提交的起点，
-//! 钩子一处都不放过（[`base_is_current`]）。跟进侧认不出这种情况：它只有旧基线和最终的 NEW。
+//! 还有一个前提：A 收进去的只是本地改动。`svn update` 之后还没跟进时，A 可能把同事的改动也收了
+//! 进去，R 就会撤销它，所以工作副本此刻的 SVN BASE 必须与 `svn/base` 相同（[`base_is_current`]）。
+//! 这只有提交那一刻的钩子看得到，所以只有 [`check_on_disk`] 做这个认定，结论随 Check-commit 事件
+//! 交给跟进（`TsvnEvent::cleared`）。
 //!
 //! 全程只读对象（读取走 libgit2 是本项目的既定分工），不写任何东西。
 //!
@@ -132,7 +132,6 @@ pub enum LeakVerdict {
 /// 已经进了 `new_base` 的 hunk。
 ///
 /// - 只看 `local_only` 的 commit；B 取它的第一个父提交（没有父提交时是空树）。
-/// - `old_base` 是这条分支自己的旧基线（`commits` 的起点）：它里面已经有的内容不算带上去的。
 /// - `changed_paths` 是本次跟进的外部变更集合（changed ∪ added ∪ removed），仓库相对路径。
 /// - 结果按 `commits` 的顺序、同一 commit 内按路径排序。
 pub fn local_only_leaks(
@@ -140,7 +139,6 @@ pub fn local_only_leaks(
     branch: &str,
     commits: &[ReplayCommit],
     changed_paths: &BTreeSet<String>,
-    old_base: &str,
     new_base: &str,
 ) -> Result<Vec<Leak>> {
     let mut out = Vec::new();
@@ -148,19 +146,9 @@ pub fn local_only_leaks(
         return Ok(out);
     }
     let repo = Repository::open(repo)?;
-    let old_tree = repo.find_commit(Oid::from_str(old_base)?)?.tree()?;
     let new_tree = repo.find_commit(Oid::from_str(new_base)?)?.tree()?;
-    // 走到当前 commit 之前的提交
-    let mut before: Vec<Before> = Vec::new();
-    for c in commits {
+    for c in commits.iter().filter(|c| c.local_only) {
         let commit = repo.find_commit(Oid::from_str(&c.oid)?)?;
-        if !c.local_only {
-            before.push(Before {
-                commit,
-                local_only: false,
-            });
-            continue;
-        }
         let l_tree = commit.tree()?;
         let b_tree = match commit.parent_ids().next() {
             Some(p) => Some(repo.find_commit(p)?.tree()?),
@@ -173,18 +161,7 @@ pub fn local_only_leaks(
             let b = entry(b_tree.as_ref(), &path);
             let l = entry(Some(&l_tree), &path);
             let n = entry(Some(&new_tree), &path);
-            let s = entry(Some(&old_tree), &path);
-            let edits = edits_before(&repo, &before, &path)?;
-            if carries_nothing(b, l, n, Some(s), &edits) {
-                continue;
-            }
-            let hunks = judge_sides(
-                side_of_entry(&repo, b)?,
-                side_of_entry(&repo, l)?,
-                side_of_entry(&repo, n)?,
-                Some(side_of_entry(&repo, s)?),
-                &edits,
-            )?;
+            let hunks = judge_path(&repo, b, l, n)?;
             if !hunks.is_empty() {
                 out.push(Leak {
                     branch: branch.to_string(),
@@ -195,10 +172,6 @@ pub fn local_only_leaks(
                 });
             }
         }
-        before.push(Before {
-            commit,
-            local_only: true,
-        });
     }
     Ok(out)
 }
@@ -213,6 +186,19 @@ pub fn local_only_leaks(
 ///   commit 时只多一次 revwalk，不读文件。
 /// - `svn/base` 不存在、HEAD 读不出来：报错，由钩子放行（fail-open）。
 pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<Leak>> {
+    Ok(check_on_disk(repo, abs_paths)?.leaks)
+}
+
+/// [`check_on_disk`] 的结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskCheck {
+    pub leaks: Vec<Leak>,
+    /// 单看 hunk 像泄漏，但那个提交是抵消掉的 Local-Only Revert（见模块说明）。
+    pub cleared: Vec<Leak>,
+}
+
+/// 同 [`local_only_leaks_on_disk`]，另外给出认定不是泄漏的那些，交给跟进用。
+pub fn check_on_disk(repo: &str, abs_paths: &[String]) -> Result<DiskCheck> {
     use crate::engine::graph::parse_local_only;
     use crate::engine::svn_config::BASELINE_BRANCH;
     use crate::engine::tsvn_hook_cli::to_repo_relative;
@@ -223,7 +209,7 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
         .filter_map(|p| to_repo_relative(repo, p))
         .map(|p| p.to_lowercase())
         .collect();
-    let mut out = Vec::new();
+    let mut out = DiskCheck::default();
     if wanted.is_empty() {
         return Ok(out);
     }
@@ -234,24 +220,25 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
     let base = git
         .revparse_single(&format!("refs/heads/{BASELINE_BRANCH}"))?
         .peel_to_commit()?;
-    let s_tree = base.tree()?;
+    let base_tree = base.tree()?;
     let mut walk = git.revwalk()?;
     walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::REVERSE)?;
     walk.push(head_oid)?;
     walk.hide(base.id())?;
     // 同一路径的磁盘内容只读一次
     let mut disk: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
-    // 走到当前 commit 之前的提交
-    let mut before: Vec<Before> = Vec::new();
+    // 每个勾选的路径到目前为止的历史，用来认抵消掉的 Revert
+    let mut history: BTreeMap<String, Vec<Edit>> = BTreeMap::new();
+    let mut commits = Vec::new();
     for oid in walk {
         let commit = git.find_commit(oid?)?;
-        if !parse_local_only(&String::from_utf8_lossy(commit.message_bytes())) {
-            before.push(Before {
-                commit,
-                local_only: false,
-            });
-            continue;
-        }
+        let local_only = parse_local_only(&String::from_utf8_lossy(commit.message_bytes()));
+        commits.push((commit, local_only));
+    }
+    if !commits.iter().any(|(_, local_only)| *local_only) {
+        return Ok(out);
+    }
+    for (commit, local_only) in commits {
         let l_tree = commit.tree()?;
         let b_tree = match commit.parent_ids().next() {
             Some(p) => Some(git.find_commit(p)?.tree()?),
@@ -259,6 +246,18 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
         };
         for path in touched_paths(&git, b_tree.as_ref(), &l_tree)? {
             if !wanted.contains(&path.to_lowercase()) {
+                continue;
+            }
+            let past = history.entry(path.clone()).or_default();
+            let edit = Edit {
+                local_only,
+                old: content_of(&git, entry(b_tree.as_ref(), &path))?,
+                new: content_of(&git, entry(Some(&l_tree), &path))?,
+                cancelled: false,
+            };
+            let reverts = local_only && cancels(past, &edit)?;
+            past.push(edit);
+            if !local_only {
                 continue;
             }
             if !disk.contains_key(&path) {
@@ -270,34 +269,30 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
                 disk.insert(path.clone(), bytes);
             }
             let n_bytes = disk[&path].as_deref();
-            let b = entry(b_tree.as_ref(), &path);
-            let l = entry(Some(&l_tree), &path);
-            let s = entry(Some(&s_tree), &path);
-            let s = base_is_current(repo, base.id(), &path, s.is_some()).then_some(s);
-            // 按 oid 比，所以二进制文件也成立（混合仓库不做行尾转换，磁盘字节就是 blob 内容）
-            let n = match n_bytes {
-                Some(bytes) => Some((
-                    Oid::hash_object(ObjectType::Blob, bytes)?,
-                    Some(ObjectType::Blob),
-                )),
-                None => None,
+            let b_entry = entry(b_tree.as_ref(), &path);
+            // 磁盘与 B 完全相同：什么都没带上去。对应 `judge_path` 的 `n == b`，比的是 oid，
+            // 所以二进制文件也成立（混合仓库不做行尾转换，磁盘字节就是 blob 内容）
+            let same_as_b = match (b_entry, n_bytes) {
+                (None, None) => true,
+                (Some((oid, _)), Some(bytes)) => Oid::hash_object(ObjectType::Blob, bytes)? == oid,
+                _ => false,
             };
-            let edits = edits_before(&git, &before, &path)?;
-            if carries_nothing(b, l, n, s, &edits) {
+            if same_as_b {
                 continue;
             }
-            let hunks = judge_sides(
-                side_of_entry(&git, b)?,
-                side_of_entry(&git, l)?,
-                side_of_bytes(n_bytes),
-                match s {
-                    Some(s) => Some(side_of_entry(&git, s)?),
-                    None => None,
-                },
-                &edits,
-            )?;
+            let n = side_of_bytes(n_bytes);
+            let b = side_of_entry(&git, b_entry)?;
+            let l = side_of_entry(&git, entry(Some(&l_tree), &path))?;
+            let hunks = judge_sides(b, l, n)?;
             if !hunks.is_empty() {
-                out.push(Leak {
+                let to = if reverts
+                    && base_is_current(&git, repo, &path, entry(Some(&base_tree), &path))?
+                {
+                    &mut out.cleared
+                } else {
+                    &mut out.leaks
+                };
+                to.push(Leak {
                     branch: branch.clone(),
                     commit: oid_string(&commit),
                     subject: commit.summary().unwrap_or_default().to_string(),
@@ -306,12 +301,136 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
                 });
             }
         }
-        before.push(Before {
-            commit,
-            local_only: true,
-        });
     }
     Ok(out)
+}
+
+/// 一个提交对某个文件的改动。
+struct Edit {
+    local_only: bool,
+    old: Content,
+    new: Content,
+    /// 已经和后面的某个 Revert 抵消掉了，不能再抵消第二次。
+    cancelled: bool,
+}
+
+/// 文件内容；`None` 是没有这个文件。
+type Content = Option<Vec<u8>>;
+
+fn content_of(repo: &Repository, e: Entry) -> Result<Content> {
+    match e {
+        // gitlink 之类不是文件内容，拿 oid 当内容：只会用来比相同与否
+        Some((oid, kind)) if kind != Some(ObjectType::Blob) => Ok(Some(oid.as_bytes().to_vec())),
+        Some((oid, _)) => Ok(Some(repo.find_blob(oid)?.content().to_vec())),
+        None => Ok(None),
+    }
+}
+
+/// Local-Only 提交 `r` 是不是正好抵消了 `past` 里的 Local-Only 提交：把它们从历史里拿掉、重演剩下
+/// 的，结果与 `r` 之后的内容逐字节相同。认出来就把抵消掉的那些标上。
+///
+/// 从最近的开始一个一个试，再试一次撤掉全部（把几个补丁合在一起 Revert）。
+fn cancels(past: &mut [Edit], r: &Edit) -> Result<bool> {
+    let open: Vec<usize> = (0..past.len())
+        .filter(|i| past[*i].local_only && !past[*i].cancelled)
+        .collect();
+    let mut tries: Vec<Vec<usize>> = open.iter().rev().map(|i| vec![*i]).collect();
+    if open.len() > 1 {
+        tries.push(open);
+    }
+    for dropped in tries {
+        if replay_without(past, &dropped)?.as_ref() == Some(&r.new) {
+            for i in dropped {
+                past[i].cancelled = true;
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 去掉 `dropped`（升序、非空）之后重演 `past`，得到最后的内容；中间合不上时是 `None`。
+fn replay_without(past: &[Edit], dropped: &[usize]) -> Result<Option<Content>> {
+    let first = dropped[0];
+    let mut state = past[first].old.clone();
+    for (i, e) in past.iter().enumerate().skip(first) {
+        if dropped.contains(&i) {
+            continue;
+        }
+        match merge(&e.old, &state, &e.new)? {
+            Some(next) => state = next,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(state))
+}
+
+/// 三方合并一个文件；冲突、或者二进制两边都改过时是 `None`。
+fn merge(base: &Content, ours: &Content, theirs: &Content) -> Result<Option<Content>> {
+    if ours == base {
+        return Ok(Some(theirs.clone()));
+    }
+    if theirs == base || ours == theirs {
+        return Ok(Some(ours.clone()));
+    }
+    let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
+        return Ok(None);
+    };
+    if [base, ours, theirs].iter().any(|t| t.contains(&0)) {
+        return Ok(None);
+    }
+    // libgit2 只提供按对象合并的入口。对象放在内存里的对象库，不往仓库写任何东西
+    let odb = git2::Odb::new()?;
+    odb.add_new_mempack_backend(1)?;
+    let mem = Repository::from_odb(odb)?;
+    // 三侧都垫一行相同的开头：合并结果为空时 git2 会拿空指针构造切片
+    const HEAD: &[u8] = b"jkk-merge\n";
+    let side = |text: &[u8]| -> Result<git2::IndexEntry> {
+        Ok(git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            file_size: 0,
+            id: mem.blob(&[HEAD, text].concat())?,
+            flags: 0,
+            flags_extended: 0,
+            path: b"f".to_vec(),
+        })
+    };
+    let merged = mem.merge_file_from_index(&side(base)?, &side(ours)?, &side(theirs)?, None)?;
+    if !merged.is_automergeable() {
+        return Ok(None);
+    }
+    Ok(merged
+        .content()
+        .strip_prefix(HEAD)
+        .map(|t| Some(t.to_vec())))
+}
+
+/// 工作副本此刻的 SVN BASE 里，`path` 的内容是不是与 `svn/base` 相同。行尾不算
+/// （`svn:eol-style` 的文件 pristine 里是 LF）；展开过关键字的文件对不上，照旧报。
+///
+/// 不同说明有 `svn update`、提交或 switch 还没跟进。读不出来当作不同。不在工作副本里就没有别的
+/// BASE 可比，当作相同。
+fn base_is_current(git: &Repository, repo: &str, path: &str, in_base: Entry) -> Result<bool> {
+    use crate::engine::svn_dirty_verify::to_lf;
+    let pristine = match crate::engine::svn_wcdb::base_content(repo, path) {
+        Ok(None) => return Ok(true),
+        Ok(Some(pristine)) => pristine,
+        Err(why) => {
+            log::warn!("读不出工作副本的 BASE，Local-Only Revert 照旧按泄漏报：{why}");
+            return Ok(false);
+        }
+    };
+    Ok(match (pristine, content_of(git, in_base)?) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b || to_lf(&a) == to_lf(&b),
+        _ => false,
+    })
 }
 
 fn oid_string(c: &git2::Commit) -> String {
@@ -458,80 +577,19 @@ fn side_of_bytes(b: Option<&[u8]>) -> Side {
     }
 }
 
-/// 当前 commit 之前的一个提交。
-struct Before<'r> {
-    commit: git2::Commit<'r>,
-    local_only: bool,
-}
-
-/// 更早的一个提交对某个文件的改动。
-struct Edit {
-    local_only: bool,
-    old: Side,
-    new: Side,
-}
-
-/// `before` 里改过 `path` 的提交各自的改动。
-fn edits_before(repo: &Repository, before: &[Before], path: &str) -> Result<Vec<Edit>> {
-    let mut out = Vec::new();
-    for c in before {
-        let old = match c.commit.parent_ids().next() {
-            Some(p) => entry(Some(&repo.find_commit(p)?.tree()?), path),
-            None => None,
-        };
-        let new = entry(Some(&c.commit.tree()?), path);
-        if old != new {
-            out.push(Edit {
-                local_only: c.local_only,
-                old: side_of_entry(repo, old)?,
-                new: side_of_entry(repo, new)?,
-            });
-        }
+fn judge_path(repo: &Repository, b: Entry, l: Entry, n: Entry) -> Result<Vec<HunkLeak>> {
+    // NEW 里这个路径与 B 完全相同：NEW 没碰它，什么都没带上去
+    if n == b {
+        return Ok(Vec::new());
     }
-    Ok(out)
+    judge_sides(
+        side_of_entry(repo, b)?,
+        side_of_entry(repo, l)?,
+        side_of_entry(repo, n)?,
+    )
 }
 
-/// `svn/base` 里的 `path` 是不是工作副本此刻的 SVN BASE，也就是这次提交的起点。
-///
-/// `svn update` 或 TortoiseSVN 提交之后、跟进之前，BASE 比 `svn/base` 新。拿不准（wc.db 读不出来、
-/// 基线没有记账、两边一个有一个没有）一律当不是。不在工作副本里就没有别的 BASE 可比，按 `svn/base`。
-fn base_is_current(repo: &str, base: Oid, path: &str, in_base: bool) -> bool {
-    let changed = match crate::engine::svn_wcdb::base_changed_rev(repo, path) {
-        Ok(None) => return true,
-        Ok(Some(changed)) => changed,
-        Err(why) => {
-            log::warn!("读不出工作副本的 BASE，泄漏判定不与基线比：{why}");
-            return false;
-        }
-    };
-    match changed {
-        None => !in_base,
-        Some(rev) => {
-            in_base
-                && crate::engine::svn_basemap::read_base_map(repo, &base.to_string())
-                    .is_ok_and(|map| rev <= map.rev_of(path))
-        }
-    }
-}
-
-/// 不用比内容就知道 L 在这个路径上什么都没带上去。
-///
-/// - NEW 与 B 相同：NEW 没碰它；
-/// - L 之前没有功能提交改过这个文件，并且 NEW 与基线 S 相同（这次提交没改它），或者 L 与 S 相同
-///   （整文件 Revert，内容服务器上本来就有）。有功能提交时 S 可能落后于服务器，要逐个 hunk 看。
-///
-/// `s` 是 `None` 表示基线不能用来比（[`base_is_current`]）。
-fn carries_nothing(b: Entry, l: Entry, n: Entry, s: Option<Entry>, edits: &[Edit]) -> bool {
-    n == b || (edits.iter().all(|e| e.local_only) && s.is_some_and(|s| n == s || l == s))
-}
-
-fn judge_sides(
-    b: Side,
-    l: Side,
-    n: Side,
-    s: Option<Side>,
-    edits: &[Edit],
-) -> Result<Vec<HunkLeak>> {
+fn judge_sides(b: Side, l: Side, n: Side) -> Result<Vec<HunkLeak>> {
     let (l, n) = match (l, n) {
         // L 删了文件：NEW 也删了才是「删除」泄漏；NEW 只是改了内容，删除没上去。
         // NEW 删了文件而 L 是改 / 增：L 的内容不可能在 NEW 里
@@ -548,14 +606,6 @@ fn judge_sides(
     let (Side::Text(b_bytes), Side::Text(l_bytes), Side::Text(n_bytes)) = (b, l, n) else {
         return Ok(whole_file(LeakVerdict::Unknown));
     };
-    // 基线里没有这个文件：当空文件。基线是二进制、或者不能用来比：不据此放过任何 hunk
-    let s_bytes = match s {
-        Some(Side::Absent) => Some(Vec::new()),
-        Some(Side::Text(t)) => Some(t),
-        Some(Side::Binary) | None => None,
-    };
-    // S→L，绝大多数 L 没有命中，用到时才算
-    let mut since_base: Option<Vec<Span>> = None;
     let l_hunks = spans(&b_bytes, &l_bytes)?;
     let n_hunks = spans(&b_bytes, &n_bytes)?;
     let b_lines: Vec<&[u8]> = b_bytes.split_inclusive(|c| *c == b'\n').collect();
@@ -569,23 +619,12 @@ fn judge_sides(
         } else {
             slice(&l_lines, h.new_start as i64, h.nc as usize).unwrap_or(&[])
         };
-        // L 的 `-` 行：B 中从 start 起的 oc 行
-        let minus = slice(&b_lines, i64::from(h.start), h.oc as usize).unwrap_or(&[]);
         if let Some(verdict) = judge_hunk(h, &n_hunks, &n_lines, plus) {
-            if let Some(s_bytes) = &s_bytes {
-                let since_base = match &mut since_base {
-                    Some(v) => v,
-                    none => none.insert(spans(s_bytes, &l_bytes)?),
-                };
-                if restores_base(h, since_base)
-                    && undoes_local_only(edits, plus, minus)?
-                    && !undoes_feature(edits, plus, minus)?
-                {
-                    continue;
-                }
-            }
-            // `+` 行没有可看的（纯删除、只改成空行）就退到 B 里被换掉的行
-            let preview = preview_of('+', plus).or_else(|| preview_of('-', minus));
+            // `+` 行没有可看的（纯删除、只改成空行）就退到 B 里被换掉的行：B 中从 start 起的 oc 行
+            let preview = preview_of('+', plus).or_else(|| {
+                slice(&b_lines, i64::from(h.start), h.oc as usize)
+                    .and_then(|minus| preview_of('-', minus))
+            });
             out.push(HunkLeak {
                 old_start: h.old_start,
                 lines: h.oc,
@@ -612,13 +651,6 @@ struct Span {
 impl Span {
     fn end(&self) -> u32 {
         self.start + self.oc
-    }
-
-    /// NEW 侧的半开区间（1 基），与 B 侧的 `start` / `end` 同一约定：纯删除时区间为空，
-    /// 起点是删除处之后那一行。
-    fn new_range(&self) -> (i64, i64) {
-        let from = i64::from(self.new_start) + i64::from(self.nc == 0);
-        (from, from + i64::from(self.nc))
     }
 }
 
@@ -647,86 +679,6 @@ fn spans(old: &[u8], new: &[u8]) -> Result<Vec<Span>> {
 fn slice<'a, 'b>(lines: &'b [&'a [u8]], start: i64, len: usize) -> Option<&'b [&'a [u8]]> {
     let from = usize::try_from(start.checked_sub(1)?).ok()?;
     lines.get(from..from.checked_add(len)?)
-}
-
-/// L 的 hunk `h`（B→L）在 L 里的那几行，是不是与基线逐行相同：`since_base`（S→L）没有碰到它。
-///
-/// 碰到边界也算碰到：L 删掉的行、挪了位置的块，在 S→L 里就是紧贴着的一处纯删除或纯插入。例外是
-/// 两边都没改变行数、只是相邻（功能改了紧邻的一行）：各改各的，没有藏着增删。
-fn restores_base(h: &Span, since_base: &[Span]) -> bool {
-    let (from, to) = h.new_range();
-    !since_base.iter().any(|k| {
-        let (kf, kt) = k.new_range();
-        let adjacent = kf == to || kt == from;
-        let in_place = h.oc == h.nc && k.oc == k.nc;
-        kf <= to && from <= kt && !(adjacent && in_place)
-    })
-}
-
-/// 一处改动里 (删掉的行, 加上的行)。
-type Swap<'a> = (Vec<&'a [u8]>, Vec<&'a [u8]>);
-
-/// 一个提交对这个文件的各处改动；有一侧是二进制时返回 `None`。
-fn swaps(e: &Edit) -> Result<Option<Vec<Swap<'_>>>> {
-    let (Some(old), Some(new)) = (text_of(&e.old), text_of(&e.new)) else {
-        return Ok(None);
-    };
-    let old_lines: Vec<&[u8]> = old.split_inclusive(|c| *c == b'\n').collect();
-    let new_lines: Vec<&[u8]> = new.split_inclusive(|c| *c == b'\n').collect();
-    Ok(Some(
-        spans(old, new)?
-            .iter()
-            .map(|k| {
-                let removed = slice(&old_lines, i64::from(k.start), k.oc as usize);
-                let added = slice(&new_lines, k.new_range().0, k.nc as usize);
-                (
-                    removed.unwrap_or(&[]).to_vec(),
-                    added.unwrap_or(&[]).to_vec(),
-                )
-            })
-            .collect(),
-    ))
-}
-
-/// L 的 hunk 是不是正好撤销了更早某个 Local-Only 提交的一处改动：删的是它加的，加的是它删的，
-/// 逐行相同。Revert 只撤了那一处的一部分、或者一次撤了相邻的几处时对不上，照旧报。
-fn undoes_local_only(edits: &[Edit], plus: &[&[u8]], minus: &[&[u8]]) -> Result<bool> {
-    let same = |a: &[&[u8]], b: &[&[u8]]| a.iter().map(|x| body(x)).eq(b.iter().map(|x| body(x)));
-    for e in edits.iter().filter(|e| e.local_only) {
-        let hit = swaps(e)?.is_some_and(|all| {
-            all.iter()
-                .any(|(removed, added)| same(removed, plus) && same(added, minus))
-        });
-        if hit {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// L 的 hunk 有没有撤销某个功能提交的改动：删掉了它加的行，或者加回了它删的行。按行内容比，
-/// 恰好有相同的行（`end`、`}`）时会多报，方向是安全的。有一侧是二进制时比不了，当作撤销了。
-fn undoes_feature(edits: &[Edit], plus: &[&[u8]], minus: &[&[u8]]) -> Result<bool> {
-    let shares = |a: &[&[u8]], b: &[&[u8]]| a.iter().any(|x| b.iter().any(|y| body(x) == body(y)));
-    for e in edits.iter().filter(|e| !e.local_only) {
-        let hit = swaps(e)?.is_none_or(|all| {
-            all.iter()
-                .any(|(removed, added)| shares(added, minus) || shares(removed, plus))
-        });
-        if hit {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// 没有这个文件时当空文件；二进制返回 `None`。
-fn text_of(s: &Side) -> Option<&[u8]> {
-    match s {
-        Side::Absent => Some(&[]),
-        Side::Binary => None,
-        Side::Text(t) => Some(t),
-    }
 }
 
 /// 判定 L 的一个 hunk `h`；`None` 表示没泄漏。规则与 W21 的原型（hunkcheck.pl）一致，

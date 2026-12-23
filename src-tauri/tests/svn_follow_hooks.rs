@@ -104,6 +104,7 @@ fn event(fx: &SvnFixture, kind: &str, at_ms: i64, paths: &[&str], revision: Opti
             revision,
             error: None,
             warned: None,
+            cleared: None,
         },
     )
     .unwrap();
@@ -1040,6 +1041,7 @@ fn a_clean_recheck_after_an_abort_is_the_one_that_counts() {
             revision: None,
             error: None,
             warned: Some(Vec::new()),
+            cleared: None,
         },
     )
     .unwrap();
@@ -1169,6 +1171,7 @@ fn an_unwarned_hunk_in_the_same_file_still_stops_auto_follow() {
                 old_start: 2,
                 lines: 1,
             }]),
+            cleared: None,
         },
     )
     .unwrap();
@@ -1298,6 +1301,7 @@ fn an_event_that_arrives_after_the_recording_started_is_kept() {
                 revision: Some(99),
                 error: None,
                 warned: None,
+                cleared: None,
             },
         )
         .unwrap();
@@ -1325,6 +1329,7 @@ fn commit_starts(repo: &str, rel: &str) {
             revision: None,
             error: None,
             warned: None,
+            cleared: None,
         },
     )
     .unwrap();
@@ -1501,6 +1506,7 @@ fn a_line_kept_by_one_follow_is_not_dropped_by_the_next() {
                     revision: Some(3),
                     error: None,
                     warned: None,
+                    cleared: None,
                 },
             )
             .unwrap();
@@ -2029,62 +2035,81 @@ fn a_file_deleted_on_disk_and_in_svn_still_follows() {
     assert_eq!(wc_files(&fx), before);
 }
 
-// ---- Local-Only 提交与它的 Local-Only Revert 相互抵消 ----
+// ---- 抵消掉的 Local-Only Revert（钩子认定，跟进沿用） ----
 
 const REVERT_MSG: &str = "Revert \"本地补丁\"\n\nLocal-Only: true";
 
-#[test]
-fn check_commit_passes_a_reverted_local_only_patch() {
+/// A 是 9 行的文件，基线已经跟上：功能与补丁离得远，重放本身不冲突。
+fn nine_line_a() -> (SvnFixture, String) {
     let fx = hybrid_with_colleague();
-    local_only_on_a(&fx);
-    write(&fx, A, "a1\n");
-    commit_all(&fx, REVERT_MSG);
-    write(&fx, A, "a1\nfeature\n");
-    assert_eq!(hook_check(&fx, &[A], 1_000), 0);
-    // 对照：补丁还在磁盘上，照样拦
-    write(&fx, A, "a-log\nfeature\n");
-    assert_eq!(hook_check(&fx, &[A], 2_000), 1);
-}
-
-#[test]
-fn check_commit_does_not_trust_a_baseline_older_than_the_working_copy() {
-    // 同事改了 A，svn update 拿到磁盘上，还没跟进：svn/base 仍是 a1。Local-Only 提交把同事的改动一起
-    // 收了进去，它的 Revert 就把 a1 写了回来，提交上去会撤销同事的改动
-    let fx = hybrid_with_colleague();
-    fx.colleague_commits(A, "a2\n");
-    svn_update(&fx, A);
-    write(&fx, A, "a2-log\n");
-    commit_all(&fx, L_MSG);
-    write(&fx, A, "a1\n");
-    commit_all(&fx, REVERT_MSG);
-    write(&fx, A, "a1\nfeature\n");
-    assert_eq!(hook_check(&fx, &[A], 1_000), 1);
-}
-
-#[test]
-fn auto_follow_is_not_stopped_by_a_reverted_local_only_patch() {
-    let fx = hybrid_with_colleague();
-    // 多行：功能与补丁离得远，重放本身不冲突
     let base: String = (1..=9).map(|i| format!("a{i}\n")).collect();
     fx.colleague_commits(A, &base);
     svn_update(&fx, A);
     let _h = healthy();
     auto_done(&fx);
+    (fx, base)
+}
 
-    write(&fx, A, &base.replace("a1\n", "a1-log\n"));
-    commit_all(&fx, L_MSG);
-    write(&fx, A, &base);
-    commit_all(&fx, REVERT_MSG);
-    write(&fx, A, &base.replace("a9\n", "a9 feature\n"));
-    commit_all(&fx, "F: 功能");
+/// 补丁 → 它的 Revert → 第 9 行的功能。
+fn patch_revert_feature(fx: &SvnFixture, base: &str) {
+    write(fx, A, &base.replace("a1\n", "a1-log\n"));
+    commit_all(fx, L_MSG);
+    write(fx, A, base);
+    commit_all(fx, REVERT_MSG);
+    write(fx, A, &base.replace("a9\n", "a9 feature\n"));
+    commit_all(fx, "F: 功能");
+}
+
+#[test]
+fn reverted_patch_passes_the_hook_and_auto_follow() {
+    let (fx, base) = nine_line_a();
+    patch_revert_feature(&fx, &base);
     assert_eq!(hook_check(&fx, &[A], 500), 0);
     hook_commit(&fx, A, 1_000, 2_000);
-
+    let _h = healthy();
     let rep = auto_done(&fx);
     assert!(rep.leaks.is_empty(), "{:?}", rep.leaks);
-    assert!(
-        rep.acknowledged_leaks.is_empty(),
-        "{:?}",
-        rep.acknowledged_leaks
+    assert!(rep.acknowledged_leaks.is_empty());
+}
+
+#[test]
+fn reverted_patch_without_a_hook_verdict_still_stops_auto_follow() {
+    // 没有 Check-commit 的结论（绕过钩子提交）：跟进看不到提交那一刻的 SVN BASE，照旧拦
+    let (fx, base) = nine_line_a();
+    patch_revert_feature(&fx, &base);
+    hook_commit(&fx, A, 1_000, 2_000);
+    let _h = healthy();
+    auto_skipped(&fx);
+}
+
+#[test]
+fn revert_undoing_a_colleague_change_picked_up_by_the_patch_is_blocked() {
+    // 同事改了 A，svn update 拿到磁盘上，还没跟进。补丁把同事的改动一起收了进去，它的 Revert 就把
+    // 旧内容写了回来，提交上去会撤销同事的改动
+    let (fx, base) = nine_line_a();
+    fx.colleague_commits(A, &base.replace("a5\n", "a5 colleague\n"));
+    svn_update(&fx, A);
+    patch_revert_feature(&fx, &base);
+    assert_eq!(hook_check(&fx, &[A], 500), 1);
+}
+
+#[test]
+fn revert_is_blocked_when_the_working_copy_base_is_older_than_the_baseline() {
+    // BASE 与基线内容不同、revision 却更小（退回旧版本，或 switch 到别的分支）：比 revision 认不出来
+    let (fx, base) = nine_line_a();
+    patch_revert_feature(&fx, &base);
+    svn_cmd(
+        &fx.wc(),
+        &[
+            "update",
+            "-r1",
+            "--accept",
+            "mine-full",
+            "--non-interactive",
+            "--",
+            A,
+        ],
     );
+    write(&fx, A, &base.replace("a9\n", "a9 feature\n"));
+    assert_eq!(hook_check(&fx, &[A], 500), 1);
 }

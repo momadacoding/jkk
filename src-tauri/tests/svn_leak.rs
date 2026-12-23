@@ -7,7 +7,8 @@
 
 use app_lib::engine::git_cli::{run_git, run_git_env, run_git_stdin_env};
 use app_lib::engine::svn_leak::{
-    leak_message, leak_message_en, local_only_leaks, local_only_leaks_on_disk, Leak, LeakVerdict,
+    check_on_disk, leak_message, leak_message_en, local_only_leaks, local_only_leaks_on_disk, Leak,
+    LeakVerdict,
 };
 use app_lib::engine::svn_replay::{commits_between, ReplayCodes, ReplayCommit};
 use std::collections::BTreeSet;
@@ -266,7 +267,7 @@ fn leak_by_hunk_matches_w21_scenarios() {
     ];
     for (name, new_text, want) in cases {
         let new = commit_on(&r, Some(&b), &[Ch::Put(F, new_text.as_bytes())], name);
-        let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &b, &new).unwrap();
+        let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &new).unwrap();
         if want.is_empty() {
             assert!(leaks.is_empty(), "{name}：期望没有泄漏，实际 {leaks:?}");
             continue;
@@ -290,7 +291,7 @@ fn overlapping_earlier_hunk_that_changes_line_count_is_unknown() {
         1,
     );
     let new = commit_on(&r, Some(&b), &[Ch::Put(F, text.as_bytes())], "NEW");
-    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &b, &new).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &new).unwrap();
     assert_eq!(
         shape(&leaks),
         vec![(F.to_string(), vec![(5, 1, LeakVerdict::Unknown)])]
@@ -336,7 +337,7 @@ fn pure_insertion_and_deletion_hunks_are_mapped() {
     ];
     for (name, new_text, want) in cases {
         let new = commit_on(&r, Some(&b), &[Ch::Put(path, new_text.as_bytes())], name);
-        let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[path]), &b, &new).unwrap();
+        let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[path]), &new).unwrap();
         if want.is_empty() {
             assert!(leaks.is_empty(), "{name}：实际 {leaks:?}");
         } else {
@@ -358,7 +359,7 @@ fn non_local_only_commits_are_ignored() {
     let only_feature: Vec<ReplayCommit> =
         commits.iter().filter(|c| !c.local_only).cloned().collect();
     assert_eq!(only_feature.len(), 1);
-    let leaks = local_only_leaks(&r.s(), "main", &only_feature, &set(&[F]), &b, &new).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &only_feature, &set(&[F]), &new).unwrap();
     assert!(leaks.is_empty(), "{leaks:?}");
 
     // 对照：同一个 NEW 再带上 L 的 line5，就要报出来——说明上面是因为 Fe 不是 Local-Only
@@ -372,12 +373,12 @@ fn non_local_only_commits_are_ignored() {
         "NEW2",
     );
     assert!(
-        local_only_leaks(&r.s(), "main", &only_feature, &set(&[F]), &b, &new2)
+        local_only_leaks(&r.s(), "main", &only_feature, &set(&[F]), &new2)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &b, &new2)
+        local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &new2)
             .unwrap()
             .len(),
         1
@@ -397,9 +398,9 @@ fn paths_outside_changed_paths_are_ignored() {
         ],
         "NEW",
     );
-    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[OTHER]), &b, &new).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[OTHER]), &new).unwrap();
     assert!(leaks.is_empty(), "{leaks:?}");
-    let empty = local_only_leaks(&r.s(), "main", &commits, &BTreeSet::new(), &b, &new).unwrap();
+    let empty = local_only_leaks(&r.s(), "main", &commits, &BTreeSet::new(), &new).unwrap();
     assert!(empty.is_empty());
 }
 
@@ -417,7 +418,7 @@ fn binary_change_on_both_sides_is_unknown() {
 
     // 两侧都改了：按 hunk 比不了，整文件拿不准（old_start = 0、lines = 0 表示整个文件）
     let new = commit_on(&r, Some(&b), &[Ch::Put(BIN, b"\x00\x01\x03bin")], "NEW");
-    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[BIN]), &b, &new).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[BIN]), &new).unwrap();
     assert_eq!(
         shape(&leaks),
         vec![(BIN.to_string(), vec![(0, 0, LeakVerdict::Unknown)])]
@@ -425,15 +426,8 @@ fn binary_change_on_both_sides_is_unknown() {
 
     // 对照：NEW 里这个文件没动过（与 B 相同）→ 不可能泄漏
     let untouched = commit_on(&r, Some(&b), &[Ch::Put(OTHER, b"o\n")], "NEW2");
-    let leaks = local_only_leaks(
-        &r.s(),
-        "main",
-        &commits,
-        &set(&[BIN, OTHER]),
-        &b,
-        &untouched,
-    )
-    .unwrap();
+    let leaks =
+        local_only_leaks(&r.s(), "main", &commits, &set(&[BIN, OTHER]), &untouched).unwrap();
     assert!(leaks.is_empty(), "{leaks:?}");
 }
 
@@ -444,7 +438,7 @@ fn deleted_in_both_is_present() {
     let l = commit_on(&r, Some(&b), &[Ch::Del(F)], LOCAL_ONLY_MSG);
     let commits = commits_between(&r.s(), &b, &l, &CODES).unwrap();
     let new = commit_on(&r, Some(&b), &[Ch::Del(F)], "NEW");
-    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &b, &new).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &new).unwrap();
     assert_eq!(
         shape(&leaks),
         vec![(F.to_string(), vec![(0, 0, LeakVerdict::Present)])]
@@ -457,7 +451,7 @@ fn deleted_in_both_is_present() {
         &[Ch::Put(F, y4(&[(6, "work(2)")], false).as_bytes())],
         "NEW2",
     );
-    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &b, &modified).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &modified).unwrap();
     assert!(leaks.is_empty(), "{leaks:?}");
 }
 
@@ -466,7 +460,7 @@ fn path_deleted_in_new_is_absent() {
     // L 改了 f，NEW 把 f 删了：L 的内容不在 NEW 里
     let (r, b, _, commits) = y4_branch();
     let new = commit_on(&r, Some(&b), &[Ch::Del(F)], "NEW");
-    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &b, &new).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &new).unwrap();
     assert!(leaks.is_empty(), "{leaks:?}");
 }
 
@@ -501,7 +495,7 @@ fn unsubmitted_feature_below_local_only_maps_through_its_reverse_diff() {
         &[Ch::Put(F, y4(&[(5, LOG_OFF)], false).as_bytes())],
         "NEW",
     );
-    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &o, &new).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &new).unwrap();
     assert_eq!(
         shape(&leaks),
         vec![(F.to_string(), vec![(8, 1, LeakVerdict::Present)])],
@@ -518,7 +512,7 @@ fn file_added_by_local_only_and_by_new_with_same_content_is_present() {
     let l = commit_on(&r, Some(&b), &[Ch::Put(cfg, b"debug=1\n")], LOCAL_ONLY_MSG);
     let commits = commits_between(&r.s(), &b, &l, &CODES).unwrap();
     let new = commit_on(&r, Some(&b), &[Ch::Put(cfg, b"debug=1\n")], "NEW");
-    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[cfg]), &b, &new).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[cfg]), &new).unwrap();
     assert_eq!(
         shape(&leaks),
         vec![(cfg.to_string(), vec![(0, 0, LeakVerdict::Present)])]
@@ -539,7 +533,7 @@ fn judge(b: &str, l: &str, n: &str) -> Hunks {
     let lc = commit_on(&r, Some(&base), &[Ch::Put(F, l.as_bytes())], LOCAL_ONLY_MSG);
     let new = commit_on(&r, Some(&base), &[Ch::Put(F, n.as_bytes())], "NEW");
     let commits = commits_between(&r.s(), &base, &lc, &CODES).unwrap();
-    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &base, &new).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &new).unwrap();
     let hunks = match shape(&leaks).into_iter().next() {
         Some((_, hunks)) => hunks,
         None => Vec::new(),
@@ -899,7 +893,7 @@ fn follow_side_leaks_carry_the_preview_too() {
     let lc = commit_on(&r, Some(&base), &[Ch::Put(F, l.as_bytes())], LOCAL_ONLY_MSG);
     let new = commit_on(&r, Some(&base), &[Ch::Put(F, l.as_bytes())], "NEW");
     let commits = commits_between(&r.s(), &base, &lc, &CODES).unwrap();
-    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &base, &new).unwrap();
+    let leaks = local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &new).unwrap();
     assert_eq!(leaks[0].hunks[0].preview.as_deref(), Some("+l4 DEBUG"));
 }
 
@@ -1111,11 +1105,16 @@ fn stage_hunks_untouched_by_new_are_not_in_new() {
     assert_eq!(tally(base, staged, new), (1, 2));
 }
 
-// ── Local-Only 提交与它的 Local-Only Revert 相互抵消：Revert 加回的行基线里本来就有 ──
+// ── 抵消掉的 Local-Only Revert：Revert 加回的行服务器上本来就有，不是泄漏 ──
 
-/// S（`svn/base`，也是跟进的旧基线）← `chain` 依次提交 ← HEAD；N 是要提交的内容。
-/// 钩子与跟进两条路径必须同一结论。返回 [(commit 在 `chain` 里的下标, hunk 判定)]。
-fn judge_chain(s: Option<&[u8]>, chain: &[(Option<&[u8]>, &str)], n: &[u8]) -> Vec<(usize, Hunks)> {
+/// S（`svn/base`）← `chain` 依次提交 ← HEAD，磁盘上是 `n`。返回 (泄漏, 认定抵消掉的)，每条是
+/// (commit 在 `chain` 里的下标, hunk 判定)。
+type Judged = Vec<(usize, Hunks)>;
+fn judge_chain(
+    s: Option<&[u8]>,
+    chain: &[(Option<&[u8]>, &str)],
+    n: Option<&[u8]>,
+) -> (Judged, Judged) {
     let r = Repo::new();
     let mut first = vec![Ch::Put(OTHER, b"o\n".as_slice())];
     if let Some(s) = s {
@@ -1132,281 +1131,245 @@ fn judge_chain(s: Option<&[u8]>, chain: &[(Option<&[u8]>, &str)], n: &[u8]) -> V
         head = commit_on(&r, Some(&head), &[ch], msg);
         oids.push(head.clone());
     }
-    let new = commit_on(&r, Some(&base), &[Ch::Put(F, n)], "NEW");
     r.git(&["update-ref", "refs/heads/svn/base", &base]);
     r.git(&["update-ref", "refs/heads/main", &head]);
     r.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
     let f = r.dir.path().join(F);
     std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-    std::fs::write(&f, n).unwrap();
-
-    let by = |leaks: Vec<Leak>| -> Vec<(usize, Hunks)> {
+    if let Some(n) = n {
+        std::fs::write(&f, n).unwrap();
+    }
+    let got = check_on_disk(&r.s(), &[abs(&r, F)]).unwrap();
+    let by = |leaks: &[Leak]| -> Judged {
         leaks
             .iter()
-            .zip(shape(&leaks))
+            .zip(shape(leaks))
             .map(|(l, (_, hunks))| (oids.iter().position(|o| *o == l.commit).unwrap(), hunks))
             .collect()
     };
-    let commits = commits_between(&r.s(), &base, &head, &CODES).unwrap();
-    let follow = by(local_only_leaks(&r.s(), "main", &commits, &set(&[F]), &base, &new).unwrap());
-    let disk = by(local_only_leaks_on_disk(&r.s(), &[abs(&r, F)]).unwrap());
-    assert_eq!(disk, follow, "钩子与跟进结论不一致");
-    follow
+    (by(&got.leaks), by(&got.cleared))
+}
+
+/// 全是文本的 [`judge_chain`]，只要泄漏那一半。
+fn leaks_of(s: &str, chain: &[(&str, &str)], n: &str) -> Judged {
+    let chain: Vec<(Option<&[u8]>, &str)> = chain
+        .iter()
+        .map(|(t, m)| (Some(t.as_bytes()), *m))
+        .collect();
+    judge_chain(Some(s.as_bytes()), &chain, Some(n.as_bytes())).0
 }
 
 const REVERT_MSG: &str = "Revert \"L: 注释掉 log\"\n\nLocal-Only: true";
+const FEATURE_MSG: &str = "F: 功能";
 
 #[test]
-fn local_only_revert_restoring_base_lines_is_not_a_leak() {
+fn local_only_revert_is_cleared_not_leaked() {
+    use LeakVerdict::Present;
     let s = y4(&[], false);
     let l = y4(&[(5, LOG_OFF), (30, LOG_OFF)], false);
-    for (name, n) in [
-        ("功能改在别处", y4(&[(20, "feature")], false)),
-        ("功能改在紧邻的一行", y4(&[(6, "work(2)")], false)),
-        ("最前面插了 3 行", y4(&[], true)),
+    let chain: [(Option<&[u8]>, &str); 2] = [
+        (Some(l.as_bytes()), LOCAL_ONLY_MSG),
+        (Some(s.as_bytes()), REVERT_MSG),
+    ];
+    for (name, n, at) in [
+        ("功能改在别处", y4(&[(20, "feature")], false), [5, 30]),
+        ("功能改在紧邻的一行", y4(&[(6, "work(2)")], false), [5, 30]),
+        ("最前面插了 3 行", y4(&[], true), [5, 30]),
     ] {
-        let got = judge_chain(
-            Some(s.as_bytes()),
-            &[
-                (Some(l.as_bytes()), LOCAL_ONLY_MSG),
-                (Some(s.as_bytes()), REVERT_MSG),
-            ],
-            n.as_bytes(),
-        );
-        assert_eq!(got, vec![], "{name}");
+        let (leaks, cleared) = judge_chain(Some(s.as_bytes()), &chain, Some(n.as_bytes()));
+        assert_eq!(leaks, vec![], "{name}");
+        // 单看 hunk 会报的那些记在 cleared 里，交给跟进
+        let want = at.iter().map(|a| (*a, 1, Present)).collect();
+        assert_eq!(cleared, vec![(1, want)], "{name}");
     }
 }
 
 #[test]
-fn local_only_revert_with_other_local_changes_in_the_file_is_not_a_leak() {
-    // Revert 之后文件并不等于基线：中间还有一个功能提交，只能按 hunk 与基线比
+fn revert_after_feature_commits_in_the_same_file_is_cleared() {
     let s = y4(&[], false);
     let l = y4(&[(5, LOG_OFF), (30, LOG_OFF)], false);
-    let fe = y4(&[(5, LOG_OFF), (20, "feature"), (30, LOG_OFF)], false);
-    let rv = y4(&[(20, "feature")], false);
+    let f1 = y4(&[(5, LOG_OFF), (20, "f1"), (30, LOG_OFF)], false);
+    let f2 = y4(
+        &[(5, LOG_OFF), (20, "f1"), (30, LOG_OFF), (38, "f2")],
+        false,
+    );
+    let rv = y4(&[(20, "f1"), (38, "f2")], false);
     let chain = [
-        (Some(l.as_bytes()), LOCAL_ONLY_MSG),
-        (Some(fe.as_bytes()), "F: 功能"),
-        (Some(rv.as_bytes()), REVERT_MSG),
+        (l.as_str(), LOCAL_ONLY_MSG),
+        (&f1, FEATURE_MSG),
+        (&f2, FEATURE_MSG),
+        (&rv, REVERT_MSG),
     ];
-    assert_eq!(
-        judge_chain(Some(s.as_bytes()), &chain, rv.as_bytes()),
-        vec![]
-    );
-    // 功能紧贴着恢复的行
-    let n = y4(&[(6, "work(2)"), (20, "feature")], false);
-    assert_eq!(
-        judge_chain(Some(s.as_bytes()), &chain, n.as_bytes()),
-        vec![]
-    );
+    assert_eq!(leaks_of(&s, &chain, &rv), vec![]);
 }
 
 #[test]
-fn reverting_a_local_only_insertion_or_deletion_is_not_a_leak() {
-    // L 插一行、删一行；Revert 的 hunk 分别是纯删除和纯插入
+fn reverted_insertion_deletion_and_two_patches_at_once_are_cleared() {
     let s = numbered(&[], &[], &[], &[]);
-    let l = numbered(&[], &[15], &[(10, "DEBUG")], &[]);
-    let fe = numbered(&[(3, "feature")], &[15], &[(10, "DEBUG")], &[]);
-    let rv = numbered(&[(3, "feature")], &[], &[], &[]);
-    let got = judge_chain(
-        Some(s.as_bytes()),
-        &[
-            (Some(l.as_bytes()), LOCAL_ONLY_MSG),
-            (Some(fe.as_bytes()), "F: 功能"),
-            (Some(rv.as_bytes()), REVERT_MSG),
-        ],
-        rv.as_bytes(),
-    );
-    assert_eq!(got, vec![]);
+    let l1 = numbered(&[], &[], &[(10, "DEBUG")], &[]);
+    let l2 = numbered(&[], &[15], &[(10, "DEBUG")], &[]);
+    let n = numbered(&[(3, "feature")], &[], &[], &[]);
+    // 一个提交里一插一删
+    let chain = [(l2.as_str(), LOCAL_ONLY_MSG), (&s, REVERT_MSG)];
+    assert_eq!(leaks_of(&s, &chain, &n), vec![]);
+    // 两个补丁合在一起撤掉
+    let chain = [
+        (l1.as_str(), LOCAL_ONLY_MSG),
+        (&l2, LOCAL_ONLY_MSG),
+        (&s, REVERT_MSG),
+    ];
+    assert_eq!(leaks_of(&s, &chain, &n), vec![]);
 }
 
 #[test]
-fn reverting_a_binary_or_deleted_file_back_to_base_is_not_a_leak() {
-    // 二进制按行比不了，但 Revert 之后与基线逐字节相同，它没有东西可泄漏。
-    // L 自己仍然拿不准：提交上去的既不是基线也不是 L
-    let got = judge_chain(
+fn reverted_binary_change_and_file_deletion_are_cleared() {
+    // 二进制：Revert 抵消了 L；L 自己仍然拿不准，提交上去的既不是基线也不是 L
+    let (leaks, _) = judge_chain(
         Some(b"a\0"),
         &[(Some(b"b\0"), LOCAL_ONLY_MSG), (Some(b"a\0"), REVERT_MSG)],
-        b"c\0",
+        Some(b"c\0"),
     );
-    assert_eq!(got, vec![(0, vec![(0, 0, LeakVerdict::Unknown)])]);
-    // L 删掉文件、Revert 加回来：Revert 的父提交里没有这个文件，整份内容都算 `+` 行
-    let got = judge_chain(
+    assert_eq!(leaks, vec![(0, vec![(0, 0, LeakVerdict::Unknown)])]);
+    let (leaks, _) = judge_chain(
         Some(b"a\nend\n"),
         &[(None, LOCAL_ONLY_MSG), (Some(b"a\nend\n"), REVERT_MSG)],
-        b"a\nend\nfeature\nend\n",
+        Some(b"a\nend\nfeature\nend\n"),
     );
-    assert_eq!(got, vec![]);
+    assert_eq!(leaks, vec![]);
 }
 
 #[test]
-fn patch_still_uploaded_after_a_partial_revert_is_present() {
+fn patch_put_back_on_disk_after_the_revert_is_present() {
+    // Revert 抵消了，但补丁又出现在磁盘上：L 自己照报
+    let s = y4(&[], false);
+    let l = y4(&[(5, LOG_OFF)], false);
+    let chain = [(l.as_str(), LOCAL_ONLY_MSG), (&s, REVERT_MSG)];
+    assert_eq!(
+        leaks_of(&s, &chain, &y4(&[(5, LOG_OFF), (20, "feature")], false)),
+        vec![(0, vec![(5, 1, LeakVerdict::Present)])]
+    );
+}
+
+#[test]
+fn partial_revert_is_still_reported() {
     use LeakVerdict::Present;
-    // Revert 只恢复了第 5 行；第 30 行的补丁还在磁盘上，照样要报，而且只报 L 的这一处
+    // 只撤了第 5 行：不是正好抵消，两处都照报。第 5 行那条是已知的多报，方向安全
     let s = y4(&[], false);
     let l = y4(&[(5, LOG_OFF), (30, LOG_OFF)], false);
     let rv = y4(&[(30, LOG_OFF)], false);
-    let got = judge_chain(
-        Some(s.as_bytes()),
-        &[
-            (Some(l.as_bytes()), LOCAL_ONLY_MSG),
-            (Some(rv.as_bytes()), REVERT_MSG),
-        ],
-        rv.as_bytes(),
+    let chain = [(l.as_str(), LOCAL_ONLY_MSG), (&rv, REVERT_MSG)];
+    assert_eq!(
+        leaks_of(&s, &chain, &rv),
+        vec![(0, vec![(30, 1, Present)]), (1, vec![(5, 1, Present)])]
     );
-    assert_eq!(got, vec![(0, vec![(30, 1, Present)])]);
 }
 
 #[test]
-fn local_only_change_on_top_of_an_unsubmitted_feature_still_leaks() {
+fn local_only_commits_that_are_not_exact_reverts_still_leak() {
     use LeakVerdict::Present;
-    // 基线里没有的行、基线里有而被删掉的行，与父提交不等于基线无关，都要照报
-    let s = numbered(&[], &[], &[], &[]);
-    let fe = numbered(&[(3, "feature")], &[], &[], &[]);
-    let l = numbered(&[(3, "feature")], &[15], &[(10, "DEBUG")], &[]);
-    let got = judge_chain(
-        Some(s.as_bytes()),
-        &[
-            (Some(fe.as_bytes()), "F: 功能"),
-            (Some(l.as_bytes()), LOCAL_ONLY_MSG),
-        ],
-        l.as_bytes(),
-    );
-    assert_eq!(got, vec![(1, vec![(10, 0, Present), (15, 1, Present)])]);
-}
-
-#[test]
-fn local_only_revert_of_an_unsubmitted_feature_is_judged_against_base() {
-    use LeakVerdict::Present;
-    // 对照：Revert 加回的行基线里没有（来自还没提交的功能），提交上去就是新内容，照报
-    let s = numbered(&[], &[], &[], &[]);
-    let fe = numbered(&[], &[], &[(10, "DEBUG")], &[]);
-    let got = judge_chain(
-        Some(s.as_bytes()),
-        &[
-            (Some(fe.as_bytes()), "F: 功能"),
-            (Some(s.as_bytes()), LOCAL_ONLY_MSG),
-            (Some(fe.as_bytes()), REVERT_MSG),
-        ],
-        fe.as_bytes(),
-    );
-    assert_eq!(got, vec![(2, vec![(10, 0, Present)])]);
-}
-
-#[test]
-fn deleting_a_line_rewritten_after_base_still_leaks() {
-    // S 有 l5；先改写它、再用 Local-Only 删掉。提交上去的是「删掉 l5」，与改写成什么无关
     let s = ten();
-    let edited = s.replace("l5\n", "//l5\n");
-    let l = s.replace("l5\n", "");
-    for first in [LOCAL_ONLY_MSG, "F: 功能"] {
-        let got = judge_chain(
-            Some(s.as_bytes()),
-            &[
-                (Some(edited.as_bytes()), first),
-                (Some(l.as_bytes()), LOCAL_ONLY_MSG),
+    let sub = |a: &str, b: &str| s.replace(a, b);
+    let del = sub("l5\n", "");
+    let x = sub("l5\n", "l5\nX\n");
+    let logs = "log()\nlog()\nlog()\nz\nq\n";
+    type Case<'a> = (&'a str, &'a str, Vec<(String, &'a str)>, String, Judged);
+    let cases: Vec<Case> = vec![
+        (
+            "改写过再删掉",
+            &s,
+            vec![
+                (sub("l5\n", "//l5\n"), LOCAL_ONLY_MSG),
+                (del.clone(), LOCAL_ONLY_MSG),
             ],
-            l.as_bytes(),
-        );
-        assert_eq!(
-            got,
-            vec![(1, vec![(5, 1, LeakVerdict::Present)])],
-            "{first}"
-        );
-    }
-}
-
-#[test]
-fn local_only_commit_undoing_a_feature_still_leaks() {
-    // 功能可能已经用 TortoiseSVN 提交、只是还没跟进（svn/base 落后）：把它改回基线的样子再提交，
-    // 会在服务器上撤销这个功能。整个文件与基线相同、或磁盘与基线相同也一样
-    let s = ten();
-    let fe = s.replace("l5\n", "l5(2)\n");
-    let chain = [
-        (Some(fe.as_bytes()), "F: 功能"),
-        (Some(s.as_bytes()), LOCAL_ONLY_MSG),
+            del.clone(),
+            vec![(1, vec![(5, 1, Present)])],
+        ),
+        (
+            "把功能改回基线，功能可能已经在 SVN 上",
+            &s,
+            vec![
+                (sub("l5\n", "l5(2)\n"), FEATURE_MSG),
+                (s.clone(), LOCAL_ONLY_MSG),
+            ],
+            sub("l9\n", "l9 feature\n"),
+            vec![(1, vec![(5, 1, Present)])],
+        ),
+        (
+            "分两步撤销功能",
+            &s,
+            vec![
+                (x.clone(), FEATURE_MSG),
+                (sub("l5\n", "l5\n//X\n"), LOCAL_ONLY_MSG),
+                (s.clone(), LOCAL_ONLY_MSG),
+            ],
+            sub("l9\n", "l9 feature\n"),
+            vec![(2, vec![(6, 1, Present)])],
+        ),
+        (
+            "补丁抵消之后，同样的内容又作为功能提交，再撤销它：一个补丁只抵消一次",
+            &s,
+            vec![
+                (x.clone(), LOCAL_ONLY_MSG),
+                (s.clone(), REVERT_MSG),
+                (x.clone(), FEATURE_MSG),
+                (s.clone(), LOCAL_ONLY_MSG),
+            ],
+            sub("l9\n", "l9 feature\n"),
+            vec![(3, vec![(6, 1, Present)])],
+        ),
+        (
+            "块挪到别处加回来",
+            "h\nx1\nx2\nx3\nm\nt\n",
+            vec![
+                ("h\nm\nt\n".to_string(), LOCAL_ONLY_MSG),
+                ("h\nm\nx1\nx2\nx3\nt\n".to_string(), LOCAL_ONLY_MSG),
+            ],
+            "h\nm\nx1\nx2\nx3\nt\n".to_string(),
+            vec![(1, vec![(2, 0, Present)])],
+        ),
+        (
+            "相同的行连成一片，另有一处同样的插入",
+            logs,
+            vec![
+                (
+                    "//log()\nlog()\nlog()\nz\n//log()\nq\n".to_string(),
+                    LOCAL_ONLY_MSG,
+                ),
+                ("log()\nlog()\nz\n//log()\nq\n".to_string(), LOCAL_ONLY_MSG),
+            ],
+            "log()\nlog()\nz\nq\n".to_string(),
+            vec![(1, vec![(1, 1, Present)])],
+        ),
     ];
-    for n in [s.replace("l9\n", "l9 feature\n"), s.clone()] {
-        assert_eq!(
-            judge_chain(Some(s.as_bytes()), &chain, n.as_bytes()),
-            vec![(1, vec![(5, 1, LeakVerdict::Present)])]
-        );
+    for (name, s, chain, n, want) in cases {
+        let chain: Vec<(&str, &str)> = chain.iter().map(|(t, m)| (t.as_str(), *m)).collect();
+        assert_eq!(leaks_of(s, &chain, &n), want, "{name}");
     }
 }
 
 #[test]
-fn block_readded_at_another_position_still_leaks() {
-    let s = "h\nx1\nx2\nx3\nm\nt\n";
-    let fe = "h\nm\nt\n";
-    let l = "h\nm\nx1\nx2\nx3\nt\n";
-    for first in [LOCAL_ONLY_MSG, "F: 功能"] {
-        let got = judge_chain(
-            Some(s.as_bytes()),
-            &[
-                (Some(fe.as_bytes()), first),
-                (Some(l.as_bytes()), LOCAL_ONLY_MSG),
-            ],
-            l.as_bytes(),
-        );
-        assert_eq!(
-            got,
-            vec![(1, vec![(2, 0, LeakVerdict::Present)])],
-            "{first}"
-        );
-    }
-}
-
-#[test]
-fn feature_next_to_the_restored_lines_does_not_bring_the_false_alarm_back() {
+fn check_on_disk_writes_nothing_to_the_repository() {
+    // 重演用的合并在内存里做：对象库里不能多出东西
     let s = y4(&[], false);
-    let l = y4(&[(5, LOG_OFF)], false);
-    let fe = y4(&[(5, LOG_OFF), (6, "work(2)")], false);
-    let rv = y4(&[(6, "work(2)")], false);
-    let chain = [
-        (Some(l.as_bytes()), LOCAL_ONLY_MSG),
-        (Some(fe.as_bytes()), "F: 紧邻的一行"),
-        (Some(rv.as_bytes()), REVERT_MSG),
+    let r = Repo::new();
+    let base = commit_on(&r, None, &[Ch::Put(F, s.as_bytes())], "S");
+    let texts = [
+        (y4(&[(5, LOG_OFF)], false), LOCAL_ONLY_MSG),
+        (y4(&[(5, LOG_OFF), (20, "f")], false), FEATURE_MSG),
+        (y4(&[(20, "f")], false), REVERT_MSG),
     ];
-    assert_eq!(
-        judge_chain(Some(s.as_bytes()), &chain, rv.as_bytes()),
-        vec![]
-    );
-    // 还没进 git 的功能改动紧贴着恢复的行，又加了一条相同的行
-    let n = rv.replace("work(2)\n", &format!("{LOG}\nwork(2)\n"));
-    assert_eq!(
-        judge_chain(Some(s.as_bytes()), &chain, n.as_bytes()),
-        vec![]
-    );
-}
-
-#[test]
-fn deletion_that_slides_along_repeated_lines_still_leaks() {
-    // S→L 的删除被 git 滑到相同行的末尾，碰不到 L 的 hunk：位置对不上不能当作没改
-    let got = judge_chain(
-        Some(b"log()\nlog()\nlog()\nz\n"),
-        &[
-            (Some(b"//log()\nlog()\nlog()\nz\n"), LOCAL_ONLY_MSG),
-            (Some(b"log()\nlog()\nz\n"), LOCAL_ONLY_MSG),
-        ],
-        b"log()\nlog()\nz\n",
-    );
-    assert_eq!(got, vec![(1, vec![(1, 1, LeakVerdict::Present)])]);
-}
-
-#[test]
-fn undoing_a_feature_in_two_local_only_steps_still_leaks() {
-    // 功能加了一行，Local-Only 先注释掉它、再删掉：每一步的行都对不上功能加的那一行
-    let s = ten();
-    let fe = s.replace("l5\n", "l5\nX\n");
-    let off = s.replace("l5\n", "l5\n//X\n");
-    let got = judge_chain(
-        Some(s.as_bytes()),
-        &[
-            (Some(fe.as_bytes()), "F: 功能"),
-            (Some(off.as_bytes()), LOCAL_ONLY_MSG),
-            (Some(s.as_bytes()), LOCAL_ONLY_MSG),
-        ],
-        s.replace("l9\n", "l9 feature\n").as_bytes(),
-    );
-    assert_eq!(got, vec![(2, vec![(6, 1, LeakVerdict::Present)])]);
+    let mut head = base.clone();
+    for (t, m) in &texts {
+        head = commit_on(&r, Some(&head), &[Ch::Put(F, t.as_bytes())], m);
+    }
+    r.git(&["update-ref", "refs/heads/svn/base", &base]);
+    r.git(&["update-ref", "refs/heads/main", &head]);
+    r.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::create_dir_all(r.dir.path().join("Code")).unwrap();
+    let disk = y4(&[(20, "f"), (38, "g")], false);
+    std::fs::write(r.dir.path().join(F), disk).unwrap();
+    let before = r.git(&["count-objects", "-v"]);
+    let got = check_on_disk(&r.s(), &[abs(&r, F)]).unwrap();
+    assert_eq!((got.leaks.len(), got.cleared.len()), (0, 1));
+    assert_eq!(r.git(&["count-objects", "-v"]), before);
 }

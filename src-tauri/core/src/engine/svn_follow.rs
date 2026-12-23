@@ -87,7 +87,7 @@ use crate::engine::svn_health::Health;
 use crate::engine::svn_include_check::normalize_roots;
 use crate::engine::svn_init::{confirm_tombstones, record_mixed_for_follow, Recorded};
 use crate::engine::svn_journal::{self, BranchMove, Flow, FollowStep, FollowSteps, Journal, Phase};
-use crate::engine::svn_leak::{local_only_leaks, Leak};
+use crate::engine::svn_leak::{local_only_leaks, HunkLeak, Leak};
 use crate::engine::svn_lock;
 use crate::engine::svn_nodes::{compute_map, read_node_status, NodeStatus};
 use crate::engine::svn_preflight::run_preflight_with;
@@ -1898,11 +1898,14 @@ impl Who {
         })
     }
 
-    /// 用户在 TortoiseSVN 提交框里看过警告、仍然提交了的 hunk。钩子不健康时没读事件，是空集：
-    /// 认不出知情，泄漏照旧拦。
-    fn acknowledged(&self) -> &BTreeSet<WarnedHunk> {
+    /// Check-commit 对各个 hunk 的结论。钩子不健康时没读事件，是空的：认不出来，泄漏照旧拦。
+    fn hook_verdicts(&self) -> HookVerdicts<'_> {
         static NONE: BTreeSet<WarnedHunk> = BTreeSet::new();
-        self.events.as_ref().map_or(&NONE, |e| &e.acknowledged)
+        let e = self.events.as_ref();
+        HookVerdicts {
+            acknowledged: e.map_or(&NONE, |e| &e.acknowledged),
+            cleared: e.map_or(&NONE, |e| &e.cleared),
+        }
     }
 
     /// 本机提交事件里、提交开始时刻晚于失焦快照的路径（分析 §6.13.3 表第 1、3 行的前提）。
@@ -3087,8 +3090,8 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         } => {
             // F3 也要算：分支没重放，但补丁可能已经上了服务器，用户要在手动跟进之前知道
             let (leaks, acknowledged_leaks) = split_acknowledged(
-                local_only_leaks(repo, &branch, &commits, &paths, &scope, &new_base)?,
-                who.acknowledged(),
+                local_only_leaks(repo, &branch, &commits, &paths, &new_base)?,
+                who.hook_verdicts(),
             );
             let (files, details, disk_ready) = match probe {
                 Some(p) => {
@@ -3121,8 +3124,8 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         // 重放得上，但只移 HEAD 会在「本地改动」里造出反向修改：交给会写磁盘的手动跟进
         Replayed::Moved { .. } if !stale.is_empty() => {
             let (leaks, acknowledged_leaks) = split_acknowledged(
-                local_only_leaks(repo, &branch, &commits, &paths, &scope, &new_base)?,
-                who.acknowledged(),
+                local_only_leaks(repo, &branch, &commits, &paths, &new_base)?,
+                who.hook_verdicts(),
             );
             let snapshot = manual_snapshot(&commits, &snapshot, &scope);
             let commit_subjects = manual_subjects(&commits, &old_head, &[], &snapshot);
@@ -3191,8 +3194,8 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
             // F3：按原始 commit 算，不受 F2 ① 换路径影响。手动跟进不拦，只告警（§6.12 条件 8 管自动）
             // 用户在提交框里看过警告的 hunk 拆出去：只留档，不拦自动跟进（设计 2026-11-16-tsvn-acknowledged-leaks）
             (report.leaks, report.acknowledged_leaks) = split_acknowledged(
-                local_only_leaks(repo, &branch, &commits, &paths, &scope, &new_base)?,
-                who.acknowledged(),
+                local_only_leaks(repo, &branch, &commits, &paths, &new_base)?,
+                who.hook_verdicts(),
             );
             let others = plan_others(
                 repo,
@@ -3203,7 +3206,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                     paths: &paths,
                     superseded: &superseded,
                     snapshot: &snapshot,
-                    acknowledged: who.acknowledged(),
+                    hooks: who.hook_verdicts(),
                 },
                 &mut memo,
                 &mut report,
@@ -4216,24 +4219,37 @@ fn previous_baseline(repo: &str, old_base: &str, new_base: &str) -> Result<Optio
     crate::engine::git_read::resolve(repo, &format!("{new_base}^1^{{commit}}"))
 }
 
-/// 把泄漏按 hunk 拆成（不知情的，看过警告的）。一个 hunk 算看过，要求 `(commit, path, old_start,
+/// 提交时 Check-commit 对各个 hunk 的结论。
+#[derive(Clone, Copy)]
+struct HookVerdicts<'a> {
+    /// 用户在 TortoiseSVN 提交框里看过警告、仍然提交了的。
+    acknowledged: &'a BTreeSet<WarnedHunk>,
+    /// 钩子认定不是泄漏的（抵消掉的 Local-Only Revert）。
+    cleared: &'a BTreeSet<WarnedHunk>,
+}
+
+/// 把泄漏按 hunk 拆成（不知情的，看过警告的）；钩子认定不是泄漏的直接去掉。一个 hunk 算看过，要求 `(commit, path, old_start,
 /// lines)` 与某条 Check-commit 警告完全相同（设计 `2026-11-16-tsvn-acknowledged-leaks.md` §5.2 第 2、3
 /// 条）：commit 重写过（OID 变了）、或者同一个文件里另有没警告过的 hunk，那一处照旧算泄漏。
-fn split_acknowledged(leaks: Vec<Leak>, ack: &BTreeSet<WarnedHunk>) -> (Vec<Leak>, Vec<Leak>) {
-    if ack.is_empty() {
+fn split_acknowledged(leaks: Vec<Leak>, hooks: HookVerdicts) -> (Vec<Leak>, Vec<Leak>) {
+    if hooks.acknowledged.is_empty() && hooks.cleared.is_empty() {
         return (leaks, Vec::new());
     }
     let mut unknown = Vec::new();
     let mut known = Vec::new();
     for l in leaks {
-        let (seen, unseen): (Vec<_>, Vec<_>) = l.hunks.iter().cloned().partition(|h| {
-            ack.contains(&WarnedHunk {
-                commit: l.commit.clone(),
-                path: l.path.clone(),
-                old_start: h.old_start,
-                lines: h.lines,
-            })
-        });
+        let key = |h: &HunkLeak| WarnedHunk {
+            commit: l.commit.clone(),
+            path: l.path.clone(),
+            old_start: h.old_start,
+            lines: h.lines,
+        };
+        let (seen, unseen): (Vec<_>, Vec<_>) = l
+            .hunks
+            .iter()
+            .filter(|h| !hooks.cleared.contains(&key(h)))
+            .cloned()
+            .partition(|h| hooks.acknowledged.contains(&key(h)));
         for (hunks, out) in [(unseen, &mut unknown), (seen, &mut known)] {
             if !hunks.is_empty() {
                 out.push(Leak { hunks, ..l.clone() });
@@ -4252,8 +4268,8 @@ struct OthersCtx<'a> {
     /// F2 ①。6.10 的快照规则按各分支自己的基线算，见 `snapshot`。
     superseded: &'a dyn Fn(&ReplayCommit) -> BTreeSet<String>,
     snapshot: &'a SnapshotRule<'a>,
-    /// 见 [`Who::acknowledged`]。
-    acknowledged: &'a BTreeSet<WarnedHunk>,
+    /// 见 [`Who::hook_verdicts`]。
+    hooks: HookVerdicts<'a>,
 }
 
 /// 其他分支（分析 §6.11.3）。范围是包含旧基线的本地分支；跳过当前分支、任何 worktree 里是
@@ -4307,8 +4323,8 @@ fn plan_other(
     let own = branch_baseline(repo, &b.oid, ctx.new_base)?;
     let commits = commits_between(repo, &own, &b.oid, &FOLLOW_CODES)?;
     let (leaks, acknowledged) = split_acknowledged(
-        local_only_leaks(repo, &b.name, &commits, ctx.paths, &own, ctx.new_base)?,
-        ctx.acknowledged,
+        local_only_leaks(repo, &b.name, &commits, ctx.paths, ctx.new_base)?,
+        ctx.hooks,
     );
     // 看过警告的也照旧不移动：本期不处理其他分支的落后基线（设计 §2.2）。拆开只是为了它不挡住当前
     // 分支的自动跟进——同一个 commit（OID 相同）在当前分支上已经算确认了
