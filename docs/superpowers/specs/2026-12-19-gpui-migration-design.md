@@ -35,7 +35,7 @@
 | 阶段 | 内容 | 进入条件 / 验收 |
 |---|---|---|
 | 0 引擎抽 crate | 把 `src-tauri/src/engine`、`vcs`、`error` 抽成 workspace 成员 `jkk-core`；`app_settings` 里的快捷键类型换成自己的结构；工具链升到 Rust 1.100（gpui 0.3 需要）。现有 Tauri 应用改为依赖它，行为不变 | `cargo test` 全绿；`pnpm tauri dev` 冒烟通过。这一步对现有应用也有用，即使后面停了也不白做 |
-| 1 只读主界面 | 打开仓库、commit graph（虚拟列表）、提交详情、文件 diff（gpui-component `Diff`）、文件监听刷新 | 5 万提交 fixture 上滚动流畅；**解锁屏幕后复测，GPUI 的偶发卡顿不成规律** |
+| 1 只读主界面 | 打开仓库、commit graph（虚拟列表）、提交详情、文件 diff（gpui-component `Diff`）、文件监听刷新 | 5 万提交 fixture 上滚动流畅；**解锁屏幕后复测，GPUI 的偶发卡顿不成规律**（2026-12-23 通过，见 `plans/2026-12-23-gpui-scroll-bench.md`） |
 | 2 暂存与提交 | 工作区 / 暂存区列表、stage / unstage / discard、提交框 | **先过 T2 中文输入法人工验证**，不过就停在这里重新评估；discard 的空 pathspec 防护照搬并补测试 |
 | 3 分支与远程 | 分支 / worktree / stash / tag、fetch / pull / push、冲突提示、命令面板 | 对照现有 E2E 清单逐条走 |
 | 4 SVN | SVN 同步、跟进、冲突、TortoiseSVN 钩子等 SVN 相关视图 | 对照 SVN 相关 E2E 清单逐条走 |
@@ -67,6 +67,6 @@
 |---|---|---|
 | gpui 0.3 没有 API 稳定承诺，gpui-component 1.0 也很新 | 升级时大面积改代码 | 钉死版本（`Cargo.lock` 进库）；不追新，只在需要修 bug 时升 |
 | T2 中文输入法没过 | 提交框不可用，等于不能迁 | 阶段 2 之前必须过；阶段 0、1 的产出不依赖它 |
-| GPUI 偶发 39–100 ms 卡顿 | 滚动不顺 | 阶段 1 解锁后复测；必要时用 PresentMon 定位 |
+| GPUI 偶发 39–100 ms 卡顿 | 滚动不顺 | 2026-12-23 解锁后复测：9000 帧里 5 帧超过 25 ms，最大 44.6 ms，没有规律，不滚动时也有；不再跟进 |
 | 过渡期两套前端都要维护 | 新功能要做两遍 | 迁移期间新功能尽量只加在引擎层；UI 新功能优先做在 GPUI 版 |
 | 现有 vitest 用例（130 个文件）要译成 Rust 测试 | 漏译导致回归 | 每个 `src/engine/*.ts` 和它的测试一起译，PR 里列出对应关系 |

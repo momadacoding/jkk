@@ -196,6 +196,27 @@ impl DetailView {
         self.read_changes(cx);
     }
 
+    #[cfg(feature = "scroll-bench")]
+    pub fn show_changes_tab(&mut self, cx: &mut Context<Self>) {
+        self.tab = Tab::Changes;
+        cx.notify();
+    }
+
+    /// diff 顶上那行的行号，证明真的滚动了
+    #[cfg(feature = "scroll-bench")]
+    pub fn bench_top(&self, cx: &App) -> Option<u32> {
+        match &self.pane {
+            Pane::Diff { state, .. } => {
+                let state = state.read(cx);
+                [DiffSide::Original, DiffSide::Modified]
+                    .into_iter()
+                    .find_map(|side| state.top_visible_line(side))
+                    .and_then(|p| u32::try_from(p.line()).ok())
+            }
+            _ => None,
+        }
+    }
+
     /// 看的提交不在图上了。标签页、目录展开和看的文件留着，接着点改写后的提交时还用得上。
     pub fn deselect(&mut self, cx: &mut Context<Self>) {
         self.commit = None;
