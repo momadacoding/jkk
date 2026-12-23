@@ -5,14 +5,14 @@
 | Task | 状态 | 产出 | 验证 |
 |---|---|---|---|
 | 0 反馈层 | 完成 | `store/feedbackStore.ts`、`components/FeedbackLayer.tsx`、`styles.css` 的 `.fb-*` | `feedbackStore.test.ts` 11 条、`FeedbackLayer.test.tsx` 9 条 |
-| 1 体检基线框 | 完成 | `components/BaselineCheckDialog.tsx`、RepoTab `handleCheckBaseline` | `BaselineCheckDialog.test.tsx` 4 条；布局场景 2 个（`pnpm test:layout` 未跑，见下） |
+| 1 体检基线框 | 完成 | `components/BaselineCheckDialog.tsx`、RepoTab `handleCheckBaseline` | `BaselineCheckDialog.test.tsx` 4 条；布局场景 2 个 |
 | 2 git 操作返回成败 | 完成 | `gitOpRunner.ts`、RepoTab `runAndRefresh` / `runToolbar` | `gitOpRunner.test.ts` 新增 1 条 |
 | 3 提交右键菜单 | 完成 | RepoTab `handleCommitAction` | jsdom 端到端（见下） |
 | 4 侧栏与 stash 撤销 | 完成 | RepoTab `checkoutLocal` / `dropStash` / stash 应用、弹出 | jsdom 端到端 |
 | 5 Rust stash_store | 完成 | `core/engine/stash.rs::store`、`Vcs::stash_store`、命令 `stash_store` | `tests/stash.rs` 新增 4 条，`svn_write_guard` 归为写方法 |
 | 6 worktree 命名 | 完成 | `engine/worktreeName.ts`、RepoTab `createWorktree`、`WorktreeView.onCreate` 不再带名字 | `worktreeName.test.ts` 27 条 |
 | 7 其余复制点与读状态 | 完成 | BranchView、FileHistoryView、LocalChangesView 的复制；钩子、拆分读状态进「进行中」 | `pnpm build` |
-| 8 验证 | 完成（布局测试除外） | | 见「验证」 |
+| 8 验证 | 完成 | | 见「验证」 |
 
 ## 决策
 
@@ -52,7 +52,7 @@
 - `pnpm build` 通过；`pnpm test` 140 个文件 2681 条全过；`tsc -p tsconfig.layout.json` 通过。
 - Rust（Linux 容器，先 apt 装了 Tauri 的 GTK/WebKit 开发库）：`cargo test --test stash --test svn_write_guard` 22 + 9 条全过；`cargo fmt --all --check` 通过；`cargo clippy -p app --lib --test stash --test svn_write_guard -D warnings`、`cargo clippy -p jkk-core --lib -D warnings` 通过。`--all-targets` 在 Linux 上卡在本分支没碰的 `svn_recheck_wcdb`、`external_launch` 和 `jkk-core` 测试里的 Windows 专用代码，master 上同样。
 - 端到端（jsdom + 假后端，跑本分支的真实前端）：体检基线 0.2 秒就开框转圈、3 秒计到 2 秒、6.5 秒出结论；放到后台后做完给提示、点「查看」开框；右键 Checkout 确认后框留着转圈、做完提示；复制提交号、双击切分支、删 stash（含撤销）都有提示。未处理命令 0，错误 0。
-- **没跑**：`pnpm test:layout`（要有头 Edge，这台机器没有、也下载不了浏览器），新加的两个布局场景要在 Windows 上跑；`pnpm tauri dev` 真实窗口没看过。
+- 当时没跑的 `pnpm test:layout`、`pnpm tauri dev` 真实窗口、Windows 全量 `cargo test`，2026-12-23 在 Windows 上补了，见「Windows 验证」。
 - 独立 review 两轮：`/code-review high` 报 7 条（2 条重要、5 条小），全部已修并补测试；修完再跑 `/code-review medium` 报 10 条，处理见下。
 
 ### 第二轮 review
@@ -65,3 +65,9 @@
 - **胶囊的读屏角色（小）**：按钮去掉 `role="status"`，外层挂 `aria-live`。
 - **空说明（小，AGENTS §6.2）**：补测试时发现 **计划没写的坑**：说明为空的 stash 会让 `stash::list` 里 libgit2 的 `stash_foreach` 崩溃（Linux 实测 SIGSEGV）。`store` 收到空说明时换成固定的「jkk：撤销删除后放回」。这也意味着：用户在命令行 `git stash store -m ""` 放进去的 stash 会让 jkk 列 stash 时崩，那是 master 上就有的问题，本分支不修，单独记一条。
 - **没改的两条**：(1) 提交右键菜单先问合并风险、再开确认框——review 认为顺序反了。放到确认框的 `action` 里问会把转圈的框换掉（第一轮第 4 条），放到确认之后再问就没有转圈的框了；两害取其轻，保留现在的顺序。失败时框照样关、错误在红条上，与原来一致。(2) stash 应用 / 弹出时，合并风险的问话期间胶囊已经在计时——要把 `guardMerge` 从 `runAndRefresh` 里拆出来，改动面大，影响只是多计几秒，不改。
+
+### Windows 验证（2026-12-23）
+- `pnpm test:layout`：329 条全过，含 `baseline-check-lying-long`、`baseline-check-failed-long`。
+- `pnpm tauri dev` 真实窗口（临时 fixture 仓库、隔离的 identifier）：体检基线（前台、放到后台再「查看」、服务器不可达）、右键 Checkout、删 stash 再撤销（两条，oid 不变）、WORKTREES「+」（`a/b`、`CON`、已有分支名都拦下）都正常。
+- Rust 全量：142 个测试程序，2971 条通过、5 条忽略、1 条失败：`svn_group_commit_probe::step3_info_and_status_in_a_mixed_working_copy`。它按 `Code/A.cs` 查找，而 Windows 的 svn 输出 `Code\A.cs`，与本分支无关（`2026-12-22-gpui-commit-detail-decisions.md` 记过同一条），没有混在这里修。
+- **真实窗口里发现的缺陷，已修**：没连上服务器时结论框说「基线未经体检」，工具栏胶囊却闪绿勾「✓ 体检完成」——`handleCheckBaseline` 不看结论一律报完成。改成由 `healthDoneText` 决定，只有体检通过才闪；没核对成、基线与服务器不符时不闪，由结论框或右下角提示来说。`svnInit.test.ts` 补了 3 条；真实窗口复验了通过、不可达、不可达且放到后台三种，「与服务器不符」只有单元测试。

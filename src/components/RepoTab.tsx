@@ -121,7 +121,7 @@ import {
 } from '@/store/externalToolsStore'
 import type { ExternalToolsMenu } from './externalToolItems'
 import { computeLaneBranches, formatLaneBranch } from '../engine/laneBranch'
-import { describeHealth, describePinned, type Health } from '../engine/svnInit'
+import { describeHealth, describePinned, healthDoneText, type Health } from '../engine/svnInit'
 import { MIGRATE_EOL_WARNING } from '../engine/svnSync'
 import { svnSyncBlockedReason } from '@/engine/svnJournal'
 import { needsRecovery } from '../engine/syncRecovery'
@@ -1641,7 +1641,7 @@ export function RepoTab({
     if (ack !== null) setMismatchAck(ack)
     // 复用向导那边的同一份翻译，不另写一套——两份文案迟早说出不同的话。
     const n = describeHealth(health)
-    fb.end(job, '体检完成')
+    fb.end(job, healthDoneText(health))
     const visible = baselineCheckRef.current?.visible ?? true
     setBaselineCheck({ phase: 'done', health, visible })
     // 放到后台的：右下角给结论，点「查看」打开框；有问题的（error / warn）不自动消失

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   WIZARD_STEPS,
   describeHealth,
+  healthDoneText,
   healthNeedsRebuild,
   HEALTH_MAX_LISTED,
   describePinned,
@@ -533,6 +534,21 @@ describe('错误码到引导语的映射', () => {
     const hint = wizardErrorHint('include_set_mismatch', 'git 实际跟踪的文件集合与配置声明的不一致。')
     expect(hint).toContain('不在 SVN 里的那个可以挪走')
     expect(hint).toContain('是 SVN 里的文件就不要改它')
+  })
+})
+
+describe('healthDoneText', () => {
+  it('体检通过才在胶囊上闪勾，有没覆盖到的文件也算通过', () => {
+    expect(healthDoneText({ status: 'verified', rev: 7, unverified: [] })).toBe('体检完成')
+    expect(healthDoneText({ status: 'verified', rev: 7, unverified: ['Code/A.cs'] })).toBe('体检完成')
+  })
+
+  it('没连上服务器时不闪勾：结论框说的是「基线未经体检」', () => {
+    expect(healthDoneText({ status: 'notChecked', reason: '断网' })).toBeUndefined()
+  })
+
+  it('基线与服务器不符时不闪勾', () => {
+    expect(healthDoneText({ status: 'lying', files: ['Code/A.cs'] })).toBeUndefined()
   })
 })
 
