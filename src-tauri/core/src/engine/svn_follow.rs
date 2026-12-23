@@ -3087,7 +3087,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         } => {
             // F3 也要算：分支没重放，但补丁可能已经上了服务器，用户要在手动跟进之前知道
             let (leaks, acknowledged_leaks) = split_acknowledged(
-                local_only_leaks(repo, &branch, &commits, &paths, &new_base)?,
+                local_only_leaks(repo, &branch, &commits, &paths, &scope, &new_base)?,
                 who.acknowledged(),
             );
             let (files, details, disk_ready) = match probe {
@@ -3121,7 +3121,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         // 重放得上，但只移 HEAD 会在「本地改动」里造出反向修改：交给会写磁盘的手动跟进
         Replayed::Moved { .. } if !stale.is_empty() => {
             let (leaks, acknowledged_leaks) = split_acknowledged(
-                local_only_leaks(repo, &branch, &commits, &paths, &new_base)?,
+                local_only_leaks(repo, &branch, &commits, &paths, &scope, &new_base)?,
                 who.acknowledged(),
             );
             let snapshot = manual_snapshot(&commits, &snapshot, &scope);
@@ -3191,7 +3191,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
             // F3：按原始 commit 算，不受 F2 ① 换路径影响。手动跟进不拦，只告警（§6.12 条件 8 管自动）
             // 用户在提交框里看过警告的 hunk 拆出去：只留档，不拦自动跟进（设计 2026-11-16-tsvn-acknowledged-leaks）
             (report.leaks, report.acknowledged_leaks) = split_acknowledged(
-                local_only_leaks(repo, &branch, &commits, &paths, &new_base)?,
+                local_only_leaks(repo, &branch, &commits, &paths, &scope, &new_base)?,
                 who.acknowledged(),
             );
             let others = plan_others(
@@ -4307,7 +4307,7 @@ fn plan_other(
     let own = branch_baseline(repo, &b.oid, ctx.new_base)?;
     let commits = commits_between(repo, &own, &b.oid, &FOLLOW_CODES)?;
     let (leaks, acknowledged) = split_acknowledged(
-        local_only_leaks(repo, &b.name, &commits, ctx.paths, ctx.new_base)?,
+        local_only_leaks(repo, &b.name, &commits, ctx.paths, &own, ctx.new_base)?,
         ctx.acknowledged,
     );
     // 看过警告的也照旧不移动：本期不处理其他分支的落后基线（设计 §2.2）。拆开只是为了它不挡住当前
