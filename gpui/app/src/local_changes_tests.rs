@@ -2,9 +2,11 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言
 
 // 不用 `super::*`：它带进来的 gpui `test` 宏会让 `#[test]` 展开失败
+use super::commit_box::commit;
 use super::{index, read, write_index, Loaded, Section};
 use crate::test_repo::Repo;
 use jkk_core::engine::conflicts::ConflictCase;
+use jkk_view::changes::commit::commit_gate;
 use jkk_view::changes::confirm::stage_conflicts;
 
 fn files(l: &Loaded, section: Section) -> Vec<String> {
@@ -103,4 +105,114 @@ fn a_real_conflict_is_held_up_until_its_markers_are_gone() {
 
     repo.write("a.txt", b"both\n");
     assert!(ask(&read(repo.path()).unwrap()).is_none());
+}
+
+#[test]
+fn the_first_commit_then_a_follow_up_with_only_what_is_staged() {
+    let repo = Repo::new("commit");
+    repo.write("a.txt", b"1\n");
+    repo.git(&["add", "a.txt"]);
+    let l = read(repo.path()).unwrap();
+    assert!(!l.has_head);
+    assert_eq!(commit_gate(l.facts(), false).blocked, None);
+    assert!(
+        commit_gate(l.facts(), true).blocked.is_some(),
+        "没有可 Amend 的"
+    );
+    commit(repo.path(), "首次提交\n\n- 带正文 \"引号\"", false).unwrap();
+    assert_eq!(
+        repo.read_git(&["log", "-1", "--format=%B"]),
+        "首次提交\n\n- 带正文 \"引号\""
+    );
+
+    repo.write("a.txt", b"2\n");
+    repo.write("b.txt", b"b\n");
+    repo.git(&["add", "b.txt"]);
+    commit(repo.path(), "-m 开头", false).unwrap();
+    assert_eq!(repo.read_git(&["log", "-1", "--format=%s"]), "-m 开头");
+    let l = read(repo.path()).unwrap();
+    assert!(l.has_head);
+    assert_eq!(files(&l, Section::Unstaged), ["a.txt"], "没暂存的不带走");
+    assert!(files(&l, Section::Staged).is_empty());
+
+    commit(repo.path(), "改说明", true).unwrap();
+    assert_eq!(repo.read_git(&["rev-list", "--count", "HEAD"]), "2");
+    assert_eq!(repo.read_git(&["log", "-1", "--format=%s"]), "改说明");
+}
+
+#[test]
+fn a_commit_that_fails_says_why() {
+    let repo = Repo::new("commit-fail");
+    repo.write("a.txt", b"1\n");
+    repo.commit();
+    let l = read(repo.path()).unwrap();
+    assert!(commit_gate(l.facts(), false).blocked.is_some());
+    // 界面上的列表是旧的，Staged 其实已经空了
+    let e = commit(repo.path(), "x", false).unwrap_err();
+    assert!(e.message.contains("没有东西可提交"), "{}", e.message);
+
+    repo.write("a.txt", b"2\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write(
+        ".git/hooks/pre-commit",
+        b"#!/bin/sh\necho no way >&2\nexit 1\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let hook = repo.0.join(".git/hooks/pre-commit");
+        std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let e = commit(repo.path(), "x", false).unwrap_err();
+    assert!(e.message.contains("no way"), "{}", e.message);
+    assert_eq!(repo.read_git(&["rev-list", "--count", "HEAD"]), "1");
+}
+
+#[test]
+fn a_merge_is_finished_by_committing_once_its_conflict_is_staged() {
+    let repo = Repo::new("commit-merge");
+    repo.write("a.txt", b"base\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "side"]);
+    repo.write("a.txt", b"side\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-"]);
+    repo.write("a.txt", b"main\n");
+    repo.commit();
+    let merged = std::process::Command::new("git")
+        .current_dir(&repo.0)
+        .args(["merge", "side"])
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "应当撞出冲突");
+    let l = read(repo.path()).unwrap();
+    let gate = commit_gate(l.facts(), false);
+    assert_eq!(gate.label, "提交合并");
+    assert!(gate.blocked.is_some_and(|b| b.contains("1 个冲突文件")));
+
+    // 解决成与 HEAD 相同：Staged 是空的，仍要能收尾
+    repo.write("a.txt", b"main\n");
+    write_index(repo.path(), Section::Unstaged, &paths(&["a.txt"])).unwrap();
+    let l = read(repo.path()).unwrap();
+    assert!(files(&l, Section::Staged).is_empty());
+    let gate = commit_gate(l.facts(), false);
+    assert!(gate.blocked.is_none() && gate.note.is_some());
+    commit(repo.path(), "合并 side", false).unwrap();
+    assert_eq!(read(repo.path()).unwrap().state, "normal");
+    let parents = repo.read_git(&["log", "-1", "--format=%P"]);
+    assert_eq!(parents.split(' ').count(), 2);
+}
+
+#[test]
+fn an_svn_working_copy_is_never_committed_from_here() {
+    let repo = Repo::new("commit-svn");
+    repo.write("a.txt", b"1\n");
+    repo.commit();
+    repo.write("a.txt", b"2\n");
+    repo.git(&["add", "a.txt"]);
+    // 界面读完状态之后才变成 SVN 工作副本，也要拦住
+    std::fs::create_dir(repo.0.join(".svn")).unwrap();
+    let e = commit(repo.path(), "x", false).unwrap_err();
+    assert!(e.message.contains("正式版"), "{}", e.message);
+    assert_eq!(repo.read_git(&["rev-list", "--count", "HEAD"]), "1");
 }
