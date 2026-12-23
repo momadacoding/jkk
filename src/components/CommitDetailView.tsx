@@ -9,6 +9,7 @@ import { usePanelLayout } from '@/store/layoutStore'
 import type { CommitNode, DiffData, FileStatus, TreeListing } from '../engine/types'
 import { historyTargetForCommit, type FileHistoryTarget } from '@/engine/fileHistory'
 import { fileHistoryItems } from './fileHistoryItems'
+import { revealItems } from './revealItems'
 import { buildFileTree } from '../engine/fileTree'
 import { commitAuthorText, commitDateText, deliveredNote, svnDiffGap } from '../engine/svnGraph'
 import { rewrittenTime, rewrittenTitle } from '../engine/commitTime'
@@ -95,8 +96,10 @@ interface CommitDetailViewProps {
   diffScope?: string | null
   /** 外部 diff 工具的菜单项。 */
   externalTools?: ExternalToolsMenu
-  /** 文件右键菜单里的「File History」「Blame」；不传时没有这两项。两者都不传时文件没有右键菜单。 */
+  /** 文件右键菜单里的「File History」「Blame」；不传时没有这两项。 */
   onOpenFileHistory?: (target: FileHistoryTarget) => void
+  /** 文件右键菜单里的「在文件管理器中打开」；不传时没有。三种菜单项都不传时文件没有右键菜单。 */
+  onReveal?: (file: string) => void
 }
 
 /** 信息条上的分支一栏；三个标签页和 svn 节点共用，换标签页时不该消失。 */
@@ -139,7 +142,7 @@ function CommitHeader({ commit, branch }: { commit: CommitNode; branch?: string 
 }
 
 export function CommitDetailView({
-  commit, diff, repoPath, onSelectCommit, backTo, branch, diffScope = null, externalTools, onOpenFileHistory,
+  commit, diff, repoPath, onSelectCommit, backTo, branch, diffScope = null, externalTools, onOpenFileHistory, onReveal,
 }: CommitDetailViewProps) {
   const [tab, setTab] = useState<Tab>('commit')
   const [picked, setPicked] = useState<string | null>(null)
@@ -168,6 +171,7 @@ export function CommitDetailView({
     const target = diffTargetFromScope(diffScope, path, file?.oldPath ?? null)
     const items = [
       ...historyItems(path, file?.status ?? null),
+      ...revealItems(onReveal, path),
       ...(externalTools && target ? externalDiffItems(externalTools, target) : []),
     ]
     if (items.length === 0) return
@@ -176,7 +180,7 @@ export function CommitDetailView({
 
   // File Tree 里的文件都在这个提交里，不会是删除
   const treeContextMenu = (path: string, e: React.MouseEvent) => {
-    const items = historyItems(path, null)
+    const items = [...historyItems(path, null), ...revealItems(onReveal, path)]
     if (items.length === 0) return
     open(e, items)
   }

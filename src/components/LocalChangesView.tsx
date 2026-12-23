@@ -9,6 +9,7 @@ import {
   type FileHistoryTarget,
 } from '@/engine/fileHistory'
 import { fileHistoryItems } from './fileHistoryItems'
+import { revealItems } from './revealItems'
 import { DiffView } from './DiffView'
 import { ContextMenu, useContextMenu, type MenuItem } from './ContextMenu'
 import {
@@ -305,6 +306,8 @@ interface LocalChangesViewProps {
   onSelectionChange?: (selection: FileSelection) => void
   /** 文件右键菜单里的「File History」「Blame」；不传时没有这两项。 */
   onOpenFileHistory?: (target: FileHistoryTarget) => void
+  /** 右键菜单里的「在文件管理器中打开」，文件和文件夹都有；不传时没有这一项。 */
+  onReveal?: (file: string) => void
   /** `repo_state` 的结果（merge / cherry-pick / …）；不传按 normal。决定提交按钮叫什么（第 74 条）。 */
   repoState?: string
   /** HEAD 是否已有提交；空仓库、orphan 分支上为 false，Amend 无从谈起。不传按 true。 */
@@ -316,7 +319,7 @@ interface LocalChangesViewProps {
   revealSeq?: number
 }
 
-export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, onCommit, svnMode, onBaselineBranch, externalTools, conflicts, onResolveDeleteModify, onResolveTakeSide, selection: selectionProp, onSelectionChange, onOpenFileHistory, repoState = 'normal', hasHead = true, revealSeq = 0 }: LocalChangesViewProps) {
+export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, onCommit, svnMode, onBaselineBranch, externalTools, conflicts, onResolveDeleteModify, onResolveTakeSide, selection: selectionProp, onSelectionChange, onOpenFileHistory, onReveal, repoState = 'normal', hasHead = true, revealSeq = 0 }: LocalChangesViewProps) {
   const [ownSelection, setOwnSelection] = useState<FileSelection>(emptyFileSelection)
   const setSelection = onSelectionChange ?? setOwnSelection
   // 文件列表 | diff、Unstaged / Staged 两处分割都记住，所有仓库标签共用
@@ -504,6 +507,8 @@ export function LocalChangesView({ status, diff, onStage, onUnstage, onDiscard, 
         label: copied.length > 1 ? `Copy paths (${copied.length})` : 'Copy path',
         onSelect: () => { void navigator.clipboard.writeText(copied.join('\n')) },
       },
+      // 只定位右键点中的那一项，不跟随多选：一次弹出一堆窗口没有用
+      ...revealItems(onReveal, rowPath(path)),
       // 二进制冲突整个取一边：只对右键点中的那一个文件，不跟随多选（第 51 条）
       ...takeSideItems(path),
       // 历史 / Blame 同样只看右键点中的那一个文件；文件夹不给
