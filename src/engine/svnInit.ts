@@ -331,6 +331,16 @@ export function describeHealth(h: Health): Notice {
 }
 
 /**
+ * 体检做完时工具栏胶囊上闪的那句；`undefined` 是不闪。
+ *
+ * 胶囊的结局固定带绿勾，所以只有通过才给：没连上服务器（`notChecked`）、基线与服务器不符
+ * （`lying`）时闪一个「✓ 体检完成」，会和同时弹出的结论说反话。那两种由结论框或右下角提示来说。
+ */
+export function healthDoneText(h: Health): string | undefined {
+  return describeHealth(h).tone === 'ok' ? '体检完成' : undefined
+}
+
+/**
  * pinned 模式的常驻说明（spec §6.5.3）。没有钉死的 external 时返回 `null`。
  *
  * 命中**不阻断**——改别人的 `svn:externals` 定义不是一个客户端能要求的事，

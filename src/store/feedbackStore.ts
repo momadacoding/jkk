@@ -32,6 +32,8 @@ export type ToastTone = 'ok' | 'info' | 'error'
 
 export interface ToastAction {
   label: string
+  /** 不依赖所属标签还开着（「撤销」只要仓库路径）：点了直接执行，不切标签。 */
+  standalone?: boolean
   run: () => void
 }
 
@@ -64,7 +66,10 @@ export interface Clock {
   clearTimeout: (handle: unknown) => void
 }
 
-/** 同时最多挂几条提示：再多就把最旧的挤掉，屏幕右下角不该堆成一列。 */
+/**
+ * 同时最多挂几条提示：再多就把最旧的**普通**提示挤掉，屏幕右下角不该堆成一列。报错的、带动作的
+ * 不挤：连着复制几次就把「基线与服务器不符」或「撤销」挤没了（PR 266 独立 review 第 5 条）。
+ */
 export const MAX_TOASTS = 4
 export const DONE_FLASH_MS = 1500
 const TTL_PLAIN = 3200
@@ -149,14 +154,20 @@ export function createFeedbackStore(clock: Clock): FeedbackStore {
 
     toast({ ttl, ...rest }) {
       const id = ++seq
-      const toasts = [...snap.toasts, { ...rest, id }]
+      const old = [...snap.toasts]
+      const evicted: Toast[] = []
+      while (old.length + 1 > MAX_TOASTS) {
+        const i = old.findIndex((t) => t.tone !== 'error' && !t.action)
+        if (i < 0) break
+        evicted.push(...old.splice(i, 1))
+      }
       // 挤掉的那条也要停它的计时器，免得过会儿去删一条已经不在的
-      for (const gone of toasts.slice(0, Math.max(0, toasts.length - MAX_TOASTS))) {
+      for (const gone of evicted) {
         const t = timers.get(gone.id)
         if (t !== undefined) clock.clearTimeout(t)
         timers.delete(gone.id)
       }
-      set({ toasts: toasts.slice(-MAX_TOASTS) })
+      set({ toasts: [...old, { ...rest, id }] })
       const life = ttl ?? (rest.tone === 'error' ? 0 : rest.action ? TTL_WITH_ACTION : TTL_PLAIN)
       if (life > 0) timers.set(id, clock.setTimeout(() => store.dismiss(id), life))
       return id

@@ -1,5 +1,5 @@
 use crate::engine::git_cli::run_git;
-use crate::engine::svn_sync_stash::{untracked_clashes, with_same_files_lifted};
+use crate::engine::svn_sync_stash::{dropped_oid, untracked_clashes, with_same_files_lifted};
 use crate::error::{GitError, Result};
 use git2::Repository;
 use serde::Serialize;
@@ -138,9 +138,39 @@ fn untracked_parent(path: &str, index: usize) -> Result<Option<String>> {
 ///
 /// 函数名 `drop_entry` 而不是 `drop`：后者与 `Drop::drop` 同名，clippy 的
 /// `should_implement_trait` 会报，而 `AGENTS.md` §7.3 禁止用 `#[allow]` 掩盖。
-pub fn drop_entry(path: &str, index: usize) -> Result<()> {
-    run_git(path, &["stash", "drop", &format!("stash@{{{index}}}")])?;
-    Ok(())
+///
+/// `oid` 是用户点的那一条。`git stash drop` 只认序号，而界面上的列表可能过期（连点两次、外部刚压了
+/// 一条），所以先核对那个位置上还是不是它，不是就拒绝（PR 266 独立 review 第 1 条）。核对与删除
+/// 之间仍有一次 git 调用的缝：删完再按 git 报出的 OID 认一次，删错了就放回去。
+pub fn drop_entry(path: &str, index: usize, oid: &str) -> Result<()> {
+    let entry = format!("stash@{{{index}}}");
+    let current = Repository::open(path)?
+        .revparse_single(&entry)
+        .map(|o| o.id().to_string());
+    if !current.is_ok_and(|c| c == oid) {
+        return Err(GitError::new(
+            "stash_changed",
+            "stash 列表已经变了，这个位置上不是你点的那一条，所以什么都没删。请按刷新后的列表再操作。",
+        ));
+    }
+    let out = run_git(path, &["stash", "drop", &entry])?;
+    match dropped_oid(&out) {
+        Some(other) if other != oid => Err(put_back(path, &other)),
+        _ => Ok(()),
+    }
+}
+
+/// 删错的那条放回去，返回给用户的报错。放回失败要给出 OID：它已经不在列表里了，别处看不到。
+fn put_back(path: &str, other: &str) -> GitError {
+    let raced = "删除的瞬间 stash 列表被外部改动了，删掉的是另一条";
+    let message = match store(path, other, "jkk：误删后放回") {
+        Ok(()) => format!("{raced}，已经把它（{other}）放回列表最上面。请按刷新后的列表再操作。"),
+        Err(e) => format!(
+            "{raced}，放回去也失败了。请在仓库目录下运行 `git stash store {other}` 放回。git 原话：{}",
+            e.message.trim()
+        ),
+    };
+    GitError::new("stash_changed", message)
 }
 
 /// 把一条删掉的 stash 放回列表最上面（删除后的「撤销」，计划 2026-12-22-ui-feedback Task 5）。

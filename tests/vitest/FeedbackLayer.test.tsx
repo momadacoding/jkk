@@ -68,6 +68,25 @@ describe('ToastLayer', () => {
     expect(screen.getByText(/game-client 的标签已经关了/)).toBeTruthy()
   })
 
+  it('最后一个标签也关了（没有当前标签）：同样说一句，不是点了没反应', () => {
+    const run = vi.fn()
+    render(<ToastLayer activeScope={undefined} onActivateScope={() => false} />)
+    act(() => { feedback.toast({ tone: 'ok', text: '基线已通过体检', scope: 'D:/work/game-client', action: { label: '查看', run } }) })
+    fireEvent.click(screen.getByText('查看'))
+    expect(run).not.toHaveBeenCalled()
+    expect(screen.getByText(/game-client 的标签已经关了/)).toBeTruthy()
+  })
+
+  it('不依赖标签的动作（撤销）：标签关了也照样执行，也不切标签', () => {
+    const run = vi.fn()
+    const onActivateScope = vi.fn(() => false)
+    render(<ToastLayer activeScope="D:/work/jkk" onActivateScope={onActivateScope} />)
+    act(() => { feedback.toast({ tone: 'ok', text: '已删除', scope: 'D:/work/game-client', action: { label: '撤销', standalone: true, run } }) })
+    fireEvent.click(screen.getByText('撤销'))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(onActivateScope).not.toHaveBeenCalled()
+  })
+
   it('同一个仓库路径写法不同（大小写、斜杠）也算本标签', () => {
     render(<ToastLayer activeScope={'D:\\Work\\JKK'} onActivateScope={() => true} />)
     act(() => { feedback.toast({ tone: 'ok', text: '已删除', scope: 'd:/work/jkk' }) })

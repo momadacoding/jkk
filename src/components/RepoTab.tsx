@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { invoke } from '@/store/ipc'
 import { perfSpan } from '@/store/perf'
 import { listen } from '@tauri-apps/api/event'
@@ -122,7 +122,7 @@ import {
 } from '@/store/externalToolsStore'
 import type { ExternalToolsMenu } from './externalToolItems'
 import { computeLaneBranches, formatLaneBranch } from '../engine/laneBranch'
-import { describeHealth, describePinned, type Health } from '../engine/svnInit'
+import { describePinned } from '../engine/svnInit'
 import { MIGRATE_EOL_WARNING } from '../engine/svnSync'
 import { svnSyncBlockedReason } from '@/engine/svnJournal'
 import { needsRecovery } from '../engine/syncRecovery'
@@ -147,9 +147,11 @@ import { useAutoFetch } from './useAutoFetch'
 import type { TabStatus } from '../engine/autoFetch'
 import { mergeRiskConfirm, triggersMerge } from '@/engine/mergeDrivers'
 import { useConfirm } from './ConfirmDialog'
-import { BaselineCheckDialog, type BaselineCheckState } from './BaselineCheckDialog'
+import { BaselineCheckDialog } from './BaselineCheckDialog'
 import { copyWithToast } from './FeedbackLayer'
 import { feedback, scopedFeedback } from '../store/feedbackStore'
+import { baselineChecks } from '../store/baselineCheckStore'
+import { restoreStash } from '../store/stashUndo'
 import { defaultWorktreeName, worktreeNameProblem } from '../engine/worktreeName'
 import { open as openFileDialog, save } from '@tauri-apps/plugin-dialog'
 import type { CommitNode, Worktree } from '../engine/types'
@@ -412,10 +414,9 @@ export function RepoTab({
   // TortoiseSVN 钩子（C1h）：健康状态给横幅；注册框开着时是读到的状态
   const [hooksHealth, setHooksHealth] = useState<HookHealth | null>(null)
   /** 体检基线框（计划 2026-12-22-ui-feedback Task 1）。null 是没在体检、框也没开。 */
-  const [baselineCheck, setBaselineCheck] = useState<BaselineCheckState | null>(null)
-  /** 体检做完那一刻框是不是放到后台了：在 setState 外面读，提示不能在 updater 里发（StrictMode 会调两次）。 */
-  const baselineCheckRef = useRef(baselineCheck)
-  baselineCheckRef.current = baselineCheck
+  const baselineCheck = useSyncExternalStore(baselineChecks.subscribe, () => baselineChecks.state(repoPath))
+  // 标签关掉时还在核对：当作放到后台，做完给提示
+  useEffect(() => () => baselineChecks.hide(repoPath), [repoPath])
   /** 本标签的「进行中」与提示，都记上这个仓库（计划 2026-12-22-ui-feedback）。 */
   const fb = useMemo(() => scopedFeedback(feedback, repoPath), [repoPath])
   const [hooksDialog, setHooksDialog] = useState<TsvnHooksStatus | null>(null)
@@ -1615,55 +1616,13 @@ export function RepoTab({
    * ——初始化与重建路径上的体检失败会直接中止流程，用户看不到那个结论。
    */
   const handleCheckBaseline = async () => {
-    // 已经在核对：把框亮出来，不发第二次（原来连点几下就并发几次核对）
-    if (baselineCheck?.phase === 'running') {
-      setBaselineCheck({ ...baselineCheck, visible: true })
-      return
-    }
-    // 标签重新挂载过、组件状态丢了，但上一次核对还没回来：不发第二次（第二轮 review 第 3 条）
-    if (fb.running('体检基线')) {
-      fb.toast({ tone: 'info', text: '体检基线还在进行，做完会在这里告诉你' })
-      return
-    }
     // 点下去那一刻横幅上的那组文件：体检报没问题、而且都覆盖到了才记下，同一组不再提示
     // （设计 2026-11-25 §6.2，判据见 `mismatchAckAfterCheck`）
     const shown = mismatch?.files ?? []
-    // 框先开、再联网：原来要等核对完才弹框，这几秒到几十秒里界面毫无变化
-    setBaselineCheck({ phase: 'running', started: Date.now(), visible: true })
-    const job = fb.start('体检基线', '拿基线和 SVN 服务器逐个文件核对')
-    let health: Health
-    try {
-      health = await svnCheckBaseline(repoPath)
-    } catch (err) {
-      fb.end(job)
-      const hidden = baselineCheckRef.current?.visible === false
-      setBaselineCheck({ phase: 'failed', message: toErrorMessage(err), visible: !hidden })
-      // 放到后台的：框不自己弹出来（可能在别的标签里），给一条不自动消失的提示（第二轮 review 第 2 条）
-      if (hidden) {
-        fb.toast({
-          tone: 'error',
-          text: '没能完成体检基线',
-          action: { label: '查看', run: () => setBaselineCheck((c) => (c ? { ...c, visible: true } : c)) },
-        })
-      }
-      return
-    }
-    const ack = mismatchAckAfterCheck(health, shown)
+    // 开框、转圈、放到后台之后的提示都在 store 里：标签关掉重开也接得上
+    const health = await baselineChecks.run(repoPath, () => svnCheckBaseline(repoPath))
+    const ack = health && mismatchAckAfterCheck(health, shown)
     if (ack !== null) setMismatchAck(ack)
-    // 复用向导那边的同一份翻译，不另写一套——两份文案迟早说出不同的话。
-    const n = describeHealth(health)
-    fb.end(job, '体检完成')
-    const visible = baselineCheckRef.current?.visible ?? true
-    setBaselineCheck({ phase: 'done', health, visible })
-    // 放到后台的：右下角给结论，点「查看」打开框；有问题的（error / warn）不自动消失
-    if (!visible) {
-      fb.toast({
-        tone: n.tone === 'ok' ? 'ok' : 'error',
-        text: n.title,
-        action: { label: '查看', run: () => setBaselineCheck((c) => (c ? { ...c, visible: true } : c)) },
-        ttl: n.tone === 'ok' ? 8000 : 0,
-      })
-    }
   }
 
   // HEAD 落在 baseline commit 上时（用户可以 checkout 到 svn/base），
@@ -1724,8 +1683,16 @@ export function RepoTab({
     const path = state.path
     const entry = state.stashes.find((x) => x.index === index)
     if (!path || !entry) return
+    // 连点两次 ✕：第二次拿的还是没刷新的列表。胶囊正显示着这件事，不再发一次
+    if (fb.running('删除 stash')) return
     const refresh = async () => { await refreshStashes(path) }
-    await fb.track('删除 stash', () => runAndRefresh('stash_drop', { index }, refresh), {
+    await fb.track('删除 stash', async () => {
+      // 带上 oid：列表过期时序号对应的可能是另一条，后端核对不上就拒绝（独立 review 第 1 条）
+      const done = await runAndRefresh('stash_drop', { index, oid: entry.hash }, refresh)
+      // 没删成多半是列表过期了：重读一次，用户看到的才是现在的
+      if (!done) await refresh().catch(reportError)
+      return done
+    }, {
       ok: (done) =>
         done
           ? {
@@ -1734,12 +1701,15 @@ export function RepoTab({
               sub: entry.message,
               action: {
                 label: '撤销',
-                run: () =>
-                  void fb.track(
-                    '恢复 stash',
-                    () => runAndRefresh('stash_store', { oid: entry.hash, message: entry.message }, refresh),
-                    { ok: (back) => (back ? '已恢复，放回了 stash 列表最上面' : null) },
-                  ),
+                standalone: true,
+                run: () => void restoreStash({
+                  path,
+                  oid: entry.hash,
+                  message: entry.message,
+                  fb: feedback,
+                  store: (args) => invoke('stash_store', args),
+                  refresh,
+                }),
               },
             }
           : null,
@@ -1889,12 +1859,12 @@ export function RepoTab({
       {baselineCheck?.visible && (
         <BaselineCheckDialog
           state={baselineCheck}
-          onHide={() => setBaselineCheck((c) => (c ? { ...c, visible: false } : c))}
-          onClose={() => setBaselineCheck(null)}
+          onHide={() => baselineChecks.hide(repoPath)}
+          onClose={() => baselineChecks.close(repoPath)}
           // 接着弹重建自己那个确认框，而不是在这里直接动手：重建要说明「不碰工作目录、不推进
           // 工作分支」，那段话只应有一份
           onRebuild={() => {
-            setBaselineCheck(null)
+            baselineChecks.close(repoPath)
             void handleRebuildBaseline()
           }}
         />

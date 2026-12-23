@@ -123,6 +123,25 @@ describe('feedbackStore', () => {
     expect(pending()).toBe(MAX_TOASTS)
   })
 
+  it('挤的是普通提示：不自动消失的、还能「撤销」的留着', () => {
+    const { clock } = fakeClock()
+    const fb = createFeedbackStore(clock)
+    const action = { label: '查看', run: () => {} }
+    fb.toast({ tone: 'error', text: '基线与服务器不符', action, ttl: 0 })
+    fb.toast({ tone: 'ok', text: '已删除', action: { label: '撤销', run: () => {} } })
+    for (let i = 0; i < MAX_TOASTS; i++) fb.toast({ tone: 'ok', text: `复制${i}` })
+    expect(fb.snapshot().toasts.map((t) => t.text)).toEqual(['基线与服务器不符', '已删除', '复制2', '复制3'])
+  })
+
+  it('留着的已经满了：新来的普通提示照样显示一次', () => {
+    const { clock } = fakeClock()
+    const fb = createFeedbackStore(clock)
+    for (let i = 0; i < MAX_TOASTS; i++) fb.toast({ tone: 'error', text: `e${i}` })
+    fb.toast({ tone: 'ok', text: 'a' })
+    fb.toast({ tone: 'ok', text: 'b' })
+    expect(fb.snapshot().toasts.map((t) => t.text)).toEqual(['e0', 'e1', 'e2', 'e3', 'b'])
+  })
+
   it('dismiss 停掉计时器；对不存在的 id 无害', () => {
     const { clock, pending } = fakeClock()
     const fb = createFeedbackStore(clock)
