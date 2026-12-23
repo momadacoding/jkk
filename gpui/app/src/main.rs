@@ -656,7 +656,11 @@ fn main() {
         });
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         let options = WindowOptions {
+            #[cfg(not(feature = "scroll-bench"))]
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // 最大化：像素越多越吃力，也与原型那次的测法一致
+            #[cfg(feature = "scroll-bench")]
+            window_bounds: Some(WindowBounds::Maximized(bounds)),
             #[cfg(feature = "scroll-bench")]
             inactive_frame_interval: None,
             ..Default::default()
