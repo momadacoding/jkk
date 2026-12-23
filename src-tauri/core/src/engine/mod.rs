@@ -30,6 +30,7 @@ pub mod refs;
 pub mod remote_head_cache;
 pub mod repo;
 pub mod repo_watch;
+pub mod reveal;
 pub mod session;
 pub mod stash;
 pub mod svn_attributes;
