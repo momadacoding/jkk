@@ -2,7 +2,8 @@
 //! `scripts/gpui-scroll-bench.ps1`。
 //!
 //! 环境变量 `JKK_BENCH`：`graph` 滚提交图，`diff` 滚 diff，`idle` 只重画不滚（对照）。
-//! 结果写进 `JKK_BENCH_OUT`，写完退出。
+//! 开始计帧时建一个 `<JKK_BENCH_OUT>.start`，脚本据此开始采 CPU；结果写进 `JKK_BENCH_OUT`，写完退出。
+//! 量的是相邻两次重画开始的间隔，不是上屏时刻。
 //!
 //! gpui 默认把没有焦点的窗口限到约 30 fps（`WindowOptions::inactive_frame_interval`），测量时关掉，
 //! 否则切走一下窗口就会误以为滚动慢。`unfocused` 记下有多少帧是在没有焦点时画的。
@@ -96,8 +97,12 @@ impl JkkWindow {
         if !window.is_window_active() {
             bench.unfocused += 1;
         }
-        if let Some(last) = bench.last.replace(now) {
-            bench.intervals.push((now - last).as_secs_f64() * 1000.);
+        match bench.last.replace(now) {
+            Some(last) => bench.intervals.push((now - last).as_secs_f64() * 1000.),
+            // 建不出来脚本会等到超时报错
+            None => {
+                let _ = std::fs::write(bench.out.with_extension("json.start"), "");
+            }
         }
         if bench.intervals.len() >= bench.frames {
             let text = report(
@@ -149,7 +154,7 @@ fn report(
         let ix = ((sorted.len().saturating_sub(1)) as f64 * p).round() as usize;
         sorted.get(ix).copied().unwrap_or_default()
     };
-    // 60 Hz 下错过一次刷新至少 33 ms。记下是第几帧，好看它们有没有规律
+    // 60 Hz 下错过一次刷新约 33 ms，计时点有抖动，所以从 25 ms 起算。记下是第几帧，好看它们有没有规律
     let missed: Vec<String> = bench
         .intervals
         .iter()
