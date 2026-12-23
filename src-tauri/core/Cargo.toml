@@ -27,6 +27,15 @@ rusqlite = { version = "0.43", default-features = false, features = ["bundled"] 
 # §6.6.4 陷阱二记录的永久误报。0.21 的依赖只有 memchr（已在树里），
 # rust-version 1.60，低于本 crate 声明的 MSRV。
 roxmltree = "0.21"
+# 按组提交的 L1（语法）与 L2（名字依赖）：在对象层解析拆开后的 Lua / C#（计划
+# 2026-12-20-svn-group-commit-pr2，spec §11 决定 5）。三个版本一起锁：tree-sitter 0.27 的语法 ABI
+# 是 15（最低兼容 13），下面两个语法 crate 生成的都是 ABI 15；版本不配时 `set_language` 报错，
+# 由 tests/svn_group_deps_probe.rs 钉住。构建时用 cc 编 C 语法（cc 已在依赖树里）。
+tree-sitter = "0.27"
+# Lua 语法（按 Lua 5.4 解析，LuaJIT 项目里的 `//`、`<const>` 会漏报；精确检查交给用户配置的 LuaJIT）
+tree-sitter-lua = "0.5"
+# C# 语法（认 `#if` 预处理、BOM、CRLF）
+tree-sitter-c-sharp = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

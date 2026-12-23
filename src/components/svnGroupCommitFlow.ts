@@ -10,6 +10,7 @@ import {
   svnGroupCommitCandidates,
   svnGroupCommitContinue,
   svnGroupCommitPreview,
+  svnSetLuajit,
 } from '../store/repoStore'
 import { needsRetry, type GroupCommitOutcome } from '../engine/svnGroupCommit'
 import type { GroupCommitRequest } from './GroupCommitDialog'
@@ -31,6 +32,8 @@ export interface GroupCommitFlowDeps {
   follow: () => Promise<void>
   /** 没写回的文件的「对比」，见 `GroupCommitRequest.compare`。 */
   compare: GroupCommitRequest['compare']
+  /** 「设置 LuaJIT…」里的「选择…」：系统的选文件框，取消返回 null。 */
+  pickFile: GroupCommitRequest['pickLuajit']
   /** 显示按组提交框（`null` 不会传进来：关框由框自己调 onClose）。 */
   show: (request: GroupCommitRequest) => void
 }
@@ -68,6 +71,8 @@ export function createGroupCommitFlow(d: GroupCommitFlowDeps) {
     },
     follow: d.follow,
     compare: d.compare,
+    setLuajit: (luajit) => svnSetLuajit(d.repoPath, luajit),
+    pickLuajit: d.pickFile,
   })
 
   /** 工具栏「按组提交…」与提交图右键「按组提交「组名」…」。 */

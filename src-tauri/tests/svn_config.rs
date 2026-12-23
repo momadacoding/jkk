@@ -23,6 +23,7 @@ fn ok_config() -> SvnConfig {
         respect_gitignore: false,
         disabled_gitignores: Vec::new(),
         svn_user: None,
+        luajit: None,
     }
 }
 

@@ -62,6 +62,21 @@ pub fn file_url(p: &Path) -> String {
     }
 }
 
+/// 在 `path`（`PATH` 的写法）列出的目录里找 LuaJIT，返回本机形式的绝对路径。
+/// 不借 `sh` 的 `command -v`：Windows 上它给出 `/c/...`，`Command` 起不来。
+pub fn luajit_in(path: &std::ffi::OsStr) -> Option<String> {
+    let name = format!("luajit{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(path)
+        .map(|d| d.join(&name))
+        .find(|p| p.is_absolute() && p.is_file())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// PATH 上的 LuaJIT；没装返回 `None`，用真 LuaJIT 的用例据此跳过。
+pub fn luajit_on_path() -> Option<String> {
+    luajit_in(&std::env::var_os("PATH")?)
+}
+
 impl SvnFixture {
     pub fn path(&self) -> &Path {
         self.dir.path()
@@ -1189,6 +1204,11 @@ pub fn make_junction(link: &Path, target: &Path) -> bool {
 /// 仓库 r1：`Code/A.cs`、`Code/B.cs`，以及白名单外的美术文件 `Art/x.psd`
 /// （§7.2 第 5 条要它：git 不管、update 会碰到的文件）。
 pub fn hybrid_with_colleague() -> SvnFixture {
+    hybrid_with_colleague_exts(&[".cs"])
+}
+
+/// 同 [`hybrid_with_colleague`]，纳入的扩展名可选（按组提交 PR2 的 L1 / L2 要 `.lua`）。
+pub fn hybrid_with_colleague_exts(extensions: &[&str]) -> SvnFixture {
     let dir = TempDir::new().unwrap();
     let root = dir.path().to_path_buf();
     run(&root, "svnadmin", &["create", "repo"]);
@@ -1215,7 +1235,7 @@ pub fn hybrid_with_colleague() -> SvnFixture {
     app_lib::engine::svn_init::init_hybrid(&app_lib::engine::svn_init::InitRequest {
         repo_root: wc.to_string_lossy().to_string(),
         whitelist: vec!["Code/".to_string()],
-        extensions: vec![".cs".to_string()],
+        extensions: extensions.iter().map(|e| e.to_string()).collect(),
     })
     .expect("fixture：初始化混合仓库失败");
     SvnFixture { dir }

@@ -1,19 +1,27 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildGroups,
+  canSubmit,
   commitBlockedReason,
   defaultMessage,
   describeBlocker,
+  describeDependency,
+  describeHint,
   describeOutcome,
+  describeSyntaxIssue,
   needsRetry,
   expectFromPreview,
   groupLabel,
   parseGroup,
   stripGroup,
+  syntaxOkText,
   UNGROUPED,
+  warningKey,
   type Blocker,
   type GroupCandidate,
   type GroupCommitPreview,
+  type NameDependency,
+  type SyntaxIssue,
 } from '@/engine/svnGroupCommit'
 
 const c = (oid: string, summary: string, extra: Partial<GroupCandidate> = {}): GroupCandidate => ({
@@ -162,6 +170,12 @@ describe('commitBlockedReason / expectFromPreview', () => {
       { path: 'Code/A.lua', status: 'A', headBlob: 'x2', targetBlob: 'y2' },
     ],
     blockers: [],
+    warnings: [],
+    hints: [],
+    unchecked: [],
+    syntaxTool: 'treeSitter',
+    syntaxChecked: 2,
+    luajit: null,
   }
 
   it('能提交时没有原因', () => {
@@ -187,7 +201,129 @@ describe('commitBlockedReason / expectFromPreview', () => {
       targetTree: preview.targetTree,
       files: ['Code/main.lua', 'Code/A.lua'],
       message: 'msg',
+      acknowledged: [],
     })
+  })
+
+  const warned: GroupCommitPreview = {
+    ...preview,
+    warnings: [dep({ name: 'NewFromB', usedIn: 'Code/main.lua' }), dep({ name: 'Other', usedIn: 'Code/A.lua' })],
+  }
+
+  it('有警告时没勾不能提交，勾了可以', () => {
+    expect(commitBlockedReason(warned, 1, 'x')).toBe('先确认「可能依赖别的组」')
+    expect(commitBlockedReason(warned, 1, 'x', true)).toBeNull()
+    // 阻断优先于警告
+    expect(commitBlockedReason({ ...warned, blockers: [{ kind: 'noChanges' }] }, 1, 'x', true)).toBe(
+      '先处理「检查」里的问题',
+    )
+  })
+
+  it('勾了：expect 带上全部警告的键；没勾：空', () => {
+    expect(expectFromPreview(['c1'], warned, 'm', true).acknowledged).toEqual([
+      'NewFromB\u0000Code/main.lua',
+      'Other\u0000Code/A.lua',
+    ])
+    expect(expectFromPreview(['c1'], warned, 'm', false).acknowledged).toEqual([])
+  })
+})
+
+function dep(over: Partial<NameDependency> = {}): NameDependency {
+  return {
+    name: 'NewFromB',
+    qualified: 'Util.NewFromB',
+    usedIn: 'Code/main.lua',
+    usedLine: 12,
+    definedIn: 'Code/Util.lua',
+    definedBy: { oid: '5d6e7f8'.padEnd(40, '0'), summary: '[featureB] 工具函数' },
+    elsewhere: 0,
+    ...over,
+  }
+}
+
+describe('L1 / L2 的说法', () => {
+  const preview: GroupCommitPreview = {
+    baselineOid: 'b'.repeat(40),
+    head: 'h'.repeat(40),
+    branch: 'master',
+    targetTree: 't'.repeat(40),
+    files: [{ path: 'Code/main.lua', status: 'M', headBlob: 'x', targetBlob: 'y' }],
+    blockers: [],
+    warnings: [],
+    hints: [],
+    unchecked: [],
+    syntaxTool: 'treeSitter',
+    syntaxChecked: 2,
+    luajit: null,
+  }
+
+  it('语法问题：单行、范围、两种来源', () => {
+    const one: SyntaxIssue = {
+      path: 'Code/main.lua',
+      line: 2,
+      endLine: 2,
+      message: '第 2 行的 function 没有对应的 end',
+      source: 'luajit',
+    }
+    expect(describeSyntaxIssue(one)).toBe('Code/main.lua 第 2 行的 function 没有对应的 end（LuaJIT）')
+    expect(
+      describeSyntaxIssue({
+        ...one,
+        path: 'Code/A.cs',
+        line: 1,
+        endLine: 13,
+        message: '第 1–13 行之间括号或块不配对',
+        source: 'treeSitter',
+      }),
+    ).toBe('Code/A.cs 第 1–13 行之间括号或块不配对（tree-sitter）')
+  })
+
+  it('依赖：有定义它的提交时写提交，没有时写文件', () => {
+    expect(describeDependency(dep())).toBe(
+      'Code/main.lua 第 12 行用了 Util.NewFromB，它在 5d6e7f8「[featureB] 工具函数」里定义',
+    )
+    expect(describeDependency(dep({ definedBy: null }))).toBe(
+      'Code/main.lua 第 12 行用了 Util.NewFromB，它在 Code/Util.lua 里定义',
+    )
+    expect(describeHint(dep({ qualified: 'B:Show', definedIn: 'Code/B.lua', elsewhere: 3, definedBy: null }))).toBe(
+      'Code/main.lua 第 12 行用了 B:Show（Code/B.lua 里有定义），别处另有 3 处同名',
+    )
+  })
+
+  it('warningKey 与后端格式一致（名字 + NUL + 文件）', () => {
+    expect(warningKey(dep())).toBe('NewFromB\u0000Code/main.lua')
+  })
+
+  it('canSubmit：阻断 × 警告已勾的四种组合', () => {
+    const base = { ...preview }
+    const blocked = { ...preview, blockers: [{ kind: 'noChanges' } as const] }
+    const w = { ...preview, warnings: [dep()] }
+    expect(canSubmit(base, false)).toBe(true)
+    expect(canSubmit(blocked, true)).toBe(false)
+    expect(canSubmit(w, false)).toBe(false)
+    expect(canSubmit(w, true)).toBe(true)
+  })
+
+  it('语法通过那一行：没改 .lua / .cs 时不显示', () => {
+    expect(syntaxOkText(preview)).toBe('✓ 语法：2 个文件都能解析（tree-sitter）')
+    expect(syntaxOkText({ ...preview, syntaxTool: 'luajit', syntaxChecked: 1 })).toBe(
+      '✓ 语法：1 个文件都能解析（LuaJIT）',
+    )
+    expect(syntaxOkText({ ...preview, syntaxTool: 'notNeeded' })).toBeNull()
+    // LuaJIT 只查 Lua：有 C# 文件时两个都写
+    expect(
+      syntaxOkText({
+        ...preview,
+        syntaxTool: 'luajit',
+        files: [...preview.files, { path: 'Code/A.CS', status: 'M', headBlob: 'x', targetBlob: 'y' }],
+      }),
+    ).toBe('✓ 语法：2 个文件都能解析（LuaJIT / tree-sitter）')
+  })
+
+  it('语法阻断有它自己的说法', () => {
+    const v = describeBlocker({ kind: 'syntaxError', issues: [] })
+    expect(v.text).toContain('语法：拆开后有文件解析不了')
+    expect(v.files).toEqual([])
   })
 })
 

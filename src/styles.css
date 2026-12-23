@@ -1695,6 +1695,76 @@ body {
   color: #81c784;
 }
 
+/* 按组提交 PR2：L2 的警告与提示、没查成的部分、LuaJIT 设置 */
+.gc-dep-warning {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-left: 3px solid #e0a060;
+  background: rgba(224, 160, 96, 0.08);
+  color: #e0a060;
+}
+
+.gc-dep-warning .dlg-check {
+  margin-top: 4px;
+  color: var(--fg);
+}
+
+.gc-deps {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--fg);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.gc-deps li + li {
+  margin-top: 2px;
+}
+
+.gc-hints {
+  margin-top: 6px;
+}
+
+.gc-unchecked {
+  margin-top: 6px;
+  color: #888;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.gc-luajit {
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.gc-link.gc-inline {
+  display: inline;
+}
+
+.gc-link:disabled {
+  color: #666;
+  cursor: default;
+  text-decoration: none;
+}
+
+.gc-luajit-edit {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.gc-luajit-path {
+  flex: 1 1 240px;
+  min-width: 0;
+  padding: 4px 6px;
+  background: #1e1e1e;
+  border: 1px solid #555;
+  border-radius: 3px;
+  color: var(--fg);
+  font: inherit;
+}
+
 .gc-muted {
   color: #888;
 }

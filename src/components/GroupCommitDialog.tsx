@@ -3,17 +3,25 @@ import { useFocusTrap } from './useFocusTrap'
 import { Reveal } from './Reveal'
 import { toErrorMessage } from '../engine/errors'
 import {
+  ACK_LABEL,
   buildGroups,
   commitBlockedReason,
   defaultMessage,
+  DEPENDENCY_TITLE,
   describeBlocker,
+  describeDependency,
+  describeHint,
   describeOutcome,
+  describeSyntaxIssue,
   expectFromPreview,
   groupLabel,
   NOT_RESTORED_TITLE,
   RETRY_TITLE,
   shortOid,
   stripGroup,
+  syntaxOkText,
+  UNCHECKED_PREFIX,
+  type Blocker,
   type GroupCandidate,
   type GroupCommitExpect,
   type GroupCommitOutcome,
@@ -35,6 +43,10 @@ export interface GroupCommitRequest {
   follow: () => Promise<void>
   /** 没写回的文件的「对比」：分支版本对磁盘。没有可用的工具返回 null，不显示按钮。 */
   compare: (file: string) => { label: string; open: () => Promise<void> } | null
+  /** 保存 LuaJIT 路径：后端校验后返回版本行；空串清除并返回 null。失败抛错（后端的话）。 */
+  setLuajit: (luajit: string) => Promise<string | null>
+  /** 「选择…」：系统的选文件框，取消返回 null。 */
+  pickLuajit: () => Promise<string | null>
 }
 
 type Busy = 'commit' | 'follow' | null
@@ -44,6 +56,11 @@ type Busy = 'commit' | 'follow' | null
  * 后面带「先跟进」的那条要滚很久才看得到。
  */
 const BLOCKER_FILES_SHOWN = 8
+
+/** 阻断下面列的那几行：语法问题按「文件 第几行 …」，其余是文件路径。 */
+function blockerLines(b: Blocker, files: string[]): string[] {
+  return b.kind === 'syntaxError' ? b.issues.map(describeSyntaxIssue) : files
+}
 
 export function GroupCommitDialog({
   request,
@@ -67,6 +84,11 @@ export function GroupCommitDialog({
   const [outcome, setOutcome] = useState<GroupCommitOutcome | null>(request.outcome ?? null)
   // 展开了全部文件的阻断（按在 blockers 里的位置）。重新预检时清空：阻断可能已经换了
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set())
+  // 「我确认没有依赖」。每次重新预检都清空：警告可能变了
+  const [acknowledged, setAcknowledged] = useState(false)
+  const [hintsOpen, setHintsOpen] = useState(false)
+  // LuaJIT 设置行的状态放在框里：保存成功会重新预检，「检查」区在预检回来之前整个收起，状态放在行里会丢
+  const [luajitEdit, setLuajitEdit] = useState<LuajitEdit>(LUAJIT_CLOSED)
   const boxRef = useRef<HTMLDivElement>(null)
   // 只认最后一次预检：勾选点得快时，早发的请求晚回来会盖掉新的
   const previewSeq = useRef(0)
@@ -103,13 +125,19 @@ export function GroupCommitDialog({
     [group, excluded],
   )
   const selectedKey = selected.map((c) => c.oid).join(',')
+  // 保存 LuaJIT 要等几秒，期间可以换组：回来后重新预检的必须是当时选着的，不是点「保存」那一刻的
+  const selectedNow = useRef(selected)
+  selectedNow.current = selected
 
   const runPreview = useCallback(
     (commits: string[]) => {
       const seq = ++previewSeq.current
       setPreview(null)
       setExpanded(new Set())
+      setAcknowledged(false)
       setPreviewError(null)
+      // 「检查」区会重新挂载：上次保存 LuaJIT 的错误留着的话，会再滚过去一次，把新的检查结果滚走
+      setLuajitEdit((e) => (e.error === null ? e : { ...e, error: null }))
       if (commits.length === 0) return
       request
         .preview(commits)
@@ -166,7 +194,7 @@ export function GroupCommitDialog({
     }
   }
 
-  const reason = commitBlockedReason(preview, selected.length, message)
+  const reason = commitBlockedReason(preview, selected.length, message, acknowledged)
   const ready = reason === null && busy === null
 
   const accept = async () => {
@@ -179,6 +207,7 @@ export function GroupCommitDialog({
           selected.map((c) => c.oid),
           preview,
           message,
+          acknowledged,
         ),
       )
       setOutcome(o)
@@ -248,9 +277,10 @@ export function GroupCommitDialog({
                     <ul className="gc-blockers">
                       {preview.blockers.map((b, i) => {
                         const v = describeBlocker(b)
+                        const lines = blockerLines(b, v.files)
                         const all = expanded.has(i)
-                        const shown = all ? v.files : v.files.slice(0, BLOCKER_FILES_SHOWN)
-                        const hidden = v.files.length - shown.length
+                        const shown = all ? lines : lines.slice(0, BLOCKER_FILES_SHOWN)
+                        const hidden = lines.length - shown.length
                         return (
                           <li key={`${b.kind}-${i}`} className="dlg-warning">
                             <div>{v.text}</div>
@@ -266,8 +296,9 @@ export function GroupCommitDialog({
                             )}
                             {shown.length > 0 && (
                               <ul className="gc-files">
-                                {shown.map((f) => (
-                                  <li key={f}>{f}</li>
+                                {/* 语法问题的说法可能重复（同一行两处），key 带上位置 */}
+                                {shown.map((f, k) => (
+                                  <li key={`${k}-${f}`}>{f}</li>
                                 ))}
                               </ul>
                             )}
@@ -284,6 +315,19 @@ export function GroupCommitDialog({
                       })}
                     </ul>
                   )}
+                  <DependencyChecks
+                    preview={preview}
+                    acknowledged={acknowledged}
+                    onAcknowledge={setAcknowledged}
+                    hintsOpen={hintsOpen}
+                    onToggleHints={() => setHintsOpen((v) => !v)}
+                    disabled={busy !== null}
+                    luajitEdit={luajitEdit}
+                    onLuajitEdit={setLuajitEdit}
+                    setLuajit={request.setLuajit}
+                    pickLuajit={request.pickLuajit}
+                    onLuajitSaved={() => runPreview(selectedNow.current.map((c) => c.oid))}
+                  />
                 </>
               )}
 
@@ -374,6 +418,215 @@ export function GroupCommitDialog({
           )}
         </div>
       </div>
+    </div>
+  )
+}
+
+/**
+ * 「检查」区里 L1 通过那一行、L2 的警告与提示、没查成的部分、LuaJIT 设置（计划 2026-12-20 PR2 Task 6）。
+ * 阻断（含 L1 的语法错误）在上面的阻断清单里。
+ */
+function DependencyChecks({
+  preview,
+  acknowledged,
+  onAcknowledge,
+  hintsOpen,
+  onToggleHints,
+  disabled,
+  luajitEdit,
+  onLuajitEdit,
+  setLuajit,
+  pickLuajit,
+  onLuajitSaved,
+}: {
+  preview: GroupCommitPreview
+  acknowledged: boolean
+  onAcknowledge: (v: boolean) => void
+  hintsOpen: boolean
+  onToggleHints: () => void
+  disabled: boolean
+  luajitEdit: LuajitEdit
+  onLuajitEdit: (e: LuajitEdit) => void
+  setLuajit: GroupCommitRequest['setLuajit']
+  pickLuajit: GroupCommitRequest['pickLuajit']
+  onLuajitSaved: () => void
+}) {
+  const syntaxBlocked = preview.blockers.some((b) => b.kind === 'syntaxError')
+  const ok = syntaxBlocked ? null : syntaxOkText(preview)
+  const showTool = preview.syntaxTool !== 'notNeeded' || preview.luajit !== null
+  return (
+    <>
+      {ok && <div className="gc-ok">{ok}</div>}
+      {preview.warnings.length > 0 && (
+        <div className="gc-dep-warning" role="group" aria-label={DEPENDENCY_TITLE}>
+          <div>
+            ⚠ {DEPENDENCY_TITLE}（{preview.warnings.length}）
+          </div>
+          <ul className="gc-deps">
+            {preview.warnings.map((w) => (
+              <li key={`${w.name}\u0000${w.usedIn}`}>{describeDependency(w)}</li>
+            ))}
+          </ul>
+          <label className="dlg-check">
+            <input
+              type="checkbox"
+              checked={acknowledged}
+              disabled={disabled}
+              onChange={(e) => onAcknowledge(e.target.checked)}
+            />
+            {ACK_LABEL}
+          </label>
+        </div>
+      )}
+      {preview.hints.length > 0 && (
+        <div className="gc-hints">
+          <button className="gc-link" aria-expanded={hintsOpen} onClick={onToggleHints}>
+            {hintsOpen ? '▾' : '▸'} 另有 {preview.hints.length} 处同名，多半无关
+          </button>
+          {hintsOpen && (
+            <ul className="gc-deps">
+              {preview.hints.map((h) => (
+                <li key={`${h.name}\u0000${h.usedIn}`}>{describeHint(h)}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {preview.unchecked.map((u, i) => (
+        <div key={`${u.layer}-${i}`} className="gc-unchecked">
+          {UNCHECKED_PREFIX}
+          {u.reason}
+          {u.files.length > 0 && (
+            <ul className="gc-files">
+              {u.files.map((f) => (
+                <li key={f}>{f}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ))}
+      {showTool && (
+        <LuajitSetting
+          current={preview.luajit}
+          disabled={disabled}
+          edit={luajitEdit}
+          onEdit={onLuajitEdit}
+          setLuajit={setLuajit}
+          pickLuajit={pickLuajit}
+          onSaved={onLuajitSaved}
+        />
+      )}
+    </>
+  )
+}
+
+/** LuaJIT 设置行的状态（见框里 `luajitEdit` 的注释）。 */
+interface LuajitEdit {
+  open: boolean
+  path: string
+  saving: boolean
+  error: string | null
+  /** 保存成功后后端返回的版本行。 */
+  version: string | null
+}
+
+const LUAJIT_CLOSED: LuajitEdit = { open: false, path: '', saving: false, error: null, version: null }
+
+/** 「语法用 … 查 · 设置 LuaJIT…」，点开后在同一位置展开一行路径设置。 */
+function LuajitSetting({
+  current,
+  disabled,
+  edit,
+  onEdit,
+  setLuajit,
+  pickLuajit,
+  onSaved,
+}: {
+  current: string | null
+  disabled: boolean
+  edit: LuajitEdit
+  onEdit: (e: LuajitEdit) => void
+  setLuajit: GroupCommitRequest['setLuajit']
+  pickLuajit: GroupCommitRequest['pickLuajit']
+  onSaved: () => void
+}) {
+  const off = disabled || edit.saving
+  // 异步回来时拿最新的状态改，不用闭包里那一份
+  const latest = useRef(edit)
+  latest.current = edit
+  const patch = (p: Partial<LuajitEdit>) => onEdit({ ...latest.current, ...p })
+
+  const save = async (value: string) => {
+    patch({ saving: true, error: null, version: null })
+    try {
+      const v = await setLuajit(value)
+      patch({ saving: false, version: v, path: v === null ? '' : latest.current.path })
+      onSaved()
+    } catch (err) {
+      patch({ saving: false, error: toErrorMessage(err) })
+    }
+  }
+
+  return (
+    <div className="gc-luajit">
+      <div className="gc-muted">
+        {current ? `语法用 LuaJIT 查（${current}）` : '语法用 tree-sitter 查'}
+        {' · '}
+        <button
+          className="gc-link gc-inline"
+          disabled={off}
+          onClick={() =>
+            onEdit(edit.open ? LUAJIT_CLOSED : { ...LUAJIT_CLOSED, open: true, path: current ?? '' })
+          }
+        >
+          {current ? '更改 LuaJIT…' : '设置 LuaJIT…'}
+        </button>
+      </div>
+      {edit.open && (
+        <>
+          <div className="gc-luajit-edit">
+            <input
+              className="gc-luajit-path"
+              aria-label="LuaJIT 路径"
+              value={edit.path}
+              disabled={off}
+              placeholder="luajit 可执行文件的完整路径"
+              onChange={(e) => patch({ path: e.target.value })}
+            />
+            <button
+              disabled={off}
+              onClick={() => {
+                patch({ error: null })
+                pickLuajit()
+                  .then((p) => {
+                    if (p !== null) patch({ path: p })
+                  })
+                  .catch((err) => patch({ error: toErrorMessage(err) }))
+              }}
+            >
+              选择…
+            </button>
+            <button
+              className="primary"
+              disabled={off || edit.path.trim() === ''}
+              onClick={() => void save(edit.path)}
+            >
+              {edit.saving ? '正在检查…' : '保存'}
+            </button>
+            {current && (
+              <button disabled={off} onClick={() => void save('')}>
+                清除
+              </button>
+            )}
+          </div>
+          {edit.version && <div className="gc-ok">{edit.version}</div>}
+          {/* 上面有警告、提示时设置行常停在可视区底边，错误不滚过来就看不到 */}
+          {edit.error && <Reveal className="dlg-warning">{edit.error}</Reveal>}
+          <div className="dlg-note">
+            只在项目运行在 LuaJIT 上时设置：jkk 不会自己用 PATH 上的 luajit，Lua 5.3 起的写法会被它判成错误。
+          </div>
+        </>
+      )}
     </div>
   )
 }
