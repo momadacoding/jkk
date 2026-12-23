@@ -56,7 +56,7 @@ function Measure-Scroll([string]$k) {
         if (-not (Test-Path $out)) { throw "$k 没有写出结果（退出码 $($p.ExitCode)）" }
         Assert-Unlocked
         $r = Get-Content $out -Raw | ConvertFrom-Json
-        # 没滚起来或滚到底时仍会每帧重画，数字好看但不算数。每帧滚 40 px，diff 每帧约两行
+        # 没滚起来或滚到底时仍会每帧重画，数字好看但不算数。每帧滚 40 px，diff 每帧至少一行多（分栏约两行）
         if ($k -eq 'graph' -and [Math]::Abs($r.graph_offset) -lt $Frames * 40 * 0.95) { throw "提交图没有一直在滚：$($r.graph_offset) px" }
         if ($k -eq 'diff' -and $r.diff_top -lt $Frames) { throw "diff 没有一直在滚：顶上是第 $($r.diff_top) 行" }
         "{0}: cpu/帧={1:N2}ms 内存={2:N0}MB" -f $k, (($c1 - $c0) / $sec / 60), $ws
