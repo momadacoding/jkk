@@ -68,6 +68,8 @@ enum Pane {
 pub struct DetailView {
     repo: String,
     commit: Option<CommitNode>,
+    /// 刚才看的提交已经不在图上，空面板里要说明
+    gone: bool,
     branch: Option<String>,
     tz: TimeZone,
     tab: Tab,
@@ -111,6 +113,7 @@ impl DetailView {
         DetailView {
             repo: String::new(),
             commit: None,
+            gone: false,
             branch: None,
             tz,
             tab: Tab::Commit,
@@ -155,6 +158,7 @@ impl DetailView {
         let id = commit.id.clone();
         self.repo = repo.clone();
         self.commit = Some(commit);
+        self.gone = false;
         self.branch = branch;
         self.message = None;
         self.changes = Changes::Loading;
@@ -190,6 +194,24 @@ impl DetailView {
             }
         }));
         self.read_changes(cx);
+    }
+
+    /// 看的提交不在图上了。标签页、目录展开和看的文件留着，接着点改写后的提交时还用得上。
+    pub fn deselect(&mut self, cx: &mut Context<Self>) {
+        self.commit = None;
+        self.gone = true;
+        self.message_task = None;
+        self.changes_task = None;
+        self.file_task = None;
+        cx.notify();
+    }
+
+    /// 刷新后这个提交可能换了分支。
+    pub fn set_branch(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
+        if self.branch != branch {
+            self.branch = branch;
+            cx.notify();
+        }
     }
 
     /// 按当前的开关读这个提交的改动。读完之前，已经显示的内容留在原处。
@@ -938,7 +960,11 @@ impl Render for DetailView {
             .overflow_hidden()
             .bg(rgb(theme::BG));
         let Some(commit) = self.commit.clone() else {
-            return root.child(note("点一个提交，查看它的说明和改动"));
+            return root.child(note(if self.gone {
+                "刚才看的提交已经不在图上了（可能被改写，或所在的分支已删除）。点一个提交继续看"
+            } else {
+                "点一个提交，查看它的说明和改动"
+            }));
         };
         let changes_label = match &self.changes {
             Changes::Ready(l) if !l.data.files.is_empty() => {

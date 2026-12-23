@@ -11,6 +11,8 @@ serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 git2 = "0.20"
+# 监听仓库变化（engine::repo_watch），Tauri 应用与 GPUI 前端共用
+notify = "7"
 # 只读查询 svn 工作副本的 wc.db（找被 `--set-depth=exclude` 掉的节点），代替跟进体检里那条
 # `svn info -R`：后者在 2 万文件的 fixture 上要 0.75–1.9 s，还与体检的 `svn diff` 抢 wc.db 的锁。
 # 只认格式号 31，其余退回 svn（engine::svn_wcdb）。`bundled`：Windows 上没有可以链接、版本
