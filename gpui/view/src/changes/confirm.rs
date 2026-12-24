@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use jkk_core::engine::conflicts::{ConflictCase, ConflictInfo};
 use jkk_core::engine::diff::{FileChange, StatusData};
+use jkk_core::engine::ops::DiscardPlan;
 
 use super::selection::Section;
 
@@ -79,53 +80,73 @@ pub fn stage_conflicts(
     })
 }
 
-/// 要丢弃的文件和确认框。
+/// 要丢弃的文件、会对它们做什么、确认框怎么说。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Discard {
-    /// 还在这个区里的文件，顺序同列表
     pub files: Vec<String>,
+    pub plan: DiscardPlan,
     pub confirm: Confirm,
 }
 
-/// 丢弃之前问什么。移植自 `src/engine/discardConfirm.ts` 的 `describeDiscard`。
-///
-/// `Ok(None)`：没有可丢弃的，已经不在这个区里的路径会剔掉。`Err`：不能丢弃的原因。
-/// 清单不截断：这一步撤不回来，要能看全会动到哪些文件。
-pub fn discard(
+/// 选中的里面真正能丢弃的文件，顺序同列表。已经不在这个区里的路径会剔掉，所以可能是空的。
+/// `Err`：不能丢弃的原因。
+pub fn discard_targets(
     paths: &[String],
     section: Section,
     status: &StatusData,
-) -> Result<Option<Discard>, String> {
+) -> Result<Vec<String>, String> {
     let picked: HashSet<&str> = paths.iter().map(String::as_str).collect();
-    let (listed_here, staged) = match section {
-        Section::Unstaged => (&status.unstaged, false),
-        Section::Staged => (&status.staged, true),
+    let listed_here = match section {
+        Section::Unstaged => &status.unstaged,
+        Section::Staged => &status.staged,
     };
-    let targets: Vec<&FileChange> = listed_here
-        .iter()
-        .filter(|f| picked.contains(f.path.as_str()))
-        .collect();
-    if targets.is_empty() {
-        return Ok(None);
+    let mut files = Vec::new();
+    let mut conflicted = 0;
+    for f in listed_here {
+        // 整个独立的 git 仓库只占一行，路径带斜杠。丢弃它等于连历史一起删掉
+        if let Some(dir) = f.path.strip_suffix('/') {
+            if picked.contains(dir) || picked.contains(f.path.as_str()) {
+                return Err(format!(
+                    "没有丢弃任何文件。「{dir}」是一个独立的 git 仓库，丢弃会连它的历史一起删掉。要删的话，请在资源管理器里删"
+                ));
+            }
+        }
+        if picked.contains(f.path.as_str()) {
+            conflicted += usize::from(f.status == "conflicted");
+            files.push(f.path.clone());
+        }
     }
-    let conflicted = targets.iter().filter(|f| f.status == "conflicted").count();
     if conflicted > 0 {
         // git 会整批拒绝，什么都不动，但只说一句英文
         return Err(format!(
             "选中的有 {conflicted} 个冲突文件，不能丢弃。先解决冲突，或者不选它们"
         ));
     }
-    // Unstaged 里的新增就是未跟踪文件；Staged 里的新增 HEAD 里也没有，引擎会把它从磁盘删掉。
-    // 两种都没有可以恢复的版本
-    let is_new = |f: &&FileChange| matches!(f.status.as_str(), "added" | "renamed" | "copied");
-    let (gone, kept): (Vec<&FileChange>, Vec<&FileChange>) =
-        targets.iter().partition(|f| is_new(f));
-    let names = |files: &[&FileChange]| files.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
-    let list = |heading: String, files: &[String]| {
-        let files: Vec<&str> = files.iter().map(String::as_str).collect();
-        listed(&heading, &files)
-    };
-    let (gone, kept) = (names(&gone), names(&kept));
+    Ok(files)
+}
+
+/// 丢弃之前问什么。移植自 `src/engine/discardConfirm.ts` 的 `describeDiscard`，但能不能恢复
+/// 以引擎的 `plan` 为准，不看列表里的状态：`git add -N` 的文件在列表里也是「修改」，
+/// 暂存区里却没有它的内容。
+///
+/// 清单不截断：这一步撤不回来，要能看全会动到哪些文件。
+pub fn describe_discard(
+    files: Vec<String>,
+    plan: DiscardPlan,
+    section: Section,
+    status: &StatusData,
+) -> Discard {
+    let staged = section == Section::Staged;
+    let gone_set: HashSet<&str> = plan
+        .remove
+        .iter()
+        .chain(&plan.unlink)
+        .map(String::as_str)
+        .collect();
+    let (gone, kept): (Vec<&str>, Vec<&str>) = files
+        .iter()
+        .map(String::as_str)
+        .partition(|f| gone_set.contains(f));
 
     // 代价写在第一行：清单长的时候红字在最下面，而按钮不滚动也点得到
     let mut parts = vec![if gone.is_empty() {
@@ -137,14 +158,16 @@ pub fn discard(
         )
     }];
     if staged {
-        let also: HashSet<&str> = status.unstaged.iter().map(|f| f.path.as_str()).collect();
-        let both = targets
+        let edited: HashSet<&str> = status
+            .unstaged
             .iter()
-            .filter(|f| also.contains(f.path.as_str()))
-            .count();
+            .map(|f| f.path.as_str())
+            .chain(plan.overwritten.iter().map(String::as_str))
+            .collect();
+        let both = kept.iter().filter(|f| edited.contains(*f)).count();
         if both > 0 {
             parts.push(format!(
-                "其中 {both} 个文件还有没暂存的改动，会一起丢掉。只想移出暂存区的话，用 Unstage。"
+                "其中 {both} 个文件在磁盘上还有没暂存的内容，会一起丢掉。只想移出暂存区的话，用 Unstage。"
             ));
         }
     }
@@ -154,18 +177,23 @@ pub fn discard(
         } else {
             "暂存区的内容"
         };
-        parts.push(list(format!("恢复到{target}（{}）：", kept.len()), &kept));
+        parts.push(listed(
+            &format!("恢复到{target}（{}）：", kept.len()),
+            &kept,
+        ));
     }
-    Ok(Some(Discard {
-        files: targets.iter().map(|f| f.path.clone()).collect(),
-        confirm: Confirm {
-            title: "Discard changes".to_string(),
-            message: parts.join("\n\n"),
-            warning: (!gone.is_empty())
-                .then(|| list(format!("永久删除，无法恢复（{}）：", gone.len()), &gone)),
-            ok: "Discard",
-        },
-    }))
+    let confirm = Confirm {
+        title: "Discard changes".to_string(),
+        message: parts.join("\n\n"),
+        warning: (!gone.is_empty())
+            .then(|| listed(&format!("永久删除，无法恢复（{}）：", gone.len()), &gone)),
+        ok: "Discard",
+    };
+    Discard {
+        files,
+        plan,
+        confirm,
+    }
 }
 
 fn listed(heading: &str, paths: &[&str]) -> String {
@@ -260,104 +288,107 @@ mod tests {
         StatusData { unstaged, staged }
     }
 
-    fn drop(paths: &[&str], section: Section, status: &StatusData) -> Option<Discard> {
-        let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
-        discard(&paths, section, status).expect("可以丢弃")
+    fn v(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
     }
 
     #[test]
     fn files_that_cannot_come_back_are_listed_apart_and_announced_first() {
-        let s = status(
-            vec![
-                change("Code/A.cs", "modified"),
-                change("Code/D.cs", "deleted"),
-                change("Code/New.cs", "added"),
-            ],
-            vec![],
-        );
-        let d = drop(
-            &["Code/New.cs", "Code/A.cs", "Code/D.cs"],
-            Section::Unstaged,
-            &s,
-        )
-        .expect("要确认");
-        assert_eq!(d.files, ["Code/A.cs", "Code/D.cs", "Code/New.cs"]);
-        let c = d.confirm;
+        let s = status(vec![], vec![]);
+        // 列表里都可以是「修改」，能不能恢复只看引擎的计划
+        let plan = DiscardPlan {
+            restore: v(&["Code/A.cs", "Code/D.cs"]),
+            remove: v(&["Code/N.cs"]),
+            unlink: v(&["Code/New.cs"]),
+            ..Default::default()
+        };
+        let files = v(&["Code/A.cs", "Code/D.cs", "Code/N.cs", "Code/New.cs"]);
+        let c = describe_discard(files, plan, Section::Unstaged, &s).confirm;
         let first = c.message.lines().next().expect("有首行");
-        assert!(first.contains("1 个新文件会永久删除"));
-        assert!(c.message.contains("恢复到暂存区的内容（2）：\n  Code/A.cs"));
-        assert!(!c.message.contains("Code/New.cs"));
+        assert!(first.contains("2 个新文件会永久删除"));
+        assert!(c
+            .message
+            .contains("恢复到暂存区的内容（2）：\n  Code/A.cs\n  Code/D.cs"));
+        assert!(!c.message.contains("Code/N"));
         assert_eq!(
             c.warning.as_deref(),
-            Some("永久删除，无法恢复（1）：\n  Code/New.cs")
+            Some("永久删除，无法恢复（2）：\n  Code/N.cs\n  Code/New.cs")
         );
 
-        let c = drop(&["Code/A.cs"], Section::Unstaged, &s)
-            .expect("要确认")
-            .confirm;
+        let restore = DiscardPlan {
+            restore: v(&["a"]),
+            ..Default::default()
+        };
+        let c = describe_discard(v(&["a"]), restore, Section::Unstaged, &s).confirm;
         assert!(c.warning.is_none() && !c.message.contains("永久删除"));
-        let c = drop(&["Code/New.cs"], Section::Unstaged, &s)
-            .expect("要确认")
-            .confirm;
+        let gone = DiscardPlan {
+            unlink: v(&["a"]),
+            ..Default::default()
+        };
+        let c = describe_discard(v(&["a"]), gone, Section::Unstaged, &s).confirm;
         assert!(!c.message.contains("恢复到"));
     }
 
     #[test]
-    fn a_new_file_in_staged_is_deleted_from_disk_so_it_says_so() {
+    fn staged_discard_mentions_content_that_only_exists_on_disk() {
+        let s = status(vec![change("both.cs", "modified")], vec![]);
+        let say = |file: &str, overwritten: &[&str]| {
+            let plan = DiscardPlan {
+                restore: v(&[file]),
+                overwritten: v(overwritten),
+                ..Default::default()
+            };
+            describe_discard(v(&[file]), plan, Section::Staged, &s)
+                .confirm
+                .message
+        };
+        assert!(say("a.cs", &[]).contains("恢复到 HEAD（1）：\n  a.cs"));
+        assert!(!say("a.cs", &[]).contains("没暂存"));
+        assert!(say("both.cs", &[]).contains("1 个文件在磁盘上还有没暂存的内容"));
+        // 被忽略的文件不在 Unstaged 里，靠计划说出来
+        assert!(say("ignored.cs", &["ignored.cs"]).contains("1 个文件在磁盘上"));
+    }
+
+    #[test]
+    fn only_files_still_in_the_section_are_targets() {
         let s = status(
-            vec![change("both.cs", "modified")],
-            vec![
-                change("both.cs", "modified"),
-                change("a.cs", "modified"),
-                change("new.cs", "added"),
-            ],
+            vec![change("a", "modified"), change("b", "added")],
+            vec![change("s", "modified")],
         );
-        let c = drop(&["a.cs", "new.cs"], Section::Staged, &s)
-            .expect("要确认")
-            .confirm;
-        assert!(c.message.contains("恢复到 HEAD（1）：\n  a.cs"));
-        assert!(!c.message.contains("没暂存"));
-        assert!(c.warning.is_some_and(|w| w.contains("new.cs")));
-        let c = drop(&["both.cs"], Section::Staged, &s)
-            .expect("要确认")
-            .confirm;
-        assert!(c.message.contains("1 个文件还有没暂存的改动"));
-    }
-
-    #[test]
-    fn nothing_left_to_discard_asks_nothing() {
-        let s = status(vec![change("a", "modified")], vec![change("s", "modified")]);
-        assert_eq!(drop(&[], Section::Unstaged, &s), None);
+        let t = |paths: &[&str]| discard_targets(&v(paths), Section::Unstaged, &s);
+        assert_eq!(t(&[]), Ok(vec![]));
         // 选中之后在外面被暂存或还原了
-        assert_eq!(drop(&["gone", "s"], Section::Unstaged, &s), None);
-        let left = drop(&["gone", "a"], Section::Unstaged, &s).expect("要确认");
-        assert_eq!(left.files, ["a"]);
+        assert_eq!(t(&["gone", "s"]), Ok(vec![]));
+        assert_eq!(t(&["b", "gone", "a"]), Ok(v(&["a", "b"])));
     }
 
     #[test]
-    fn conflicted_files_refuse_the_whole_batch() {
+    fn conflicts_and_nested_repositories_refuse_the_whole_batch() {
         let s = status(
-            vec![change("c", "conflicted"), change("a", "modified")],
+            vec![
+                change("c", "conflicted"),
+                change("a", "modified"),
+                change("nested/", "added"),
+            ],
             vec![],
         );
-        let paths = ["a".to_string(), "c".to_string()];
-        let why = discard(&paths, Section::Unstaged, &s).expect_err("不能丢弃");
-        assert!(why.contains("1 个冲突文件"));
+        let why = |paths: &[&str]| {
+            discard_targets(&v(paths), Section::Unstaged, &s).expect_err("不能丢弃")
+        };
+        assert!(why(&["a", "c"]).contains("1 个冲突文件"));
+        assert!(why(&["a", "nested"]).contains("独立的 git 仓库"));
+        assert!(why(&["nested/"]).contains("独立的 git 仓库"));
     }
 
     #[test]
     fn the_list_is_never_cut_short() {
-        let many: Vec<FileChange> = (0..500)
-            .map(|i| {
-                change(
-                    &format!("F{i}.cs"),
-                    if i < 250 { "added" } else { "modified" },
-                )
-            })
-            .collect();
-        let all: Vec<String> = many.iter().map(|f| f.path.clone()).collect();
-        let d = discard(&all, Section::Unstaged, &status(many, vec![]));
-        let c = d.expect("可以").expect("要确认").confirm;
+        let all: Vec<String> = (0..500).map(|i| format!("F{i}.cs")).collect();
+        let plan = DiscardPlan {
+            unlink: all[..250].to_vec(),
+            restore: all[250..].to_vec(),
+            ..Default::default()
+        };
+        let c = describe_discard(all, plan, Section::Unstaged, &status(vec![], vec![])).confirm;
         assert!(c.message.contains("F499.cs"));
         assert!(c.warning.is_some_and(|w| w.contains("F249.cs")));
     }

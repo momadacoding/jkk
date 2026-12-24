@@ -511,3 +511,118 @@ fn a_locked_untracked_file_reports_which_ones_were_already_deleted() {
     assert!(!dir.path().join("first.png").exists());
     assert!(dir.path().join("locked.png").exists());
 }
+
+fn read(dir: &TempDir, file: &str) -> String {
+    fs::read_to_string(dir.path().join(file)).unwrap()
+}
+
+fn plan(dir: &TempDir, file: &str, staged: bool) -> app_lib::engine::ops::DiscardPlan {
+    app_lib::engine::ops::discard_plan(&p(dir), &[file.to_string()], staged).unwrap()
+}
+
+/// 被拒绝，而且什么都没动。
+fn assert_blocked(dir: &TempDir, files: &[&str], staged: bool) {
+    let before = git_out(dir.path(), &["status", "--porcelain", "-uall"]);
+    let files = files.iter().map(|f| f.to_string()).collect();
+    let e = ops::discard(p(dir), files, staged).unwrap_err();
+    assert_eq!(e.code, "discard_blocked", "{}", e.message);
+    let after = git_out(dir.path(), &["status", "--porcelain", "-uall"]);
+    assert_eq!(before, after);
+}
+
+#[test]
+fn an_intent_to_add_file_is_removed_not_emptied() {
+    // 暂存区里只有名字：checkout 会把内容清空，还报成功
+    for staged in [false, true] {
+        let dir = repo();
+        fs::write(dir.path().join("n.txt"), "NEW\n").unwrap();
+        run_git(dir.path(), &["add", "-N", "n.txt"]);
+        assert_eq!(plan(&dir, "n.txt", staged).remove, ["n.txt"]);
+        ops::discard(p(&dir), vec!["n.txt".into()], staged).unwrap();
+        assert!(!dir.path().join("n.txt").exists());
+        assert_eq!(git_out(dir.path(), &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn discarding_a_staged_untracking_restores_the_file() {
+    // git rm --cached：文件还在磁盘上，算未跟踪；HEAD 里有它，不能删
+    for ignored in [false, true] {
+        let dir = repo();
+        run_git(dir.path(), &["rm", "-q", "--cached", "tracked.txt"]);
+        fs::write(dir.path().join("tracked.txt"), "MY EDIT\n").unwrap();
+        if ignored {
+            fs::write(dir.path().join(".git/info/exclude"), "tracked.txt\n").unwrap();
+        }
+        let plan = plan(&dir, "tracked.txt", true);
+        assert_eq!(plan.restore, ["tracked.txt"]);
+        assert_eq!(plan.overwritten, ["tracked.txt"], "本地内容会丢，要说出来");
+        ops::discard(p(&dir), vec!["tracked.txt".into()], true).unwrap();
+        assert_eq!(read(&dir, "tracked.txt"), "original\n");
+        assert_eq!(git_out(dir.path(), &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn a_plain_staged_deletion_overwrites_nothing() {
+    let dir = repo();
+    run_git(dir.path(), &["rm", "-q", "tracked.txt"]);
+    assert!(plan(&dir, "tracked.txt", true).overwritten.is_empty());
+    ops::discard(p(&dir), vec!["tracked.txt".into()], true).unwrap();
+    assert_eq!(read(&dir, "tracked.txt"), "original\n");
+}
+
+#[test]
+fn a_file_replaced_by_a_directory_does_not_wipe_the_directory() {
+    for staged in [false, true] {
+        let dir = repo();
+        fs::remove_file(dir.path().join("tracked.txt")).unwrap();
+        if staged {
+            run_git(dir.path(), &["add", "-A"]);
+        }
+        fs::create_dir(dir.path().join("tracked.txt")).unwrap();
+        // 空目录挡不住
+        assert_eq!(plan(&dir, "tracked.txt", staged).restore, ["tracked.txt"]);
+        fs::write(dir.path().join("tracked.txt/x.txt"), "precious").unwrap();
+        assert_blocked(&dir, &["tracked.txt"], staged);
+        assert_eq!(read(&dir, "tracked.txt/x.txt"), "precious");
+    }
+}
+
+#[test]
+fn a_directory_replaced_by_a_file_does_not_delete_the_file() {
+    let dir = repo();
+    fs::create_dir(dir.path().join("dir")).unwrap();
+    fs::write(dir.path().join("dir/x"), "x").unwrap();
+    run_git(dir.path(), &["add", "-A"]);
+    run_git(dir.path(), &["commit", "-m", "c2"]);
+    fs::remove_dir_all(dir.path().join("dir")).unwrap();
+    fs::write(dir.path().join("dir"), "precious").unwrap();
+    assert_blocked(&dir, &["dir/x"], false);
+    assert_eq!(read(&dir, "dir"), "precious");
+}
+
+#[test]
+fn a_case_only_rename_does_not_lose_the_shared_file() {
+    let dir = repo();
+    if git_out(
+        dir.path(),
+        &["config", "--default", "false", "core.ignorecase"],
+    ) != "true"
+    {
+        return; // 大小写敏感的磁盘上本来就是两个文件
+    }
+    run_git(dir.path(), &["mv", "tracked.txt", "Tracked.txt"]);
+    fs::write(dir.path().join("Tracked.txt"), "EDIT\n").unwrap();
+    assert_blocked(&dir, &["tracked.txt"], true);
+    assert_blocked(&dir, &["tracked.txt", "Tracked.txt"], true);
+    assert_eq!(read(&dir, "Tracked.txt"), "EDIT\n");
+}
+
+#[test]
+fn an_empty_plan_touches_nothing() {
+    let dir = repo();
+    fs::write(dir.path().join("tracked.txt"), "messed up\n").unwrap();
+    let plan = app_lib::engine::ops::discard_plan(&p(&dir), &[], false).unwrap();
+    assert_eq!(plan, Default::default());
+}

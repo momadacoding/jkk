@@ -87,6 +87,8 @@ pub struct LocalChanges {
     sections: [SectionView; 2],
     /// 按住拖动的起点
     drag: Option<(Section, String)>,
+    /// 正在算丢弃会做什么，确认框还没弹出来
+    planning: bool,
     /// 上一次单击的行。两次点击之间列表可能刷新过，双击要确认点的是同一行
     last_click: Option<(Section, String)>,
     /// 看不见时不读 diff
@@ -182,6 +184,7 @@ impl LocalChanges {
             selection: Selection::default(),
             sections: [section(cx), section(cx)],
             drag: None,
+            planning: false,
             last_click: None,
             visible: false,
             too_soon: None,

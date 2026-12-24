@@ -1,7 +1,7 @@
 //! 对文件动手的入口：右键菜单、Delete 键、确认框，以及交给后台的那一步。
 //!
 //! 丢弃会删掉用户的改动，撤不回来。所以每条路都先过 [`LocalChanges::discard`] 的确认框，
-//! 真正动手前再对一遍：确认框开着时文件可能又变了，用户答应的只是框里写的那些。
+//! 真正动手前再算一遍会发生什么：和框里写的不一样，就什么都不做。
 
 use std::rc::Rc;
 
@@ -10,6 +10,7 @@ use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
+use jkk_core::engine::ops::{discard_plan, DiscardPlan};
 use jkk_core::error::GitError;
 use jkk_core::vcs;
 use jkk_view::changes::confirm::{self, Confirm, Discard};
@@ -20,6 +21,8 @@ use crate::theme;
 
 /// 清单超过这么多行就只画看得见的，否则几万个文件的确认框要卡很久才弹出来。
 const PLAIN_LINES: usize = 200;
+
+const CHANGED: &str = "没有丢弃任何文件。这些文件刚刚又变了，请重新丢弃一次";
 
 /// 一次写操作。路径都是文件，文件夹已经展开。
 #[derive(Clone)]
@@ -41,7 +44,7 @@ impl Action {
     pub(super) fn run(&self, repo: &str) -> Result<(), GitError> {
         match self {
             Action::Move(section, paths) => write_index(repo, *section, paths),
-            Action::Discard(section, d) => discard_files(repo, *section, &d.files),
+            Action::Discard(section, d) => discard_files(repo, *section, &d.files, &d.plan),
         }
     }
 }
@@ -51,12 +54,18 @@ pub(super) fn discard_files(
     repo: &str,
     section: Section,
     paths: &[String],
+    shown: &DiscardPlan,
 ) -> Result<(), GitError> {
     // 空路径在 git 里是「全部」。引擎也拦，这里不靠它
     if paths.is_empty() {
         return Ok(());
     }
-    vcs::backend_for(repo)?.discard(paths, section == Section::Staged)
+    let staged = section == Section::Staged;
+    // 用户答应的是框里写的那些：磁盘上又变了，就什么都不做
+    if discard_plan(repo, paths, staged)? != *shown {
+        return Err(GitError::new("discard_changed", CHANGED));
+    }
+    vcs::backend_for(repo)?.discard(paths, staged)
 }
 
 impl LocalChanges {
@@ -75,6 +84,7 @@ impl LocalChanges {
         self.discard(section, &paths, window, cx);
     }
 
+    /// 先让引擎算出会发生什么，再弹确认框。
     fn discard(
         &mut self,
         section: Section,
@@ -82,20 +92,57 @@ impl LocalChanges {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || self.too_busy(section, cx) {
+        // 正在算上一次的：再按 Delete 不能叠出第二个框
+        if self.planning || paths.is_empty() || self.too_busy(section, cx) {
             return;
         }
-        let Some(loaded) = &self.loaded else { return };
-        match confirm::discard(paths, section, &loaded.status) {
-            Ok(Some(d)) => {
-                self.ask(d.confirm.clone(), Action::Discard(section, d), window, cx);
-            }
-            Ok(None) => {}
-            Err(why) => {
-                self.write_error = Some(why);
-                cx.notify();
-            }
-        }
+        let (Some(repo), Some(loaded)) = (self.sync.repo().map(str::to_string), &self.loaded)
+        else {
+            return;
+        };
+        let files = match confirm::discard_targets(paths, section, &loaded.status) {
+            Ok(files) if files.is_empty() => return,
+            Ok(files) => files,
+            Err(why) => return self.refuse(why, cx),
+        };
+        self.planning = true;
+        let session = self.sync.session();
+        let asked = files.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { discard_plan(&repo, &asked, section == Section::Staged) });
+        cx.spawn_in(window, async move |this, cx| {
+            let plan = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.planning = false;
+                if this.sync.session() != session || this.too_busy(section, cx) {
+                    return;
+                }
+                match plan {
+                    Err(e) => this.refuse(e.message, cx),
+                    Ok(_) if !this.still_listed(section, &files) => {
+                        this.refuse(CHANGED.to_string(), cx);
+                    }
+                    Ok(plan) => {
+                        let Some(loaded) = &this.loaded else { return };
+                        let d = confirm::describe_discard(files, plan, section, &loaded.status);
+                        this.ask(d.confirm.clone(), Action::Discard(section, d), window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refuse(&mut self, why: String, cx: &mut Context<Self>) {
+        self.write_error = Some(why);
+        cx.notify();
+    }
+
+    fn still_listed(&self, section: Section, files: &[String]) -> bool {
+        self.loaded.as_ref().is_some_and(|l| {
+            confirm::discard_targets(files, section, &l.status).is_ok_and(|now| now == files)
+        })
     }
 
     /// 上一次写操作还没完：在区头说一声，不排队。
@@ -109,17 +156,13 @@ impl LocalChanges {
     }
 
     /// 在确认框里点了继续。
-    fn confirmed(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirmed(&mut self, action: Action, cx: &mut Context<Self>) {
         if self.too_busy(action.target().0, cx) {
             return;
         }
-        if let (Action::Discard(section, shown), Some(loaded)) = (&action, &self.loaded) {
-            let now = confirm::discard(&shown.files, *section, &loaded.status);
-            if now.as_ref().ok().and_then(Option::as_ref) != Some(shown) {
-                // 框里写的已经不对了，按现在的样子重新问
-                let (section, files) = (*section, shown.files.clone());
-                self.discard(section, &files, window, cx);
-                return;
+        if let Action::Discard(section, shown) = &action {
+            if !self.still_listed(*section, &shown.files) {
+                return self.refuse(CHANGED.to_string(), cx);
             }
         }
         self.write(action, cx);
@@ -196,7 +239,7 @@ impl LocalChanges {
                                 window.close_dialog(cx);
                                 let _ = this.update(cx, |this, cx| {
                                     if this.sync.session() == session {
-                                        this.confirmed(action.clone(), window, cx);
+                                        this.confirmed(action.clone(), cx);
                                     }
                                 });
                             },
