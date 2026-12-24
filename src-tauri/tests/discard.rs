@@ -753,3 +753,24 @@ fn discarding_the_staged_removal_of_a_submodule_keeps_its_files() {
     assert_eq!(read(&dir, "sub/s.txt"), "s");
     assert_eq!(git_out(dir.path(), &["status", "--porcelain"]), "");
 }
+
+#[test]
+fn the_plan_reaches_the_dialog_with_the_names_it_expects() {
+    // 对应 src/engine/discardConfirm.ts 的 DiscardPlan；字段名对不上时前端只会读到 undefined
+    let dir = repo();
+    fs::write(dir.path().join("tracked.txt"), "edit\n").unwrap();
+    fs::write(dir.path().join("new.txt"), "n\n").unwrap();
+    fs::write(dir.path().join("named.txt"), "n\n").unwrap();
+    run_git(dir.path(), &["add", "-N", "named.txt"]);
+    let files = ["tracked.txt", "new.txt", "named.txt"].map(String::from);
+    let plan = ops::discard_plan(p(&dir), files.to_vec(), false).unwrap();
+    assert_eq!(
+        serde_json::to_value(plan).unwrap(),
+        serde_json::json!({
+            "restore": ["tracked.txt"],
+            "remove": ["named.txt"],
+            "unlink": ["new.txt"],
+            "overwritten": [],
+        })
+    );
+}

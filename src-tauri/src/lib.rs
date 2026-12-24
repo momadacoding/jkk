@@ -212,6 +212,7 @@ pub fn run() {
             commands::ops::forget_gone_remote_branch,
             commands::ops::check_remote_deletable,
             commands::ops::discard,
+            commands::ops::discard_plan,
             commands::ops::rename_branch,
             commands::ops::revert,
             commands::ops::save_patch,

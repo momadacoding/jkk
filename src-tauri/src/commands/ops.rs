@@ -1,6 +1,16 @@
 use crate::engine::git_cli::run_git;
 use crate::error::Result;
 
+/// 丢弃会对每个文件做什么，只读。确认框按它写，不按列表里的状态猜。
+#[tauri::command(async)]
+pub fn discard_plan(
+    path: String,
+    paths: Vec<String>,
+    staged: bool,
+) -> Result<crate::engine::ops::DiscardPlan> {
+    crate::engine::ops::discard_plan(&path, &paths, staged)
+}
+
 /// 丢弃改动。分类逻辑在 `engine::ops::discard`。
 #[tauri::command(async)]
 pub fn discard(path: String, paths: Vec<String>, staged: bool) -> Result<()> {
