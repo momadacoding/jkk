@@ -178,7 +178,7 @@ fn read_methods_are_not_guarded() {
 ///
 /// | 命令 | 它干什么 | 为什么可达 |
 /// |---|---|---|
-/// | `ops::revert` | `git revert --no-edit`，移动 HEAD + 重写工作目录 | `commitActions.ts` 的能力过滤只关掉 `new-tag`/`cherry-pick`/`save-patch`，revert 走 `?? true` |
+/// | `commit_ops::revert`（引擎，`ops::revert` 转发过去） | `git revert --no-edit`，移动 HEAD + 重写工作目录 | `commitActions.ts` 的能力过滤只关掉 `new-tag`/`cherry-pick`/`save-patch`，revert 走 `?? true` |
 /// | `svn::svn_rebuild_baseline` | 移动 `svn/base` 指针 | 失同步横幅上的按钮 |
 /// | `svn::svn_migrate_eol` | 同上 | 行尾迁移横幅上的按钮 |
 ///
@@ -187,7 +187,7 @@ fn read_methods_are_not_guarded() {
 ///
 /// 后两条后来从「看一眼锁」升级成「全程持锁」（拿锁本身就包含了「有人持有就拒绝」），
 /// 挪到下面 `commands_moving_the_baseline_hold_the_lock_throughout` 去守。
-const GUARDED_COMMANDS: &[(&str, &str)] = &[("commands/ops.rs", "revert")];
+const GUARDED_COMMANDS: &[(&str, &str)] = &[("../core/src/engine/commit_ops.rs", "revert")];
 
 /// 移动 `svn/base` 的两条命令：**全程**持同步锁，而不只是开头看一眼（PR #49 Codex review #3）。
 ///
@@ -324,6 +324,76 @@ const NOT_GIT_ONLY: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// 从命令文件搬进引擎的 git 专属操作：能力检查也在引擎里，命令层只转发（GPUI 迁移阶段 3）。
+/// 两个前端都直接调这些函数，所以每个公开函数都要自己拦。
+const GUARDED_ENGINE_MODULES: &[&str] = &["remote", "remote_branch", "commit_ops", "worktree_ops"];
+
+/// 上面那些模块里不拦的公开函数，每一条写明理由。
+const ENGINE_NOT_GIT_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "commit_ops",
+        "revert",
+        "SVN 模式下可用（见 GUARDED_COMMANDS），自己查同步锁",
+    ),
+    (
+        "worktree_ops",
+        "prune_trash_background",
+        "启动时清理本应用自己的回收站目录；只用 git 只读地问主仓库在哪，不改仓库",
+    ),
+];
+
+fn engine_src(module: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("core/src/engine/{module}.rs"));
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("读不到 {module}.rs: {e}"))
+}
+
+/// 命令体是不是转发给了引擎里一个自己带能力检查的函数。
+fn forwards_to_guarded_engine_fn(body: &str) -> bool {
+    GUARDED_ENGINE_MODULES.iter().any(|module| {
+        body.match_indices(&format!("{module}::")).any(|(i, m)| {
+            // `remote::` 不能匹配到 `git_remote::` 的后半截
+            let own_name = !body[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            let name: String = body[i + m.len()..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            own_name
+                && !name.is_empty()
+                && engine_src(module).contains(&format!("pub fn {name}("))
+                && fn_body(&engine_src(module), &name).contains("require_capability(")
+        })
+    })
+}
+
+#[test]
+fn every_public_function_in_the_moved_engine_modules_guards_itself() {
+    for module in GUARDED_ENGINE_MODULES {
+        let src = engine_src(module);
+        let names: Vec<String> = ["\npub fn ", "\npub async fn "]
+            .iter()
+            .flat_map(|prefix| src.match_indices(prefix))
+            .map(|(i, m)| {
+                src[i + m.len()..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .collect();
+        assert!(!names.is_empty(), "{module}.rs 里一个公开函数都没扫到");
+        for name in names {
+            let guarded = fn_body(&src, &name).contains("require_capability(");
+            let allowed = ENGINE_NOT_GIT_ONLY
+                .iter()
+                .any(|(m, n, _)| m == module && *n == name);
+            assert!(
+                guarded != allowed,
+                "`{module}::{name}`：要么第一行调 `require_capability`，要么写进 \
+                 ENGINE_NOT_GIT_ONLY 并说明理由，不能都没有或都有"
+            );
+        }
+    }
+}
+
 /// SVN 自己的命令，不在这道检查里：它们只对混合仓库有意义，各自查仓库类型与同步锁。
 const SVN_COMMAND_FILES: &[&str] = &["svn.rs", "svn_sync.rs", "mod.rs"];
 
@@ -353,7 +423,8 @@ fn every_command_outside_the_vcs_trait_is_classified() {
                 .collect();
             let body = fn_body(&src, &name);
             let through_trait = body.contains("backend_for(");
-            let guarded = body.contains("require_capability(");
+            let guarded =
+                body.contains("require_capability(") || forwards_to_guarded_engine_fn(body);
             let allowed = NOT_GIT_ONLY
                 .iter()
                 .any(|(f, n, _)| *f == file && (*n == name || *n == "*"));

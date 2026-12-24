@@ -64,7 +64,11 @@ fn main_of(wt: &std::path::Path) -> std::path::PathBuf {
     wt.parent().unwrap().parent().unwrap().to_path_buf()
 }
 
-fn delete(main: &std::path::Path, wt: &std::path::Path, force: bool) -> cmd::DeletedWorktree {
+fn delete(
+    main: &std::path::Path,
+    wt: &std::path::Path,
+    force: bool,
+) -> app_lib::engine::worktree_ops::DeletedWorktree {
     cmd::delete_worktree(
         main.to_str().unwrap().to_string(),
         wt.to_str().unwrap().to_string(),
@@ -470,7 +474,8 @@ fn wait_until(cond: impl Fn() -> bool) -> bool {
 fn big_file(path: &std::path::Path) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let file = fs::File::create(path).unwrap();
-    file.set_len(cmd::STRIP_THRESHOLD + 1).unwrap();
+    file.set_len(app_lib::engine::worktree_ops::STRIP_THRESHOLD + 1)
+        .unwrap();
 }
 
 /// 瘦身按 git 列出的顺序一条条删，而 `ls-files` 的输出按路径排序。放一个路径

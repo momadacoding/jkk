@@ -1,4 +1,4 @@
-use crate::engine::git_cli::run_git;
+use crate::engine::{commit_ops, remote_branch};
 use crate::error::Result;
 
 /// 丢弃改动。分类逻辑在 `engine::ops::discard`。
@@ -33,15 +33,6 @@ pub fn branch_delete_info(
         &name,
         merged_heads.as_deref().unwrap_or_default(),
     )
-}
-
-#[tauri::command(async)]
-pub fn delete_remote_branch(path: String, remote: String, branch: String) -> Result<()> {
-    // 不走 trait Vcs：SVN 混合仓库由这一行拦（第 69 条），不能只靠界面藏入口
-    crate::vcs::require_capability(&path, "远程分支", |c| c.remotes)?;
-    // 护栏放在 push 之前：默认分支删掉就没了，不能等服务端心情好才挡
-    crate::engine::branch::ensure_deletable_on_remote(&path, &remote, &branch)?;
-    crate::engine::branch::push_delete(&path, &remote, &branch)
 }
 
 /// 只跑护栏、不删任何东西：删除序列的第一步不可撤销时，先用它确认后面不会被**护栏**拒绝。
@@ -83,10 +74,7 @@ pub async fn probe_remote_branch(
     branch: String,
 ) -> Result<Option<bool>> {
     tauri::async_runtime::spawn_blocking(move || {
-        crate::vcs::require_capability(&path, "远程分支", |c| c.remotes)?;
-        Ok(crate::engine::branch::probe_remote_branch(
-            &path, &remote, &branch,
-        ))
+        remote_branch::probe_remote_branch(&path, &remote, &branch)
     })
     .await
     .unwrap_or_else(|e| {
@@ -100,9 +88,7 @@ pub async fn probe_remote_branch(
 /// 跟踪 ref。只读本地配置、不走网络，见 [`crate::engine::branch::forget_gone_remote_branch`]。
 #[tauri::command(async)]
 pub fn forget_gone_remote_branch(path: String, remote: String, branch: String) -> Result<()> {
-    crate::vcs::require_capability(&path, "远程分支", |c| c.remotes)?;
-    crate::engine::branch::forget_gone_remote_branch(&path, &remote, &branch);
-    Ok(())
+    remote_branch::forget_gone_remote_branch(&path, &remote, &branch)
 }
 
 /// 同 [`prefetch_remote_default`]，按侧边栏给的 `origin/feat/x` 形式定位远程。
@@ -111,40 +97,6 @@ pub fn prefetch_remote_default_for_ref(path: String, remote_branch: String) {
     std::thread::spawn(move || {
         crate::engine::branch::prefetch_remote_default_for_ref(&path, &remote_branch);
     });
-}
-
-/// 按 `origin/feat/x` 这种完整简称删除远程分支。
-///
-/// 侧边栏的远程分支那一栏拿到的就是这个形式，拆分放在后端做——远程名可以带
-/// 斜杠，前端按第一个 `/` 去切会切错。
-#[tauri::command(async)]
-pub fn delete_remote_ref(path: String, remote_branch: String) -> Result<()> {
-    // 下面的 delete_remote_branch 也会拦，这里先拦是为了连 split 那次读都不做
-    crate::vcs::require_capability(&path, "远程分支", |c| c.remotes)?;
-    let (remote, branch) = crate::engine::branch::split_remote_ref(&path, &remote_branch)?;
-    delete_remote_branch(path, remote, branch)
-}
-
-/// 检出一个远程分支，返回落地的本地分支名。
-///
-/// **不能直接 `git checkout origin/x`**——那会进游离 HEAD，界面上看着像切过去了，
-/// 实际上此后的提交不属于任何分支。要建一条跟踪它的本地分支。
-///
-/// 同名本地分支已经存在时直接切过去，不去动它指向哪：那多半就是用户上次检出
-/// 留下的分支，静默把它重置到远程会丢掉本地提交。
-#[tauri::command(async)]
-pub fn checkout_remote_branch(path: String, remote_branch: String) -> Result<String> {
-    crate::vcs::require_capability(&path, "远程分支", |c| c.remotes)?;
-    let (local, exists) = crate::engine::branch::local_target_for(&path, &remote_branch)?;
-    if exists {
-        run_git(&path, &["checkout", &local])?;
-    } else {
-        run_git(
-            &path,
-            &["checkout", "-b", &local, "--track", &remote_branch],
-        )?;
-    }
-    Ok(local)
 }
 
 #[tauri::command(async)]
@@ -157,55 +109,41 @@ pub fn checkout(path: String, rev: String) -> Result<()> {
     crate::vcs::backend_for(&path)?.checkout(&rev)
 }
 
-/// 在某条提交上打一个轻量 tag。
+#[tauri::command(async)]
+pub fn delete_remote_branch(path: String, remote: String, branch: String) -> Result<()> {
+    remote_branch::delete_remote_branch(&path, &remote, &branch)
+}
+
+/// 参数是侧边栏给的 `origin/feat/x`，拆分在引擎里做。
+#[tauri::command(async)]
+pub fn delete_remote_ref(path: String, remote_branch: String) -> Result<()> {
+    remote_branch::delete_remote_ref(&path, &remote_branch)
+}
+
+/// 返回落地的本地分支名。
+#[tauri::command(async)]
+pub fn checkout_remote_branch(path: String, remote_branch: String) -> Result<String> {
+    remote_branch::checkout_remote_branch(&path, &remote_branch)
+}
+
 #[tauri::command(async)]
 pub fn create_tag(path: String, name: String, rev: String) -> Result<()> {
-    crate::vcs::require_capability(&path, "tag", |c| c.tags)?;
-    // 不带 -f：同名 tag 已存在时让 git 报错，静默改写一个 tag 的指向
-    // 是能把别人已经拉走的引用悄悄挪位置的操作
-    run_git(&path, &["tag", &name, &rev])?;
-    Ok(())
+    commit_ops::create_tag(&path, &name, &rev)
 }
 
-/// 把一条提交摘到当前分支上。
 #[tauri::command(async)]
 pub fn cherry_pick(path: String, rev: String) -> Result<()> {
-    crate::vcs::require_capability(&path, "cherry-pick", |c| c.cherry_pick)?;
-    run_git(&path, &["cherry-pick", &rev])?;
-    Ok(())
+    commit_ops::cherry_pick(&path, &rev)
 }
 
-/// 生成一条撤销指定提交的新提交。
 #[tauri::command(async)]
 pub fn revert(path: String, rev: String) -> Result<()> {
-    // 它移动 HEAD 并重写工作目录，是不折不扣的写操作（spec §5.1），
-    // 却不走 `trait Vcs`——`vcs/svn.rs` 上那 12 个守卫拦不到它。
-    // 2026-09-25 独立 review 抓到：`commitActions.ts` 的能力过滤只关掉
-    // `new-tag` / `cherry-pick` / `save-patch`，revert 走 `?? true`，
-    // 在 SVN 混合仓库上是**完全可用**的。
-    crate::engine::svn_lock::assert_not_syncing(&path)?;
-    // HEAD 停在基线上时 revert 会移动 `svn/base`（第 70 条）。只在混合仓库里查：
-    // 普通 git 仓库里叫这个名字的分支就是一条普通分支
-    if crate::vcs::detect_repo_kind(&path) == crate::vcs::RepoKind::SvnHybrid {
-        crate::vcs::svn::refuse_while_on_baseline(&path)?;
-    }
-    // --no-edit：GUI 里没有终端，不加这个 git 会拉起编辑器等一个永远不会来的输入
-    run_git(&path, &["revert", "--no-edit", &rev])?;
-    Ok(())
+    commit_ops::revert(&path, &rev)
 }
 
-/// 把一条提交导出成 `git am` 能回放的 .patch 文件。
-///
-/// 用 `format-patch --stdout` 自己写文件，而不是让 git 往目录里生成：
-/// git 会按提交说明自动编号命名，用户在存盘框里选的文件名就白选了。
 #[tauri::command(async)]
 pub fn save_patch(path: String, rev: String, out: String) -> Result<()> {
-    crate::vcs::require_capability(&path, "导出 patch", |c| c.patches)?;
-    // -1 限定只导出这一条，不带上它的祖先
-    let patch =
-        crate::engine::git_cli::run_git_bytes(&path, &["format-patch", "-1", "--stdout", &rev])?;
-    std::fs::write(&out, patch)?;
-    Ok(())
+    commit_ops::save_patch(&path, &rev, &out)
 }
 
 /// Stage / Unstage 只写 index，前端随后自己就地刷新。登记成「自己写的」，
