@@ -5,7 +5,8 @@
 
 use crate::engine::git_cli::{cmdline_batches, run_git, run_git_code, run_git_paths};
 use crate::error::{GitError, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// 同 [`path_set`]，但 `paths` 按命令行长度分批接在 `args` 后面，各批结果取并集。
 ///
@@ -131,21 +132,143 @@ fn partial_failure(
     GitError::new("discard_partial", message)
 }
 
-/// 丢弃改动。
+/// 一次丢弃会对每个文件做什么。确认框和 [`discard`] 共用同一份，框里写的才是真会发生的。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscardPlan {
+    /// 恢复成 HEAD（Staged）或暂存区（Unstaged）里的版本
+    pub restore: Vec<String>,
+    /// 从暂存区和磁盘一起删掉，git 里没有可以恢复的版本
+    pub remove: Vec<String>,
+    /// 未跟踪，直接从磁盘删掉
+    pub unlink: Vec<String>,
+    /// `restore` 里已经不在暂存区、磁盘上却还有文件的那些：磁盘上的内容会被覆盖，
+    /// 而它们被忽略时不出现在任何变更列表里
+    pub overwritten: Vec<String>,
+}
+
+/// 丢弃会不会动到没被选中的东西。`git checkout` 会为了写回一个文件，不声不响地清掉挡路的
+/// 目录或文件；Git for Windows 还会顺着目录联接，删到、写到仓库外面去，而且退出码是 0
+/// （实测 2026-12-24，git 2.51.2.windows.1）。有这种情形就整批拒绝。
+fn refuse_collateral(
+    repo: &git2::Repository,
+    root: &Path,
+    plan: &DiscardPlan,
+    index: &HashMap<String, Vec<IndexFile>>,
+    staged: bool,
+) -> Result<()> {
+    let refuse = |why: String| {
+        let why = format!("没有丢弃任何文件。{why}");
+        Err(GitError::new("discard_blocked", why))
+    };
+    let same_name = |p: &str| index.get(&p.to_lowercase()).map_or(&[][..], Vec::as_slice);
+
+    // 大小写不敏感的磁盘上是同一个文件：恢复一个名字，会盖掉另一个名字的内容
+    if repo.config()?.get_bool("core.ignorecase").unwrap_or(false) {
+        for p in &plan.restore {
+            if let Some(other) = same_name(p).iter().find(|f| f.path != *p) {
+                return refuse(format!(
+                    "「{p}」和「{}」只有大小写不同，在磁盘上是同一个文件，恢复一个会覆盖另一个。先 Unstage，再处理。",
+                    other.path
+                ));
+            }
+        }
+    }
+
+    // 一个目录下常有成千上万个文件，查过的上级目录不再查
+    let mut checked: HashSet<&Path> = HashSet::new();
+    let restore = plan.restore.iter().map(|p| (p, staged));
+    let remove = plan.remove.iter().map(|p| (p, false));
+    for (p, from_head) in restore.chain(remove) {
+        let target = root.join(p);
+        if links_to_directory(&target) {
+            return refuse(format!(
+                "「{p}」现在是一个目录链接，丢弃会删掉它指向的目录里的文件。先把链接移走，再丢弃。"
+            ));
+        }
+        let is_dir = std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir());
+        // 空目录让开没有损失；读不出来的当成有东西
+        let occupied =
+            is_dir && std::fs::read_dir(&target).map_or(true, |mut d| d.next().is_some());
+        // 子模块本来就是目录，git 不会清它。只看要恢复的那一版：另一版是文件的话，目录照样会被清掉
+        let submodule = || {
+            if from_head {
+                submodule_in_head(repo, p)
+            } else {
+                same_name(p).iter().any(|f| f.path == *p && f.submodule)
+            }
+        };
+        if occupied && !submodule() {
+            return refuse(format!(
+                "「{p}」原来是文件，现在是一个有内容的目录，丢弃会删掉整个目录。先把目录移走，再丢弃。"
+            ));
+        }
+        for dir in Path::new(p).ancestors().skip(1) {
+            if dir.as_os_str().is_empty() || !checked.insert(dir) {
+                break;
+            }
+            let full = root.join(dir);
+            if links_to_directory(&full) {
+                return refuse(format!(
+                    "「{p}」的上级目录「{}」是一个目录链接，丢弃会改到它指向的目录里的文件。",
+                    dir.display()
+                ));
+            }
+            if std::fs::metadata(&full).is_ok_and(|m| !m.is_dir()) {
+                return refuse(format!(
+                    "「{p}」需要目录「{}」，但那里现在是一个文件，会被删掉。先把它移走，再丢弃。",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 指向目录的符号链接或 Windows 目录联接。标准库把两种都认作 symlink，此时 `is_dir()` 是 false。
+fn links_to_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn submodule_in_head(repo: &git2::Repository, path: &str) -> bool {
+    repo.head()
+        .and_then(|h| h.peel_to_tree())
+        .and_then(|t| t.get_path(Path::new(path)))
+        .is_ok_and(|e| e.kind() == Some(git2::ObjectType::Commit))
+}
+
+struct IndexFile {
+    path: String,
+    /// `git add -N`：暂存区里只有名字，没有内容
+    intent_to_add: bool,
+    submodule: bool,
+}
+
+/// 暂存区里的文件，按小写路径归组。不用 libgit2 的按路径查找：它在大小写不敏感的仓库里
+/// 会把两个名字当成一个。
+fn index_files(repo: &git2::Repository) -> Result<HashMap<String, Vec<IndexFile>>> {
+    let mut out: HashMap<String, Vec<IndexFile>> = HashMap::new();
+    for entry in repo.index()?.iter() {
+        let path = String::from_utf8_lossy(&entry.path).to_string();
+        out.entry(path.to_lowercase()).or_default().push(IndexFile {
+            intent_to_add: entry.flags_extended
+                & git2::IndexEntryExtendedFlag::INTENT_TO_ADD.bits()
+                != 0,
+            submodule: entry.mode == 0o160000,
+            path,
+        });
+    }
+    Ok(out)
+}
+
+/// 算出丢弃会做什么，只读。规则见 [`discard`]。
 ///
-/// 三类文件走三条完全不同的路，混在一次多选里是常态：
-///
-/// - **未跟踪**：git 里没有任何副本，只能直接删文件。这一步不可逆，界面必须先确认。
-/// - **HEAD 里没有、但已进暂存区**（新加的文件）：`git rm -f` 同时从索引和磁盘去掉。
-/// - **其余**：`git checkout` 恢复。
-///
-/// `staged` 决定恢复到哪一层：Unstaged 区的 Discard 只回退「工作区相对暂存区」的
-/// 部分（`git checkout --`），把已暂存的改动一起抹掉是 Staged 区的语义
-/// （`git checkout HEAD --`）。
-pub fn discard(path: &str, paths: &[String], staged: bool) -> Result<()> {
-    // 空 pathspec 会被 git 当成「全部」，那就成了一次误伤整个仓库的 discard
+/// 会连带删掉没被选中的东西时返回 `discard_blocked`。
+pub fn discard_plan(path: &str, paths: &[String], staged: bool) -> Result<DiscardPlan> {
+    let mut plan = DiscardPlan::default();
+    // 空 pathspec 会被 git 当成「全部」
     if paths.is_empty() {
-        return Ok(());
+        return Ok(plan);
     }
 
     // 失败原样抛出：`ls-files --others` 在空仓库里也是退出 0（实测），它没有
@@ -204,18 +327,58 @@ pub fn discard(path: &str, paths: &[String], staged: bool) -> Result<()> {
         HashSet::new()
     };
 
-    let mut restore: Vec<&str> = Vec::new();
-    let mut remove: Vec<&str> = Vec::new();
-    let mut unlink: Vec<&str> = Vec::new();
+    let repo = git2::Repository::open(path)?;
+    let index = index_files(&repo)?;
+    let indexed = |p: &String| {
+        let same_name = index.get(&p.to_lowercase())?;
+        same_name.iter().find(|f| f.path == *p)
+    };
+    let root = Path::new(path);
     for p in paths {
-        if untracked.contains(p) {
-            unlink.push(p);
-        } else if staged && !in_head.contains(p) {
-            remove.push(p);
+        let entry = indexed(p);
+        if staged && in_head.contains(p) {
+            // `git rm --cached` 之后磁盘上的文件也算未跟踪，但 HEAD 里有它：
+            // 要的是恢复，不是删掉
+            // 目录不算：空的没有内容，有内容的要么是子模块，要么下面会拒绝
+            let on_disk = std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| !m.is_dir());
+            if entry.is_none() && on_disk {
+                plan.overwritten.push(p.clone());
+            }
+            plan.restore.push(p.clone());
+        } else if untracked.contains(p) {
+            plan.unlink.push(p.clone());
+        } else if staged || entry.is_some_and(|f| f.intent_to_add) {
+            // `git add -N` 的文件暂存区里是空的，checkout 会把它清空并报成功
+            plan.remove.push(p.clone());
         } else {
-            restore.push(p);
+            plan.restore.push(p.clone());
         }
     }
+    refuse_collateral(&repo, root, &plan, &index, staged)?;
+    Ok(plan)
+}
+
+/// 丢弃改动。
+///
+/// 三类文件走三条完全不同的路，混在一次多选里是常态：
+///
+/// - **未跟踪**：git 里没有任何副本，只能直接删文件。这一步不可逆，界面必须先确认。
+/// - **git 里没有内容可恢复、但已进暂存区**（新加的文件、`git add -N`）：`git rm -f`
+///   同时从索引和磁盘去掉。
+/// - **其余**：`git checkout` 恢复。
+///
+/// `staged` 决定恢复到哪一层：Unstaged 区的 Discard 只回退「工作区相对暂存区」的
+/// 部分（`git checkout --`），把已暂存的改动一起抹掉是 Staged 区的语义
+/// （`git checkout HEAD --`）。
+pub fn discard(path: &str, paths: &[String], staged: bool) -> Result<()> {
+    // 空 pathspec 会被 git 当成「全部」，那就成了一次误伤整个仓库的 discard
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let plan = discard_plan(path, paths, staged)?;
+    let restore: Vec<&str> = plan.restore.iter().map(String::as_str).collect();
+    let remove: Vec<&str> = plan.remove.iter().map(String::as_str).collect();
+    let unlink: Vec<&str> = plan.unlink.iter().map(String::as_str).collect();
 
     // 三个阶段作用在互不相交的路径集上，但**顺序是有意的**：可逆性从高到低，
     // 最不可逆的「直接删文件」放最后。任一步失败就立刻停下，不再往下做更不可逆
@@ -257,7 +420,7 @@ pub fn discard(path: &str, paths: &[String], staged: bool) -> Result<()> {
 
     // 直接删而不是 `git clean -f`：pathspec 稍有偏差就会波及没被选中的文件，
     // 而这一步不可逆
-    let root = std::path::Path::new(path);
+    let root = Path::new(path);
     for (i, rel) in unlink.iter().enumerate() {
         let target = root.join(rel);
         let result = if target.is_dir() {

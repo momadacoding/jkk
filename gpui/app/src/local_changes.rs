@@ -4,15 +4,15 @@
 
 #[path = "commit_box.rs"]
 mod commit_box;
+#[path = "file_actions.rs"]
+mod file_actions;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jkk_core::engine::conflicts::{read_conflicts, ConflictInfo};
@@ -22,7 +22,7 @@ use jkk_core::engine::repo_watch::OwnIndexWrite;
 use jkk_core::error::GitError;
 use jkk_core::vcs::{self, RepoKind};
 use jkk_view::changes::commit::Facts;
-use jkk_view::changes::confirm::{stage_conflicts, Confirm};
+use jkk_view::changes::confirm::stage_conflicts;
 use jkk_view::changes::selection::{
     self, dir_row_key, is_dir_row, marks, row_path, Acted, Active, Changes, Click, Mark, Section,
     Selection,
@@ -36,6 +36,7 @@ use crate::diff_pane::{DiffPane, PrefsStore, Shown};
 use crate::prepare::{prepare, Prepared};
 use crate::theme;
 use commit_box::CommitBox;
+use file_actions::Action;
 
 /// 读回来的一份工作区状态。
 struct Loaded {
@@ -86,6 +87,8 @@ pub struct LocalChanges {
     sections: [SectionView; 2],
     /// 按住拖动的起点
     drag: Option<(Section, String)>,
+    /// 正在算丢弃会做什么，确认框还没弹出来
+    planning: bool,
     /// 上一次单击的行。两次点击之间列表可能刷新过，双击要确认点的是同一行
     last_click: Option<(Section, String)>,
     /// 看不见时不读 diff
@@ -181,6 +184,7 @@ impl LocalChanges {
             selection: Selection::default(),
             sections: [section(cx), section(cx)],
             drag: None,
+            planning: false,
             last_click: None,
             visible: false,
             too_soon: None,
@@ -424,62 +428,14 @@ impl LocalChanges {
             _ => None,
         };
         match confirm {
-            Some(confirm) => self.ask(confirm, section, paths, window, cx),
-            None => self.write(section, paths, cx),
+            Some(confirm) => self.ask(confirm, Action::Move(section, paths), window, cx),
+            None => self.write(Action::Move(section, paths), cx),
         }
     }
 
-    fn ask(
-        &self,
-        confirm: Confirm,
-        section: Section,
-        paths: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let this = cx.weak_entity();
-        let session = self.sync.session();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, paths) = (this.clone(), paths.clone());
-            alert
-                .width(px(560.))
-                .title(confirm.title.clone())
-                .child(
-                    // 文件可能很多：内容自己滚，按钮始终看得见
-                    div()
-                        .id("confirm-message")
-                        .max_h(px(320.))
-                        .overflow_y_scroll()
-                        .child(confirm.message.clone()),
-                )
-                // 控件把 Enter 固定绑在「确定」上，不管焦点在哪个按钮。危险操作不能一个 Enter 就过去：
-                // 这里让它只关框，要继续必须去按那个按钮
-                .on_ok(|_, _, _| true)
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("confirm-cancel")
-                                .label("取消")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("confirm-ok")
-                                .label(confirm.ok)
-                                .danger()
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    let _ = this.update(cx, |this, cx| {
-                                        if this.sync.session() == session {
-                                            this.write(section, paths.clone(), cx);
-                                        }
-                                    });
-                                }),
-                        ),
-                )
-        });
-    }
-
-    fn write(&mut self, section: Section, paths: Vec<String>, cx: &mut Context<Self>) {
+    fn write(&mut self, action: Action, cx: &mut Context<Self>) {
+        let (section, paths) = action.target();
+        let paths = paths.to_vec();
         // 空路径在 git 里是「全部」，引擎也拦，这里先不发
         if paths.is_empty() {
             return;
@@ -495,7 +451,7 @@ impl LocalChanges {
         let acted = Acted {
             section,
             rows,
-            files: paths.clone(),
+            files: paths,
         };
         let Some(ticket) = self.sync.begin_write(Some(acted)) else {
             return;
@@ -503,7 +459,7 @@ impl LocalChanges {
         self.write_error = None;
         let work = cx
             .background_executor()
-            .spawn(async move { write_index(&repo, section, &paths) });
+            .spawn(async move { action.run(&repo) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -672,9 +628,15 @@ impl LocalChanges {
             .min_h_0()
             // 快捷键只在列表有焦点时生效，点一下行焦点就落在这里
             .track_focus(&view.focus)
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let k = &event.keystroke;
-                if k.key == "a" && k.modifiers.control && k.modifiers.number_of_modifiers() == 1 {
+                if k.key == "delete" && !k.modifiers.modified() && !event.is_held {
+                    cx.stop_propagation();
+                    this.discard_selected(section, window, cx);
+                } else if k.key == "a"
+                    && k.modifiers.control
+                    && k.modifiers.number_of_modifiers() == 1
+                {
                     cx.stop_propagation();
                     let keys = &this.sections[index(section)].keys;
                     let next = selection::select_all(&this.selection, section, keys);
@@ -747,7 +709,8 @@ impl LocalChanges {
                 this.row_clicked(section, key.clone(), event, window, cx);
             }));
         let name = div().min_w_0().truncate().child(row.name.clone());
-        Some(match &row.kind {
+        let menu = self.row_menu(section, view.keys.get(ix)?.clone(), cx);
+        let row = match &row.kind {
             RowKind::Dir { open } => {
                 let dir = row.path.clone();
                 base.child(
@@ -766,7 +729,6 @@ impl LocalChanges {
                         })),
                 )
                 .child(name.text_color(rgb(0xd9b45b)))
-                .into_any_element()
             }
             RowKind::File { status } => {
                 let counts = self
@@ -801,9 +763,9 @@ impl LocalChanges {
                                 .child(format!("+{additions}/-{deletions}")),
                         )
                     })
-                    .into_any_element()
             }
-        })
+        };
+        Some(row.context_menu(menu).into_any_element())
     }
 }
 
@@ -844,7 +806,8 @@ impl Render for LocalChanges {
                         .id("changes-error")
                         .flex_1()
                         .min_w_0()
-                        .max_h(px(80.))
+                        // 丢弃到一半失败时，「未处理」那段在最后，要看得见
+                        .max_h(px(200.))
                         .overflow_y_scroll()
                         .text_color(rgb(theme::ERROR))
                         .child(text),

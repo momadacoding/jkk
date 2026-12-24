@@ -3,12 +3,15 @@
 
 // 不用 `super::*`：它带进来的 gpui `test` 宏会让 `#[test]` 展开失败
 use super::commit_box::commit;
+use super::file_actions::discard_files;
 use super::{index, read, write_index, Loaded, Section};
 use crate::test_repo::Repo;
 use jkk_core::engine::conflicts::ConflictCase;
+use jkk_core::engine::ops::discard_plan;
+use jkk_core::error::GitError;
 use jkk_core::vcs::{self, RepoKind};
 use jkk_view::changes::commit::commit_gate;
-use jkk_view::changes::confirm::stage_conflicts;
+use jkk_view::changes::confirm::{describe_discard, discard_targets, stage_conflicts, Discard};
 
 fn files(l: &Loaded, section: Section) -> Vec<String> {
     l.changes.section(section).files()
@@ -220,4 +223,170 @@ fn an_svn_working_copy_is_never_committed_from_here() {
     let e = commit(repo.path(), "x", false).unwrap_err();
     assert!(e.message.contains("正式版"), "{}", e.message);
     assert_eq!(repo.read_git(&["rev-list", "--count", "HEAD"]), "1");
+}
+
+/// 界面从选中到弹框的那几步。
+fn question(repo: &Repo, section: Section, picked: &[String]) -> Discard {
+    let l = read(repo.path()).unwrap();
+    let files = discard_targets(picked, section, &l.status).unwrap();
+    let plan = discard_plan(repo.path(), &files, section == Section::Staged).unwrap();
+    describe_discard(files, plan, section, &l.status)
+}
+
+fn go(repo: &Repo, section: Section, d: &Discard) -> Result<(), GitError> {
+    discard_files(repo.path(), section, &d.files, &d.plan)
+}
+
+fn exists(repo: &Repo, path: &str) -> bool {
+    repo.0.join(path).exists()
+}
+
+fn text(repo: &Repo, path: &str) -> String {
+    std::fs::read_to_string(repo.0.join(path)).unwrap()
+}
+
+#[test]
+fn discarding_nothing_never_means_everything() {
+    let repo = Repo::new("discard-empty");
+    repo.write("a.txt", b"1\n");
+    repo.commit();
+    repo.write("a.txt", b"2\n");
+    repo.write("new.txt", b"n\n");
+    discard_files(repo.path(), Section::Unstaged, &[], &Default::default()).unwrap();
+    discard_files(repo.path(), Section::Staged, &[], &Default::default()).unwrap();
+    assert_eq!(text(&repo, "a.txt"), "2\n");
+    assert!(exists(&repo, "new.txt"));
+}
+
+#[test]
+fn unstaged_discard_does_exactly_what_the_question_said() {
+    let repo = Repo::new("discard-unstaged");
+    for f in ["a[1].txt", "a1.txt", "both.txt"] {
+        repo.write(f, b"base\n");
+    }
+    repo.commit();
+    repo.write("both.txt", b"staged\n");
+    repo.git(&["add", "both.txt"]);
+    for f in ["a[1].txt", "a1.txt", "both.txt", "新 文件.txt", "keep.txt"] {
+        repo.write(f, b"edited\n");
+    }
+    let picked = paths(&["a[1].txt", "both.txt", "新 文件.txt"]);
+    let d = question(&repo, Section::Unstaged, &picked);
+    let red = d.confirm.warning.clone().unwrap();
+    assert!(red.contains("新 文件.txt") && !red.contains("both.txt"));
+    go(&repo, Section::Unstaged, &d).unwrap();
+
+    assert_eq!(text(&repo, "a[1].txt"), "base\n");
+    assert_eq!(text(&repo, "both.txt"), "staged\n", "已暂存的那部分留着");
+    assert!(!exists(&repo, "新 文件.txt"));
+    // 没选的不动，方括号也不能当通配符
+    assert_eq!(text(&repo, "a1.txt"), "edited\n");
+    assert!(exists(&repo, "keep.txt"));
+}
+
+#[test]
+fn staged_discard_deletes_new_files_and_the_question_says_so() {
+    let repo = Repo::new("discard-staged");
+    repo.write("a.txt", b"base\n");
+    repo.write("old.txt", b"1\n2\n3\n4\n5\n");
+    repo.commit();
+    repo.write("a.txt", b"staged\n");
+    repo.write("new.txt", b"n\n");
+    repo.git(&["mv", "old.txt", "moved.txt"]);
+    repo.git(&["add", "-A"]);
+    repo.write("a.txt", b"edited again\n");
+    let l = read(repo.path()).unwrap();
+    let all = files(&l, Section::Staged);
+    let d = question(&repo, Section::Staged, &all);
+    assert!(d.confirm.message.contains("还有没暂存的内容"));
+    let red = d.confirm.warning.clone().unwrap();
+    go(&repo, Section::Staged, &d).unwrap();
+    assert_eq!(text(&repo, "a.txt"), "base\n");
+    // 从磁盘上消失的，都在红字里写过
+    for gone in ["new.txt", "moved.txt"] {
+        assert!(!exists(&repo, gone));
+        assert!(red.contains(gone), "{gone}");
+    }
+    assert!(exists(&repo, "old.txt"));
+    assert_eq!(repo.read_git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_discard_that_cannot_restore_does_not_go_on_to_delete() {
+    let repo = Repo::new("discard-locked");
+    repo.write("a.txt", b"base\n");
+    repo.commit();
+    repo.write("a.txt", b"edited\n");
+    repo.write("new.txt", b"n\n");
+    let d = question(&repo, Section::Unstaged, &paths(&["a.txt", "new.txt"]));
+    // 别的 git 进程占着 index
+    repo.write(".git/index.lock", b"");
+    let e = go(&repo, Section::Unstaged, &d).unwrap_err();
+    assert!(e.message.contains("未处理：new.txt"), "{}", e.message);
+    assert!(exists(&repo, "new.txt"));
+    assert_eq!(text(&repo, "a.txt"), "edited\n");
+}
+
+/// 恢复成功、随后删不掉：打开的文件不许别人删，是 Windows 的行为。
+#[cfg(windows)]
+#[test]
+fn a_discard_that_stops_halfway_says_what_is_done_and_what_is_left() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let repo = Repo::new("discard-partial");
+    repo.write("a.txt", b"base\n");
+    repo.commit();
+    repo.write("a.txt", b"edited\n");
+    repo.write("new.txt", b"n\n");
+    let d = question(&repo, Section::Unstaged, &paths(&["a.txt", "new.txt"]));
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // 只许别人读
+        .open(repo.0.join("new.txt"))
+        .unwrap();
+    let e = go(&repo, Section::Unstaged, &d).unwrap_err();
+    drop(held);
+    assert!(e.message.contains("已完成：a.txt"), "{}", e.message);
+    assert!(e.message.contains("未处理：new.txt"), "{}", e.message);
+    assert_eq!(text(&repo, "a.txt"), "base\n");
+    assert!(exists(&repo, "new.txt"));
+}
+
+#[test]
+fn a_file_that_changed_kind_after_the_question_is_left_alone() {
+    let repo = Repo::new("discard-changed");
+    repo.write("a.txt", b"base\n");
+    repo.commit();
+    repo.write("a.txt", b"edited\n");
+    let d = question(&repo, Section::Unstaged, &paths(&["a.txt"]));
+    assert!(d.confirm.warning.is_none());
+    // 框里说能恢复；这时在外面移出暂存区，它成了未跟踪文件
+    repo.git(&["rm", "-q", "--cached", "a.txt"]);
+    let e = go(&repo, Section::Unstaged, &d).unwrap_err();
+    assert_eq!(e.code, "discard_changed");
+    assert_eq!(text(&repo, "a.txt"), "edited\n");
+}
+
+#[test]
+fn content_git_never_stored_is_announced_as_gone() {
+    // 列表里是「修改」，暂存区里却没有它的内容
+    let repo = Repo::new("discard-intent");
+    repo.write("base.txt", b"base\n");
+    repo.commit();
+    repo.write("n.txt", b"NEW\n");
+    repo.git(&["add", "-N", "n.txt"]);
+    let d = question(&repo, Section::Unstaged, &paths(&["n.txt"]));
+    assert!(d.confirm.warning.unwrap().contains("n.txt"));
+}
+
+#[test]
+fn a_nested_repository_is_refused_not_ignored() {
+    let repo = Repo::new("discard-nested");
+    repo.write("base.txt", b"base\n");
+    repo.commit();
+    repo.git(&["init", "-q", "nested"]);
+    repo.write("nested/x.txt", b"x\n");
+    let l = read(repo.path()).unwrap();
+    let picked = files(&l, Section::Unstaged);
+    let why = discard_targets(&picked, Section::Unstaged, &l.status).unwrap_err();
+    assert!(why.contains("独立的 git 仓库"), "{why}");
 }
