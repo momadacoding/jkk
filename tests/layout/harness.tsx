@@ -41,6 +41,7 @@ const paths = (n: number) =>
   Array.from({ length: n }, (_, i) => `Assets/Scripts/Aaaaaaaa/Bbbbbb/Ccccc/Ddddddddddd${i}.cs`)
 const LONG_ERROR = paths(200).join('\n')
 const noop = () => {}
+const NO_PLAN = { restore: [], remove: [], unlink: [], overwritten: [] }
 
 /** 「纳入更多扩展名」的预览：几百个本地改过 / 已 svn add 的文件，`blocked` 时再挂一长串挡住追加的。 */
 const extensionsPreview = (blocked: boolean): ExtensionsPreview => {
@@ -499,7 +500,7 @@ const SCENES: Record<string, () => ReactNode> = {
   'confirm-long-error': () => (
     <Confirm
       request={{
-        ...describeDiscard(paths(300), paths(100), false),
+        ...describeDiscard(paths(300), { ...NO_PLAN, unlink: paths(100) }, false, []),
         action: async () => {
           throw new Error(LONG_ERROR)
         },
@@ -508,7 +509,7 @@ const SCENES: Record<string, () => ReactNode> = {
   ),
   // Ctrl+A 全选后丢弃：两段都很长
   'confirm-discard-long': () => (
-    <Confirm request={describeDiscard(paths(600), paths(300), false)} />
+    <Confirm request={describeDiscard(paths(600), { ...NO_PLAN, unlink: paths(300) }, true, paths(600))} />
   ),
   'prompt-long-message': () => <Prompt />,
   // 「远程已经没有」的说明 + worktree 说明 + 未合并警告都在框里，再点删除失败、错误撑满框：

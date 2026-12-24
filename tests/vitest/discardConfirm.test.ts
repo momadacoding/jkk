@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { describeDiscard } from '@/engine/discardConfirm'
+import { describeDiscard as describePlan, type DiscardPlan } from '@/engine/discardConfirm'
+
+const plan = (part: Partial<DiscardPlan>): DiscardPlan => ({
+  restore: [], remove: [], unlink: [], overwritten: [], ...part,
+})
+
+/** 只关心哪些无法恢复的用例走这里。 */
+const describeDiscard = (paths: string[], unlink: string[], staged: boolean) =>
+  describePlan(paths, plan({ unlink }), staged, [])
 
 describe('describeDiscard', () => {
   it('能恢复的列在正文，永久删除的单独进红条', () => {
@@ -49,5 +57,26 @@ describe('describeDiscard', () => {
     const d = describeDiscard(['Code/A.cs'], [], false)
     expect(d.danger).toBe(true)
     expect(d.focusCancel).toBe(true)
+  })
+
+  it('Staged 里的新文件丢弃后会从磁盘消失：进红条，不写成「恢复到 HEAD」', () => {
+    const d = describePlan(['a.cs', 'new.cs'], plan({ restore: ['a.cs'], remove: ['new.cs'] }), true, [])
+    expect(d.message).toContain('恢复到 HEAD（1）')
+    expect(d.message).not.toContain('new.cs')
+    expect(d.warning).toContain('new.cs')
+  })
+
+  it('Staged 里的文件在磁盘上还有没暂存的内容：写明会一起丢', () => {
+    const say = (unstaged: string[], overwritten: string[]) =>
+      describePlan(['a.cs'], plan({ restore: ['a.cs'], overwritten }), true, unstaged).message
+    expect(say(['a.cs'], [])).toContain('1 个文件在磁盘上还有没暂存的内容')
+    // 被忽略的文件不在 Unstaged 列表里，靠引擎说出来
+    expect(say([], ['a.cs'])).toContain('1 个文件在磁盘上还有没暂存的内容')
+    expect(say(['other.cs'], [])).not.toContain('没暂存')
+  })
+
+  it('Unstaged 区的丢弃不提「没暂存的内容」：丢的本来就是它', () => {
+    const d = describePlan(['a.cs'], plan({ restore: ['a.cs'] }), false, ['a.cs'])
+    expect(d.message).not.toContain('没暂存')
   })
 })

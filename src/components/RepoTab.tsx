@@ -139,7 +139,7 @@ import { createSingleFlight } from '@/engine/singleFlight'
 import { samePath } from '../engine/path'
 import { branchOfWorktree, worktreeOfBranch } from '../engine/sidebarLink'
 import { isProtectedBaseline, visibleSections } from '../engine/capabilities'
-import { describeDiscard } from '../engine/discardConfirm'
+import { describeDiscard, type DiscardPlan } from '../engine/discardConfirm'
 import { countConflicts, operationControls, repoStateBanner, type OperationControls } from '../engine/conflicts'
 import { usePrompt } from './PromptDialog'
 import { MergeDriverBanner } from './MergeDriverBanner'
@@ -860,22 +860,32 @@ export function RepoTab({
     }
   }, [state.path, state.headHash, prompt, confirm, runToolbar, refreshGraph, reportError, afterLocalOnlyEdit, guardMerge, fb])
 
+  /** 正在算丢弃会做什么，确认框还没弹出来 */
+  const discardPlanning = useRef(false)
   /**
    * 丢弃改动。这是界面上少数不可逆的操作之一，必须先确认。
    *
-   * 未跟踪文件在 git 里没有任何副本，删了就找不回来了——确认框要把它们和
+   * 新文件在 git 里没有任何副本，删了就找不回来了——确认框要把它们和
    * 「能从 git 恢复」的那些分开列出来，否则用户没法判断这次点下去的代价。
+   * 哪些能恢复由引擎算；会连带动到没选中的文件时它直接拒绝，框不弹。
    */
   const handleDiscard = useCallback(async (paths: string[], staged: boolean) => {
     const path = state.path
-    if (!path || paths.length === 0) return
-    // Unstaged 区里 status 为 added 的就是未跟踪文件
-    const picked = new Set(paths)
-    const gone = staged
-      ? []
-      : state.status.unstaged.filter((f) => picked.has(f.path) && f.status === 'added').map((f) => f.path)
+    // 正在算上一次的：再按 Delete 不能叠出第二个框
+    if (!path || paths.length === 0 || discardPlanning.current) return
+    let plan: DiscardPlan
+    discardPlanning.current = true
+    try {
+      plan = await invoke<DiscardPlan>('discard_plan', { path, paths, staged })
+    } catch (err) {
+      reportError(err)
+      return
+    } finally {
+      discardPlanning.current = false
+    }
+    const unstaged = state.status.unstaged.map((f) => f.path)
     // 走应用内确认框：原生框的布局不归我们管，几百个文件时布局测试也量不到它
-    if (!(await confirm(describeDiscard(paths, gone, staged)))) return
+    if (!(await confirm(describeDiscard(paths, plan, staged, unstaged)))) return
 
     try {
       await invoke('discard', { path, paths, staged })
