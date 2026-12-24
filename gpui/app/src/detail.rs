@@ -5,12 +5,9 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::diff::{Diff, DiffLinePosition, DiffMode, DiffSide, DiffState};
-use gpui_kit::component::input::Copy as CopyText;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, ResizableState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -25,15 +22,14 @@ use jkk_view::commit::file_tree::{
 };
 
 use jkk_view::diff::eol::count_changes;
-use jkk_view::diff::invisible::Marks;
-use jkk_view::diff::position::{nearest, top_row, Row};
 use jkk_view::diff::prefs::DiffPrefs;
 
+use crate::diff_pane::{self, DiffPane, PrefsStore, Shown};
 use crate::prepare::{prepare, prepare_on_demand, Prepared};
-use crate::{prefs_file, text, theme};
+use crate::{text, theme};
 
 /// 文件行高。虚拟列表要求每行一样高
-const FILE_ROW_HEIGHT: f32 = 20.;
+pub const FILE_ROW_HEIGHT: f32 = 20.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -52,17 +48,6 @@ enum Changes {
     Loading,
     Failed(String),
     Ready(Arc<Loaded>),
-}
-
-/// 右侧 diff 窗格
-enum Pane {
-    Note(SharedString),
-    Diff {
-        state: Entity<DiffState>,
-        rows: Vec<Row>,
-        /// 标了不可见字符时用的符号，复制时还原
-        marks: Option<Marks>,
-    },
 }
 
 pub struct DetailView {
@@ -86,30 +71,36 @@ pub struct DetailView {
     active: Option<String>,
     /// 分栏宽度自己拿着：交给控件的话，只要有一帧没画分栏（正在读取、切标签页）就会重置
     split: Entity<ResizableState>,
+    /// 当前的开关；`prefs_store` 变了才跟着变，好比出这次改的是哪一个
     prefs: DiffPrefs,
-    prefs_path: Option<PathBuf>,
-    pane: Pane,
-    /// `pane` 里是哪个文件。同一个文件重新准备时先留着旧的，免得每按一个开关闪一下
-    pane_path: Option<String>,
+    prefs_store: Entity<PrefsStore>,
+    pane: Entity<DiffPane>,
     message_scroll: ScrollHandle,
     list_scroll: UniformListScrollHandle,
     tree_scroll: UniformListScrollHandle,
     message_task: Option<Task<()>>,
     changes_task: Option<Task<()>>,
-    file_task: Option<Task<()>>,
 }
 
 impl DetailView {
-    pub fn new(tz: TimeZone, cx: &mut Context<Self>) -> Self {
-        let prefs_path = prefs_file::path();
-        DetailView {
-            prefs: prefs_file::load(prefs_path.as_deref()),
-            prefs_path,
-            ..Self::empty(tz, cx.new(|_| ResizableState::default()))
-        }
+    pub fn new(tz: TimeZone, prefs_store: Entity<PrefsStore>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&prefs_store, |this: &mut Self, store, cx| {
+            let prefs = store.read(cx).get();
+            this.prefs_changed(prefs, cx);
+        })
+        .detach();
+        let pane = cx.new(|cx| DiffPane::new(prefs_store.clone(), cx));
+        let split = cx.new(|_| ResizableState::default());
+        Self::empty(tz, split, prefs_store.read(cx).get(), prefs_store, pane)
     }
 
-    fn empty(tz: TimeZone, split: Entity<ResizableState>) -> Self {
+    fn empty(
+        tz: TimeZone,
+        split: Entity<ResizableState>,
+        prefs: DiffPrefs,
+        prefs_store: Entity<PrefsStore>,
+        pane: Entity<DiffPane>,
+    ) -> Self {
         DetailView {
             repo: String::new(),
             commit: None,
@@ -125,26 +116,27 @@ impl DetailView {
             picked: None,
             active: None,
             split,
-            prefs: DiffPrefs::default(),
-            prefs_path: None,
-            pane: Pane::Note("".into()),
-            pane_path: None,
+            prefs,
+            prefs_store,
+            pane,
             message_scroll: ScrollHandle::new(),
             list_scroll: UniformListScrollHandle::new(),
             tree_scroll: UniformListScrollHandle::new(),
             message_task: None,
             changes_task: None,
-            file_task: None,
         }
     }
 
     /// 换仓库时清空。目录的展开状态也不带到另一个仓库。
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        *self = DetailView {
-            prefs: self.prefs,
-            prefs_path: self.prefs_path.take(),
-            ..Self::empty(self.tz.clone(), self.split.clone())
-        };
+        self.pane.update(cx, |pane, cx| pane.clear(cx));
+        *self = Self::empty(
+            self.tz.clone(),
+            self.split.clone(),
+            self.prefs,
+            self.prefs_store.clone(),
+            self.pane.clone(),
+        );
         cx.notify();
     }
 
@@ -165,14 +157,12 @@ impl DetailView {
         self.active = None;
         self.tree = Vec::new();
         self.rows = Rc::default();
-        self.pane = Pane::Note("".into());
-        self.pane_path = None;
+        self.pane.update(cx, |pane, cx| pane.clear(cx));
         self.message_scroll = ScrollHandle::new();
         self.list_scroll = UniformListScrollHandle::new();
         self.tree_scroll = UniformListScrollHandle::new();
         self.message_task = None;
         self.changes_task = None;
-        self.file_task = None;
         cx.notify();
 
         if diff_scope(&id).is_none() {
@@ -202,28 +192,12 @@ impl DetailView {
         cx.notify();
     }
 
-    /// diff 顶上那行的行号，证明真的滚动了
-    #[cfg(feature = "scroll-bench")]
-    pub fn bench_top(&self, cx: &App) -> Option<u32> {
-        match &self.pane {
-            Pane::Diff { state, .. } => {
-                let state = state.read(cx);
-                [DiffSide::Original, DiffSide::Modified]
-                    .into_iter()
-                    .find_map(|side| state.top_visible_line(side))
-                    .and_then(|p| u32::try_from(p.line()).ok())
-            }
-            _ => None,
-        }
-    }
-
     /// 看的提交不在图上了。标签页、目录展开和看的文件留着，接着点改写后的提交时还用得上。
     pub fn deselect(&mut self, cx: &mut Context<Self>) {
         self.commit = None;
         self.gone = true;
         self.message_task = None;
         self.changes_task = None;
-        self.file_task = None;
         cx.notify();
     }
 
@@ -275,13 +249,9 @@ impl DetailView {
         }));
     }
 
-    /// 改开关。只有上下文行数和忽略空白要重读，分栏和换行只换画法，其余重新准备当前文件。
-    fn set_prefs(&mut self, prefs: DiffPrefs, cx: &mut Context<Self>) {
+    /// 开关变了。只有上下文行数和忽略空白要重读，分栏和换行由面板自己换画法，其余重新准备当前文件。
+    fn prefs_changed(&mut self, prefs: DiffPrefs, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.prefs, prefs);
-        prefs_file::save(self.prefs_path.as_deref(), prefs);
-        if let Pane::Diff { state, .. } = &self.pane {
-            state.update(cx, |state, cx| state.set_mode(diff_mode(&prefs), cx));
-        }
         if old.backend() != prefs.backend() {
             self.read_changes(cx);
         } else if (old.ignore_eol, old.show_invisibles) != (prefs.ignore_eol, prefs.show_invisibles)
@@ -321,70 +291,46 @@ impl DetailView {
         cx.notify();
     }
 
-    /// 准备当前文件的 diff。转 patch 和解析都在后台：上万行的文件会卡住界面。
+    /// 把当前文件交给 diff 面板。
     fn open_file(&mut self, cx: &mut Context<Self>) {
-        self.file_task = None;
         let Changes::Ready(loaded) = &self.changes else {
             return;
         };
         self.active =
             active_file(&loaded.data.files, self.picked.as_deref()).map(|f| f.path.clone());
-        if self.active.is_none() {
-            self.pane = Pane::Note("这个提交没有改动".into());
-            self.pane_path = None;
+        let Some(active) = self.active.clone() else {
+            self.pane
+                .update(cx, |pane, cx| pane.note("这个提交没有改动", cx));
             return;
-        }
-        if self.pane_path != self.active {
-            self.pane = Pane::Note("正在读取这个文件的改动…".into());
-            self.pane_path = self.active.clone();
-        }
-        let prefs = self.prefs;
+        };
+        let options = Shown {
+            // 目录默认收起时，选中的文件多半藏在里面，得在 diff 上方写明是哪个
+            header: !self.dirs_open_by_default(),
+            notice: loaded.data.context_narrowed.then_some(
+                "这次的改动文件太多，上下文按默认 3 行显示；「整个文件」和调大的上下文只在文件不多时生效",
+            ),
+        };
         let loaded = loaded.clone();
-        let active = self.active.clone();
         let repo = self.repo.clone();
         let scope = self.commit.as_ref().and_then(|c| diff_scope(&c.id));
-        let work = cx.background_executor().spawn(async move {
-            let Some(file) = active_file(&loaded.data.files, active.as_deref()) else {
+        let key = active.clone();
+        let read = move |prefs: &DiffPrefs| {
+            let Some(file) = active_file(&loaded.data.files, Some(&active)) else {
                 return Ok(Prepared::Note("没有文本改动"));
             };
             match scope.filter(|_| loaded.data.summary_only) {
-                Some(scope) => prepare_on_demand(&repo, &scope, file, &prefs),
-                None => prepare(file, &prefs),
+                Some(scope) => prepare_on_demand(&repo, &scope, file, prefs),
+                None => prepare(file, prefs),
             }
-        });
-        self.file_task = Some(cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.pane = match result {
-                    Ok(Prepared::Note(note)) => Pane::Note(note.into()),
-                    Ok(Prepared::Files { files, rows, marks }) => {
-                        let at = match &this.pane {
-                            Pane::Diff { state, rows, .. } => {
-                                reading_position(state.read(cx), rows)
-                            }
-                            Pane::Note(_) => None,
-                        };
-                        // 准备期间可能又切了分栏，按现在的来
-                        let mode = diff_mode(&this.prefs);
-                        let state = cx.new(|cx| {
-                            // 上下文多少由引擎决定，控件不再折叠
-                            let mut state = DiffState::new(files, cx).with_context_lines(None);
-                            // 每设一项控件都要把所有行重排一遍，合栏本来就是默认值
-                            if mode != state.mode() {
-                                state = state.with_mode(mode);
-                            }
-                            if let Some(at) = at {
-                                scroll_near(&mut state, &rows, at, cx);
-                            }
-                            state
-                        });
-                        Pane::Diff { state, rows, marks }
-                    }
-                    Err(e) => Pane::Note(format!("读取改动失败：{e}").into()),
-                };
-                cx.notify();
-            });
-        }));
+        };
+        self.pane
+            .update(cx, |pane, cx| pane.show(key, options, read, cx));
+    }
+
+    /// diff 顶上那行的行号，证明真的滚动了
+    #[cfg(feature = "scroll-bench")]
+    pub fn bench_top(&self, cx: &App) -> Option<u32> {
+        self.pane.read(cx).top_line(cx)
     }
 
     fn header(&self, commit: &CommitNode) -> impl IntoElement {
@@ -666,29 +612,31 @@ impl DetailView {
     }
 
     fn changes_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let narrowed = match &self.changes {
+        match &self.changes {
             Changes::Loading => {
                 return div()
-                    .child(self.toolbar(cx))
+                    .child(diff_pane::toolbar(&self.prefs_store, cx))
                     .child(note("正在读取这个提交的改动…"))
                     .into_any_element()
             }
             // 工具栏照样在：可能就是开关调成了读不出来的样子，得能在这里调回去
             Changes::Failed(e) => {
                 return div()
-                    .child(self.toolbar(cx))
+                    .child(diff_pane::toolbar(&self.prefs_store, cx))
                     .child(note(format!("读取改动失败：{e}")))
                     .into_any_element()
             }
             // 忽略空白时，只改了空白的提交一个文件都没有，同样要能调回去
             Changes::Ready(l) if l.data.files.is_empty() => {
                 return div()
-                    .when(self.prefs.ignore_whitespace, |d| d.child(self.toolbar(cx)))
+                    .when(self.prefs.ignore_whitespace, |d| {
+                        d.child(diff_pane::toolbar(&self.prefs_store, cx))
+                    })
                     .child(note(self.no_files_note()))
                     .into_any_element()
             }
-            Changes::Ready(l) => l.data.context_narrowed,
-        };
+            Changes::Ready(_) => {}
+        }
         let tree = div()
             .relative()
             .size_full()
@@ -707,48 +655,6 @@ impl DetailView {
                 .size_full(),
             )
             .vertical_scrollbar(&self.tree_scroll);
-        let pane = match &self.pane {
-            Pane::Note(n) => note(n.clone()),
-            Pane::Diff { state, marks, .. } => {
-                let diff = Diff::new(state)
-                    // 目录默认收起时，选中的文件多半藏在里面，得在 diff 上方写明是哪个
-                    .header_visible(!self.dirs_open_by_default())
-                    .soft_wrap(self.prefs.wrap)
-                    .size_full();
-                div()
-                    .size_full()
-                    // 画出来的符号不能进剪贴板：赶在控件自己的复制之前，还原后再写
-                    .when_some(*marks, |d, marks| {
-                        let state = state.clone();
-                        d.capture_action(move |_: &CopyText, _, cx| {
-                            let text = state.read(cx).selected_text(cx);
-                            if text.is_empty() {
-                                cx.propagate();
-                            } else {
-                                cx.stop_propagation();
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    marks.restore(&text),
-                                ));
-                            }
-                        })
-                    })
-                    .child(diff)
-                    .into_any_element()
-            }
-        };
-        let pane = div()
-            .size_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(self.toolbar(cx))
-            .when(narrowed, |d| {
-                d.child(
-                    note("这次的改动文件太多，上下文按默认 3 行显示；「整个文件」和调大的上下文只在文件不多时生效")
-                        ,
-                )
-            })
-            .child(div().flex_1().min_h_0().child(pane));
         div()
             .flex_1()
             .min_h_0()
@@ -762,7 +668,7 @@ impl DetailView {
                             .fixed()
                             .child(tree),
                     )
-                    .child(resizable_panel().child(pane)),
+                    .child(resizable_panel().child(self.pane.clone())),
             )
             .into_any_element()
     }
@@ -773,142 +679,6 @@ impl DetailView {
         } else {
             "这个提交没有改动"
         }
-    }
-
-    /// 一排开关，与 Tauri 版 `DiffToolbar` 相同；那边是图标，这里用文字。
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.prefs;
-        let context = |n: Option<u32>| n.map(|context_lines| DiffPrefs { context_lines, ..p });
-        let separator = || div().w(px(1.)).h(px(14.)).mx(px(3.)).bg(rgb(theme::BORDER));
-        let tools = [
-            Tool {
-                id: "diff-eol",
-                label: "EOL",
-                tip: "忽略换行符改动（CRLF / LF）".into(),
-                on: p.ignore_eol,
-                next: Some(DiffPrefs {
-                    ignore_eol: !p.ignore_eol,
-                    ..p
-                }),
-            },
-            Tool {
-                id: "diff-whitespace",
-                label: "空白",
-                tip: "忽略空白改动".into(),
-                on: p.ignore_whitespace,
-                next: Some(DiffPrefs {
-                    ignore_whitespace: !p.ignore_whitespace,
-                    ..p
-                }),
-            },
-            Tool {
-                id: "diff-invisibles",
-                label: "¶",
-                tip: "显示空格、制表符和行尾 CR".into(),
-                on: p.show_invisibles,
-                next: Some(DiffPrefs {
-                    show_invisibles: !p.show_invisibles,
-                    ..p
-                }),
-            },
-            Tool {
-                id: "diff-wrap",
-                label: "换行",
-                tip: "自动换行".into(),
-                on: p.wrap,
-                next: Some(DiffPrefs { wrap: !p.wrap, ..p }),
-            },
-        ];
-        let less = Tool {
-            id: "diff-less",
-            label: "−",
-            tip: format!("减少上下文（当前 {} 行）", p.context_lines).into(),
-            on: false,
-            next: context(p.less_context()),
-        };
-        let more = Tool {
-            id: "diff-more",
-            label: "+",
-            tip: format!("增加上下文（当前 {} 行）", p.context_lines).into(),
-            on: false,
-            next: context(p.more_context()),
-        };
-        let full = Tool {
-            id: "diff-full",
-            label: "整个文件",
-            tip: "显示整个文件".into(),
-            on: p.full_file,
-            next: Some(DiffPrefs {
-                full_file: !p.full_file,
-                ..p
-            }),
-        };
-        let split = Tool {
-            id: "diff-split",
-            label: "分栏",
-            tip: "左右分栏".into(),
-            on: p.split,
-            next: Some(DiffPrefs {
-                split: !p.split,
-                ..p
-            }),
-        };
-        let count = if p.full_file {
-            "全部".to_string()
-        } else {
-            p.context_lines.to_string()
-        };
-        let buttons: Vec<_> = tools.into_iter().map(|t| self.tool(t, cx)).collect();
-        div()
-            .flex_none()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(2.))
-            .px(px(6.))
-            .py(px(3.))
-            .overflow_hidden()
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .text_size(px(11.))
-            .children(buttons)
-            .child(separator())
-            .child(self.tool(less, cx))
-            .child(
-                div()
-                    .min_w(px(24.))
-                    .text_center()
-                    .text_color(rgb(theme::META))
-                    .child(count),
-            )
-            .child(self.tool(more, cx))
-            .child(self.tool(full, cx))
-            .child(separator())
-            .child(self.tool(split, cx))
-    }
-
-    fn tool(&self, tool: Tool, cx: &mut Context<Self>) -> AnyElement {
-        let tip = tool.tip;
-        div()
-            .id(tool.id)
-            .flex_none()
-            .px(px(6.))
-            .py(px(1.))
-            .rounded(px(3.))
-            .map(|d| match (tool.next.is_some(), tool.on) {
-                (false, _) => d.text_color(rgb(0x5a5a5a)),
-                (_, true) => d.bg(rgb(0x37414d)).text_color(rgb(0xffffff)),
-                (_, false) => d.text_color(rgb(0xaaaaaa)),
-            })
-            .child(tool.label)
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .when_some(tool.next, |d, next| {
-                d.cursor_pointer()
-                    .when(!tool.on, |d| d.hover(|s| s.bg(rgb(0x2a2a2a))))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_prefs(next, cx)))
-            })
-            .into_any_element()
     }
 
     fn tree_row(&self, ix: usize, row: &TreeRow, cx: &mut Context<Self>) -> AnyElement {
@@ -1013,48 +783,7 @@ impl Render for DetailView {
     }
 }
 
-/// 工具栏上的一个按钮；`next` 是按下后的开关，为 None 时按钮禁用。
-struct Tool {
-    id: &'static str,
-    label: &'static str,
-    tip: SharedString,
-    on: bool,
-    next: Option<DiffPrefs>,
-}
-
-fn diff_mode(prefs: &DiffPrefs) -> DiffMode {
-    if prefs.split {
-        DiffMode::Split
-    } else {
-        DiffMode::Unified
-    }
-}
-
-/// 视口顶上的那一行；还停在最上面时为 None，重新准备后也该停在最上面。
-fn reading_position(state: &DiffState, rows: &[Row]) -> Option<Row> {
-    let line = |side| {
-        state
-            .top_visible_line(side)
-            .and_then(|p| u32::try_from(p.line()).ok())
-    };
-    top_row(rows, line(DiffSide::Original), line(DiffSide::Modified))
-}
-
-/// 滚到原来那一行；收窄上下文后它可能不在了，就找离得最近的。
-fn scroll_near(state: &mut DiffState, rows: &[Row], at: Row, cx: &mut Context<DiffState>) {
-    let Some(path) = state.files().first().map(|f| f.path().clone()) else {
-        return;
-    };
-    let position = nearest(rows, at).and_then(|row| match (row.new, row.old) {
-        (Some(line), _) => Some((DiffSide::Modified, line)),
-        (None, old) => Some((DiffSide::Original, old?)),
-    });
-    if let Some((side, line)) = position {
-        state.scroll_to_line(DiffLinePosition::new(path, side, line as usize), cx);
-    }
-}
-
-fn note(message: impl Into<SharedString>) -> AnyElement {
+pub fn note(message: impl Into<SharedString>) -> AnyElement {
     div()
         .flex_none()
         .p(px(8.))
@@ -1064,7 +793,7 @@ fn note(message: impl Into<SharedString>) -> AnyElement {
 }
 
 /// 状态角标的字形与配色（`FileTree.tsx` 的 `STATUS_MARK`）。
-fn status_style(status: &str) -> (&'static str, u32) {
+pub fn status_style(status: &str) -> (&'static str, u32) {
     match status {
         "added" => ("+", 0x81c784),
         "deleted" => ("−", 0xe57373),

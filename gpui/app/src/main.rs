@@ -1,4 +1,4 @@
-//! jkk 的 GPUI 前端（迁移阶段 1：只读的提交图与提交详情，仓库有变化时自动刷新）。
+//! jkk 的 GPUI 前端（迁移中：提交图、提交详情、暂存与取消暂存，仓库有变化时自动刷新）。
 //!
 //! 用法：`jkk-gpui [仓库路径]`。不给路径时弹出目录选择框；工具栏「打开…」随时换仓库。
 //! 读图走 jkk-core 的 `graph::load`（libgit2，只读），布局走 jkk-view（与 Tauri 版同一套算法）。
@@ -10,10 +10,14 @@
 mod bench;
 mod changes;
 mod detail;
+mod diff_pane;
 mod fatal;
+mod local_changes;
 mod paint;
 mod prefs_file;
 mod prepare;
+#[cfg(test)]
+mod test_repo;
 mod text;
 
 use std::path::PathBuf;
@@ -21,13 +25,14 @@ use std::rc::Rc;
 
 use changes::Changes;
 use detail::DetailView;
+use diff_pane::PrefsStore;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
-use jkk_core::engine::{diff, graph};
+use jkk_core::engine::graph;
 use jkk_view::commit::detail::workdir_label;
 use jkk_view::graph::keep_scroll::kept_scroll;
 use jkk_view::graph::lane_branch::format_lane_branch;
@@ -35,6 +40,7 @@ use jkk_view::graph::model::{GraphModel, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, lane_tint};
 use jkk_view::graph::ref_pills::{build_ref_pills, gone_upstream_tooltip};
 use jkk_view::graph::workdir::{unborn_graph_hint, GraphState, WORKDIR_ID};
+use local_changes::LocalChanges;
 
 /// 配色与字体，取自 Tauri 版 `src/styles.css`（深色主题）。
 mod theme {
@@ -68,13 +74,12 @@ struct JkkWindow {
     load: Load,
     scroll: UniformListScrollHandle,
     tz: TimeZone,
-    /// 选中的提交
+    /// 选中的提交；工作区那一行是 `WORKDIR_ID`
     selected: Option<String>,
     detail: Entity<DetailView>,
+    local: Entity<LocalChanges>,
     /// 上下分栏的高度；换仓库时也保留
     split: Entity<ResizableState>,
-    /// 工作区改动的文件数；没读回来或读失败时为 None
-    change_count: Option<usize>,
     /// 最近一次刷新没成功的原因；图还是之前的
     refresh_error: Option<String>,
     /// 监听出了问题：可能要重新打开才看得到新变化
@@ -86,10 +91,14 @@ struct JkkWindow {
 }
 
 impl JkkWindow {
-    fn new(repo: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+    fn new(repo: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // 读不到系统时区时退回 UTC，不让窗口起不来
         let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
-        let detail = cx.new(|cx| DetailView::new(tz.clone(), cx));
+        let prefs = cx.new(|_| PrefsStore::load());
+        let detail = cx.new(|cx| DetailView::new(tz.clone(), prefs.clone(), cx));
+        let local = cx.new(|cx| LocalChanges::new(prefs, window, cx));
+        // 工作区那一行和工具栏写着改动数
+        cx.observe(&local, |_, _, cx| cx.notify()).detach();
         let mut this = JkkWindow {
             repo: None,
             load: Load::Idle,
@@ -97,8 +106,8 @@ impl JkkWindow {
             tz,
             selected: None,
             detail,
+            local,
             split: cx.new(|_| ResizableState::default()),
-            change_count: None,
             refresh_error: None,
             watch_problem: None,
             #[cfg(feature = "scroll-bench")]
@@ -106,52 +115,70 @@ impl JkkWindow {
             _task: None,
         };
         match repo {
-            Some(path) => this.start_load(path, cx),
-            None => this.prompt_open(cx),
+            Some(path) => this.start_load(path, window, cx),
+            None => this.prompt_open(window, cx),
         }
         this
     }
 
-    fn prompt_open(&mut self, cx: &mut Context<Self>) {
+    fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("打开仓库".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             // 取消、或平台对话框出错：什么都不做，留在当前仓库
             let Ok(Ok(Some(mut paths))) = rx.await else {
                 return;
             };
             let Some(path) = paths.pop() else { return };
-            let _ = this.update(cx, |this, cx| this.start_load(path, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.start_load(path, window, cx);
+            });
         })
         .detach();
     }
 
-    fn start_load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn start_load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.repo = Some(path.clone());
         self.scroll = UniformListScrollHandle::new();
         self.selected = None;
-        self.change_count = None;
         self.refresh_error = None;
         self.watch_problem = None;
         self.detail.update(cx, |detail, cx| detail.clear(cx));
         let Some(path) = path.to_str().map(str::to_string) else {
             self._task = None;
+            self.local
+                .update(cx, |local, cx| local.set_repo(None, window, cx));
             self.load = Load::Failed("仓库路径不是有效的 UTF-8".to_string());
             cx.notify();
             return;
         };
         self.load = Load::Loading;
+        self.local.update(cx, |local, cx| {
+            local.set_visible(false, cx);
+            local.set_repo(Some(path.clone()), window, cx);
+        });
         // 一个仓库一条任务，从头管到尾：换仓库时它连同监听一起丢弃，旧仓库的结果不会再送到
         self._task = Some(cx.spawn(async move |this, cx| {
             // 先开监听再读：读的过程中有变化多半会再读一遍。监听要一小会儿才挂好，
             // 恰好落在那之前、又在读完之后的变化要等下一次才看得到
             let changes = Changes::watch(&path);
             loop {
-                if read_repo(&path, &this, cx).await.is_none() {
+                let graph_path = path.clone();
+                // 读图与布局都在后台线程：5000 个提交的布局也要几十毫秒，不卡界面
+                let graph = cx.background_executor().spawn(async move {
+                    graph::load(&graph_path)
+                        .map(GraphModel::build)
+                        .map_err(|e| e.message)
+                });
+                let graph = graph.await;
+                if this
+                    .update(cx, |this, cx| this.show_graph(graph, cx))
+                    .is_err()
+                {
                     return;
                 }
                 // 读的时候来的变化攒成一次，不会越积越多
@@ -167,6 +194,13 @@ impl JkkWindow {
                         }
                     }
                     if batch.changed {
+                        // 不等它：大工作副本上读状态要一秒多，图不该跟着慢
+                        let asked = this.update(cx, |this, cx| {
+                            this.local.update(cx, |local, cx| local.refresh(cx));
+                        });
+                        if asked.is_err() {
+                            return;
+                        }
                         break;
                     }
                 }
@@ -203,7 +237,7 @@ impl JkkWindow {
             offset.y = px(-top);
             list.set_offset(offset);
         }
-        if let Some(id) = &self.selected {
+        if let Some(id) = self.selected.as_ref().filter(|id| *id != WORKDIR_ID) {
             // 提交本身不会变，不重读；变的是它在哪条分支上。
             // 不在图上了（被改写、分支删了、挤出条数上限）就收起详情
             match model.commits.iter().find(|c| &c.id == id) {
@@ -218,7 +252,19 @@ impl JkkWindow {
                 }
             }
         }
+        let empty = model.commits.is_empty();
         self.load = Load::Loaded(Rc::new(model));
+        // 空仓库的图上没有任何一行可点
+        if empty && self.selected.is_none() {
+            self.show_local(cx);
+        }
+    }
+
+    fn show_local(&mut self, cx: &mut Context<Self>) {
+        self.selected = Some(WORKDIR_ID.to_string());
+        self.local
+            .update(cx, |local, cx| local.set_visible(true, cx));
+        cx.notify();
     }
 
     /// 按 id 选，不按行号：点下去到处理之间图可能刚刷新过，同一行已经是别的提交。
@@ -232,13 +278,18 @@ impl JkkWindow {
         ) else {
             return;
         };
-        // 工作区伪行不是提交；它的文件列表在阶段 2 和暂存一起做
-        if commit.id == WORKDIR_ID || self.selected.as_deref() == Some(commit.id.as_str()) {
+        if self.selected.as_deref() == Some(commit.id.as_str()) {
+            return;
+        }
+        if commit.id == WORKDIR_ID {
+            self.show_local(cx);
             return;
         }
         let (commit, repo) = (commit.clone(), repo.to_string());
         let branch = model.lane_branches.get(&commit.id).map(format_lane_branch);
         self.selected = Some(commit.id.clone());
+        self.local
+            .update(cx, |local, cx| local.set_visible(false, cx));
         self.detail
             .update(cx, |detail, cx| detail.show(repo, commit, branch, cx));
         cx.notify();
@@ -273,7 +324,7 @@ impl JkkWindow {
                     .hover(|s| s.bg(rgb(0x45494e)))
                     .cursor_pointer()
                     .child("打开…")
-                    .on_click(cx.listener(|this, _, _window, cx| this.prompt_open(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
             )
             .child(
                 div()
@@ -283,6 +334,22 @@ impl JkkWindow {
                     .text_color(rgb(theme::META))
                     .child(repo_text),
             )
+            // 停在没有提交的分支上时，图里没有工作区那一行，从这里进
+            .when(matches!(self.load, Load::Loaded(_)), |d| {
+                d.child(
+                    div()
+                        .id("open-local")
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(rgb(theme::WORKDIR))
+                        .hover(|s| s.bg(rgb(0x3a3d41)))
+                        .child(workdir_label(self.local.read(cx).count()))
+                        .on_click(cx.listener(|this, _, _, cx| this.show_local(cx))),
+                )
+            })
             .children(problem.map(|text| {
                 let text = SharedString::from(text);
                 let tip = text.clone();
@@ -326,11 +393,17 @@ impl JkkWindow {
             return base;
         };
         if ix == 0 && model.head.is_some() {
-            return base.child(
-                div()
-                    .text_color(rgb(theme::WORKDIR))
-                    .child(workdir_label(self.change_count)),
-            );
+            return base
+                .cursor_pointer()
+                .when(self.selected.as_deref() == Some(WORKDIR_ID), |d| {
+                    d.bg(rgba(theme::HOVER_BG))
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.show_local(cx)))
+                .child(
+                    div()
+                        .text_color(rgb(theme::WORKDIR))
+                        .child(workdir_label(self.local.read(cx).count())),
+                );
         }
 
         let base = base
@@ -516,32 +589,6 @@ impl JkkWindow {
     }
 }
 
-/// 读一遍仓库并显示。窗口已经没了时返回 `None`。
-///
-/// 改动数与图分开送到：大工作副本上数改动要一秒多，图不该等它。
-async fn read_repo(path: &str, this: &WeakEntity<JkkWindow>, cx: &mut AsyncApp) -> Option<()> {
-    let (graph_path, status_path) = (path.to_string(), path.to_string());
-    // 读图与布局都在后台线程：5000 个提交的布局也要几十毫秒，不卡界面
-    let graph = cx.background_executor().spawn(async move {
-        graph::load(&graph_path)
-            .map(GraphModel::build)
-            .map_err(|e| e.message)
-    });
-    let status = cx.background_executor().spawn(async move {
-        diff::read_status(&status_path).map(|s| s.staged.len() + s.unstaged.len())
-    });
-    let graph = graph.await;
-    this.update(cx, |this, cx| this.show_graph(graph, cx))
-        .ok()?;
-    // 读失败时为 None，伪行只写「Local Changes」，不谎称没有改动
-    let count = status.await.ok();
-    this.update(cx, |this, cx| {
-        this.change_count = count;
-        cx.notify();
-    })
-    .ok()
-}
-
 fn pill(label: SharedString) -> Div {
     div()
         .flex_none()
@@ -596,34 +643,37 @@ impl Render for JkkWindow {
                     head_hash: model.head.as_deref().unwrap_or(""),
                     commit_count: model.commits.len(),
                 };
-                match unborn_graph_hint(state) {
-                    Some(hint) => centered(hint, theme::META),
-                    None => {
-                        let model = model.clone();
-                        // v_resizable 的面板是横向 flex，图要自己撑满宽高
-                        let graph = div()
-                            .size_full()
-                            .flex()
-                            .flex_col()
-                            .child(self.graph(&model, cx));
-                        div()
-                            .flex_1()
-                            .min_h_0()
+                let model = model.clone();
+                // v_resizable 的面板是横向 flex，图要自己撑满宽高
+                let graph = div().size_full().flex().flex_col().child(
+                    if unborn_graph_hint(state).is_some() {
+                        // 共用的那句提示说的是正式版的布局，这里工作区在下方
+                        centered("还没有提交。下面是工作区的改动", theme::META)
+                    } else {
+                        self.graph(&model, cx)
+                    },
+                );
+                let below = if self.selected.as_deref() == Some(WORKDIR_ID) {
+                    self.local.clone().into_any_element()
+                } else {
+                    self.detail.clone().into_any_element()
+                };
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        v_resizable("main")
+                            .with_state(&self.split)
+                            .child(resizable_panel().child(graph))
                             .child(
-                                v_resizable("main")
-                                    .with_state(&self.split)
-                                    .child(resizable_panel().child(graph))
-                                    .child(
-                                        resizable_panel()
-                                            .size(px(380.))
-                                            .size_range(px(120.)..px(1600.))
-                                            .fixed()
-                                            .child(self.detail.clone()),
-                                    ),
-                            )
-                            .into_any_element()
-                    }
-                }
+                                resizable_panel()
+                                    .size(px(380.))
+                                    .size_range(px(120.)..px(1600.))
+                                    .fixed()
+                                    .child(below),
+                            ),
+                    )
+                    .into_any_element()
             }
         };
 
@@ -665,8 +715,8 @@ fn main() {
             inactive_frame_interval: None,
             ..Default::default()
         };
-        let opening = open_window(options, cx, move |_window, cx| {
-            cx.new(|cx| JkkWindow::new(repo, cx))
+        let opening = open_window(options, cx, move |window, cx| {
+            cx.new(|cx| JkkWindow::new(repo, window, cx))
         });
         cx.spawn(async move |_| {
             if let Err(e) = opening.await {

@@ -1,0 +1,863 @@
+//! 本地改动：Unstaged / Staged 两棵树 + 选中文件的 diff + 提交框。对应 Tauri 版 `LocalChangesView.tsx`。
+//!
+//! 工作区状态只在这里读。写 index 时监听不会为自己的写入补刷新，所以写完由这里重读。
+
+#[path = "commit_box.rs"]
+mod commit_box;
+#[path = "file_actions.rs"]
+mod file_actions;
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use jkk_core::engine::conflicts::{read_conflicts, ConflictInfo};
+use jkk_core::engine::diff::{self, StatusData};
+use jkk_core::engine::repo;
+use jkk_core::engine::repo_watch::OwnIndexWrite;
+use jkk_core::error::GitError;
+use jkk_core::vcs::{self, RepoKind};
+use jkk_view::changes::commit::Facts;
+use jkk_view::changes::confirm::stage_conflicts;
+use jkk_view::changes::selection::{
+    self, dir_row_key, is_dir_row, marks, row_path, Acted, Active, Changes, Click, Mark, Section,
+    Selection,
+};
+use jkk_view::changes::sync::{Landed, Sync};
+use jkk_view::commit::file_tree::{visible_rows, RowKind, TreeRow};
+use jkk_view::diff::prefs::DiffPrefs;
+
+use crate::detail::{note, status_style, FILE_ROW_HEIGHT};
+use crate::diff_pane::{DiffPane, PrefsStore, Shown};
+use crate::prepare::{prepare, Prepared};
+use crate::theme;
+use commit_box::CommitBox;
+use file_actions::Action;
+
+/// 读回来的一份工作区状态。
+struct Loaded {
+    status: StatusData,
+    changes: Changes,
+    /// 冲突文件的分类；没读到时为 None
+    conflicts: Option<Vec<ConflictInfo>>,
+    /// 每个区里文件的增删行数。冲突文件没有：引擎给它的永远是 0/0
+    counts: [HashMap<String, (usize, usize)>; 2],
+    kind: RepoKind,
+    /// 停在哪个操作中间，见 `repo::state`
+    state: &'static str,
+    has_head: bool,
+}
+
+impl Loaded {
+    fn facts(&self) -> Facts<'_> {
+        let conflicted = |f: &&diff::FileChange| f.status == "conflicted";
+        Facts {
+            kind: self.kind,
+            state: self.state,
+            conflicts: self.status.unstaged.iter().filter(conflicted).count(),
+            staged: self.status.staged.len(),
+            has_head: self.has_head,
+        }
+    }
+}
+
+/// 一个区在界面上的状态。
+struct SectionView {
+    /// 收起的目录。没记的一律展开，新冒出来的目录才看得见
+    collapsed: HashSet<String>,
+    rows: Vec<TreeRow>,
+    /// 与 `rows` 一一对应的 key，选中按它算
+    keys: Vec<String>,
+    marks: Vec<Mark>,
+    scroll: UniformListScrollHandle,
+    focus: FocusHandle,
+}
+
+pub struct LocalChanges {
+    /// 当前仓库，以及读写的先后
+    sync: Sync,
+    loaded: Option<Loaded>,
+    read_error: Option<String>,
+    write_error: Option<String>,
+    selection: Selection,
+    sections: [SectionView; 2],
+    /// 按住拖动的起点
+    drag: Option<(Section, String)>,
+    /// 正在算丢弃会做什么，确认框还没弹出来
+    planning: bool,
+    /// 上一次单击的行。两次点击之间列表可能刷新过，双击要确认点的是同一行
+    last_click: Option<(Section, String)>,
+    /// 看不见时不读 diff
+    visible: bool,
+    /// 上一次操作还没完时又双击了哪个区，要说一声，不能没反应
+    too_soon: Option<Section>,
+    commit_box: CommitBox,
+    prefs: DiffPrefs,
+    pane: Entity<DiffPane>,
+    split: Entity<ResizableState>,
+    lists_split: Entity<ResizableState>,
+}
+
+fn index(section: Section) -> usize {
+    match section {
+        Section::Unstaged => 0,
+        Section::Staged => 1,
+    }
+}
+
+fn row_key(row: &TreeRow) -> String {
+    match row.kind {
+        RowKind::Dir { .. } => dir_row_key(&row.path),
+        RowKind::File { .. } => row.path.clone(),
+    }
+}
+
+/// 状态与冲突信息。在后台线程调用。
+fn read(path: &str) -> Result<Loaded, String> {
+    let status = diff::read_status(path).map_err(|e| e.message)?;
+    let counts = [&status.unstaged, &status.staged].map(|files| {
+        files
+            .iter()
+            .filter(|f| f.status != "conflicted")
+            .map(|f| (f.path.clone(), (f.additions, f.deletions)))
+            .collect()
+    });
+    Ok(Loaded {
+        changes: Changes::build(&status),
+        // 读不出来就当没读到，暂存前会因此多问一次
+        conflicts: read_conflicts(path).ok(),
+        counts,
+        kind: vcs::detect_repo_kind(path),
+        state: repo::state(path).map_err(|e| e.message)?,
+        has_head: !repo::open(path)
+            .map_err(|e| e.message)?
+            .head_hash
+            .is_empty(),
+        status,
+    })
+}
+
+fn write_index(repo: &str, section: Section, paths: &[String]) -> Result<(), GitError> {
+    let _own = OwnIndexWrite::begin(repo);
+    let vcs = vcs::backend_for(repo)?;
+    match section {
+        Section::Unstaged => vcs.stage(paths),
+        Section::Staged => vcs.unstage(paths),
+    }
+}
+
+impl LocalChanges {
+    pub fn new(
+        prefs_store: Entity<PrefsStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&prefs_store, |this: &mut Self, store, cx| {
+            let prefs = store.read(cx).get();
+            let old = std::mem::replace(&mut this.prefs, prefs);
+            // 分栏和换行由面板自己换画法
+            if old.backend() != prefs.backend()
+                || (old.ignore_eol, old.show_invisibles)
+                    != (prefs.ignore_eol, prefs.show_invisibles)
+            {
+                this.show_diff(cx);
+            }
+        })
+        .detach();
+        let section = |cx: &mut Context<Self>| SectionView {
+            collapsed: HashSet::new(),
+            rows: Vec::new(),
+            keys: Vec::new(),
+            marks: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+        };
+        LocalChanges {
+            sync: Sync::default(),
+            loaded: None,
+            read_error: None,
+            write_error: None,
+            selection: Selection::default(),
+            sections: [section(cx), section(cx)],
+            drag: None,
+            planning: false,
+            last_click: None,
+            visible: false,
+            too_soon: None,
+            commit_box: CommitBox::new(window, cx),
+            prefs: prefs_store.read(cx).get(),
+            pane: cx.new(|cx| DiffPane::new(prefs_store, cx)),
+            split: cx.new(|_| ResizableState::default()),
+            lists_split: cx.new(|_| ResizableState::default()),
+        }
+    }
+
+    /// 换仓库。之前那个仓库还没回来的结果作废。
+    pub fn set_repo(&mut self, repo: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let failure = self
+            .commit_box
+            .switch(self.sync.repo(), repo.as_deref(), window, cx);
+        self.sync.open(repo);
+        self.too_soon = None;
+        self.loaded = None;
+        self.read_error = None;
+        self.write_error = failure;
+        self.selection = Selection::default();
+        self.drag = None;
+        self.last_click = None;
+        for s in &mut self.sections {
+            s.collapsed.clear();
+            s.scroll = UniformListScrollHandle::new();
+        }
+        self.rebuild_rows();
+        self.pane.update(cx, |pane, cx| pane.clear(cx));
+        self.refresh(cx);
+    }
+
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if visible != self.visible {
+            self.visible = visible;
+            self.show_diff(cx);
+        }
+    }
+
+    /// 改动的文件数；没读回来或读失败时为 None，不谎称没有改动。
+    pub fn count(&self) -> Option<usize> {
+        let loaded = self.loaded.as_ref().filter(|_| self.read_error.is_none())?;
+        Some(loaded.status.unstaged.len() + loaded.status.staged.len())
+    }
+
+    /// 重读状态。正在读时不另起一个，读完再补一次。
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.sync.repo().map(str::to_string) else {
+            return;
+        };
+        let Some(ticket) = self.sync.begin_read() else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move { read(&repo) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let again = match this.sync.end_read(ticket) {
+                    Landed::Ignore => return,
+                    Landed::Reread => true,
+                    Landed::Use { again } => {
+                        this.install(result, cx);
+                        again
+                    }
+                };
+                if again {
+                    this.refresh(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn install(&mut self, result: Result<Loaded, String>, cx: &mut Context<Self>) {
+        cx.notify();
+        self.too_soon = None;
+        let loaded = match result {
+            Ok(loaded) => loaded,
+            // 已经有的列表留着：git 正在写的那一瞬间读不到是常事
+            Err(e) => {
+                self.read_error = Some(e);
+                return;
+            }
+        };
+        self.read_error = None;
+        let selection = std::mem::take(&mut self.selection);
+        self.selection = match self.sync.take_acted() {
+            Some(acted) => loaded.changes.after_action(selection, &acted),
+            None => loaded.changes.reconcile(selection),
+        };
+        for section in [Section::Unstaged, Section::Staged] {
+            let collapsed = &mut self.sections[index(section)].collapsed;
+            if !collapsed.is_empty() {
+                // 目录整个离开列表就忘掉它收起过：再出现的是新改动，该展开给人看
+                let all = loaded.changes.section(section).visible_rows(&|_| true);
+                let dirs: HashSet<&str> = all
+                    .iter()
+                    .filter(|key| is_dir_row(key))
+                    .map(|key| row_path(key))
+                    .collect();
+                collapsed.retain(|dir| dirs.contains(dir.as_str()));
+            }
+        }
+        self.loaded = Some(loaded);
+        self.rebuild_rows();
+        // 终端里 `git add` 会让选中跟到另一个区，落在收起的目录里就看不见了
+        for section in [Section::Unstaged, Section::Staged] {
+            let keys = &self.sections[index(section)].keys;
+            self.selection = selection::prune_hidden(&self.selection, section, keys);
+        }
+        self.rebuild_marks();
+        self.show_diff(cx);
+    }
+
+    fn rebuild_rows(&mut self) {
+        for section in [Section::Unstaged, Section::Staged] {
+            let view = &mut self.sections[index(section)];
+            let collapsed = &view.collapsed;
+            view.rows = match &self.loaded {
+                Some(l) => visible_rows(&l.changes.section(section).nodes, &|dir| {
+                    !collapsed.contains(dir)
+                }),
+                None => Vec::new(),
+            };
+            view.keys = view.rows.iter().map(row_key).collect();
+        }
+        self.rebuild_marks();
+    }
+
+    fn rebuild_marks(&mut self) {
+        for section in [Section::Unstaged, Section::Staged] {
+            let view = &mut self.sections[index(section)];
+            let selected: &[String] = if self.selection.section == Some(section) {
+                &self.selection.rows
+            } else {
+                &[]
+            };
+            view.marks = marks(&view.keys, selected);
+        }
+    }
+
+    fn select(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        if self.selection == selection {
+            return;
+        }
+        let before = self.active();
+        self.selection = selection;
+        self.rebuild_marks();
+        if self.active() != before {
+            self.show_diff(cx);
+        }
+        cx.notify();
+    }
+
+    fn active(&self) -> Option<Active> {
+        self.loaded.as_ref()?.changes.active(&self.selection)
+    }
+
+    /// 让右侧显示当前那一项。同一个文件重读时，面板会停在原来那一行。
+    fn show_diff(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        let (Some(loaded), Some(repo)) = (&self.loaded, self.sync.repo().map(str::to_string))
+        else {
+            self.pane.update(cx, |pane, cx| pane.clear(cx));
+            return;
+        };
+        let Some(active) = loaded.changes.active(&self.selection) else {
+            self.pane.update(cx, |pane, cx| pane.clear(cx));
+            return;
+        };
+        let Some(scope) = active.diff_scope() else {
+            let files = loaded
+                .changes
+                .section(active.section)
+                .expand(std::slice::from_ref(&active.row));
+            let text = format!(
+                "已选中文件夹 {}，{} 个文件。点其中的文件查看改动；双击可整个{}。",
+                row_path(&active.row),
+                files.len(),
+                match active.section {
+                    Section::Unstaged => "暂存",
+                    Section::Staged => "取消暂存",
+                },
+            );
+            self.pane.update(cx, |pane, cx| pane.note(text, cx));
+            return;
+        };
+        let conflicted = loaded
+            .status
+            .unstaged
+            .iter()
+            .any(|f| f.path == active.row && f.status == "conflicted");
+        if conflicted {
+            self.pane.update(cx, |pane, cx| {
+                pane.note(
+                    "这个文件有冲突。这个窗口还不能处理冲突，请先在正式版或合并工具里解决，再回来暂存。",
+                    cx,
+                );
+            });
+            return;
+        }
+        let key = scope.clone();
+        let read = move |prefs: &DiffPrefs| {
+            let data =
+                diff::read_diff_with(&repo, scope, &prefs.backend()).map_err(|e| e.message)?;
+            match data.files.iter().find(|f| f.path == active.row) {
+                Some(file) => prepare(file, prefs),
+                None if prefs.ignore_whitespace => Ok(Prepared::Note(
+                    "没有文本改动（忽略空白开着，只改了空白的文件不显示）",
+                )),
+                None => Ok(Prepared::Note("没有文本改动")),
+            }
+        };
+        self.pane
+            .update(cx, |pane, cx| pane.show(key, Shown::default(), read, cx));
+    }
+
+    /// 双击和区头按钮的唯一出口：Unstaged 里的暂存，Staged 里的取消暂存。
+    fn act(
+        &mut self,
+        section: Section,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.sync.busy() {
+            self.too_soon = Some(section);
+            cx.notify();
+            return;
+        }
+        let confirm = match (section, &self.loaded) {
+            (Section::Unstaged, Some(l)) => {
+                stage_conflicts(&paths, &l.status.unstaged, l.conflicts.as_deref())
+            }
+            _ => None,
+        };
+        match confirm {
+            Some(confirm) => self.ask(confirm, Action::Move(section, paths), window, cx),
+            None => self.write(Action::Move(section, paths), cx),
+        }
+    }
+
+    fn write(&mut self, action: Action, cx: &mut Context<Self>) {
+        let (section, paths) = action.target();
+        let paths = paths.to_vec();
+        // 空路径在 git 里是「全部」，引擎也拦，这里先不发
+        if paths.is_empty() {
+            return;
+        }
+        let Some(repo) = self.sync.repo().map(str::to_string) else {
+            return;
+        };
+        let rows = if self.selection.section == Some(section) {
+            self.selection.rows.clone()
+        } else {
+            Vec::new()
+        };
+        let acted = Acted {
+            section,
+            rows,
+            files: paths,
+        };
+        let Some(ticket) = self.sync.begin_write(Some(acted)) else {
+            return;
+        };
+        self.write_error = None;
+        let work = cx
+            .background_executor()
+            .spawn(async move { action.run(&repo) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                // 失败也要重读：git 可能写了一部分
+                if this.sync.end_write(ticket, result.is_ok()) {
+                    this.write_error = result.err().map(|e| e.message);
+                    this.refresh(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn row_clicked(
+        &mut self,
+        section: Section,
+        key: String,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = event.modifiers();
+        let how = if m.control {
+            Click::Toggle
+        } else if m.shift {
+            Click::Range
+        } else {
+            Click::Plain
+        };
+        let row = (section, key);
+        let twice = event.click_count() == 2 && self.last_click.as_ref() == Some(&row);
+        // 带修饰键的连点是在多选，不是要暂存
+        if twice && how == Click::Plain && !m.alt {
+            self.last_click = None;
+            let paths = match &self.loaded {
+                Some(l) => l
+                    .changes
+                    .section(section)
+                    .expand(std::slice::from_ref(&row.1)),
+                None => return,
+            };
+            self.act(section, paths, window, cx);
+            return;
+        }
+        let keys = &self.sections[index(section)].keys;
+        let next = selection::click(&self.selection, section, keys, &row.1, how);
+        self.last_click = Some(row);
+        self.select(next, cx);
+    }
+
+    fn row_dragged(
+        &mut self,
+        section: Section,
+        key: &str,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((from, anchor)) = &self.drag else {
+            return;
+        };
+        // 在窗口外松开时收不到松开事件
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+            return;
+        }
+        // 还在按下的那一行里抖动不算拖
+        let moved = anchor != key || self.selection.rows.len() > 1;
+        if *from != section || !moved {
+            return;
+        }
+        let next = selection::range(section, &self.sections[index(section)].keys, anchor, key);
+        // 起点被刷新掉时换了新起点，记回来
+        self.drag = next.anchor.clone().map(|anchor| (section, anchor));
+        self.select(next, cx);
+    }
+
+    fn toggle_dir(&mut self, section: Section, dir: String, cx: &mut Context<Self>) {
+        let view = &mut self.sections[index(section)];
+        if !view.collapsed.remove(&dir) {
+            view.collapsed.insert(dir);
+        }
+        self.rebuild_rows();
+        let keys = &self.sections[index(section)].keys;
+        let next = selection::prune_hidden(&self.selection, section, keys);
+        self.select(next, cx);
+        cx.notify();
+    }
+
+    fn section_list(&self, section: Section, cx: &mut Context<Self>) -> AnyElement {
+        let view = &self.sections[index(section)];
+        let (title, action, name) = match section {
+            Section::Unstaged => ("Unstaged", "Stage", "unstaged"),
+            Section::Staged => ("Staged", "Unstage", "staged"),
+        };
+        let total = self.loaded.as_ref().map(|l| match section {
+            Section::Unstaged => l.status.unstaged.len(),
+            Section::Staged => l.status.staged.len(),
+        });
+        let selected = if self.selection.section == Some(section) {
+            self.selection.rows.len()
+        } else {
+            0
+        };
+        let scope = if selected > 0 { "Selected" } else { "All" };
+        let writing = self.sync.busy();
+        let button = div()
+            .id(name)
+            .flex_none()
+            .px(px(8.))
+            .py(px(1.))
+            .rounded(px(3.))
+            .bg(rgb(0x3a3d41))
+            .child(format!("{action} {scope}"))
+            .map(|d| {
+                if writing {
+                    d.text_color(rgb(theme::META))
+                } else {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x45494e)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let Some(loaded) = &this.loaded else { return };
+                            let here = this.selection.section == Some(section)
+                                && !this.selection.rows.is_empty();
+                            let paths = if here {
+                                loaded.changes.selected_files(&this.selection)
+                            } else {
+                                loaded.changes.section(section).files()
+                            };
+                            this.act(section, paths, window, cx);
+                        }))
+                }
+            });
+        let header = div()
+            .flex_none()
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .bg(rgb(theme::TOOLBAR_BG))
+            .child(match total {
+                Some(n) => format!("{title} ({n})"),
+                None => title.to_string(),
+            })
+            .when(self.too_soon == Some(section), |d| {
+                d.child(
+                    div()
+                        .text_color(rgb(theme::WORKDIR))
+                        .child("上一次还没完成，稍后再试"),
+                )
+            })
+            .when(selected > 1, |d| {
+                d.child(
+                    div()
+                        .text_color(rgb(theme::META))
+                        .child(format!("已选 {selected}")),
+                )
+            })
+            .child(div().flex_1())
+            .when(total.is_some_and(|n| n > 0), |d| d.child(button));
+        let list = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            // 快捷键只在列表有焦点时生效，点一下行焦点就落在这里
+            .track_focus(&view.focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let k = &event.keystroke;
+                if k.key == "delete" && !k.modifiers.modified() && !event.is_held {
+                    cx.stop_propagation();
+                    this.discard_selected(section, window, cx);
+                } else if k.key == "a"
+                    && k.modifiers.control
+                    && k.modifiers.number_of_modifiers() == 1
+                {
+                    cx.stop_propagation();
+                    let keys = &this.sections[index(section)].keys;
+                    let next = selection::select_all(&this.selection, section, keys);
+                    this.select(next, cx);
+                }
+            }))
+            .child(
+                uniform_list(
+                    SharedString::from(format!("{name}-files")),
+                    view.rows.len(),
+                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                        range
+                            .filter_map(|ix| this.row(section, ix, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&view.scroll)
+                .size_full(),
+            )
+            .vertical_scrollbar(&view.scroll);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(if total == Some(0) {
+                note("没有文件")
+            } else {
+                list.into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn row(&self, section: Section, ix: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = &self.sections[index(section)];
+        let row = view.rows.get(ix)?;
+        let key = view.keys.get(ix)?.clone();
+        let mark = view.marks.get(ix).copied().unwrap_or(Mark::None);
+        let base = div()
+            // 用路径认行：按下到松开之间刷新了，也不会点到新来的那一行
+            .id(SharedString::from(key.clone()))
+            .h(px(FILE_ROW_HEIGHT))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .pl(px(6. + row.depth as f32 * 14.))
+            .pr(px(16.))
+            .cursor_pointer()
+            .map(|d| match mark {
+                Mark::Selected => d.bg(rgb(0x37414d)),
+                // 上层文件夹被选中：动作会连它一起动
+                Mark::Covered => d.bg(rgb(0x2b3138)),
+                Mark::None => d.hover(|s| s.bg(rgb(0x2a2a2a))),
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener({
+                    let key = key.clone();
+                    move |this, event: &MouseDownEvent, _, _| {
+                        this.drag = (!event.modifiers.modified()).then(|| (section, key.clone()));
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener({
+                let key = key.clone();
+                move |this, event, _, cx| this.row_dragged(section, &key, event, cx)
+            }))
+            .on_click(cx.listener(move |this, event, window, cx| {
+                this.row_clicked(section, key.clone(), event, window, cx);
+            }));
+        let name = div().min_w_0().truncate().child(row.name.clone());
+        let menu = self.row_menu(section, view.keys.get(ix)?.clone(), cx);
+        let row = match &row.kind {
+            RowKind::Dir { open } => {
+                let dir = row.path.clone();
+                base.child(
+                    div()
+                        .id("toggle")
+                        .flex_none()
+                        .w(px(14.))
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::META))
+                        .child(if *open { "▼" } else { "▶" })
+                        // 点行是选中，点箭头才是展开收起；连点两下箭头不能变成「双击暂存」
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_dir(section, dir.clone(), cx);
+                        })),
+                )
+                .child(name.text_color(rgb(0xd9b45b)))
+            }
+            RowKind::File { status } => {
+                let counts = self
+                    .loaded
+                    .as_ref()
+                    .and_then(|l| l.counts[index(section)].get(&row.path).copied());
+                base.child(div().flex_none().w(px(14.)))
+                    .when_some(status.as_deref(), |d, status| {
+                        let (label, color) = status_style(status);
+                        d.child(
+                            div()
+                                .flex_none()
+                                .size(px(13.))
+                                .rounded(px(2.))
+                                .bg(rgb(color))
+                                .text_color(rgb(theme::BG))
+                                .text_size(px(10.))
+                                .line_height(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_center()
+                                .child(label),
+                        )
+                    })
+                    .child(name)
+                    .when_some(counts, |d, (additions, deletions)| {
+                        d.child(
+                            div()
+                                .ml_auto()
+                                .flex_none()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::META))
+                                .child(format!("+{additions}/-{deletions}")),
+                        )
+                    })
+            }
+        };
+        Some(row.context_menu(menu).into_any_element())
+    }
+}
+
+impl Render for LocalChanges {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(theme::BG))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag = None),
+            )
+            // 拖到提交图上再松开，也得结束拖动
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag = None),
+            );
+        let error = match (&self.write_error, &self.read_error) {
+            (Some(e), _) => Some(format!("没有完成：{e}")),
+            (None, Some(e)) => Some(format!("读取改动失败，列表可能不是最新的：{e}")),
+            (None, None) => None,
+        };
+        let root = root.children(error.map(|text| {
+            div()
+                .flex_none()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(4.))
+                .border_b_1()
+                .border_color(rgb(theme::BORDER))
+                .child(
+                    div()
+                        .id("changes-error")
+                        .flex_1()
+                        .min_w_0()
+                        // 丢弃到一半失败时，「未处理」那段在最后，要看得见
+                        .max_h(px(200.))
+                        .overflow_y_scroll()
+                        .text_color(rgb(theme::ERROR))
+                        .child(text),
+                )
+                // 读取失败的那条不能关：列表可能是旧的，读成功了它自己会消失
+                .when(self.write_error.is_some(), |d| {
+                    d.child(
+                        div()
+                            .id("changes-error-close")
+                            .flex_none()
+                            .px(px(4.))
+                            .cursor_pointer()
+                            .text_color(rgb(theme::META))
+                            .hover(|s| s.text_color(rgb(0xffffff)))
+                            .child("关闭")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.write_error = None;
+                                cx.notify();
+                            })),
+                    )
+                })
+        }));
+        let Some(loaded) = &self.loaded else {
+            return root.when(self.read_error.is_none(), |d| {
+                d.child(note("正在读取工作区的改动…"))
+            });
+        };
+        let commit = self.commit_panel(loaded, cx);
+        let lists = v_resizable("changes-lists")
+            .with_state(&self.lists_split)
+            .child(resizable_panel().child(self.section_list(Section::Unstaged, cx)))
+            .child(resizable_panel().child(self.section_list(Section::Staged, cx)));
+        root.child(
+            div().flex_1().min_h_0().child(
+                h_resizable("changes-main")
+                    .with_state(&self.split)
+                    .child(
+                        resizable_panel()
+                            .size(px(380.))
+                            .size_range(px(200.)..px(900.))
+                            .fixed()
+                            .child(lists),
+                    )
+                    .child(resizable_panel().child(self.pane.clone())),
+            ),
+        )
+        .child(commit)
+    }
+}
+
+#[cfg(test)]
+#[path = "local_changes_tests.rs"]
+mod tests;
