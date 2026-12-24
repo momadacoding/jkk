@@ -46,6 +46,8 @@ pub struct HookEvidence {
     /// 用户在 TortoiseSVN 提交框里看过警告、仍然提交了的 hunk：成功的 Post 配上的 Pre 又配上了一条
     /// Check-commit，取那条 Check-commit 的 `warned`（设计 `2026-11-16-tsvn-acknowledged-leaks.md` §5.2）。
     pub acknowledged: BTreeSet<WarnedHunk>,
+    /// Check-commit 认定不是泄漏的 hunk，取自同一条链上的 `cleared`。
+    pub cleared: BTreeSet<WarnedHunk>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -66,6 +68,11 @@ pub struct TsvnEvent {
     /// jkk 读到时忽略它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warned: Option<Vec<WarnedHunk>>,
+    /// 只有 `check_commit` 有：单看 hunk 像泄漏、但钩子认定是抵消掉的 Local-Only Revert
+    /// （[`crate::engine::svn_leak::check_on_disk`]）。跟进自己认不出来：判定要看提交那一刻工作副本的
+    /// SVN BASE，跟进时它已经变了。没有这一条，跟进照旧报。同样是可选字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared: Option<Vec<WarnedHunk>>,
 }
 
 /// Check-commit 警告过的一个 hunk。坐标与 [`crate::engine::svn_leak::HunkLeak`] 相同（L 的父提交 B 侧），
@@ -181,11 +188,12 @@ pub fn read_evidence(repo: &str) -> HookEvidence {
         if is_commit_post(e) {
             let pre = pair_of(&events, i);
             // 成功的 Q ← P ← C 整条链都在，C 的警告才算用户看过之后仍然提交了
-            let warned = pre
-                .and_then(|j| check_of(&events, j))
-                .and_then(|k| events[k].1.warned.as_ref());
+            let check = pre.and_then(|j| check_of(&events, j)).map(|k| &events[k].1);
+            let warned = check.and_then(|c| c.warned.as_ref());
             out.acknowledged
                 .extend(warned.into_iter().flatten().cloned());
+            let cleared = check.and_then(|c| c.cleared.as_ref());
+            out.cleared.extend(cleared.into_iter().flatten().cloned());
             out.commits.push(CommitEvidence {
                 t_commit_ms: pre.map(|j| events[j].1.at_ms),
                 revision,

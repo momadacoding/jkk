@@ -5,6 +5,7 @@
 
 use crate::engine::git_cli::{cmdline_batches, run_git, run_git_code, run_git_paths};
 use crate::error::{GitError, Result};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -133,7 +134,8 @@ fn partial_failure(
 }
 
 /// 一次丢弃会对每个文件做什么。确认框和 [`discard`] 共用同一份，框里写的才是真会发生的。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Serialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct DiscardPlan {
     /// 恢复成 HEAD（Staged）或暂存区（Unstaged）里的版本
     pub restore: Vec<String>,

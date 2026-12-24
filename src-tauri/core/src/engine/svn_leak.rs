@@ -28,6 +28,22 @@
 //! 只比映射位置不够（Review 2）：`git commit` 时功能改动和本地补丁落在同一个 hunk 里，L 的行
 //! 在 NEW 里往往不在映射位置上（同一点先插了功能行、一个 hunk 只上去一半）。
 //!
+//! # 抵消掉的 Local-Only Revert
+//!
+//! Local-Only 提交 A 后面跟着它的 Local-Only Revert R 时，R 的父提交是打了补丁的版本，R 加回的行在
+//! B→NEW 里看着像「带上去了」，其实服务器上本来就有。认定的办法是把 A 和 R 都从历史里拿掉、重演
+//! 中间的提交，结果与 R 逐字节相同（[`cancels`]）：这两个提交合起来什么都没改，磁盘上的每一行都
+//! 来自别的提交或基线，由它们各自的判定负责。A 自己照常判定，补丁还在磁盘上就照报。
+//!
+//! 不按 hunk 的文本或位置去对：相同的行连成一片时 git 会把改动滑到别处显示，同样的行又可能另有
+//! 来历，PR 274 的三轮 review 每轮都找出漏报。对不上一律照报，例如只撤了一部分的 Revert。
+//!
+//! 还有一个前提：A 收进去的只是本地改动。`svn update` 之后还没跟进时，A 可能把同事的改动也收了
+//! 进去，R 就会撤销它，所以工作副本此刻的 SVN BASE 必须与分支分叉点上的内容相同（[`base_is_current`]；
+//! 分支落后时分叉点比 `svn/base` 早）。
+//! 这只有提交那一刻的钩子看得到，所以只有 [`check_on_disk`] 做这个认定，结论随 Check-commit 事件
+//! 交给跟进（`TsvnEvent::cleared`）。
+//!
 //! 全程只读对象（读取走 libgit2 是本项目的既定分工），不写任何东西。
 //!
 //! # 误判方向
@@ -171,6 +187,19 @@ pub fn local_only_leaks(
 ///   commit 时只多一次 revwalk，不读文件。
 /// - `svn/base` 不存在、HEAD 读不出来：报错，由钩子放行（fail-open）。
 pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<Leak>> {
+    Ok(check_on_disk(repo, abs_paths)?.leaks)
+}
+
+/// [`check_on_disk`] 的结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskCheck {
+    pub leaks: Vec<Leak>,
+    /// 单看 hunk 像泄漏，但那个提交是抵消掉的 Local-Only Revert（见模块说明）。
+    pub cleared: Vec<Leak>,
+}
+
+/// 同 [`local_only_leaks_on_disk`]，另外给出认定不是泄漏的那些，交给跟进用。
+pub fn check_on_disk(repo: &str, abs_paths: &[String]) -> Result<DiskCheck> {
     use crate::engine::graph::parse_local_only;
     use crate::engine::svn_config::BASELINE_BRANCH;
     use crate::engine::tsvn_hook_cli::to_repo_relative;
@@ -181,9 +210,9 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
         .filter_map(|p| to_repo_relative(repo, p))
         .map(|p| p.to_lowercase())
         .collect();
-    let mut out = Vec::new();
+    let mut leaks = Vec::new();
     if wanted.is_empty() {
-        return Ok(out);
+        return Ok(DiskCheck::default());
     }
     let git = Repository::open(repo)?;
     let head = git.head()?;
@@ -191,17 +220,27 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
     let head_oid = head.peel_to_commit()?.id();
     let base = git
         .revparse_single(&format!("refs/heads/{BASELINE_BRANCH}"))?
-        .peel_to_commit()?
-        .id();
+        .peel_to_commit()?;
+    // 历史从分叉点重演；分支落后时它比 `svn/base` 早。
+    // 算不出时（例如没有共同祖先）是 `None`：不认定抵消，但也不能报错，钩子出错是放行的
+    let fork_tree = git
+        .merge_base(head_oid, base.id())
+        .and_then(|fork| git.find_commit(fork)?.tree())
+        .ok();
     let mut walk = git.revwalk()?;
     walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::REVERSE)?;
     walk.push(head_oid)?;
-    walk.hide(base)?;
+    walk.hide(base.id())?;
     // 同一路径的磁盘内容只读一次
     let mut disk: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    let mut commits = Vec::new();
     for oid in walk {
         let commit = git.find_commit(oid?)?;
-        if !parse_local_only(&String::from_utf8_lossy(commit.message_bytes())) {
+        let local_only = parse_local_only(&String::from_utf8_lossy(commit.message_bytes()));
+        commits.push((commit, local_only));
+    }
+    for (commit, local_only) in &commits {
+        if !local_only {
             continue;
         }
         let l_tree = commit.tree()?;
@@ -238,9 +277,9 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
             let l = side_of_entry(&git, entry(Some(&l_tree), &path))?;
             let hunks = judge_sides(b, l, n)?;
             if !hunks.is_empty() {
-                out.push(Leak {
+                leaks.push(Leak {
                     branch: branch.clone(),
-                    commit: oid_string(&commit),
+                    commit: oid_string(commit),
                     subject: commit.summary().unwrap_or_default().to_string(),
                     path,
                     hunks,
@@ -248,7 +287,276 @@ pub fn local_only_leaks_on_disk(repo: &str, abs_paths: &[String]) -> Result<Vec<
             }
         }
     }
+    Ok(split_cancelled(
+        &git,
+        repo,
+        &commits,
+        fork_tree.as_ref(),
+        leaks,
+    ))
+}
+
+/// 把判出来的泄漏里属于抵消掉的 Local-Only Revert 的挑出来。
+///
+/// 放在判定之后、只看已经报出来的文件：没有东西要报时不读历史里的任何内容（那可能是上百 MB 的
+/// 美术文件）。这里出任何错都只是「认不出来、照旧报」，不往外传：钩子出错是放行的，一个文件的历史
+/// 读不出来不能连累别的文件的检查。
+fn split_cancelled(
+    git: &Repository,
+    repo: &str,
+    commits: &[(git2::Commit, bool)],
+    fork: Option<&Tree>,
+    leaks: Vec<Leak>,
+) -> DiskCheck {
+    let mut reverts: std::collections::BTreeMap<String, BTreeSet<String>> = Default::default();
+    let mut out = DiskCheck::default();
+    for leak in leaks {
+        let of_path = reverts.entry(leak.path.clone()).or_insert_with(|| {
+            fork.map_or_else(
+                || Ok(BTreeSet::new()),
+                |fork| cancelled_reverts(git, repo, commits, fork, &leak.path),
+            )
+            .unwrap_or_else(|e| {
+                let why = &e.message;
+                log::warn!("认不出抵消掉的 Local-Only Revert，照旧按泄漏报：{why}");
+                BTreeSet::new()
+            })
+        });
+        if of_path.contains(&leak.commit) {
+            out.cleared.push(leak);
+        } else {
+            out.leaks.push(leak);
+        }
+    }
+    out
+}
+
+/// `path` 的历史里抵消掉的 Local-Only Revert 的 OID。
+fn cancelled_reverts(
+    git: &Repository,
+    repo: &str,
+    commits: &[(git2::Commit, bool)],
+    fork: &Tree,
+    path: &str,
+) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    // 有合并提交就不认：把新基线合进来之后，分叉点比补丁所依据的内容新，下面拿分叉点与 SVN BASE
+    // 比就不作数了；合并提交里那份改动也没法重演
+    if commits.iter().any(|(c, _)| c.parent_count() > 1) {
+        return Ok(out);
+    }
+    let mut past: Vec<Edit> = Vec::new();
+    for (commit, local_only) in commits {
+        let old = match commit.parent_ids().next() {
+            Some(p) => entry(Some(&git.find_commit(p)?.tree()?), path),
+            None => None,
+        };
+        let new = entry(Some(&commit.tree()?), path);
+        if old == new {
+            continue;
+        }
+        let mut edit = Edit {
+            open: *local_only,
+            old,
+            new,
+            delta: Delta::new(),
+        };
+        if *local_only {
+            edit.delta = delta_of(git, old, new)?;
+            if cancels(git, &mut past, &edit)? {
+                out.insert(oid_string(commit));
+                edit.open = false;
+            }
+        }
+        past.push(edit);
+    }
+    // 只在真认出来时才去读工作副本
+    if !out.is_empty() && !base_is_current(git, repo, path, entry(Some(fork), path))? {
+        out.clear();
+    }
     Ok(out)
+}
+
+/// 一个提交对某个文件的改动。只记对象，内容用到时才读。
+struct Edit {
+    /// 是 Local-Only 提交，并且还没有抵消掉：一个补丁只能抵消一次，认出来的 Revert 自己也不再参与。
+    open: bool,
+    old: Entry,
+    new: Entry,
+    delta: Delta,
+}
+
+/// 每种行（取散列）净增了几条；没变的不记。只用来筛掉不可能抵消的组合，认定靠重演。
+type Delta = std::collections::HashMap<u64, i64>;
+
+fn delta_of(git: &Repository, old: Entry, new: Entry) -> Result<Delta> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut d = Delta::new();
+    for (e, sign) in [(old, -1), (new, 1)] {
+        for line in bytes_of(git, e)?.unwrap_or_default().split(|c| *c == b'\n') {
+            let mut h = DefaultHasher::new();
+            line.hash(&mut h);
+            *d.entry(h.finish()).or_default() += sign;
+        }
+    }
+    d.retain(|_, n| *n != 0);
+    Ok(d)
+}
+
+fn add_delta(to: &mut Delta, d: &Delta) {
+    for (line, n) in d {
+        *to.entry(*line).or_default() += n;
+    }
+    to.retain(|_, n| *n != 0);
+}
+
+/// 没有这个文件、或者不是普通文件（gitlink）时是 `None`。
+fn bytes_of(git: &Repository, e: Entry) -> Result<Option<Vec<u8>>> {
+    match e {
+        Some((oid, Some(ObjectType::Blob))) => Ok(Some(git.find_blob(oid)?.content().to_vec())),
+        _ => Ok(None),
+    }
+}
+
+/// Local-Only 提交 `r` 是不是正好抵消了 `past` 里还没抵消的 Local-Only 提交：把它们从历史里拿掉、
+/// 重演剩下的，结果与 `r` 之后的内容逐字节相同。认出来就把抵消掉的那些标上。
+///
+/// 从最近的开始一个一个试，再试最近的连续几个（把几个补丁合在一起 Revert）。增删的行加起来不为零的
+/// 直接跳过：重演要做三方合并，补丁多的分支上一个个试会让提交框卡住几十秒。
+fn cancels(git: &Repository, past: &mut [Edit], r: &Edit) -> Result<bool> {
+    let open: Vec<usize> = (0..past.len()).filter(|i| past[*i].open).collect();
+    let mut tries: Vec<Vec<usize>> = Vec::new();
+    for i in open.iter().rev() {
+        let mut sum = r.delta.clone();
+        add_delta(&mut sum, &past[*i].delta);
+        if sum.is_empty() {
+            tries.push(vec![*i]);
+        }
+    }
+    let mut sum = r.delta.clone();
+    for (k, i) in open.iter().enumerate().rev() {
+        add_delta(&mut sum, &past[*i].delta);
+        if sum.is_empty() && k + 1 < open.len() {
+            tries.push(open[k..].to_vec());
+        }
+    }
+    for dropped in tries {
+        if replay_without(git, past, &dropped)?.is_some_and(|end| end.entry == r.new) {
+            for i in dropped {
+                past[i].open = false;
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 重演到某一步的文件内容。
+struct State {
+    /// 内容的 oid，不一定真有这个对象。
+    entry: Entry,
+    /// 合并出来的内容；`None` 时从对象库按 `entry` 读。
+    merged: Option<Vec<u8>>,
+}
+
+/// 去掉 `dropped`（升序、非空）之后重演 `past`，得到最后的内容；中间合不上时是 `None`。
+fn replay_without(git: &Repository, past: &[Edit], dropped: &[usize]) -> Result<Option<State>> {
+    let first = dropped[0];
+    let mut state = State {
+        entry: past[first].old,
+        merged: None,
+    };
+    for (i, e) in past.iter().enumerate().skip(first) {
+        if dropped.contains(&i) || state.entry == e.new || e.old == e.new {
+            continue;
+        }
+        if state.entry == e.old {
+            state = State {
+                entry: e.new,
+                merged: None,
+            };
+            continue;
+        }
+        let ours = match state.merged {
+            Some(m) => Some(m),
+            None => bytes_of(git, state.entry)?,
+        };
+        let (Some(base), Some(ours), Some(theirs)) =
+            (bytes_of(git, e.old)?, ours, bytes_of(git, e.new)?)
+        else {
+            return Ok(None);
+        };
+        let Some(merged) = merge(&base, &ours, &theirs)? else {
+            return Ok(None);
+        };
+        state = State {
+            entry: Some((
+                Oid::hash_object(ObjectType::Blob, &merged)?,
+                Some(ObjectType::Blob),
+            )),
+            merged: Some(merged),
+        };
+    }
+    Ok(Some(state))
+}
+
+/// 三方合并一个文本文件；冲突、或者有一侧是二进制时是 `None`。
+fn merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Option<Vec<u8>>> {
+    if [base, ours, theirs].iter().any(|t| t.contains(&0)) {
+        return Ok(None);
+    }
+    // libgit2 只提供按对象合并的入口。对象放在内存里的对象库，不往仓库写任何东西
+    let odb = git2::Odb::new()?;
+    odb.add_new_mempack_backend(1)?;
+    let mem = Repository::from_odb(odb)?;
+    // 三侧都垫一行相同的开头：合并结果为空时 git2 会拿空指针构造切片
+    const HEAD: &[u8] = b"jkk-merge\n";
+    let side = |text: &[u8]| -> Result<git2::IndexEntry> {
+        Ok(git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            file_size: 0,
+            id: mem.blob(&[HEAD, text].concat())?,
+            flags: 0,
+            flags_extended: 0,
+            path: b"f".to_vec(),
+        })
+    };
+    let merged = mem.merge_file_from_index(&side(base)?, &side(ours)?, &side(theirs)?, None)?;
+    if !merged.is_automergeable() {
+        return Ok(None);
+    }
+    Ok(merged.content().strip_prefix(HEAD).map(<[u8]>::to_vec))
+}
+
+/// 工作副本此刻的 SVN BASE 里，`path` 的内容是不是与分支的分叉点（`at_fork`）相同。行尾不算
+/// （`svn:eol-style` 的文件 pristine 里是 LF）；展开过关键字的文件对不上，照旧报。
+///
+/// 不同说明有 `svn update`、提交或 switch 还没跟进，
+/// 或者分支落后于 `svn/base`。读不出来、找不到工作副本都当作不同。
+fn base_is_current(git: &Repository, repo: &str, path: &str, at_fork: Entry) -> Result<bool> {
+    use crate::engine::svn_dirty_verify::to_lf;
+    let pristine = match crate::engine::svn_wcdb::base_content(repo, path) {
+        Ok(None) => {
+            log::warn!("`{path}` 不在任何 svn 工作副本里，Local-Only Revert 照旧按泄漏报");
+            return Ok(false);
+        }
+        Ok(Some(pristine)) => pristine,
+        Err(why) => {
+            log::warn!("读不出工作副本的 BASE，Local-Only Revert 照旧按泄漏报：{why}");
+            return Ok(false);
+        }
+    };
+    Ok(match (pristine, bytes_of(git, at_fork)?) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b || to_lf(&a) == to_lf(&b),
+        _ => false,
+    })
 }
 
 fn oid_string(c: &git2::Commit) -> String {

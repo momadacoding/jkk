@@ -256,7 +256,7 @@ fn base_props(repo_root: &str, path: &str) -> Option<Vec<String>> {
 }
 
 /// CRLF 与单独的 CR 都换成 LF。`svn:eol-style` 无论取哪个值，svn 比较前都按这个口径归一。
-fn to_lf(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn to_lf(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {

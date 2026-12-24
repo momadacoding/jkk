@@ -647,6 +647,54 @@ pub fn changelists(
     Ok(out)
 }
 
+/// 文件 `path`（仓库相对）在工作副本 BASE 里的内容（pristine 原样，没展开关键字、没转换行尾）；
+/// BASE 里没有它时内层是 `None`。外层 `None`：它不在任何 svn 工作副本里。
+///
+/// 只看 `op_depth = 0`（服务器那一侧），本地的增删不算。只读 `wc.db` 和 `.svn/pristine`。
+pub fn base_content(
+    repo_root: &str,
+    path: &str,
+) -> std::result::Result<Option<Option<Vec<u8>>>, String> {
+    let abs = format!("{}/{}", norm(repo_root), norm(path));
+    let Some(wc_root) = find_wc_root(&abs) else {
+        return Ok(None);
+    };
+    let rel = within(&abs, &wc_root).unwrap_or_default();
+    let svn = Path::new(&wc_root).join(".svn");
+    let db = open(&svn.join("wc.db"))?;
+    let failed = |e: rusqlite::Error| format!("查询 wc.db 失败：{e}");
+    let format: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(failed)?;
+    if format != FORMAT {
+        return Err(format!("wc.db 的格式号是 {format}，只认得 {FORMAT}"));
+    }
+    let row: Option<Option<String>> = db
+        .query_row(
+            "SELECT checksum FROM NODES WHERE local_relpath = ?1 AND op_depth = 0 AND presence = 'normal'",
+            [&rel],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(failed)?;
+    let Some(checksum) = row else {
+        return Ok(Some(None));
+    };
+    // `$sha1$<40 位十六进制>`，对应 `.svn/pristine/<前两位>/<全部>.svn-base`
+    let sha1 = checksum
+        .as_deref()
+        .and_then(|c| c.strip_prefix("$sha1$"))
+        .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("`{path}` 的 checksum 认不出来：{checksum:?}"))?;
+    let file = svn
+        .join("pristine")
+        .join(&sha1[..2])
+        .join(format!("{sha1}.svn-base"));
+    std::fs::read(&file)
+        .map(|b| Some(Some(b)))
+        .map_err(|e| format!("读不了 `{}`：{e}", file.display()))
+}
+
 /// 从 `abs` 往上第一个有 `.svn/wc.db` 的目录（svn 1.7 起只有工作副本根有 `.svn`；目录 external
 /// 是独立的工作副本，有它自己的）。`abs` 是文件或不存在时也照样往上找。
 ///
