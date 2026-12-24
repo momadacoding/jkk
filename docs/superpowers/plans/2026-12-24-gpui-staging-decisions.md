@@ -15,7 +15,7 @@
 | 7 提交框 | 完成 | `gpui/app/src/commit_box.rs`、`local_changes.rs`、`main.rs` | 4 个临时仓库用例；真窗口见 Task 8 |
 | 8 PR 2 验证与 review | 完成 | | 独立 review 1 条必修、4 条其他已改；界面流程的自动测试没补，见「Task 8」 |
 | 9 丢弃 | 完成 | `gpui/view/src/changes/confirm.rs`、`gpui/app/src/file_actions.rs`、`src-tauri/core/src/engine/ops.rs` | 5 个纯逻辑用例、8 个临时仓库用例、11 个引擎用例；真窗口操作 |
-| 10 PR 3 验证与 review | 未开始 | | |
+| 10 PR 3 验证与 review | 完成 | `src-tauri/core/src/engine/ops.rs` | 独立 review 三轮共 7 条必修，全部处理并复核通过，见「Task 10」 |
 
 ## 决策
 
