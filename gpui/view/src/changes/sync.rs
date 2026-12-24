@@ -2,7 +2,9 @@
 //!
 //! 读和写都在后台跑，用户随时会换仓库。这里只记账，不碰 git，也不碰界面。
 
-use super::selection::Selection;
+use jkk_core::engine::path::normalize;
+
+use super::selection::Acted;
 
 /// 发起一次读取时的凭据，读完交回来核对。
 #[derive(Debug, Clone, Copy)]
@@ -16,7 +18,7 @@ pub struct Read {
 pub struct Write {
     session: u64,
     repo: String,
-    acted: Option<Selection>,
+    acted: Option<Acted>,
 }
 
 /// 读回来的结果怎么处理。
@@ -44,8 +46,8 @@ pub struct Sync {
     writing: Vec<String>,
     /// 写完了，列表还没读回来
     settling: bool,
-    /// 写成功了的那批选中，等下一次读回来时清掉
-    acted: Option<Selection>,
+    /// 写成功了的那批，等下一次读回来时不再选中
+    acted: Option<Acted>,
 }
 
 impl Sync {
@@ -104,8 +106,8 @@ impl Sync {
         Landed::Use { again }
     }
 
-    /// 要写了。`acted` 是这次动的选中。不能写时返回 None。
-    pub fn begin_write(&mut self, acted: Option<Selection>) -> Option<Write> {
+    /// 要写了。`acted` 是这次动的行与文件；提交不动列表里的选中，传 None。不能写时返回 None。
+    pub fn begin_write(&mut self, acted: Option<Acted>) -> Option<Write> {
         if self.busy() {
             return None;
         }
@@ -135,19 +137,14 @@ impl Sync {
         true
     }
 
-    pub fn take_acted(&mut self) -> Option<Selection> {
+    pub fn take_acted(&mut self) -> Option<Acted> {
         self.acted.take()
     }
 }
 
 /// 同一个目录可能写成 `C:\a` 或 `c:/a/`。误判成同一个只会多读一次。
 fn same_repo(a: &str, b: &str) -> bool {
-    let plain = |p: &str| {
-        p.replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-    };
-    plain(a) == plain(b)
+    normalize(a) == normalize(b)
 }
 
 #[cfg(test)]
@@ -161,11 +158,11 @@ mod tests {
         s
     }
 
-    fn picked(row: &str) -> Option<Selection> {
-        Some(Selection {
-            section: Some(Section::Unstaged),
-            rows: vec![row.to_string()],
-            anchor: None,
+    fn picked(row: &str) -> Option<Acted> {
+        Some(Acted {
+            section: Section::Unstaged,
+            rows: Vec::new(),
+            files: vec![row.to_string()],
         })
     }
 
@@ -227,6 +224,15 @@ mod tests {
         assert!(s.busy());
         assert!(s.end_write(write, true), "监听不会为它报变化，要自己重读");
         assert_eq!(s.take_acted(), None, "选中是重新打开之后的");
+    }
+
+    #[test]
+    fn the_same_folder_spelled_differently_is_one_repo() {
+        assert!(same_repo("C:\\work\\É", "C:/work/É/"));
+        assert!(!same_repo("C:/work/a", "C:/work/b"));
+        if cfg!(windows) {
+            assert!(same_repo("C:/work/É", "c:/work/é"));
+        }
     }
 
     #[test]

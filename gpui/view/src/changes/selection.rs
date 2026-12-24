@@ -37,6 +37,16 @@ pub struct Selection {
     pub anchor: Option<String>,
 }
 
+/// 一次暂存 / 取消暂存动了什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acted {
+    pub section: Section,
+    /// 动手时选中的行，文件夹要靠它认
+    pub rows: Vec<String>,
+    /// 实际交给 git 的文件。没有选中时点 Stage All，`rows` 是空的
+    pub files: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Click {
     Plain,
@@ -244,16 +254,17 @@ impl Changes {
         }
     }
 
-    /// 在窗口里暂存 / 取消暂存成功之后的选中。`acted` 是动手时的选中。
+    /// 在窗口里暂存 / 取消暂存成功之后的选中。
     ///
     /// 动过的那批清空，不跟到另一个区：跟过去的话，下一次点按钮就把刚做的整批撤了。
     /// 只有外部（终端里 `git add`）引起的移动才跟（[`Self::reconcile`]）。
-    pub fn after_action(&self, current: Selection, acted: &Selection) -> Selection {
-        if current.section != acted.section {
+    pub fn after_action(&self, current: Selection, acted: &Acted) -> Selection {
+        if current.section != Some(acted.section) {
             return self.reconcile(current);
         }
         // 结果回来之前可能又点过别的：只去掉动过的那些
-        let done = as_set(&acted.rows);
+        let mut done = as_set(&acted.rows);
+        done.extend(acted.files.iter().map(String::as_str));
         let dirs: Vec<&str> = acted
             .rows
             .iter()
@@ -634,17 +645,24 @@ mod tests {
         assert_eq!(c.reconcile(same.clone()), same);
     }
 
+    fn acted(rows: &[&str], files: &[&str]) -> Acted {
+        let owned = |list: &[&str]| list.iter().map(|p| p.to_string()).collect();
+        Acted {
+            section: Unstaged,
+            rows: owned(rows),
+            files: owned(files),
+        }
+    }
+
     #[test]
     fn staging_in_the_window_clears_the_selection_it_acted_on() {
         let c = changes(&["x"], &["a", "b"]);
-        let acted = sel(Unstaged, &["a", "b"]);
-        assert_eq!(c.after_action(acted.clone(), &acted), Selection::default());
+        let picked = sel(Unstaged, &["a", "b"]);
+        let acted = acted(&["a", "b"], &["a", "b"]);
+        assert_eq!(c.after_action(picked.clone(), &acted), Selection::default());
         // 部分暂存过的文件两边都有，同样不留
         let both = changes(&["a"], &["a", "b"]);
-        assert_eq!(
-            both.after_action(acted.clone(), &acted),
-            Selection::default()
-        );
+        assert_eq!(both.after_action(picked, &acted), Selection::default());
         // 等结果的时候又选了别的：那是新的选中，照常对齐
         let newer = sel(Unstaged, &["x"]);
         assert_eq!(c.after_action(newer.clone(), &acted), newer);
@@ -659,7 +677,15 @@ mod tests {
         );
         let folder = changes(&["x"], &["src/a.ts"]);
         assert_eq!(
-            folder.after_action(sel(Unstaged, &["src/a.ts"]), &sel(Unstaged, &["src/"])),
+            folder.after_action(
+                sel(Unstaged, &["src/a.ts"]),
+                &self::acted(&["src/"], &["src/a.ts"])
+            ),
+            Selection::default()
+        );
+        // 没有选中时点 Stage All，列表还没读回来就点了其中一个
+        assert_eq!(
+            c.after_action(sel(Unstaged, &["a"]), &self::acted(&[], &["a", "b"])),
             Selection::default()
         );
         // 动的是 Unstaged，Staged 里的选中不受影响

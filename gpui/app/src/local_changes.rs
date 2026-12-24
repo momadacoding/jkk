@@ -1,6 +1,9 @@
-//! 本地改动：Unstaged / Staged 两棵树 + 选中文件的 diff。对应 Tauri 版 `LocalChangesView.tsx`。
+//! 本地改动：Unstaged / Staged 两棵树 + 选中文件的 diff + 提交框。对应 Tauri 版 `LocalChangesView.tsx`。
 //!
 //! 工作区状态只在这里读。写 index 时监听不会为自己的写入补刷新，所以写完由这里重读。
+
+#[path = "commit_box.rs"]
+mod commit_box;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -14,12 +17,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jkk_core::engine::conflicts::{read_conflicts, ConflictInfo};
 use jkk_core::engine::diff::{self, StatusData};
+use jkk_core::engine::repo;
 use jkk_core::engine::repo_watch::OwnIndexWrite;
 use jkk_core::error::GitError;
-use jkk_core::vcs;
+use jkk_core::vcs::{self, RepoKind};
+use jkk_view::changes::commit::Facts;
 use jkk_view::changes::confirm::{stage_conflicts, Confirm};
 use jkk_view::changes::selection::{
-    self, dir_row_key, is_dir_row, marks, row_path, Active, Changes, Click, Mark, Section,
+    self, dir_row_key, is_dir_row, marks, row_path, Acted, Active, Changes, Click, Mark, Section,
     Selection,
 };
 use jkk_view::changes::sync::{Landed, Sync};
@@ -30,6 +35,7 @@ use crate::detail::{note, status_style, FILE_ROW_HEIGHT};
 use crate::diff_pane::{DiffPane, PrefsStore, Shown};
 use crate::prepare::{prepare, Prepared};
 use crate::theme;
+use commit_box::CommitBox;
 
 /// 读回来的一份工作区状态。
 struct Loaded {
@@ -39,6 +45,23 @@ struct Loaded {
     conflicts: Option<Vec<ConflictInfo>>,
     /// 每个区里文件的增删行数。冲突文件没有：引擎给它的永远是 0/0
     counts: [HashMap<String, (usize, usize)>; 2],
+    kind: RepoKind,
+    /// 停在哪个操作中间，见 `repo::state`
+    state: &'static str,
+    has_head: bool,
+}
+
+impl Loaded {
+    fn facts(&self) -> Facts<'_> {
+        let conflicted = |f: &&diff::FileChange| f.status == "conflicted";
+        Facts {
+            kind: self.kind,
+            state: self.state,
+            conflicts: self.status.unstaged.iter().filter(conflicted).count(),
+            staged: self.status.staged.len(),
+            has_head: self.has_head,
+        }
+    }
 }
 
 /// 一个区在界面上的状态。
@@ -67,6 +90,9 @@ pub struct LocalChanges {
     last_click: Option<(Section, String)>,
     /// 看不见时不读 diff
     visible: bool,
+    /// 上一次操作还没完时又双击了哪个区，要说一声，不能没反应
+    too_soon: Option<Section>,
+    commit_box: CommitBox,
     prefs: DiffPrefs,
     pane: Entity<DiffPane>,
     split: Entity<ResizableState>,
@@ -88,8 +114,8 @@ fn row_key(row: &TreeRow) -> String {
 }
 
 /// 状态与冲突信息。在后台线程调用。
-fn read(repo: &str) -> Result<Loaded, String> {
-    let status = diff::read_status(repo).map_err(|e| e.message)?;
+fn read(path: &str) -> Result<Loaded, String> {
+    let status = diff::read_status(path).map_err(|e| e.message)?;
     let counts = [&status.unstaged, &status.staged].map(|files| {
         files
             .iter()
@@ -100,8 +126,14 @@ fn read(repo: &str) -> Result<Loaded, String> {
     Ok(Loaded {
         changes: Changes::build(&status),
         // 读不出来就当没读到，暂存前会因此多问一次
-        conflicts: read_conflicts(repo).ok(),
+        conflicts: read_conflicts(path).ok(),
         counts,
+        kind: vcs::detect_repo_kind(path),
+        state: repo::state(path).map_err(|e| e.message)?,
+        has_head: !repo::open(path)
+            .map_err(|e| e.message)?
+            .head_hash
+            .is_empty(),
         status,
     })
 }
@@ -116,7 +148,11 @@ fn write_index(repo: &str, section: Section, paths: &[String]) -> Result<(), Git
 }
 
 impl LocalChanges {
-    pub fn new(prefs_store: Entity<PrefsStore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        prefs_store: Entity<PrefsStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&prefs_store, |this: &mut Self, store, cx| {
             let prefs = store.read(cx).get();
             let old = std::mem::replace(&mut this.prefs, prefs);
@@ -147,6 +183,8 @@ impl LocalChanges {
             drag: None,
             last_click: None,
             visible: false,
+            too_soon: None,
+            commit_box: CommitBox::new(window, cx),
             prefs: prefs_store.read(cx).get(),
             pane: cx.new(|cx| DiffPane::new(prefs_store, cx)),
             split: cx.new(|_| ResizableState::default()),
@@ -155,11 +193,15 @@ impl LocalChanges {
     }
 
     /// 换仓库。之前那个仓库还没回来的结果作废。
-    pub fn set_repo(&mut self, repo: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_repo(&mut self, repo: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let failure = self
+            .commit_box
+            .switch(self.sync.repo(), repo.as_deref(), window, cx);
         self.sync.open(repo);
+        self.too_soon = None;
         self.loaded = None;
         self.read_error = None;
-        self.write_error = None;
+        self.write_error = failure;
         self.selection = Selection::default();
         self.drag = None;
         self.last_click = None;
@@ -215,6 +257,7 @@ impl LocalChanges {
 
     fn install(&mut self, result: Result<Loaded, String>, cx: &mut Context<Self>) {
         cx.notify();
+        self.too_soon = None;
         let loaded = match result {
             Ok(loaded) => loaded,
             // 已经有的列表留着：git 正在写的那一瞬间读不到是常事
@@ -366,7 +409,12 @@ impl LocalChanges {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || self.sync.busy() {
+        if paths.is_empty() {
+            return;
+        }
+        if self.sync.busy() {
+            self.too_soon = Some(section);
+            cx.notify();
             return;
         }
         let confirm = match (section, &self.loaded) {
@@ -439,9 +487,17 @@ impl LocalChanges {
         let Some(repo) = self.sync.repo().map(str::to_string) else {
             return;
         };
-        // 动的是另一个区时，这边的选中不受影响
-        let acted = (self.selection.section == Some(section)).then(|| self.selection.clone());
-        let Some(ticket) = self.sync.begin_write(acted) else {
+        let rows = if self.selection.section == Some(section) {
+            self.selection.rows.clone()
+        } else {
+            Vec::new()
+        };
+        let acted = Acted {
+            section,
+            rows,
+            files: paths.clone(),
+        };
+        let Some(ticket) = self.sync.begin_write(Some(acted)) else {
             return;
         };
         self.write_error = None;
@@ -593,6 +649,13 @@ impl LocalChanges {
             .child(match total {
                 Some(n) => format!("{title} ({n})"),
                 None => title.to_string(),
+            })
+            .when(self.too_soon == Some(section), |d| {
+                d.child(
+                    div()
+                        .text_color(rgb(theme::WORKDIR))
+                        .child("上一次还没完成，稍后再试"),
+                )
             })
             .when(selected > 1, |d| {
                 d.child(
@@ -804,11 +867,12 @@ impl Render for LocalChanges {
                     )
                 })
         }));
-        if self.loaded.is_none() {
+        let Some(loaded) = &self.loaded else {
             return root.when(self.read_error.is_none(), |d| {
                 d.child(note("正在读取工作区的改动…"))
             });
-        }
+        };
+        let commit = self.commit_panel(loaded, cx);
         let lists = v_resizable("changes-lists")
             .with_state(&self.lists_split)
             .child(resizable_panel().child(self.section_list(Section::Unstaged, cx)))
@@ -827,6 +891,7 @@ impl Render for LocalChanges {
                     .child(resizable_panel().child(self.pane.clone())),
             ),
         )
+        .child(commit)
     }
 }
 

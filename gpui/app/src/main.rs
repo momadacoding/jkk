@@ -91,12 +91,12 @@ struct JkkWindow {
 }
 
 impl JkkWindow {
-    fn new(repo: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+    fn new(repo: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // 读不到系统时区时退回 UTC，不让窗口起不来
         let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
         let prefs = cx.new(|_| PrefsStore::load());
         let detail = cx.new(|cx| DetailView::new(tz.clone(), prefs.clone(), cx));
-        let local = cx.new(|cx| LocalChanges::new(prefs, cx));
+        let local = cx.new(|cx| LocalChanges::new(prefs, window, cx));
         // 工作区那一行和工具栏写着改动数
         cx.observe(&local, |_, _, cx| cx.notify()).detach();
         let mut this = JkkWindow {
@@ -115,31 +115,33 @@ impl JkkWindow {
             _task: None,
         };
         match repo {
-            Some(path) => this.start_load(path, cx),
-            None => this.prompt_open(cx),
+            Some(path) => this.start_load(path, window, cx),
+            None => this.prompt_open(window, cx),
         }
         this
     }
 
-    fn prompt_open(&mut self, cx: &mut Context<Self>) {
+    fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("打开仓库".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             // 取消、或平台对话框出错：什么都不做，留在当前仓库
             let Ok(Ok(Some(mut paths))) = rx.await else {
                 return;
             };
             let Some(path) = paths.pop() else { return };
-            let _ = this.update(cx, |this, cx| this.start_load(path, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.start_load(path, window, cx);
+            });
         })
         .detach();
     }
 
-    fn start_load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn start_load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.repo = Some(path.clone());
         self.scroll = UniformListScrollHandle::new();
         self.selected = None;
@@ -148,7 +150,8 @@ impl JkkWindow {
         self.detail.update(cx, |detail, cx| detail.clear(cx));
         let Some(path) = path.to_str().map(str::to_string) else {
             self._task = None;
-            self.local.update(cx, |local, cx| local.set_repo(None, cx));
+            self.local
+                .update(cx, |local, cx| local.set_repo(None, window, cx));
             self.load = Load::Failed("仓库路径不是有效的 UTF-8".to_string());
             cx.notify();
             return;
@@ -156,7 +159,7 @@ impl JkkWindow {
         self.load = Load::Loading;
         self.local.update(cx, |local, cx| {
             local.set_visible(false, cx);
-            local.set_repo(Some(path.clone()), cx);
+            local.set_repo(Some(path.clone()), window, cx);
         });
         // 一个仓库一条任务，从头管到尾：换仓库时它连同监听一起丢弃，旧仓库的结果不会再送到
         self._task = Some(cx.spawn(async move |this, cx| {
@@ -321,7 +324,7 @@ impl JkkWindow {
                     .hover(|s| s.bg(rgb(0x45494e)))
                     .cursor_pointer()
                     .child("打开…")
-                    .on_click(cx.listener(|this, _, _window, cx| this.prompt_open(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
             )
             .child(
                 div()
@@ -712,8 +715,8 @@ fn main() {
             inactive_frame_interval: None,
             ..Default::default()
         };
-        let opening = open_window(options, cx, move |_window, cx| {
-            cx.new(|cx| JkkWindow::new(repo, cx))
+        let opening = open_window(options, cx, move |window, cx| {
+            cx.new(|cx| JkkWindow::new(repo, window, cx))
         });
         cx.spawn(async move |_| {
             if let Err(e) = opening.await {

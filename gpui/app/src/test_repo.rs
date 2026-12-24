@@ -26,6 +26,20 @@ impl Repo {
         assert!(ok, "git {args:?}");
     }
 
+    /// 命令的输出，去掉末尾换行。
+    pub fn read_git(&self, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim_end()
+            .to_string()
+    }
+
     pub fn write(&self, path: &str, content: &[u8]) {
         std::fs::write(self.0.join(path), content).unwrap();
     }
