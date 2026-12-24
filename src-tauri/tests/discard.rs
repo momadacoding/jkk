@@ -695,8 +695,8 @@ fn a_file_below_a_junction_does_not_write_or_delete_outside() {
     }
 }
 
-#[test]
-fn discarding_the_staged_removal_of_a_submodule_keeps_its_files() {
+/// 提交过一个子模块 `sub`，里面有 `s.txt`。
+fn repo_with_submodule() -> TempDir {
     let dir = repo();
     let sub = dir.path().join("sub");
     fs::create_dir(&sub).unwrap();
@@ -711,6 +711,42 @@ fn discarding_the_staged_removal_of_a_submodule_keeps_its_files() {
         &["-c", "advice.addEmbeddedRepo=false", "add", "sub"],
     );
     run_git(dir.path(), &["commit", "-q", "-m", "c2"]);
+    dir
+}
+
+#[test]
+fn a_directory_is_only_spared_when_the_version_restored_is_a_submodule() {
+    // 一版是子模块、一版是文件；磁盘上的目录里有别的东西
+    for staged in [false, true] {
+        let dir = repo_with_submodule();
+        let sub = dir.path().join("sub");
+        if staged {
+            // HEAD 里是文件，暂存区里是子模块
+            run_git(dir.path(), &["mv", "sub", "other"]);
+            fs::write(&sub, "file").unwrap();
+            run_git(dir.path(), &["add", "sub"]);
+            run_git(dir.path(), &["commit", "-q", "-m", "c3"]);
+            fs::remove_file(&sub).unwrap();
+            fs::rename(dir.path().join("other"), &sub).unwrap();
+            run_git(dir.path(), &["add", "sub"]);
+        } else {
+            // HEAD 里是子模块，暂存区里是文件
+            fs::remove_dir_all(sub.join(".git")).unwrap();
+            fs::remove_dir_all(&sub).unwrap();
+            fs::write(&sub, "file").unwrap();
+            run_git(dir.path(), &["add", "sub"]);
+            fs::remove_file(&sub).unwrap();
+            fs::create_dir(&sub).unwrap();
+        }
+        fs::write(sub.join("u"), "precious").unwrap();
+        assert_blocked(&dir, &["sub"], staged);
+        assert_eq!(read(&dir, "sub/u"), "precious");
+    }
+}
+
+#[test]
+fn discarding_the_staged_removal_of_a_submodule_keeps_its_files() {
+    let dir = repo_with_submodule();
     run_git(dir.path(), &["rm", "-q", "--cached", "sub"]);
     assert!(plan(&dir, "sub", true).overwritten.is_empty());
     ops::discard(p(&dir), vec!["sub".into()], true).unwrap();

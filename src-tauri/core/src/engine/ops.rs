@@ -154,6 +154,7 @@ fn refuse_collateral(
     root: &Path,
     plan: &DiscardPlan,
     index: &HashMap<String, Vec<IndexFile>>,
+    staged: bool,
 ) -> Result<()> {
     let refuse = |why: String| {
         let why = format!("没有丢弃任何文件。{why}");
@@ -175,7 +176,9 @@ fn refuse_collateral(
 
     // 一个目录下常有成千上万个文件，查过的上级目录不再查
     let mut checked: HashSet<&Path> = HashSet::new();
-    for p in plan.restore.iter().chain(&plan.remove) {
+    let restore = plan.restore.iter().map(|p| (p, staged));
+    let remove = plan.remove.iter().map(|p| (p, false));
+    for (p, from_head) in restore.chain(remove) {
         let target = root.join(p);
         if links_to_directory(&target) {
             return refuse(format!(
@@ -186,9 +189,15 @@ fn refuse_collateral(
         // 空目录让开没有损失；读不出来的当成有东西
         let occupied =
             is_dir && std::fs::read_dir(&target).map_or(true, |mut d| d.next().is_some());
-        // 子模块本来就是目录，git 不会清它
-        let submodule = || same_name(p).iter().any(|f| f.path == *p && f.submodule);
-        if occupied && !submodule() && !submodule_in_head(repo, p) {
+        // 子模块本来就是目录，git 不会清它。只看要恢复的那一版：另一版是文件的话，目录照样会被清掉
+        let submodule = || {
+            if from_head {
+                submodule_in_head(repo, p)
+            } else {
+                same_name(p).iter().any(|f| f.path == *p && f.submodule)
+            }
+        };
+        if occupied && !submodule() {
             return refuse(format!(
                 "「{p}」原来是文件，现在是一个有内容的目录，丢弃会删掉整个目录。先把目录移走，再丢弃。"
             ));
@@ -345,7 +354,7 @@ pub fn discard_plan(path: &str, paths: &[String], staged: bool) -> Result<Discar
             plan.restore.push(p.clone());
         }
     }
-    refuse_collateral(&repo, root, &plan, &index)?;
+    refuse_collateral(&repo, root, &plan, &index, staged)?;
     Ok(plan)
 }
 

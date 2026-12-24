@@ -14,7 +14,7 @@
 | 6 提交门槛与说明 | 完成 | `gpui/view/src/changes/commit.rs` | 9 个用例，移植 `commitGate`、`commitKeys`、`buildCommitMessage` 的用例 |
 | 7 提交框 | 完成 | `gpui/app/src/commit_box.rs`、`local_changes.rs`、`main.rs` | 4 个临时仓库用例；真窗口见 Task 8 |
 | 8 PR 2 验证与 review | 完成 | | 独立 review 1 条必修、4 条其他已改；界面流程的自动测试没补，见「Task 8」 |
-| 9 丢弃 | 完成 | `gpui/view/src/changes/confirm.rs`、`gpui/app/src/file_actions.rs`、`src-tauri/core/src/engine/ops.rs` | 5 个纯逻辑用例、8 个临时仓库用例、10 个引擎用例；真窗口操作 |
+| 9 丢弃 | 完成 | `gpui/view/src/changes/confirm.rs`、`gpui/app/src/file_actions.rs`、`src-tauri/core/src/engine/ops.rs` | 5 个纯逻辑用例、8 个临时仓库用例、11 个引擎用例；真窗口操作 |
 | 10 PR 3 验证与 review | 未开始 | | |
 
 ## 决策
@@ -110,6 +110,7 @@ review 的 5 条必修同源：确认框按列表里的状态猜后果，和引�
 - **目录链接也拒绝**（复核时发现）：文件或它的上级目录换成目录联接后，Git for Windows 会顺着联接清空、覆盖仓库外面的文件，退出码是 0。原有行为，修复对正式版同样生效。
 - **独立的 git 仓库拒绝丢弃**，原来点了没有反应。放行的话引擎会连 `.git` 一起删。正式版没改。
 - **列表变了不再自动重新弹框**：新框的按钮和旧框位置相近，双击的第二下会落上去。
-- **没处理**：有改动的子模块显示「恢复」但没有变化；`core.ignorecase` 设成 false 而磁盘不分大小写时不拦，git 自己会报错，文件内容不丢。
+- **子模块的目录不拦，但只看要恢复的那一版**：Staged 看 HEAD，Unstaged 看暂存区。另一版是文件时，目录照样会被清掉。
+- **没处理**：真正的目录符号链接也会被拒绝，偏安全；有改动的子模块显示「恢复」但没有变化；`core.ignorecase` 设成 false 而磁盘不分大小写时不拦，git 自己会报错，文件内容不丢。
 - **后续项**：正式版的确认框仍按列表状态写，`git add -N` 的文件写成「恢复到暂存区的内容」，实际是删掉（以前是清空）。要改成也用 `discard_plan`。
 - **界面流程没有自动测试**：Delete 键、右键菜单、Enter 只关框、换仓库后旧框失效，靠真窗口和读代码核对。

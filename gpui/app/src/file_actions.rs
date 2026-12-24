@@ -120,11 +120,11 @@ impl LocalChanges {
             let plan = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.planning = false;
+                this.too_soon = None;
+                cx.notify();
                 if this.sync.session() != session || this.too_busy(section, cx) {
                     return;
                 }
-                this.too_soon = None;
-                cx.notify();
                 // 等的时候开了别的框：不盖上去，免得本来要点那个框的一下落在 Discard 上
                 if window.has_active_dialog(cx) {
                     return;
