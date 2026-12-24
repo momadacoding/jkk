@@ -1393,3 +1393,132 @@ fn unrelated_baseline_still_reports_instead_of_failing() {
     assert_eq!((got.leaks.len(), got.cleared.len()), (1, 0));
     assert_eq!(got.leaks[0].commit, head);
 }
+
+#[test]
+fn reverting_several_patches_at_once_works_next_to_other_local_only_commits() {
+    let with = |repl: &[(usize, &str)]| y4(repl, false);
+    let s = with(&[]);
+    let n = with(&[(20, "feature")]);
+    let (a, b, p) = ((5, LOG_OFF), (30, LOG_OFF), (38, "permanent"));
+    // A1、撤销 A1、A2、A3、一次撤掉 A2 和 A3
+    let texts = [with(&[a]), s.clone(), with(&[a]), with(&[a, b]), s.clone()];
+    let msgs = [
+        LOCAL_ONLY_MSG,
+        REVERT_MSG,
+        LOCAL_ONLY_MSG,
+        LOCAL_ONLY_MSG,
+        REVERT_MSG,
+    ];
+    let chain: Vec<(&str, &str)> = texts.iter().map(String::as_str).zip(msgs).collect();
+    assert_eq!(leaks_of(&s, &chain, &n), vec![]);
+    // 前面还有一个一直留着的补丁 P，磁盘上已经去掉
+    let texts = [with(&[p]), with(&[a, p]), with(&[a, b, p]), with(&[p])];
+    let msgs = [LOCAL_ONLY_MSG, LOCAL_ONLY_MSG, LOCAL_ONLY_MSG, REVERT_MSG];
+    let chain: Vec<(&str, &str)> = texts.iter().map(String::as_str).zip(msgs).collect();
+    assert_eq!(leaks_of(&s, &chain, &n), vec![]);
+}
+
+/// 从对象库里删掉一个对象，模拟读不出来。
+fn lose_blob(r: &Repo, spec: &str) {
+    let oid = r.git(&["rev-parse", spec]);
+    let p = r
+        .dir
+        .path()
+        .join(".git/objects")
+        .join(&oid[..2])
+        .join(&oid[2..]);
+    let mut perm = std::fs::metadata(&p).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)] // 临时仓库里的对象，删之前去掉只读
+    perm.set_readonly(false);
+    std::fs::set_permissions(&p, perm).unwrap();
+    std::fs::remove_file(&p).unwrap();
+}
+
+#[test]
+fn unreadable_history_reports_the_revert_instead_of_failing() {
+    // 钩子出错是放行的：认 Revert 时读不出中间某个功能提交，不能连累别的文件的检查
+    let s = y4(&[], false);
+    let f1 = y4(&[(5, LOG_OFF), (20, "f1")], false);
+    let f2 = y4(&[(5, LOG_OFF), (20, "f2")], false);
+    let r = Repo::new();
+    let base = commit_on(
+        &r,
+        None,
+        &[Ch::Put(F, s.as_bytes()), Ch::Put(OTHER, b"o\n")],
+        "S",
+    );
+    let patch = y4(&[(5, LOG_OFF)], false);
+    let a = commit_on(
+        &r,
+        Some(&base),
+        &[Ch::Put(F, patch.as_bytes()), Ch::Put(OTHER, b"debug\n")],
+        LOCAL_ONLY_MSG,
+    );
+    let c1 = commit_on(&r, Some(&a), &[Ch::Put(F, f1.as_bytes())], FEATURE_MSG);
+    let c2 = commit_on(&r, Some(&c1), &[Ch::Put(F, f2.as_bytes())], FEATURE_MSG);
+    let done = y4(&[(20, "f2")], false);
+    let head = commit_on(&r, Some(&c2), &[Ch::Put(F, done.as_bytes())], REVERT_MSG);
+    r.git(&["update-ref", "refs/heads/svn/base", &base]);
+    r.git(&["update-ref", "refs/heads/main", &head]);
+    r.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::create_dir_all(r.dir.path().join("Code")).unwrap();
+    std::fs::write(r.dir.path().join(F), &done).unwrap();
+    std::fs::write(r.dir.path().join(OTHER), "debug\n").unwrap();
+    let paths = [abs(&r, F), abs(&r, OTHER)];
+    let of = |c: &[Leak]| c.iter().map(|l| l.path.clone()).collect::<Vec<_>>();
+    // 对照：读得出来时只报 OTHER 上真的补丁
+    let ok = check_on_disk(&r.s(), &paths).unwrap();
+    assert_eq!(of(&ok.leaks), vec![OTHER.to_string()]);
+    lose_blob(&r, &format!("{c1}:{F}"));
+    let got = check_on_disk(&r.s(), &paths).unwrap();
+    assert_eq!(of(&got.leaks), vec![OTHER.to_string(), F.to_string()]);
+    assert!(got.cleared.is_empty());
+}
+
+#[test]
+fn feature_history_is_not_read_when_nothing_looks_like_a_leak() {
+    // 勾选的文件没有 Local-Only 改动时，历史里的内容（可能是上百 MB 的美术文件）一个都不读：
+    // 拿一个读不出来的对象来证明
+    let r = Repo::new();
+    let base = commit_on(&r, None, &[Ch::Put(BIN, b"v0\0"), Ch::Put(F, b"a\n")], "S");
+    let l = commit_on(&r, Some(&base), &[Ch::Put(F, b"log\n")], LOCAL_ONLY_MSG);
+    let head = commit_on(&r, Some(&l), &[Ch::Put(BIN, b"v1\0")], FEATURE_MSG);
+    r.git(&["update-ref", "refs/heads/svn/base", &base]);
+    r.git(&["update-ref", "refs/heads/main", &head]);
+    r.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    lose_blob(&r, &format!("{head}:{BIN}"));
+    let got = check_on_disk(&r.s(), &[abs(&r, BIN)]).unwrap();
+    assert!(got.leaks.is_empty() && got.cleared.is_empty());
+}
+
+#[test]
+fn many_unrelated_local_only_commits_do_not_blow_up_the_check() {
+    // 30 个一直留着的补丁与 30 个功能提交交替，没有一个是 Revert：不该一个个去重演。
+    // 逐个重演是历史长度的三次方，约一万次整文件合并
+    let text = |k: usize| -> String {
+        (0..6000)
+            .map(|i| format!("line{i} v{}\n", usize::from(i % 100 == 0 && i / 100 < k)))
+            .collect()
+    };
+    let r = Repo::new();
+    let base = commit_on(&r, None, &[Ch::Put(F, text(0).as_bytes())], "S");
+    let mut head = base.clone();
+    for k in 1..=60 {
+        let msg = if k % 2 == 1 {
+            LOCAL_ONLY_MSG
+        } else {
+            FEATURE_MSG
+        };
+        head = commit_on(&r, Some(&head), &[Ch::Put(F, text(k).as_bytes())], msg);
+    }
+    r.git(&["update-ref", "refs/heads/svn/base", &base]);
+    r.git(&["update-ref", "refs/heads/main", &head]);
+    r.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::create_dir_all(r.dir.path().join("Code")).unwrap();
+    std::fs::write(r.dir.path().join(F), text(60)).unwrap();
+    let started = std::time::Instant::now();
+    let got = check_on_disk(&r.s(), &[abs(&r, F)]).unwrap();
+    let took = started.elapsed();
+    assert_eq!((got.leaks.len(), got.cleared.len()), (30, 0));
+    assert!(took.as_secs() < 5, "提交框会卡住：{took:?}");
+}
