@@ -626,3 +626,94 @@ fn an_empty_plan_touches_nothing() {
     let plan = app_lib::engine::ops::discard_plan(&p(&dir), &[], false).unwrap();
     assert_eq!(plan, Default::default());
 }
+
+/// 仓库外面的目录，里面有一个和仓库同名的文件和一个只有这里才有的文件。
+#[cfg(windows)]
+fn outside(name: &str) -> TempDir {
+    let ext = TempDir::new().unwrap();
+    fs::write(ext.path().join(name), "EXTERNAL").unwrap();
+    fs::create_dir(ext.path().join("sub")).unwrap();
+    fs::write(ext.path().join("sub/precious"), "precious").unwrap();
+    ext
+}
+
+#[cfg(windows)]
+fn junction(link: &std::path::Path, target: &std::path::Path) {
+    let ok = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([link, target])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "mklink /J");
+}
+
+#[cfg(windows)]
+fn assert_outside_untouched(ext: &TempDir, name: &str) {
+    assert_eq!(read(ext, name), "EXTERNAL");
+    assert_eq!(read(ext, "sub/precious"), "precious");
+}
+
+/// Git for Windows 会顺着联接把外面的目录清空，退出码还是 0。
+#[cfg(windows)]
+#[test]
+fn a_file_replaced_by_a_junction_does_not_wipe_what_it_points_to() {
+    for staged in [false, true] {
+        let dir = repo();
+        let ext = outside("x");
+        fs::remove_file(dir.path().join("tracked.txt")).unwrap();
+        if staged {
+            run_git(dir.path(), &["add", "-A"]);
+        }
+        junction(&dir.path().join("tracked.txt"), ext.path());
+        assert_blocked(&dir, &["tracked.txt"], staged);
+        assert_outside_untouched(&ext, "x");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_below_a_junction_does_not_write_or_delete_outside() {
+    // 提交过的文件会被覆盖，新加的文件会被删掉
+    for (committed, staged) in [(true, false), (true, true), (false, true)] {
+        let dir = repo();
+        let ext = outside("x");
+        fs::create_dir(dir.path().join("dir")).unwrap();
+        fs::write(dir.path().join("dir/x"), "x").unwrap();
+        run_git(dir.path(), &["add", "-A"]);
+        if committed {
+            run_git(dir.path(), &["commit", "-m", "c2"]);
+            if staged {
+                run_git(dir.path(), &["rm", "-q", "--cached", "dir/x"]);
+            }
+        }
+        fs::remove_dir_all(dir.path().join("dir")).unwrap();
+        junction(&dir.path().join("dir"), ext.path());
+        assert_blocked(&dir, &["dir/x"], staged);
+        assert_outside_untouched(&ext, "x");
+    }
+}
+
+#[test]
+fn discarding_the_staged_removal_of_a_submodule_keeps_its_files() {
+    let dir = repo();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    run_git(&sub, &["init", "-q"]);
+    run_git(&sub, &["config", "user.email", "test@test.com"]);
+    run_git(&sub, &["config", "user.name", "Test"]);
+    fs::write(sub.join("s.txt"), "s").unwrap();
+    run_git(&sub, &["add", "."]);
+    run_git(&sub, &["commit", "-q", "-m", "s"]);
+    run_git(
+        dir.path(),
+        &["-c", "advice.addEmbeddedRepo=false", "add", "sub"],
+    );
+    run_git(dir.path(), &["commit", "-q", "-m", "c2"]);
+    run_git(dir.path(), &["rm", "-q", "--cached", "sub"]);
+    assert!(plan(&dir, "sub", true).overwritten.is_empty());
+    ops::discard(p(&dir), vec!["sub".into()], true).unwrap();
+    assert_eq!(read(&dir, "sub/s.txt"), "s");
+    assert_eq!(git_out(dir.path(), &["status", "--porcelain"]), "");
+}

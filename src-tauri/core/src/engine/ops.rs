@@ -146,50 +146,86 @@ pub struct DiscardPlan {
     pub overwritten: Vec<String>,
 }
 
-/// 恢复 `restore` 会不会动到没被选中的东西。`git checkout` 会为了写回一个文件，
-/// 不声不响地清掉挡路的目录或文件（实测 2026-12-24），所以有这种情形就整批拒绝。
+/// 丢弃会不会动到没被选中的东西。`git checkout` 会为了写回一个文件，不声不响地清掉挡路的
+/// 目录或文件；Git for Windows 还会顺着目录联接，删到、写到仓库外面去，而且退出码是 0
+/// （实测 2026-12-24，git 2.51.2.windows.1）。有这种情形就整批拒绝。
 fn refuse_collateral(
+    repo: &git2::Repository,
     root: &Path,
-    restore: &[String],
+    plan: &DiscardPlan,
     index: &HashMap<String, Vec<IndexFile>>,
-    ignore_case: bool,
 ) -> Result<()> {
-    let refuse = |why: String| Err(GitError::new("discard_blocked", why));
-    for p in restore {
-        let same_name = index.get(&p.to_lowercase()).map_or(&[][..], Vec::as_slice);
-        if ignore_case {
-            // 大小写不敏感的磁盘上是同一个文件：恢复一个名字，会盖掉另一个名字的内容
-            if let Some(other) = same_name.iter().find(|f| f.path != *p) {
+    let refuse = |why: String| {
+        let why = format!("没有丢弃任何文件。{why}");
+        Err(GitError::new("discard_blocked", why))
+    };
+    let same_name = |p: &str| index.get(&p.to_lowercase()).map_or(&[][..], Vec::as_slice);
+
+    // 大小写不敏感的磁盘上是同一个文件：恢复一个名字，会盖掉另一个名字的内容
+    if repo.config()?.get_bool("core.ignorecase").unwrap_or(false) {
+        for p in &plan.restore {
+            if let Some(other) = same_name(p).iter().find(|f| f.path != *p) {
                 return refuse(format!(
-                    "没有丢弃任何文件。「{p}」和「{}」只有大小写不同，在磁盘上是同一个文件，恢复一个会覆盖另一个。先 Unstage，再处理。",
+                    "「{p}」和「{}」只有大小写不同，在磁盘上是同一个文件，恢复一个会覆盖另一个。先 Unstage，再处理。",
                     other.path
                 ));
             }
         }
-        let submodule = same_name.iter().any(|f| f.path == *p && f.submodule);
+    }
+
+    // 一个目录下常有成千上万个文件，查过的上级目录不再查
+    let mut checked: HashSet<&Path> = HashSet::new();
+    for p in plan.restore.iter().chain(&plan.remove) {
         let target = root.join(p);
-        let is_dir = std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir());
-        // 空目录让开没有损失；读不出来的当成有东西
-        let occupied = is_dir
-            && !submodule
-            && std::fs::read_dir(&target).map_or(true, |mut d| d.next().is_some());
-        if occupied {
+        if links_to_directory(&target) {
             return refuse(format!(
-                "没有丢弃任何文件。「{p}」原来是文件，现在是一个有内容的目录，恢复它会删掉整个目录。先把目录移走，再丢弃。"
+                "「{p}」现在是一个目录链接，丢弃会删掉它指向的目录里的文件。先把链接移走，再丢弃。"
             ));
         }
-        let mut parent = Path::new(p).parent();
-        while let Some(dir) = parent.filter(|d| !d.as_os_str().is_empty()) {
-            if std::fs::metadata(root.join(dir)).is_ok_and(|m| !m.is_dir()) {
+        let is_dir = std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir());
+        // 空目录让开没有损失；读不出来的当成有东西
+        let occupied =
+            is_dir && std::fs::read_dir(&target).map_or(true, |mut d| d.next().is_some());
+        // 子模块本来就是目录，git 不会清它
+        let submodule = || same_name(p).iter().any(|f| f.path == *p && f.submodule);
+        if occupied && !submodule() && !submodule_in_head(repo, p) {
+            return refuse(format!(
+                "「{p}」原来是文件，现在是一个有内容的目录，丢弃会删掉整个目录。先把目录移走，再丢弃。"
+            ));
+        }
+        for dir in Path::new(p).ancestors().skip(1) {
+            if dir.as_os_str().is_empty() || !checked.insert(dir) {
+                break;
+            }
+            let full = root.join(dir);
+            if links_to_directory(&full) {
                 return refuse(format!(
-                    "没有丢弃任何文件。恢复「{p}」需要目录「{}」，但那里现在是一个文件，会被删掉。先把它移走，再丢弃。",
+                    "「{p}」的上级目录「{}」是一个目录链接，丢弃会改到它指向的目录里的文件。",
                     dir.display()
                 ));
             }
-            parent = dir.parent();
+            if std::fs::metadata(&full).is_ok_and(|m| !m.is_dir()) {
+                return refuse(format!(
+                    "「{p}」需要目录「{}」，但那里现在是一个文件，会被删掉。先把它移走，再丢弃。",
+                    dir.display()
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// 指向目录的符号链接或 Windows 目录联接。标准库把两种都认作 symlink，此时 `is_dir()` 是 false。
+fn links_to_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn submodule_in_head(repo: &git2::Repository, path: &str) -> bool {
+    repo.head()
+        .and_then(|h| h.peel_to_tree())
+        .and_then(|t| t.get_path(Path::new(path)))
+        .is_ok_and(|e| e.kind() == Some(git2::ObjectType::Commit))
 }
 
 struct IndexFile {
@@ -283,7 +319,6 @@ pub fn discard_plan(path: &str, paths: &[String], staged: bool) -> Result<Discar
     };
 
     let repo = git2::Repository::open(path)?;
-    let ignore_case = repo.config()?.get_bool("core.ignorecase").unwrap_or(false);
     let index = index_files(&repo)?;
     let indexed = |p: &String| {
         let same_name = index.get(&p.to_lowercase())?;
@@ -295,7 +330,9 @@ pub fn discard_plan(path: &str, paths: &[String], staged: bool) -> Result<Discar
         if staged && in_head.contains(p) {
             // `git rm --cached` 之后磁盘上的文件也算未跟踪，但 HEAD 里有它：
             // 要的是恢复，不是删掉
-            if entry.is_none() && std::fs::symlink_metadata(root.join(p)).is_ok() {
+            // 目录不算：空的没有内容，有内容的要么是子模块，要么下面会拒绝
+            let on_disk = std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| !m.is_dir());
+            if entry.is_none() && on_disk {
                 plan.overwritten.push(p.clone());
             }
             plan.restore.push(p.clone());
@@ -308,7 +345,7 @@ pub fn discard_plan(path: &str, paths: &[String], staged: bool) -> Result<Discar
             plan.restore.push(p.clone());
         }
     }
-    refuse_collateral(root, &plan.restore, &index, ignore_case)?;
+    refuse_collateral(&repo, root, &plan, &index)?;
     Ok(plan)
 }
 

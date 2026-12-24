@@ -92,8 +92,13 @@ impl LocalChanges {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if paths.is_empty() || self.too_busy(section, cx) {
+            return;
+        }
         // 正在算上一次的：再按 Delete 不能叠出第二个框
-        if self.planning || paths.is_empty() || self.too_busy(section, cx) {
+        if self.planning {
+            self.too_soon = Some(section);
+            cx.notify();
             return;
         }
         let (Some(repo), Some(loaded)) = (self.sync.repo().map(str::to_string), &self.loaded)
@@ -116,6 +121,12 @@ impl LocalChanges {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.planning = false;
                 if this.sync.session() != session || this.too_busy(section, cx) {
+                    return;
+                }
+                this.too_soon = None;
+                cx.notify();
+                // 等的时候开了别的框：不盖上去，免得本来要点那个框的一下落在 Discard 上
+                if window.has_active_dialog(cx) {
                     return;
                 }
                 match plan {
