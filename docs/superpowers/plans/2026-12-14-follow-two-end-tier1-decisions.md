@@ -136,3 +136,13 @@ Task 记进度与决策。
 |---|---|---|---|
 | 1 | 重要 | 冲突之后的提交把目录换成同名文件时，`commit_without` 报错，手动跟进每次都起不来 | 换不成的提交原样重放并记日志（内容等于 SVN 版本时快照规则也会命中，改动前就有同样的报错，一起修）；后面的提交在同一路径上也不再换，免得丢掉它们的改动。`a_directory_turned_into_*_does_not_block_manual_follow` 两条 |
 | 2 | 重要 | 关掉冲突框、失焦后再点「跟进」，重算出的空清单盖掉了好的那份 | 分支跟进入口先把对得上的清单并进 F2 ① 的结论再重放。`following_again_keeps_what_the_first_conflict_box_superseded` |
+
+第二轮 review（2026-12-24，用户贴来的意见），两条都先复现再修：
+
+| # | 级别 | 发现 | 处理 |
+|---|---|---|---|
+| 1 | 中低 | 原样重放的提交把继承来、自己没改过的路径也挡掉，后面的提交又停在那些文件上 | 只挡它真的改过的路径（`touched_paths`），算不出来时全挡。`a_commit_replayed_as_is_does_not_keep_paths_it_never_changed` |
+| 2 | 低 | 清单只有一份，另一条分支弹冲突框会盖掉这条分支的 | 按分支名存；新基线变了就清掉其他分支的旧记录。`a_conflict_box_on_another_branch_keeps_this_branch_record` |
+
+- **复现时看到的已有问题，没有改**：路径在基线里是目录、之后被换成同名文件时，对象层跟进自己就以
+  `svn_follow_replay_failed` 拒绝，走不到冲突框。与手动跟进无关，另开处理。

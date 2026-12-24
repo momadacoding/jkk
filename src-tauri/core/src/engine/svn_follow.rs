@@ -1678,8 +1678,14 @@ fn snapshot_todo(
                     short(&c.oid),
                     e.message
                 );
-                // 这些路径上的改动照常重放了，后面的提交也不能再换：换了等于丢掉后面的改动
-                kept.append(&mut hits);
+                // 它改过的路径照常重放了，后面的提交也不能再换：换了等于丢掉后面的改动。只算真的改过的：
+                // 清单里还有从前面继承来的路径，一起挡掉的话后面的提交会白白停在那些文件上
+                // （第二轮 review 第 1 条）。算不出来时全挡，多停一次好过丢改动
+                let changed = match c.parents.first() {
+                    Some(parent) => touched_paths(repo, parent, &c.oid, &hits).unwrap_or(hits),
+                    None => hits,
+                };
+                kept.extend(changed);
                 c.oid.clone()
             }
             Err(e) => return Err(e),

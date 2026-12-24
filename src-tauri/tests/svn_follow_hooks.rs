@@ -2168,3 +2168,68 @@ fn a_directory_turned_into_the_svn_file_does_not_block_manual_follow() {
     // 内容等于 SVN 版本：快照规则也命中
     manual_follow_past_a_directory_turned_file("f-final\n");
 }
+
+#[test]
+fn a_commit_replayed_as_is_does_not_keep_paths_it_never_changed() {
+    // 「目录换成文件」的提交换不成、原样重放，它没改过 A；后面那个提交在 A 上照样要换，
+    // 否则解完 B 又在 A 上停住
+    const F: &str = "Code/F.cs";
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    seed_lines(&fx, B);
+    write(&fx, B, "mine\n2\n3\n4\n5\n6\n7\n8\n");
+    commit_all(&fx, "改 B");
+    svn_cmd(&fx.wc(), &["revert", "--non-interactive", "--", B]);
+    // 撤回只在磁盘上，别让后面的 `git add -A` 把它提交进去
+    git(&fx, &["update-index", "--assume-unchanged", "--", B]);
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nmid1\n");
+    commit_all(&fx, "A 的中间版本 1");
+    std::fs::create_dir_all(fx.wc().join(F)).unwrap();
+    write(&fx, "Code/F.cs/inner.cs", "inner\n");
+    commit_all(&fx, "先是目录");
+    std::fs::remove_dir_all(fx.wc().join(F)).unwrap();
+    write(&fx, F, "f-final\n");
+    commit_all(&fx, "目录换成文件");
+    write(&fx, A, "1\n2\n3\n4\n5\n6\n7\nmid2\n");
+    commit_all(&fx, "A 的中间版本 2");
+    git(&fx, &["update-index", "--no-assume-unchanged", "--", B]);
+    mark_at(&fx, 1_000);
+    svn_cmd(&fx.wc(), &["add", "--non-interactive", "--", F]);
+    hook_commit(&fx, F, 2_000, 2_100);
+    write(&fx, A, FINAL);
+    hook_commit(&fx, A, 2_200, 2_300);
+    fx.colleague_commits(B, "svn\n2\n3\n4\n5\n6\n7\n8\n");
+    svn_update(&fx, B);
+    let _h = healthy();
+    let (files, _, _) = dialog(follow(&fx.wc_str(), "op1").unwrap());
+    assert_eq!(files, vec![B.to_string()]);
+
+    // 每次停住都取新基线那一边。B 与目录 / 文件那两处冲突是真的，A 不该出现
+    let mut out = manual_follow(&fx.wc_str(), "mf1").unwrap();
+    let mut stops = 0;
+    while let SyncInOutcome::RebaseConflict { files } = &out {
+        assert!(!files.contains(&A.to_string()), "停在了 A：{files:?}");
+        stops += 1;
+        assert!(stops < 6, "一直停在 {files:?}");
+        git(&fx, &["read-tree", "--reset", "-u", "HEAD"]);
+        out = continue_sync(&fx.wc_str()).unwrap();
+    }
+    assert!(stops > 0, "至少要在 B 上停一次：{out:?}");
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), FINAL.trim());
+}
+
+#[test]
+fn a_conflict_box_on_another_branch_keeps_this_branch_record() {
+    let fx = hybrid_with_colleague();
+    let _h = conflict_on_b_with_a_superseded(&fx);
+    let mine = git(&fx, &["symbolic-ref", "--short", "HEAD"]);
+    write_mark(&fx.wc_str()).unwrap();
+    // 另一条分支上也弹一次冲突框：线索已经被盖掉，它存下的是空清单
+    git(&fx, &["checkout", "-qb", "other"]);
+    let (files, _, _) = dialog(follow(&fx.wc_str(), "op2").unwrap());
+    assert_eq!(files, vec![A.to_string(), B.to_string()]);
+
+    git(&fx, &["checkout", "-q", &mine]);
+
+    assert_eq!(manual_conflicts(&fx), vec![B.to_string()]);
+}

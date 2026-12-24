@@ -89,7 +89,7 @@ F2 ① 要先知道「SVN 上的版本是我在这些提交之后交的」，线
 （`commit_without`），放进 rebase 的待重放列表。出错只记日志，退回只按那两条规则。
 
 F2 ① 的结论不能在手动跟进时重算：基线已经发布，jkk 再失焦一次，新快照就盖掉了旧线索。所以弹冲突框时把
-「原 commit → 换掉的路径」存进 `.git/mygitclient/follow-superseded.json`（`svn_follow_superseded.rs`），手动
+「原 commit → 换掉的路径」按分支存进 `.git/mygitclient/follow-superseded.json`（`svn_follow_superseded.rs`），手动
 跟进只在分支、HEAD、新基线都与当时一致时使用；关掉冲突框再点一次「跟进」时同样沿用。
 对不上、文件缺失或损坏时按没有处理，某个提交换不成时原样重放，rebase 都会停下来让人判断。
 （2026-12-23 补上，之前手动跟进不走 F2 ①。）
