@@ -119,3 +119,30 @@ Task 记进度与决策。
 修复后重跑：`cargo fmt --check`、`cargo clippy --all-targets` 干净；`cargo test --lib` 277 过；`svn_follow_two_end` 14、
 `svn_follow` 155、`svn_follow_hooks` 57、`svn_follow_snapshot` 12、`svn_follow_auto` 44、`svn_follow_resolve_with_disk` 10、
 `svn_follow_squash_with_disk` 3、`svn_follow_manual_scan_budget` 1、`svn_backend` 37 及其余 `svn_follow_*` 全过。没动前端。
+
+## 手动跟进接 F2 ①（2026-12-23）
+
+- **现象**：A 在 git 里只提交了中间版，最终版从工作区直接用 TortoiseSVN 提交；B 与同事真冲突。冲突框只列 B，
+  手动跟进的 rebase 却先停在 A。档 1 认不出 A（分支顶端是中间版，设计 §5 的 S4）。
+- **做法**：弹冲突框时存下 F2 ① 的结论，手动跟进核对分支、HEAD、新基线都一致后沿用（设计 §4.4）。
+- **为什么不重算**：jkk 失焦会换掉快照，回归用例在两步之间重写了一次快照来钉住这一点。
+- **为什么是安全的**：换掉的正是对象层那次已经核对过（`supersede_safe`）的路径，Local-Only 提交照旧不参与；
+  原提交仍在 reflog 里。清单对不上时等于没有这份清单，也就是改动之前的行为。
+- **没做的**：「切换并手动跟进」没有先弹冲突框，没有清单可用；冲突框里没有另外列出会被换掉的 A。
+
+独立 review（2026-12-24）发现两条，都已修，各有先失败的用例：
+
+| # | 级别 | 发现 | 处理 |
+|---|---|---|---|
+| 1 | 重要 | 冲突之后的提交把目录换成同名文件时，`commit_without` 报错，手动跟进每次都起不来 | 换不成的提交原样重放并记日志（内容等于 SVN 版本时快照规则也会命中，改动前就有同样的报错，一起修）；后面的提交在同一路径上也不再换，免得丢掉它们的改动。`a_directory_turned_into_*_does_not_block_manual_follow` 两条 |
+| 2 | 重要 | 关掉冲突框、失焦后再点「跟进」，重算出的空清单盖掉了好的那份 | 分支跟进入口先把对得上的清单并进 F2 ① 的结论再重放。`following_again_keeps_what_the_first_conflict_box_superseded` |
+
+第二轮 review（2026-12-24，用户贴来的意见），两条都先复现再修：
+
+| # | 级别 | 发现 | 处理 |
+|---|---|---|---|
+| 1 | 中低 | 原样重放的提交把继承来、自己没改过的路径也挡掉，后面的提交又停在那些文件上 | 只挡它真的改过的路径（`touched_paths`），算不出来时全挡。`a_commit_replayed_as_is_does_not_keep_paths_it_never_changed` |
+| 2 | 低 | 清单只有一份，另一条分支弹冲突框会盖掉这条分支的 | 按分支名存；新基线变了就清掉其他分支的旧记录。`a_conflict_box_on_another_branch_keeps_this_branch_record` |
+
+- **复现时看到的已有问题，没有改**：路径在基线里是目录、之后被换成同名文件时，对象层跟进自己就以
+  `svn_follow_replay_failed` 拒绝，走不到冲突框。与手动跟进无关，另开处理。
