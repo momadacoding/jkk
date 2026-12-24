@@ -163,6 +163,7 @@ pub fn run_hook(a: &HookArgs, now_ms: i64) -> HookOutcome {
         revision: a.revision,
         error,
         warned: None,
+        cleared: None,
     };
     // 写不进去也放行：跟进时没有这条事件，只会落到「拿不准」
     let _ = write_event(&a.repo, &ev);
@@ -187,32 +188,34 @@ pub fn leak_outcome(leaks: &[crate::engine::svn_leak::Leak]) -> HookOutcome {
 /// 算出了结果就记一条 `check_commit` 事件，写明警告过的 hunk（没有泄漏时是空列表）：用户点
 /// Proceed anyway 提交之后，跟进凭它认出这些泄漏是看过警告的，不再拦自动跟进（设计
 /// `2026-11-16-tsvn-acknowledged-leaks.md` §5.1）。没有泄漏也记，是为了 Abort、删掉补丁、再提交时，
-/// 配上的是干净的这一次而不是前一次的警告。算不出时不记：没有事件，跟进照拦。写不进去不改判定。
+/// 配上的是干净的这一次而不是前一次的警告。认定抵消掉的 Revert 另记在 `cleared` 里。算不出时不记：没有事件，跟进照拦。写不进去不改判定。
 fn check_commit(a: &HookArgs, now_ms: i64) -> HookOutcome {
-    use crate::engine::svn_leak::local_only_leaks_on_disk;
+    use crate::engine::svn_leak::{check_on_disk, Leak};
     use crate::engine::tsvn_inbox::WarnedHunk;
     let Some(lines) = a.path_file.as_ref().and_then(read_list) else {
         return HookOutcome::default();
     };
-    let leaks = match local_only_leaks_on_disk(&a.repo, &lines) {
-        Ok(leaks) => leaks,
+    let (leaks, cleared) = match check_on_disk(&a.repo, &lines) {
+        Ok(c) => (c.leaks, c.cleared),
         Err(e) => {
             log::warn!("Check-commit 读不出 Local-Only 信息，放行：{}", e.message);
             return HookOutcome::default();
         }
     };
     if let Some(paths) = repo_paths(&a.repo, &lines) {
-        let warned = leaks
-            .iter()
-            .flat_map(|l| {
-                l.hunks.iter().map(|h| WarnedHunk {
-                    commit: l.commit.clone(),
-                    path: l.path.clone(),
-                    old_start: h.old_start,
-                    lines: h.lines,
+        let hunks = |leaks: &[Leak]| -> Vec<WarnedHunk> {
+            leaks
+                .iter()
+                .flat_map(|l| {
+                    l.hunks.iter().map(|h| WarnedHunk {
+                        commit: l.commit.clone(),
+                        path: l.path.clone(),
+                        old_start: h.old_start,
+                        lines: h.lines,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
         let ev = TsvnEvent {
             version: EVENT_VERSION,
             kind: a.kind.clone(),
@@ -220,7 +223,8 @@ fn check_commit(a: &HookArgs, now_ms: i64) -> HookOutcome {
             paths,
             revision: None,
             error: None,
-            warned: Some(warned),
+            warned: Some(hunks(&leaks)),
+            cleared: Some(hunks(&cleared)).filter(|c| !c.is_empty()),
         };
         if let Err(e) = write_event(&a.repo, &ev) {
             log::warn!("Check-commit 的事件写不进收件箱，判定照旧：{}", e.message);

@@ -33,6 +33,7 @@ fn ev(kind: &str, at_ms: i64, paths: &[&str], revision: Option<u64>) -> TsvnEven
         revision,
         error: None,
         warned: None,
+        cleared: None,
     }
 }
 
@@ -51,6 +52,7 @@ fn hunk(commit: &str, old_start: u32) -> WarnedHunk {
 fn check(at_ms: i64, paths: &[&str], warned: &[WarnedHunk]) -> TsvnEvent {
     TsvnEvent {
         warned: Some(warned.to_vec()),
+        cleared: None,
         ..ev("check_commit", at_ms, paths, None)
     }
 }
