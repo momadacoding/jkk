@@ -3,12 +3,13 @@
 
 // 不用 `super::*`：它带进来的 gpui `test` 宏会让 `#[test]` 展开失败
 use super::commit_box::commit;
+use super::file_actions::discard_files;
 use super::{index, read, write_index, Loaded, Section};
 use crate::test_repo::Repo;
 use jkk_core::engine::conflicts::ConflictCase;
 use jkk_core::vcs::{self, RepoKind};
 use jkk_view::changes::commit::commit_gate;
-use jkk_view::changes::confirm::stage_conflicts;
+use jkk_view::changes::confirm::{discard, stage_conflicts};
 
 fn files(l: &Loaded, section: Section) -> Vec<String> {
     l.changes.section(section).files()
@@ -220,4 +221,101 @@ fn an_svn_working_copy_is_never_committed_from_here() {
     let e = commit(repo.path(), "x", false).unwrap_err();
     assert!(e.message.contains("正式版"), "{}", e.message);
     assert_eq!(repo.read_git(&["rev-list", "--count", "HEAD"]), "1");
+}
+
+fn exists(repo: &Repo, path: &str) -> bool {
+    repo.0.join(path).exists()
+}
+
+fn text(repo: &Repo, path: &str) -> String {
+    std::fs::read_to_string(repo.0.join(path)).unwrap()
+}
+
+#[test]
+fn discarding_nothing_never_means_everything() {
+    let repo = Repo::new("discard-empty");
+    repo.write("a.txt", b"1\n");
+    repo.commit();
+    repo.write("a.txt", b"2\n");
+    repo.write("new.txt", b"n\n");
+    discard_files(repo.path(), Section::Unstaged, &[]).unwrap();
+    discard_files(repo.path(), Section::Staged, &[]).unwrap();
+    assert_eq!(text(&repo, "a.txt"), "2\n");
+    assert!(exists(&repo, "new.txt"));
+}
+
+#[test]
+fn unstaged_discard_does_exactly_what_the_question_said() {
+    let repo = Repo::new("discard-unstaged");
+    for f in ["a[1].txt", "a1.txt", "both.txt"] {
+        repo.write(f, b"base\n");
+    }
+    repo.commit();
+    repo.write("both.txt", b"staged\n");
+    repo.git(&["add", "both.txt"]);
+    for f in ["a[1].txt", "a1.txt", "both.txt", "新 文件.txt", "keep.txt"] {
+        repo.write(f, b"edited\n");
+    }
+    let l = read(repo.path()).unwrap();
+    let picked = paths(&["a[1].txt", "both.txt", "新 文件.txt"]);
+    let d = discard(&picked, Section::Unstaged, &l.status)
+        .unwrap()
+        .unwrap();
+    let red = d.confirm.warning.unwrap();
+    assert!(red.contains("新 文件.txt") && !red.contains("both.txt"));
+    discard_files(repo.path(), Section::Unstaged, &d.files).unwrap();
+
+    assert_eq!(text(&repo, "a[1].txt"), "base\n");
+    assert_eq!(text(&repo, "both.txt"), "staged\n", "已暂存的那部分留着");
+    assert!(!exists(&repo, "新 文件.txt"));
+    // 没选的不动，方括号也不能当通配符
+    assert_eq!(text(&repo, "a1.txt"), "edited\n");
+    assert!(exists(&repo, "keep.txt"));
+}
+
+#[test]
+fn staged_discard_deletes_new_files_and_the_question_says_so() {
+    let repo = Repo::new("discard-staged");
+    repo.write("a.txt", b"base\n");
+    repo.write("old.txt", b"1\n2\n3\n4\n5\n");
+    repo.commit();
+    repo.write("a.txt", b"staged\n");
+    repo.write("new.txt", b"n\n");
+    repo.git(&["mv", "old.txt", "moved.txt"]);
+    repo.git(&["add", "-A"]);
+    repo.write("a.txt", b"edited again\n");
+    let l = read(repo.path()).unwrap();
+    let all = files(&l, Section::Staged);
+    let d = discard(&all, Section::Staged, &l.status).unwrap().unwrap();
+    assert!(d.confirm.message.contains("还有没暂存的改动"));
+    let red = d.confirm.warning.unwrap();
+    discard_files(repo.path(), Section::Staged, &d.files).unwrap();
+    assert_eq!(text(&repo, "a.txt"), "base\n");
+    // 从磁盘上消失的，都在红字里写过
+    for gone in ["new.txt", "moved.txt"] {
+        assert!(!exists(&repo, gone));
+        assert!(red.contains(gone), "{gone}");
+    }
+    assert!(exists(&repo, "old.txt"));
+    assert_eq!(repo.read_git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_discard_that_stops_halfway_says_what_is_left() {
+    let repo = Repo::new("discard-partial");
+    repo.write("a.txt", b"base\n");
+    repo.commit();
+    repo.write("a.txt", b"edited\n");
+    repo.write("new.txt", b"n\n");
+    // 别的 git 进程占着 index
+    repo.write(".git/index.lock", b"");
+    let e = discard_files(
+        repo.path(),
+        Section::Unstaged,
+        &paths(&["a.txt", "new.txt"]),
+    )
+    .unwrap_err();
+    assert!(e.message.contains("未处理：new.txt"), "{}", e.message);
+    assert!(exists(&repo, "new.txt"), "前一步失败，不能接着删文件");
+    assert_eq!(text(&repo, "a.txt"), "edited\n");
 }
