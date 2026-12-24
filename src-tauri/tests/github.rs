@@ -5,7 +5,7 @@
 //! `gh pr list --state <open|merged> --json number,headRefName,headRefOid,title,isDraft,state,url`
 //! 的真实输出形状。
 
-use app_lib::engine::github::{self, LocalRelation, PullRequest};
+use app_lib::engine::github::{self, LocalRelation, MergeCommit, PullRequest};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -56,6 +56,7 @@ fn merged_pr(branch: &str, head_ref_oid: &str) -> PullRequest {
         base_ref_name: "master".to_string(),
         merged_at: None,
         is_cross_repository: false,
+        merge_commit: None,
         local_relation: None,
     }
 }
@@ -87,6 +88,7 @@ fn parses_real_gh_output() {
             // open 的 PR，gh 给的是 null
             merged_at: None,
             is_cross_repository: false,
+            merge_commit: None,
             // gh 不给这个字段，它由 list_branch_prs 在本地补算
             local_relation: None,
         }
@@ -105,6 +107,26 @@ fn parses_base_and_merge_time_of_a_stacked_pr() {
 }
 
 #[test]
+fn parses_the_merge_commit_and_sends_it_to_the_frontend_in_the_same_shape() {
+    // 真实形状：已合并的给对象，没合并的给 null
+    let json = r#"[
+      {"headRefName":"a","isDraft":false,"mergeCommit":{"oid":"e51f6957af420487c3121267c117a66cb89ca722"},"number":1,"state":"MERGED","title":"t","url":"u"},
+      {"headRefName":"b","isDraft":false,"mergeCommit":null,"number":2,"state":"OPEN","title":"t","url":"u"}
+    ]"#;
+    let prs = github::parse_pr_list(json).unwrap();
+    let oid = "e51f6957af420487c3121267c117a66cb89ca722";
+    assert_eq!(
+        prs[0].merge_commit,
+        Some(MergeCommit {
+            oid: oid.to_string()
+        })
+    );
+    assert_eq!(prs[1].merge_commit, None);
+    let sent = serde_json::to_value(&prs[0]).unwrap();
+    assert_eq!(sent["mergeCommit"]["oid"], oid);
+}
+
+#[test]
 fn absent_base_fields_deserialize_to_defaults() {
     // 只覆盖 JSON 里缺这几个字段的形状。老版本 gh 不是这种形状——它会直接拒绝不认识的
     // --json 字段、整条命令失败，那条退化路径不在这里测（见 PullRequest::base_ref_name）
@@ -116,8 +138,13 @@ fn absent_base_fields_deserialize_to_defaults() {
 }
 
 #[test]
-fn requested_fields_include_what_the_stacked_check_needs() {
-    for field in ["baseRefName", "mergedAt", "isCrossRepository"] {
+fn requested_fields_include_what_the_frontend_needs() {
+    for field in [
+        "baseRefName",
+        "mergedAt",
+        "isCrossRepository",
+        "mergeCommit",
+    ] {
         assert!(
             github::PR_FIELDS.split(',').any(|f| f == field),
             "PR_FIELDS 缺少 {field}"

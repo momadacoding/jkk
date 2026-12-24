@@ -1,6 +1,7 @@
 import type { LayoutNode, RefPointer } from '../engine/graphTypes'
 import type { PullRequest } from '../engine/types'
 import { prBadge, pullRequestForRef } from '../engine/prs'
+import { mergeTargetTooltip, type MergeTarget } from '../engine/mergeTarget'
 import { laneTint } from '../engine/paths'
 import { WORKDIR_ID } from '../engine/workdir'
 import { shortHash } from '../engine/commitActions'
@@ -30,10 +31,12 @@ interface CommitRowProps {
   isHead: boolean
   /** 搜索命中与否；没在搜时为 `undefined`，整行照常显示。 */
   searchHit?: boolean
+  /** 选中的分支头就是由这个提交合进主干的；其余行不传。 */
+  mergeTarget?: MergeTarget
 }
 
 export function CommitRow({
-  node, refs, prByBranch, prsByHead, selected, layoutWidth, laneColor, changeCount, isHead, searchHit,
+  node, refs, prByBranch, prsByHead, selected, layoutWidth, laneColor, changeCount, isHead, searchHit, mergeTarget,
 }: CommitRowProps) {
   if (node.commit.id === WORKDIR_ID) {
     return (
@@ -67,7 +70,7 @@ export function CommitRow({
   return (
     <div
       className={`commit-row${selected ? ' selected' : ''}${isHead ? ' head' : ''}${isSvn ? ' svn' : ''}${
-        searchHit === undefined ? '' : searchHit ? ' search-hit' : ' search-miss'}`}
+        searchHit === undefined ? '' : searchHit ? ' search-hit' : ' search-miss'}${mergeTarget ? ' merge-target' : ''}`}
       style={{ height: 28, paddingLeft: layoutWidth + 8 }}
       data-id={node.commit.id}
     >
@@ -88,6 +91,9 @@ export function CommitRow({
           ? <span className="mixed-baseline-badge" title={node.commit.message}>{mixedLabel}</span>
           : node.commit.message}
       </span>
+      {mergeTarget && (
+        <span className="merge-target-badge" title={mergeTargetTooltip(mergeTarget)}>合并点</span>
+      )}
       <span className="ref-pills">
         {detached && <span className="ref-pill head">HEAD</span>}
         {pills.map((pill) => {

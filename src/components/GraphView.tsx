@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState, useCallback, useEffect } from 'react'
 import type { CommitNode, PullRequest, RefPointer } from '../engine/types'
 import { groupPullRequestsByHead, indexPullRequestsByBranch } from '../engine/prs'
+import { findMergeTarget, mergeTargetTooltip } from '../engine/mergeTarget'
 import { computeLayout } from '../engine/layout'
 import { computePaths, filterPathsToBand, laneColor } from '../engine/paths'
 import { createSvgRenderer } from '../engine/svgRenderer'
@@ -157,6 +158,21 @@ export function GraphView({
     }
   }, [commits, refs, headHash])
 
+  // 选中的是已合进主干的分支头时，标出主干上带它进来的那个提交。squash 合并在图上没有连线，
+  // 不标就看不出合到了哪
+  const mergeTarget = useMemo(
+    () => findMergeTarget(commits, refs, pullRequests, selectedId),
+    [commits, refs, pullRequests, selectedId],
+  )
+  const mergeTargetTop = useMemo(
+    () => (mergeTarget ? layout.rows.findIndex((r) => r.commit.id === mergeTarget.commitId) * ROW_HEIGHT : -1),
+    [layout, mergeTarget],
+  )
+  // 合并点常常隔着很多行；看不见的高亮等于没有，所以在它所在的那一侧给一个跳转按钮
+  const mergeTargetSide = mergeTargetTop < 0 ? null
+    : mergeTargetTop < scrollTop ? 'above'
+      : mergeTargetTop + ROW_HEIGHT > scrollTop + viewportHeight ? 'below' : null
+
   const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
   const endIndex = Math.min(
     layout.rows.length - 1,
@@ -283,6 +299,15 @@ export function GraphView({
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
   }, [])
+
+  // 只滚动、不改选中：选中一变，合并点的标记就跟着没了
+  const revealMergeTarget = () => {
+    const el = containerRef.current
+    if (!el) return
+    followRef.current = false
+    el.scrollTop = Math.max(0, mergeTargetTop - el.clientHeight / 2 + ROW_HEIGHT / 2)
+    scrollTopRef.current = el.scrollTop
+  }
 
   const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
     // 标签被隐藏时浏览器清零 scrollTop 发来的事件：记下来的话重新显示就回不到原位
@@ -482,6 +507,7 @@ export function GraphView({
                 isHead={node.commit.id === headHash}
                 // 工作区伪行不是提交，搜不到也不变暗
                 searchHit={searching && node.commit.id !== WORKDIR_ID ? matchIds.has(node.commit.id) : undefined}
+                mergeTarget={mergeTarget?.commitId === node.commit.id ? mergeTarget : undefined}
               />
             ))}
           </div>
@@ -503,6 +529,15 @@ export function GraphView({
         )}
         <ContextMenu menu={menu} onClose={close} />
       </div>
+      {mergeTarget && mergeTargetSide && (
+        <button
+          className={`graph-merge-jump ${mergeTargetSide}`}
+          onClick={revealMergeTarget}
+          title={`${mergeTargetTooltip(mergeTarget)}\n点击滚动到合并点，不改变选中。`}
+        >
+          {mergeTargetSide === 'above' ? '↑' : '↓'} 合并点
+        </button>
+      )}
     </div>
   )
 }
