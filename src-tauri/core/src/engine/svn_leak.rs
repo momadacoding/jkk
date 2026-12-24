@@ -340,6 +340,11 @@ fn cancelled_reverts(
     path: &str,
 ) -> Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
+    // 有合并提交就不认：把新基线合进来之后，分叉点比补丁所依据的内容新，下面拿分叉点与 SVN BASE
+    // 比就不作数了；合并提交里那份改动也没法重演
+    if commits.iter().any(|(c, _)| c.parent_count() > 1) {
+        return Ok(out);
+    }
     let mut past: Vec<Edit> = Vec::new();
     for (commit, local_only) in commits {
         let old = match commit.parent_ids().next() {
@@ -533,11 +538,14 @@ fn merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Option<Vec<u8>>> {
 /// （`svn:eol-style` 的文件 pristine 里是 LF）；展开过关键字的文件对不上，照旧报。
 ///
 /// 不同说明有 `svn update`、提交或 switch 还没跟进，
-/// 或者分支落后于 `svn/base`。读不出来当作不同。不在工作副本里就没有别的 BASE 可比，当作相同。
+/// 或者分支落后于 `svn/base`。读不出来、找不到工作副本都当作不同。
 fn base_is_current(git: &Repository, repo: &str, path: &str, at_fork: Entry) -> Result<bool> {
     use crate::engine::svn_dirty_verify::to_lf;
     let pristine = match crate::engine::svn_wcdb::base_content(repo, path) {
-        Ok(None) => return Ok(true),
+        Ok(None) => {
+            log::warn!("`{path}` 不在任何 svn 工作副本里，Local-Only Revert 照旧按泄漏报");
+            return Ok(false);
+        }
         Ok(Some(pristine)) => pristine,
         Err(why) => {
             log::warn!("读不出工作副本的 BASE，Local-Only Revert 照旧按泄漏报：{why}");

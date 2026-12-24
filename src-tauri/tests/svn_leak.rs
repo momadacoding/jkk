@@ -1107,6 +1107,28 @@ fn stage_hunks_untouched_by_new_are_not_in_new() {
 
 // ── 抵消掉的 Local-Only Revert：Revert 加回的行服务器上本来就有，不是泄漏 ──
 
+/// 给纯 git 仓库配一个最小的 svn 工作副本：BASE 里只有 `path`，内容是 `content`（`None` 是没有它）。
+/// 认定抵消要看 SVN BASE，读不到就照旧报。真工作副本上的用例在 `svn_follow_hooks.rs`。
+fn fake_svn_base(r: &Repo, path: &str, content: Option<&[u8]>) {
+    let svn = r.dir.path().join(".svn");
+    std::fs::create_dir_all(svn.join("pristine/ab")).unwrap();
+    let db = rusqlite::Connection::open(svn.join("wc.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA user_version = 31; \
+         CREATE TABLE NODES (local_relpath TEXT, op_depth INTEGER, presence TEXT, checksum TEXT);",
+    )
+    .unwrap();
+    if let Some(content) = content {
+        let sha1 = format!("ab{}", "0".repeat(38)); // 读的一方按名字找，不核对散列
+        std::fs::write(svn.join(format!("pristine/ab/{sha1}.svn-base")), content).unwrap();
+        db.execute(
+            "INSERT INTO NODES VALUES (?1, 0, 'normal', ?2)",
+            [path, &format!("$sha1${sha1}")],
+        )
+        .unwrap();
+    }
+}
+
 /// S（`svn/base`）← `chain` 依次提交 ← HEAD，磁盘上是 `n`。返回 (泄漏, 认定抵消掉的)，每条是
 /// (commit 在 `chain` 里的下标, hunk 判定)。
 type Judged = Vec<(usize, Hunks)>;
@@ -1139,6 +1161,7 @@ fn judge_chain(
     if let Some(n) = n {
         std::fs::write(&f, n).unwrap();
     }
+    fake_svn_base(&r, F, s);
     let got = check_on_disk(&r.s(), &[abs(&r, F)]).unwrap();
     let by = |leaks: &[Leak]| -> Judged {
         leaks
@@ -1368,6 +1391,7 @@ fn check_on_disk_writes_nothing_to_the_repository() {
     std::fs::create_dir_all(r.dir.path().join("Code")).unwrap();
     let disk = y4(&[(20, "f"), (38, "g")], false);
     std::fs::write(r.dir.path().join(F), disk).unwrap();
+    fake_svn_base(&r, F, Some(s.as_bytes()));
     let before = r.git(&["count-objects", "-v"]);
     let got = check_on_disk(&r.s(), &[abs(&r, F)]).unwrap();
     assert_eq!((got.leaks.len(), got.cleared.len()), (0, 1));
@@ -1389,6 +1413,7 @@ fn unrelated_baseline_still_reports_instead_of_failing() {
     r.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
     std::fs::create_dir_all(r.dir.path().join("Code")).unwrap();
     std::fs::write(r.dir.path().join(F), y4(&[(20, "feature")], false)).unwrap();
+    fake_svn_base(&r, F, Some(s.as_bytes()));
     let got = check_on_disk(&r.s(), &[abs(&r, F)]).unwrap();
     assert_eq!((got.leaks.len(), got.cleared.len()), (1, 0));
     assert_eq!(got.leaks[0].commit, head);
@@ -1464,6 +1489,7 @@ fn unreadable_history_reports_the_revert_instead_of_failing() {
     std::fs::create_dir_all(r.dir.path().join("Code")).unwrap();
     std::fs::write(r.dir.path().join(F), &done).unwrap();
     std::fs::write(r.dir.path().join(OTHER), "debug\n").unwrap();
+    fake_svn_base(&r, F, Some(s.as_bytes()));
     let paths = [abs(&r, F), abs(&r, OTHER)];
     let of = |c: &[Leak]| c.iter().map(|l| l.path.clone()).collect::<Vec<_>>();
     // 对照：读得出来时只报 OTHER 上真的补丁
@@ -1521,4 +1547,56 @@ fn many_unrelated_local_only_commits_do_not_blow_up_the_check() {
     let took = started.elapsed();
     assert_eq!((got.leaks.len(), got.cleared.len()), (30, 0));
     assert!(took.as_secs() < 5, "提交框会卡住：{took:?}");
+}
+
+#[test]
+fn revert_after_merging_the_new_baseline_is_still_reported() {
+    // 补丁把同事的改动收了进去；之后新基线（含同事的改动）合并进分支，Revert 写回最早的内容。
+    // 分叉点变成了新基线、与 SVN BASE 相同，但补丁是从更早的内容改出来的
+    let s = y4(&[], false);
+    let theirs = y4(&[(20, "colleague")], false);
+    let a = y4(&[(5, LOG_OFF), (20, "colleague")], false);
+    let r = Repo::new();
+    let base = commit_on(&r, None, &[Ch::Put(F, s.as_bytes())], "S");
+    let patch = commit_on(&r, Some(&base), &[Ch::Put(F, a.as_bytes())], LOCAL_ONLY_MSG);
+    let new_base = commit_on(&r, Some(&base), &[Ch::Put(F, theirs.as_bytes())], "新基线");
+    let tree = format!("{patch}^{{tree}}");
+    let merge = r.git(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        &patch,
+        "-p",
+        &new_base,
+        "-m",
+        "合并",
+    ]);
+    let head = commit_on(&r, Some(&merge), &[Ch::Put(F, s.as_bytes())], REVERT_MSG);
+    r.git(&["update-ref", "refs/heads/svn/base", &new_base]);
+    r.git(&["update-ref", "refs/heads/main", &head]);
+    r.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::create_dir_all(r.dir.path().join("Code")).unwrap();
+    std::fs::write(r.dir.path().join(F), y4(&[(38, "feature")], false)).unwrap();
+    fake_svn_base(&r, F, Some(theirs.as_bytes()));
+    let got = check_on_disk(&r.s(), &[abs(&r, F)]).unwrap();
+    assert!(got.cleared.is_empty(), "{:?}", got.cleared);
+    assert_eq!(got.leaks[0].commit, head);
+}
+
+#[test]
+fn revert_is_still_reported_when_no_working_copy_is_found() {
+    // 钩子总在工作副本里跑，找不到 .svn 说明是没找对（例如经 junction 打开），不能当成「没问题」
+    let s = y4(&[], false);
+    let r = Repo::new();
+    let base = commit_on(&r, None, &[Ch::Put(F, s.as_bytes())], "S");
+    let l = y4(&[(5, LOG_OFF)], false);
+    let patch = commit_on(&r, Some(&base), &[Ch::Put(F, l.as_bytes())], LOCAL_ONLY_MSG);
+    let head = commit_on(&r, Some(&patch), &[Ch::Put(F, s.as_bytes())], REVERT_MSG);
+    r.git(&["update-ref", "refs/heads/svn/base", &base]);
+    r.git(&["update-ref", "refs/heads/main", &head]);
+    r.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::create_dir_all(r.dir.path().join("Code")).unwrap();
+    std::fs::write(r.dir.path().join(F), y4(&[(20, "feature")], false)).unwrap();
+    let got = check_on_disk(&r.s(), &[abs(&r, F)]).unwrap();
+    assert_eq!((got.leaks.len(), got.cleared.len()), (1, 0));
 }
