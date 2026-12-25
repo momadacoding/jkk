@@ -6,7 +6,7 @@
 
 | Task | 状态 | 产出 | 验证 |
 |---|---|---|---|
-| 1 搬进引擎 | 代码完成，验证中 | `engine/{worktree_ops,remote,remote_branch,commit_ops}.rs`；命令文件只剩转发 | 见 Task 1 |
+| 1 搬进引擎 | 完成 | `engine/{worktree_ops,remote,remote_branch,commit_ops}.rs`；命令文件只剩转发 | 见 Task 1 |
 | 2 侧边栏只读 | 未开始 | | |
 | 3 检出 | 未开始 | | |
 | 4 分支与 tag 的写操作 | 未开始 | | |
@@ -32,3 +32,5 @@
 - **没有搬的**：`probe_remote_branch` 外面那层 `spawn_blocking`、两个预取命令的后台线程，这些是 Tauri 线程池的事；自动 fetch 的间隔来自应用设置，引擎改为接收参数。
 - **偏离计划**：计划写的是 `ops.rs` 的内容移到引擎，没说放哪。远程分支放 `remote_branch.rs`、针对单条提交的放 `commit_ops.rs`，不塞进已有的 `ops.rs`（那里是丢弃改动）。
 - **留给 PR 3**：守卫测试只查这四个文件，不查 `gpui/` 调了什么。GPUI 直接调 `engine::branch::push_delete` 这类没有检查的底层函数时不会报红，接写操作时补一条。
+- **真窗口**：`pnpm tauri dev` + 临时仓库（远程是本地 bare 仓库），搬走的命令逐个 invoke 并核对仓库结果，全部符合；该拒绝的也拒绝了：空 tag 名、删远程默认分支、查未登记目录的占用进程、删主工作区。`terminate_worktree_holder` 只试了拒绝的情形，真正结束进程由集成测试覆盖。
+- **独立 review**：没有必修。
