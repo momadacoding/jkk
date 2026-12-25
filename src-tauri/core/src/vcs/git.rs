@@ -122,7 +122,9 @@ impl Vcs for GitBackend {
     }
 
     fn checkout(&self, rev: &str) -> Result<()> {
-        engine::git_cli::run_git(&self.root, &["checkout", rev])?;
+        // `--` 不能省：分支刚在别处被删、又恰好有同名的文件或目录时，git 会把名字当路径，
+        // 悄悄还原里面没提交的改动，还返回成功
+        engine::git_cli::run_git(&self.root, &["checkout", rev, "--"])?;
         Ok(())
     }
 

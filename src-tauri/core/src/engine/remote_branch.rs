@@ -36,7 +36,8 @@ pub fn checkout_remote_branch(path: &str, remote_branch: &str) -> Result<String>
     crate::vcs::require_capability(path, "远程分支", |c| c.remotes)?;
     let (local, exists) = branch::local_target_for(path, remote_branch)?;
     if exists {
-        run_git(path, &["checkout", &local])?;
+        // `--`：见 `GitBackend::checkout`
+        run_git(path, &["checkout", &local, "--"])?;
     } else {
         run_git(path, &["checkout", "-b", &local, "--track", remote_branch])?;
     }

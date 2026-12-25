@@ -428,3 +428,26 @@ fn backend_stash_drop_removes_entry() {
     // drop 不恢复改动，工作区应仍是 HEAD 内容
     assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "2\n");
 }
+
+/// 列表里的分支可能刚在别处被删。这时名字要是恰好也是个目录，
+/// 不带 `--` 的 `git checkout docs` 会把它当路径，悄悄还原目录里没提交的改动，还返回成功。
+#[test]
+fn checkout_of_a_vanished_branch_never_restores_a_directory_of_that_name() {
+    let dir = repo();
+    let path = p(&dir);
+    fs::create_dir(dir.path().join("docs")).unwrap();
+    fs::write(dir.path().join("docs/a.txt"), "1\n").unwrap();
+    run_git(dir.path(), &["add", "docs"]);
+    run_git(dir.path(), &["commit", "-m", "docs", "--", "docs"]);
+    fs::write(dir.path().join("docs/a.txt"), "没提交\n").unwrap();
+
+    let backend = backend_for(&path).unwrap();
+    assert!(backend.checkout("docs").is_err());
+    let kept = fs::read_to_string(dir.path().join("docs/a.txt")).unwrap();
+    assert_eq!(kept, "没提交\n");
+
+    // 分支真的在时照常切过去
+    run_git(dir.path(), &["branch", "docs"]);
+    backend.checkout("docs").unwrap();
+    assert_eq!(engine::repo::open(&path).unwrap().head, "docs");
+}

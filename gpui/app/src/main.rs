@@ -9,6 +9,7 @@
 #[cfg(feature = "scroll-bench")]
 mod bench;
 mod changes;
+mod checkout;
 mod detail;
 mod diff_pane;
 mod fatal;
@@ -16,6 +17,7 @@ mod local_changes;
 mod paint;
 mod prefs_file;
 mod prepare;
+mod sidebar;
 #[cfg(test)]
 mod test_repo;
 mod text;
@@ -23,10 +25,10 @@ mod text;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use changes::Changes;
+use changes::{Changes, Nudge};
 use detail::DetailView;
 use diff_pane::PrefsStore;
-use gpui_kit::component::resizable::{resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -39,8 +41,11 @@ use jkk_view::graph::lane_branch::format_lane_branch;
 use jkk_view::graph::model::{GraphModel, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, lane_tint};
 use jkk_view::graph::ref_pills::{build_ref_pills, gone_upstream_tooltip};
-use jkk_view::graph::workdir::{unborn_graph_hint, GraphState, WORKDIR_ID};
+use jkk_view::graph::workdir::{is_unborn_head, unborn_graph_hint, GraphState, WORKDIR_ID};
+use jkk_view::sidebar::rows::{Row, RowKind};
+use jkk_view::sidebar::stash_label::stash_commit;
 use local_changes::LocalChanges;
+use sidebar::{Sidebar, SidebarEvent};
 
 /// 配色与字体，取自 Tauri 版 `src/styles.css`（深色主题）。
 mod theme {
@@ -69,6 +74,22 @@ enum Load {
     Failed(String),
 }
 
+/// 工具栏下面的一条提示，点「关闭」收起。
+struct Notice {
+    text: String,
+    /// 操作失败的说明，留到用户关掉或下一次操作；否则点了别处就收起
+    keep: bool,
+}
+
+impl Notice {
+    fn error(text: impl Into<String>) -> Self {
+        Notice {
+            text: text.into(),
+            keep: true,
+        }
+    }
+}
+
 struct JkkWindow {
     repo: Option<PathBuf>,
     load: Load,
@@ -78,6 +99,14 @@ struct JkkWindow {
     selected: Option<String>,
     detail: Entity<DetailView>,
     local: Entity<LocalChanges>,
+    sidebar: Entity<Sidebar>,
+    /// 侧边栏的宽度
+    side_split: Entity<ResizableState>,
+    notice: Option<Notice>,
+    /// 正在检出到哪里
+    switching: Option<String>,
+    /// 催当前仓库重读
+    nudge: Option<Nudge>,
     /// 上下分栏的高度；换仓库时也保留
     split: Entity<ResizableState>,
     /// 最近一次刷新没成功的原因；图还是之前的
@@ -99,6 +128,14 @@ impl JkkWindow {
         let local = cx.new(|cx| LocalChanges::new(prefs, window, cx));
         // 工作区那一行和工具栏写着改动数
         cx.observe(&local, |_, _, cx| cx.notify()).detach();
+        let sidebar = cx.new(|_| Sidebar::new());
+        cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| {
+            this.on_sidebar(event, window, cx);
+        })
+        .detach();
+        // 正在看的 stash 可能刚被删掉
+        cx.observe(&sidebar, |this, _, cx| this.drop_stale_selection(cx))
+            .detach();
         let mut this = JkkWindow {
             repo: None,
             load: Load::Idle,
@@ -107,6 +144,11 @@ impl JkkWindow {
             selected: None,
             detail,
             local,
+            sidebar,
+            side_split: cx.new(|_| ResizableState::default()),
+            notice: None,
+            switching: None,
+            nudge: None,
             split: cx.new(|_| ResizableState::default()),
             refresh_error: None,
             watch_problem: None,
@@ -147,11 +189,16 @@ impl JkkWindow {
         self.selected = None;
         self.refresh_error = None;
         self.watch_problem = None;
+        self.notice = None;
+        self.switching = None;
+        self.nudge = None;
         self.detail.update(cx, |detail, cx| detail.clear(cx));
         let Some(path) = path.to_str().map(str::to_string) else {
             self._task = None;
             self.local
                 .update(cx, |local, cx| local.set_repo(None, window, cx));
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.set_repo(None, cx));
             self.load = Load::Failed("仓库路径不是有效的 UTF-8".to_string());
             cx.notify();
             return;
@@ -161,11 +208,14 @@ impl JkkWindow {
             local.set_visible(false, cx);
             local.set_repo(Some(path.clone()), window, cx);
         });
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_repo(Some(path.clone()), cx));
+        // 先开监听再读：读的过程中有变化多半会再读一遍。监听要一小会儿才挂好，
+        // 恰好落在那之前、又在读完之后的变化要等下一次才看得到
+        let changes = Changes::watch(&path);
+        self.nudge = Some(changes.nudge());
         // 一个仓库一条任务，从头管到尾：换仓库时它连同监听一起丢弃，旧仓库的结果不会再送到
         self._task = Some(cx.spawn(async move |this, cx| {
-            // 先开监听再读：读的过程中有变化多半会再读一遍。监听要一小会儿才挂好，
-            // 恰好落在那之前、又在读完之后的变化要等下一次才看得到
-            let changes = Changes::watch(&path);
             loop {
                 let graph_path = path.clone();
                 // 读图与布局都在后台线程：5000 个提交的布局也要几十毫秒，不卡界面
@@ -197,6 +247,7 @@ impl JkkWindow {
                         // 不等它：大工作副本上读状态要一秒多，图不该跟着慢
                         let asked = this.update(cx, |this, cx| {
                             this.local.update(cx, |local, cx| local.refresh(cx));
+                            this.sidebar.update(cx, |sidebar, cx| sidebar.refresh(cx));
                         });
                         if asked.is_err() {
                             return;
@@ -240,23 +291,123 @@ impl JkkWindow {
         if let Some(id) = self.selected.as_ref().filter(|id| *id != WORKDIR_ID) {
             // 提交本身不会变，不重读；变的是它在哪条分支上。
             // 不在图上了（被改写、分支删了、挤出条数上限）就收起详情
-            match model.commits.iter().find(|c| &c.id == id) {
-                Some(_) => {
-                    let branch = model.lane_branches.get(id).map(format_lane_branch);
-                    self.detail
-                        .update(cx, |detail, cx| detail.set_branch(branch, cx));
-                }
-                None => {
-                    self.selected = None;
-                    self.detail.update(cx, |detail, cx| detail.deselect(cx));
-                }
+            if model.commits.iter().any(|c| &c.id == id) {
+                let branch = model.lane_branches.get(id).map(format_lane_branch);
+                self.detail
+                    .update(cx, |detail, cx| detail.set_branch(branch, cx));
             }
         }
         let empty = model.commits.is_empty();
-        self.load = Load::Loaded(Rc::new(model));
+        let model = Rc::new(model);
+        self.load = Load::Loaded(model.clone());
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_graph(model, cx));
+        self.drop_stale_selection(cx);
         // 空仓库的图上没有任何一行可点
         if empty && self.selected.is_none() {
             self.show_local(cx);
+        }
+    }
+
+    /// 选中的提交不在图上、也不是 stash 了：收起详情。
+    fn drop_stale_selection(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Load::Loaded(model)) = (&self.selected, &self.load) else {
+            return;
+        };
+        let there = id == WORKDIR_ID
+            || model.commits.iter().any(|c| &c.id == id)
+            || self.sidebar.read(cx).stash(id).is_some();
+        if !there {
+            self.selected = None;
+            self.detail.update(cx, |detail, cx| detail.deselect(cx));
+            cx.notify();
+        }
+    }
+
+    /// 自己刚改过仓库：图、改动、侧边栏都重读，不等监听。
+    fn reread(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sidebar, cx| sidebar.refresh(cx));
+        if let Some(nudge) = &self.nudge {
+            nudge.changed();
+        }
+    }
+
+    fn on_sidebar(&mut self, event: &SidebarEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            SidebarEvent::Select(row) => self.show_row(row, cx),
+            SidebarEvent::Checkout(target) => self.checkout(target.clone(), cx),
+            SidebarEvent::OpenWorktree(path) => {
+                let dir = PathBuf::from(path);
+                // 目录可能已经被手工删掉，登记还在。换过去只会得到一个打不开的窗口
+                if dir.is_dir() {
+                    self.start_load(dir, window, cx);
+                } else {
+                    self.notice = Some(Notice::error(format!("目录不存在，打不开：{path}")));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// 侧边栏里点了一行：在图上定位，或看 stash 的内容。
+    fn show_row(&mut self, row: &Row, cx: &mut Context<Self>) {
+        if self.notice.as_ref().is_some_and(|n| !n.keep) {
+            self.notice = None;
+            cx.notify();
+        }
+        let hash = match &row.kind {
+            RowKind::Branch { hash, .. } | RowKind::Remote { hash } | RowKind::Tag { hash } => hash,
+            // 还没有提交的 worktree：图上本来就没有它，不是错误
+            RowKind::Worktree { head, .. } if is_unborn_head(head) => return,
+            RowKind::Worktree { head, .. } => head,
+            RowKind::Stash { hash, .. } => return self.show_stash(hash, cx),
+            RowKind::Head { .. } | RowKind::Empty | RowKind::Error => return,
+        };
+        if !self.reveal(hash, cx) {
+            self.notice = Some(Notice {
+                text: format!(
+                    "{} 指向的提交 {} 不在图上：图只读最近的一批提交，或者它不在任何分支上",
+                    row.label,
+                    text::short_hash(hash),
+                ),
+                keep: false,
+            });
+            cx.notify();
+        }
+    }
+
+    /// 选中一个提交并滚到看得见的地方。不在图上时返回 false。
+    fn reveal(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Load::Loaded(model) = &self.load else {
+            return false;
+        };
+        let Some(ix) = model.commits.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        self.select(id, cx);
+        cx.notify();
+        true
+    }
+
+    fn show_stash(&mut self, hash: &str, cx: &mut Context<Self>) {
+        let commit = self.sidebar.read(cx).stash(hash).map(stash_commit);
+        let (Some(commit), Some(repo)) = (commit, self.repo.as_ref().and_then(|p| p.to_str()))
+        else {
+            return;
+        };
+        if self.selected.as_deref() != Some(hash) {
+            self.show_commit(repo.to_string(), commit, None, cx);
+        }
+    }
+
+    /// 在图上点的：侧边栏里亮着的那行不再是正在看的。
+    fn pick(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sidebar, cx| sidebar.unlight(cx));
+        if id == WORKDIR_ID {
+            self.show_local(cx);
+        } else {
+            self.select(id, cx);
         }
     }
 
@@ -287,6 +438,16 @@ impl JkkWindow {
         }
         let (commit, repo) = (commit.clone(), repo.to_string());
         let branch = model.lane_branches.get(&commit.id).map(format_lane_branch);
+        self.show_commit(repo, commit, branch, cx);
+    }
+
+    fn show_commit(
+        &mut self,
+        repo: String,
+        commit: graph::CommitNode,
+        branch: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.selected = Some(commit.id.clone());
         self.local
             .update(cx, |local, cx| local.set_visible(false, cx));
@@ -334,6 +495,14 @@ impl JkkWindow {
                     .text_color(rgb(theme::META))
                     .child(repo_text),
             )
+            .children(self.switching.as_ref().map(|name| {
+                div()
+                    .flex_none()
+                    .max_w(relative(0.4))
+                    .truncate()
+                    .text_color(rgb(theme::META))
+                    .child(format!("正在切换到 {name}…"))
+            }))
             // 停在没有提交的分支上时，图里没有工作区那一行，从这里进
             .when(matches!(self.load, Load::Loaded(_)), |d| {
                 d.child(
@@ -347,7 +516,7 @@ impl JkkWindow {
                         .text_color(rgb(theme::WORKDIR))
                         .hover(|s| s.bg(rgb(0x3a3d41)))
                         .child(workdir_label(self.local.read(cx).count()))
-                        .on_click(cx.listener(|this, _, _, cx| this.show_local(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.pick(WORKDIR_ID, cx))),
                 )
             })
             .children(problem.map(|text| {
@@ -365,6 +534,46 @@ impl JkkWindow {
                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
             }))
+    }
+
+    fn notice_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let notice = self.notice.as_ref()?;
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .px_3()
+                .py(px(4.))
+                .border_b_1()
+                .border_color(rgb(theme::BORDER))
+                .child(
+                    div()
+                        .id("notice")
+                        .flex_1()
+                        .min_w_0()
+                        // git 会逐个列出挡路的文件，可能很长
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
+                        .text_color(rgb(theme::ERROR))
+                        .child(notice.text.clone()),
+                )
+                .child(
+                    div()
+                        .id("notice-close")
+                        .flex_none()
+                        .px(px(4.))
+                        .cursor_pointer()
+                        .text_color(rgb(theme::META))
+                        .hover(|s| s.text_color(rgb(0xffffff)))
+                        .child("关闭")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     /// Tauri 版 `laneCount = Math.max(1, ...lanes) + 1`（GraphView.tsx）：至少两列宽，
@@ -398,7 +607,7 @@ impl JkkWindow {
                 .when(self.selected.as_deref() == Some(WORKDIR_ID), |d| {
                     d.bg(rgba(theme::HOVER_BG))
                 })
-                .on_click(cx.listener(|this, _, _, cx| this.show_local(cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.pick(WORKDIR_ID, cx)))
                 .child(
                     div()
                         .text_color(rgb(theme::WORKDIR))
@@ -413,7 +622,7 @@ impl JkkWindow {
             })
             .on_click(cx.listener({
                 let id = c.id.clone();
-                move |this, _, _, cx| this.select(&id, cx)
+                move |this, _, _, cx| this.pick(&id, cx)
             }));
 
         let lane = model.rows.get(ix).map(|r| r.lane).unwrap_or(0);
@@ -658,20 +867,30 @@ impl Render for JkkWindow {
                 } else {
                     self.detail.clone().into_any_element()
                 };
+                let main = v_resizable("main")
+                    .with_state(&self.split)
+                    .child(resizable_panel().child(graph))
+                    .child(
+                        resizable_panel()
+                            .size(px(380.))
+                            .size_range(px(120.)..px(1600.))
+                            .fixed()
+                            .child(below),
+                    );
                 div()
                     .flex_1()
                     .min_h_0()
                     .child(
-                        v_resizable("main")
-                            .with_state(&self.split)
-                            .child(resizable_panel().child(graph))
+                        h_resizable("window")
+                            .with_state(&self.side_split)
                             .child(
                                 resizable_panel()
-                                    .size(px(380.))
-                                    .size_range(px(120.)..px(1600.))
+                                    .size(px(260.))
+                                    .size_range(px(160.)..px(600.))
                                     .fixed()
-                                    .child(below),
-                            ),
+                                    .child(self.sidebar.clone()),
+                            )
+                            .child(resizable_panel().child(main)),
                     )
                     .into_any_element()
             }
@@ -686,6 +905,7 @@ impl Render for JkkWindow {
             .text_size(px(12.))
             .font_family(theme::UI_FONT)
             .child(self.toolbar(cx))
+            .children(self.notice_bar(cx))
             .child(body)
     }
 }
