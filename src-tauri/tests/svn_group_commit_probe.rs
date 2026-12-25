@@ -255,13 +255,15 @@ fn step2_s1_u1_s2_adjacent_without_hooks_stops_at_the_conflict() {
 
 // —— Step 3：混合工作副本里的 svn info / svn status -u ——
 
+/// 路径统一成正斜杠：Windows 上有的 svn 输出 `Code\A.cs`，有的照抄传入的写法
+/// （产品代码由 `svn_xml.rs` 的 `norm_sep` 做同一件事）。
 fn svn_out(fx: &SvnFixture, args: &[&str]) -> String {
     let out = Command::new("svn")
         .current_dir(fx.wc())
         .args(args)
         .output()
         .unwrap();
-    String::from_utf8_lossy(&out.stdout).to_string()
+    String::from_utf8_lossy(&out.stdout).replace('\\', "/")
 }
 
 #[test]
