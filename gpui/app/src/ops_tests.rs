@@ -147,6 +147,30 @@ fn a_conflict_says_the_repository_is_halfway_and_other_failures_do_not() {
 }
 
 #[test]
+fn being_halfway_from_before_is_not_blamed_on_this_operation() {
+    let repo = two_branches("op-midmerge");
+    let side = at(&repo, "side");
+    repo.git(&["checkout", "-q", "-b", "third"]);
+    repo.write("c.txt", b"c\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "main"]);
+    // 合并已经解好、暂存好，只差提交：去 Abort 会把它丢掉
+    repo.git(&["merge", "-q", "--no-ff", "--no-commit", "third"]);
+    let e = run(repo.path(), &Op::CherryPick(side)).unwrap_err();
+    assert!(!e.message.contains("停在半路"), "{}", e.message);
+    assert!(!at(&repo, "MERGE_HEAD").is_empty());
+}
+
+#[test]
+fn picking_what_is_already_here_is_not_called_a_conflict() {
+    let repo = two_branches("op-empty");
+    let main = at(&repo, "main");
+    let e = run(repo.path(), &Op::CherryPick(main)).unwrap_err();
+    assert!(e.message.contains("停在半路"), "{}", e.message);
+    assert!(e.message.contains("没有冲突"), "{}", e.message);
+}
+
+#[test]
 fn a_patch_holds_that_one_commit() {
     let repo = two_branches("op-patch");
     let out = repo.0.join("改动 1.patch");

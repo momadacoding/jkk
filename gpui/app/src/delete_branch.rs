@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -109,6 +110,8 @@ pub struct DeleteBranch {
     /// 问过远程的那几条。None 是还在问，或没问到
     probes: Vec<(RemoteBranch, Option<bool>)>,
     busy: bool,
+    /// 删完按它关框：关「最上面那个」可能关到别的
+    dialog: Option<DialogId>,
 }
 
 /// 框要用到的、窗口手里的东西。
@@ -137,9 +140,11 @@ pub fn open(name: String, setup: Setup, window: &mut Window, cx: &mut App) {
         force: None,
         probes: Vec::new(),
         busy: false,
+        dialog: None,
     });
     view.update(cx, |this, cx| this.load(cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    let shown = view.clone();
+    let id = window.open_dialog(cx, move |dialog, _, _| {
         let busy = view.clone();
         dialog
             .width(px(560.))
@@ -152,6 +157,7 @@ pub fn open(name: String, setup: Setup, window: &mut Window, cx: &mut App) {
             .on_cancel(move |_, _, cx| !busy.read(cx).busy)
             .child(view.clone())
     });
+    shown.update(cx, |this, _| this.dialog = Some(id));
 }
 
 impl DeleteBranch {
@@ -172,9 +178,12 @@ impl DeleteBranch {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(shown) => {
-                        // git 不让删被检出着的分支，不勾就一定失败，所以默认勾上
-                        this.also_worktree =
-                            this.capabilities.worktrees && shown.info.worktree.is_some();
+                        (this.also_remote, this.also_worktree) = delete::picks_after(
+                            &this.capabilities,
+                            this.shown.as_ref().map(|s| &s.info),
+                            &shown.info,
+                            (this.also_remote, this.also_worktree),
+                        );
                         this.shown = Some(shown);
                     }
                     Err(e) => {
@@ -282,7 +291,11 @@ impl DeleteBranch {
                 }
                 this.done.extend(done);
                 match result {
-                    Ok(()) => window.close_dialog(cx),
+                    Ok(()) => {
+                        if let Some(id) = this.dialog {
+                            window.close_dialog_by_id(id, cx);
+                        }
+                    }
                     Err(e) => {
                         match e.code.as_str() {
                             // 这两种确认之后可以继续；锁住、被占用的再点也没用

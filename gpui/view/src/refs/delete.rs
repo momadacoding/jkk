@@ -132,6 +132,25 @@ pub fn without_completed(info: &DeleteInfo, done: &[Step]) -> DeleteInfo {
     info
 }
 
+/// 重读之后两个勾该是什么样。`old` 是上一次读到的，第一次读时为 None。
+pub fn picks_after(
+    caps: &Capabilities,
+    old: Option<&DeleteInfo>,
+    new: &DeleteInfo,
+    (remote, worktree): (bool, bool),
+) -> (bool, bool) {
+    let same_remote = old.is_some_and(|o| remote_of(caps, o) == remote_of(caps, new));
+    let path = |i: &DeleteInfo| i.worktree.as_ref().map(|w| w.path.clone());
+    let worktree = if old.is_some_and(|o| path(o) == path(new)) {
+        worktree
+    } else {
+        // git 不让删被检出着的分支，不勾就一定失败，所以默认勾上
+        caps.worktrees && new.worktree.is_some()
+    };
+    // 勾是对着原来那条远程分支打的，换了一条就不算
+    (remote && same_remote, worktree)
+}
+
 /// 这条分支上已合并、带合并点的 PR，编号大的在前。引擎只试前几个，最近的最可能是。
 pub fn merged_prs_of<'a>(prs: &'a [PullRequest], branch: &str) -> Vec<&'a PullRequest> {
     let mut found: Vec<&PullRequest> = prs
@@ -419,6 +438,41 @@ mod tests {
         );
         let left = without_completed(&info(), &[Step::Worktree, Step::Remote]);
         assert_eq!(targets(&all, &left, BOTH), Targets::default());
+    }
+
+    #[test]
+    fn rereading_never_ticks_something_the_user_did_not_choose() {
+        let caps = Capabilities::all();
+        let old = info();
+        let after = |new: &DeleteInfo, picks| picks_after(&caps, Some(&old), new, picks);
+        assert_eq!(
+            picks_after(&caps, None, &old, (false, false)),
+            (false, true)
+        );
+        // 要删的还是那两样：用户怎么选的就怎么留
+        assert_eq!(after(&old, (true, false)), (true, false));
+        assert_eq!(after(&old, (false, true)), (false, true));
+        // origin 上那条被 prune 掉，重读找到了 fork 上的同名分支
+        let fork = DeleteInfo {
+            upstream: Some("fork/feat/x".into()),
+            remote: Some("fork".into()),
+            ..info()
+        };
+        assert_eq!(after(&fork, (true, false)), (false, false));
+        // 换了一个 worktree 检出它，按新的给默认值
+        let moved = DeleteInfo {
+            worktree: Some(WorktreeTarget {
+                name: "other".into(),
+                path: "C:/wt/other".into(),
+            }),
+            ..info()
+        };
+        assert_eq!(after(&moved, (true, false)), (true, true));
+        let none = DeleteInfo {
+            worktree: None,
+            ..info()
+        };
+        assert_eq!(after(&none, (true, true)), (true, false));
     }
 
     #[test]

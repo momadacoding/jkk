@@ -1,7 +1,7 @@
 //! 对分支、tag、提交动手：后台执行，做完让图、改动、侧边栏都重读，结果用提示条说。
 
 use gpui_kit::*;
-use jkk_core::engine::{commit_ops, remote, remote_branch, repo};
+use jkk_core::engine::{commit_ops, git_read, remote, remote_branch, repo};
 use jkk_core::error::GitError;
 use jkk_core::vcs;
 use jkk_view::graph::workdir::WORKDIR_ID;
@@ -89,10 +89,12 @@ pub fn run(path: &str, op: &Op) -> Result<String, GitError> {
         Op::PushTag(name) => remote::push_tag(path, name)?,
         Op::DeleteRemote(name) => remote_branch::delete_remote_ref(path, name)?,
         Op::CherryPick(hash) => {
-            commit_ops::cherry_pick(path, hash).map_err(|e| stopped_halfway(path, e))?;
+            let before = repo::state(path)?;
+            commit_ops::cherry_pick(path, hash).map_err(|e| stopped_halfway(path, before, e))?;
         }
         Op::Revert(hash) => {
-            commit_ops::revert(path, hash).map_err(|e| stopped_halfway(path, e))?;
+            let before = repo::state(path)?;
+            commit_ops::revert(path, hash).map_err(|e| stopped_halfway(path, before, e))?;
         }
         Op::SavePatch { hash, out } => commit_ops::save_patch(path, hash, out)?,
     }
@@ -100,14 +102,22 @@ pub fn run(path: &str, op: &Op) -> Result<String, GitError> {
 }
 
 /// 有冲突时 git 停在半路，要说清仓库现在的样子。
-fn stopped_halfway(path: &str, e: GitError) -> GitError {
-    if !repo::state(path).is_ok_and(|s| s != "normal") {
+///
+/// `before` 是动手前的状态。原来就停着的不归这次管：叫人去 Abort 会丢掉上一次解好的冲突。
+fn stopped_halfway(path: &str, before: &str, e: GitError) -> GitError {
+    if before != "normal" || !repo::state(path).is_ok_and(|s| s != "normal") {
         return e;
     }
+    // 改动已经在当前分支上、或提交被 hook 拦下，也会停住
+    let todo = if git_read::unmerged_paths(path).is_ok_and(|p| p.is_empty()) {
+        "没有冲突，原因见下面 git 的说明。现在提交就算完成，改动已经在当前分支上时会多一个空提交"
+    } else {
+        "多半是有冲突。解决冲突、暂存之后提交就算完成"
+    };
     GitError::new(
         &e.code,
         format!(
-            "仓库停在半路，多半是有冲突。解决冲突、暂存之后提交就算完成；\
+            "仓库停在半路，{todo}；\
              要放弃的话，这个窗口还做不到，请到正式版里点 Abort。\n{}",
             e.message
         ),
