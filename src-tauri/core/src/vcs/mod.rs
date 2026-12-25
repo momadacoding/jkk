@@ -22,7 +22,7 @@ use serde::Serialize;
 ///
 /// 为什么需要它：Phase 0 只把 17 个方法切进了 `trait Vcs`，而
 /// `checkout_remote_branch` / `create_tag` / `cherry_pick` / `save_patch` /
-/// `fetch` / `pull` / `push` 以及整个 `commands/worktree.rs`
+/// `fetch` / `pull` / `push` 以及整个 `engine/worktree_ops.rs`
 /// **仍然直连 `run_git`**。一旦 `backend_for` 能返回非 git 后端，这些命令会对着
 /// 同一个工作目录做 git 操作。接缝拦不住它们，只能靠「不给入口」。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]

@@ -6,7 +6,7 @@
 //!
 //! 之所以现在就要有这个类型：Phase 0 的交接指出接缝**不完整**，
 //! `checkout_remote_branch` / `create_tag` / `cherry_pick` / `save_patch` /
-//! `fetch` / `pull` / `push` 与整个 `commands/worktree.rs` 仍直连 git。
+//! `fetch` / `pull` / `push` 与整个 `engine/worktree_ops.rs` 仍直连 git。
 //! 光有 trait 拦不住它们，必须有一个能说「我不支持这些」的后端。
 
 use super::git::GitBackend;
@@ -232,7 +232,7 @@ fn refuse_baseline_branch(name: &str) -> Result<()> {
 ///
 /// 界面按 `isProtectedBaseline` 禁了提交，但后端不能只靠界面。checkout 到基线不拦：
 /// 查看基线内容是正当的，同步流程自己也会切过去。判据与 `refuse_baseline_branch` 一样不区分
-/// 大小写。`pub` 是给不走 trait 的 `commands::ops::revert`（在应用 crate 里）用的。
+/// 大小写。`pub` 是给不走 trait 的 `engine::commit_ops::revert` 用的。
 pub fn refuse_while_on_baseline(root: &str) -> Result<()> {
     let head = crate::engine::git_read::symbolic_head(root)?;
     let on_base = head

@@ -8,7 +8,7 @@
  *
  * 这一层是**表现层**防线，不是接缝：`checkout_remote_branch` / `create_tag` /
  * `cherry_pick` / `save_patch` / `fetch` / `pull` / `push` 与整个
- * `commands/worktree.rs` 都还直连 git CLI，没有经过 `trait Vcs`。隐藏入口只是
+ * `engine/worktree_ops.rs` 都还直连 git CLI，没有经过 `trait Vcs`。隐藏入口只是
  * 不让人点到它们，不是它们变安全了。
  */
 export interface Capabilities {

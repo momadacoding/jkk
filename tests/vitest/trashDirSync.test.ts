@@ -11,9 +11,9 @@ import { describe, expect, it } from 'vitest'
 const ROOT = process.cwd()
 
 function rustConst(name: string): string {
-  const src = readFileSync(join(ROOT, 'src-tauri/src/commands/worktree.rs'), 'utf8')
+  const src = readFileSync(join(ROOT, 'src-tauri/core/src/engine/worktree_ops.rs'), 'utf8')
   const m = new RegExp(`const ${name}: &str = "([^"]+)";`).exec(src)
-  if (!m) throw new Error(`worktree.rs 里找不到 ${name}`)
+  if (!m) throw new Error(`worktree_ops.rs 里找不到 ${name}`)
   return m[1]
 }
 

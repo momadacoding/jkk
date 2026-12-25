@@ -260,7 +260,7 @@ export function RepoTab({
   } = useRepoStore()
   const [repoState, setRepoState] = useState<string>('normal')
   // 侧边栏分区按后端能力裁剪。SVN 混合仓库下 tag / worktree 整块不渲染
-  // ——`create_tag` 与整个 commands/worktree.rs 都还没进接缝，仍直接跑 git CLI。
+  // ——`create_tag` 与整个 engine/worktree_ops.rs 都还没进接缝，仍直接跑 git CLI。
   const sections = visibleSections(state.capabilities)
   const [viewMode, setViewMode] = useState<ViewMode>('commits')
   // 文件历史视图看哪个文件；`seq` 每次打开递增，当 key 用：再从别处打开同一个文件也要从头读、回到打开时的选中
