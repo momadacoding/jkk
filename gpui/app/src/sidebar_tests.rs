@@ -1,0 +1,109 @@
+//! 侧边栏读到的东西，以及每种行给出什么动作。全部在临时仓库里跑。
+#![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言
+
+// 不用 `super::*`：它带进来的 gpui `test` 宏会让 `#[test]` 展开失败
+use super::{double_click, menu_items, read, Action, SidebarEvent};
+use crate::checkout::Target;
+use crate::test_repo::Repo;
+use jkk_core::engine::graph;
+use jkk_view::graph::model::GraphModel;
+use jkk_view::sidebar::rows::{build, Fold, Folds, Row, RowKind};
+
+fn all_rows(repo: &Repo) -> Vec<Row> {
+    let info = read(repo.path()).unwrap();
+    let g = GraphModel::build(graph::load(repo.path()).unwrap());
+    let open = Folds::from([(Fold::Remote, true), (Fold::Tags, true)]);
+    build(&info, &g.refs, &g.commits, repo.path(), &open)
+}
+
+fn row<'a>(rows: &'a [Row], label: &str) -> &'a Row {
+    rows.iter()
+        .find(|r| r.label == label && !matches!(r.kind, RowKind::Head { .. }))
+        .unwrap()
+}
+
+#[test]
+fn a_real_repo_fills_every_part() {
+    let repo = Repo::new("side-all");
+    repo.write("a.txt", b"1\n");
+    repo.commit();
+    repo.git(&["branch", "-M", "main"]);
+    repo.git(&["branch", "feat/x"]);
+    repo.git(&["tag", "-a", "-m", "t", "v1"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let wt = repo.0.join("wt");
+    repo.git(&["worktree", "add", "-q", wt.to_str().unwrap(), "feat/x"]);
+    repo.write("a.txt", b"2\n");
+    repo.git(&["stash", "push", "-q", "-m", "改到一半"]);
+
+    let rows = all_rows(&repo);
+    assert!(matches!(
+        row(&rows, "main").kind,
+        RowKind::Branch { current: true, .. }
+    ));
+    assert!(matches!(
+        row(&rows, "origin/main").kind,
+        RowKind::Remote { .. }
+    ));
+    // 附注 tag 要指到提交上，不是 tag 对象，否则在图上定位不到
+    let head = repo.read_git(&["rev-parse", "HEAD"]);
+    assert!(matches!(&row(&rows, "v1").kind, RowKind::Tag { hash } if *hash == head));
+    assert!(matches!(
+        &row(&rows, "wt").kind,
+        RowKind::Worktree { branch, current: false, .. } if branch == "feat/x"
+    ));
+    assert!(matches!(
+        row(&rows, "改到一半").kind,
+        RowKind::Stash { index: 0, .. }
+    ));
+    let current = rows
+        .iter()
+        .filter(|r| matches!(r.kind, RowKind::Worktree { current: true, .. }));
+    assert_eq!(current.count(), 1);
+}
+
+#[test]
+fn a_detached_head_and_an_empty_repo_are_readable() {
+    let repo = Repo::new("side-detached");
+    assert!(read(repo.path()).unwrap().head.is_some());
+    repo.write("a.txt", b"1\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "--detach"]);
+    assert_eq!(read(repo.path()).unwrap().head, None);
+}
+
+#[test]
+fn double_click_and_menu_never_offer_a_switch_to_where_we_already_are() {
+    let repo = Repo::new("side-actions");
+    repo.write("a.txt", b"1\n");
+    repo.commit();
+    repo.git(&["branch", "-M", "main"]);
+    repo.git(&["branch", "side"]);
+    repo.git(&["tag", "v1"]);
+    repo.git(&["update-ref", "refs/remotes/origin/x", "HEAD"]);
+    let rows = all_rows(&repo);
+    let target = |label: &str| match double_click(row(&rows, label)) {
+        Some(SidebarEvent::Checkout(t)) => Some(t),
+        _ => None,
+    };
+    assert_eq!(target("main"), None);
+    assert_eq!(target("side"), Some(Target::Branch("side".into())));
+    assert_eq!(target("v1"), Some(Target::Tag("v1".into())));
+    assert_eq!(target("origin/x"), None);
+
+    let first = |label: &str| {
+        let item = menu_items(row(&rows, label)).remove(0);
+        (item.disabled, item.action)
+    };
+    assert!(first("main").0);
+    assert_eq!(
+        first("origin/x"),
+        (false, Action::Checkout(Target::Remote("origin/x".into())))
+    );
+    let here = rows
+        .iter()
+        .find(|r| matches!(r.kind, RowKind::Worktree { .. }))
+        .unwrap();
+    assert!(double_click(here).is_none());
+    assert!(menu_items(here)[0].disabled);
+}

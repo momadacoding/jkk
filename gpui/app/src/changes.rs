@@ -23,6 +23,16 @@ struct Inbox {
     waker: Option<Waker>,
 }
 
+/// 让等着的一方当作有变化，立刻重读。自己刚改过仓库时用，不等监听反应过来。
+#[derive(Clone)]
+pub struct Nudge(Arc<Mutex<Inbox>>);
+
+impl Nudge {
+    pub fn changed(&self) {
+        put(&self.0, WatchEvent::Changed);
+    }
+}
+
 /// 一个仓库的变化。丢掉它监听就停；迟到的报告只会落进没人看的收件箱。
 pub struct Changes {
     inbox: Arc<Mutex<Inbox>>,
@@ -38,6 +48,10 @@ impl Changes {
             inbox,
             _watch: Some(watch),
         }
+    }
+
+    pub fn nudge(&self) -> Nudge {
+        Nudge(self.inbox.clone())
     }
 
     /// 等到有事为止，取走攒下的全部。
@@ -125,6 +139,15 @@ mod tests {
 
         // 取走就没了，下一次继续等
         assert!(pin!(changes.next()).poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn a_nudge_counts_as_a_change() {
+        let changes = quiet();
+        changes.nudge().changed();
+        let batch = wait(&changes);
+        assert!(batch.changed);
+        assert_eq!(batch.problem, None);
     }
 
     /// 把 future 跑到底；真的靠 waker 叫醒，不轮询。

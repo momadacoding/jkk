@@ -27,7 +27,7 @@ use jkk_view::changes::selection::{
     self, dir_row_key, is_dir_row, marks, row_path, Acted, Active, Changes, Click, Mark, Section,
     Selection,
 };
-use jkk_view::changes::sync::{Landed, Sync};
+use jkk_view::changes::sync::{Landed, Sync, Write};
 use jkk_view::commit::file_tree::{visible_rows, RowKind, TreeRow};
 use jkk_view::diff::prefs::DiffPrefs;
 
@@ -229,6 +229,23 @@ impl LocalChanges {
     pub fn count(&self) -> Option<usize> {
         let loaded = self.loaded.as_ref().filter(|_| self.read_error.is_none())?;
         Some(loaded.status.unstaged.len() + loaded.status.staged.len())
+    }
+
+    /// 别处要写这个仓库（检出）：和暂存、提交共用一把锁。正忙时返回 None。
+    pub fn begin_outside_write(&mut self, cx: &mut Context<Self>) -> Option<Write> {
+        let ticket = self.sync.begin_write(None);
+        cx.notify();
+        ticket
+    }
+
+    /// 写完了，不论成败。返回 true 时写的就是现在开着的仓库。
+    pub fn end_outside_write(&mut self, ticket: Write, ok: bool, cx: &mut Context<Self>) -> bool {
+        let here = self.sync.end_write(ticket, ok);
+        if here {
+            self.refresh(cx);
+        }
+        cx.notify();
+        here
     }
 
     /// 重读状态。正在读时不另起一个，读完再补一次。

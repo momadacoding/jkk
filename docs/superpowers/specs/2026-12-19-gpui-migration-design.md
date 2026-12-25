@@ -39,7 +39,7 @@
 | 2 暂存与提交 | 工作区 / 暂存区列表、stage / unstage / discard、提交框 | **先过 T2 中文输入法人工验证**（2026-12-20 通过，见 `plans/2026-12-18-rust-gui-spike-decisions.md`）；discard 的空 pathspec 防护照搬并补测试 |
 | 3 分支与远程 | 分支 / worktree / stash / tag、fetch / pull / push、冲突提示、命令面板 | 对照现有 E2E 清单逐条走 |
 | 4 SVN | SVN 同步、跟进、冲突、TortoiseSVN 钩子等 SVN 相关视图 | 对照 SVN 相关 E2E 清单逐条走 |
-| 5 收尾与切换 | 设置、外部工具、自定义命令、全局快捷键、单实例、日志、MSI 打包与升级 | 用旧版装过的机器原地升级，设置与配置文件都还在；之后删除 `src/`、`src-tauri/src/commands/` 和 Tauri 依赖 |
+| 5 收尾与切换 | 多仓库标签页、文件历史与 Blame、设置、外部工具、自定义命令、全局快捷键、单实例、日志、MSI 打包与升级 | 用旧版装过的机器原地升级，设置与配置文件都还在；之后删除 `src/`、`src-tauri/src/commands/` 和 Tauri 依赖 |
 
 阶段 0 可以马上做；阶段 1 起每阶段开工前单独写计划（`docs/superpowers/plans/`）。
 
