@@ -451,3 +451,34 @@ fn checkout_of_a_vanished_branch_never_restores_a_directory_of_that_name() {
     backend.checkout("docs").unwrap();
     assert_eq!(engine::repo::open(&path).unwrap().head, "docs");
 }
+
+/// 用户填的名字以 `-` 开头时，git 会当成选项：`git branch -D keep` 是删分支，不是新建。
+#[test]
+fn a_name_that_looks_like_an_option_never_runs_as_one() {
+    let dir = repo();
+    let path = p(&dir);
+    let refs = || {
+        let out = Command::new("git")
+            .current_dir(dir.path())
+            .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run_git(dir.path(), &["branch", "keep", "HEAD~1"]);
+    run_git(dir.path(), &["branch", "other"]);
+    run_git(dir.path(), &["tag", "v1"]);
+    let before = refs();
+    let backend = backend_for(&path).unwrap();
+    for name in ["-D", "-d", "-f", "-m", "--force", "-", ""] {
+        assert!(backend.create_branch(name, Some("keep")).is_err(), "{name}");
+        assert!(backend.create_branch(name, None).is_err(), "{name}");
+        assert!(backend.rename_branch("other", name).is_err(), "{name}");
+        assert!(backend.delete_branch(name).is_err(), "{name}");
+        assert!(
+            engine::commit_ops::create_tag(&path, name, "v1").is_err(),
+            "{name}"
+        );
+        assert_eq!(refs(), before, "{name}");
+    }
+}

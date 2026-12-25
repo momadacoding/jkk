@@ -10,7 +10,8 @@ pub fn create_tag(path: &str, name: &str, rev: &str) -> Result<()> {
     crate::vcs::require_capability(path, "tag", |c| c.tags)?;
     // 不带 -f：同名 tag 已存在时让 git 报错，静默改写一个 tag 的指向
     // 是能把别人已经拉走的引用悄悄挪位置的操作
-    run_git(path, &["tag", name, rev])?;
+    // `--`：名字填成 `-d` 时，不带它就成了删掉 rev 那个 tag
+    run_git(path, &["tag", "--", name, rev])?;
     Ok(())
 }
 
