@@ -56,9 +56,11 @@ impl Op {
     /// 界面上看不出来做没做完的，做完说一声。
     fn done(&self) -> Option<String> {
         match self {
-            // 图和侧边栏自己会变
-            Op::Checkout(_) | Op::CherryPick(_) | Op::Revert(_) => None,
-            _ => Some(format!("已{}", self.what())),
+            Op::PushTag(_) | Op::DeleteRemote(_) | Op::SavePatch { .. } => {
+                Some(format!("已{}", self.what()))
+            }
+            // 图和侧边栏自己会变。多一条提示反而把图往下推一行
+            _ => None,
         }
     }
 

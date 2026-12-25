@@ -337,7 +337,7 @@ impl DeleteBranch {
         if let Some(tree) = &info.worktree {
             if caps.worktrees {
                 let why = if self.also_worktree {
-                    "该分支正被这个 worktree 检出，git 不允许删除被检出的分支，所以默认勾上。目录会先搬到主仓库的 .worktrees/.trash-v2，不是立刻删掉。"
+                    "该分支正被这个 worktree 检出，git 不允许删除被检出的分支，所以默认勾上。目录会搬到主仓库的 .worktrees/.trash-v2，过一阵才清理；其中被 git 忽略的大目录直接删掉。"
                 } else {
                     "不删掉这个 worktree 的话，git 会拒绝删除该分支。"
                 };

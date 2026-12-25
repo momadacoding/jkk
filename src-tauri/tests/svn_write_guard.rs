@@ -523,6 +523,35 @@ fn delivery_commands_run_with_the_watcher_suspended() {
     assert!(fn_body(&eng, "take_over").contains("svn_lock::acquire"));
 }
 
+/// GPUI 没有命令层，直接调引擎：能力检查全靠引擎函数自己做。绕过它们去调没有检查的底层函数，
+/// 或者自己跑 git，SVN 混合仓库就拦不住了。
+#[test]
+fn the_gpui_frontend_only_uses_engine_functions_that_guard_themselves() {
+    const BYPASS: &[&str] = &[
+        "push_delete(",
+        "check_deletable_on_remote(",
+        "git_cli",
+        "run_git",
+        "GitBackend",
+        "Command::new(",
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gpui/app/src");
+    let mut scanned = Vec::new();
+    for entry in fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "test_repo.rs" {
+            continue;
+        }
+        let src = fs::read_to_string(&path).unwrap();
+        for word in BYPASS {
+            assert!(!src.contains(word), "gpui/app/src/{name} 用了 `{word}`");
+        }
+        scanned.push(name);
+    }
+    assert!(scanned.iter().any(|f| f == "ops.rs"), "目录没读对");
+}
+
 /// `fn <name>(` 到下一个顶层 `fn` / `pub fn` 之间的源码。依赖 rustfmt 的格式。
 fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
     let start = src

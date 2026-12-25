@@ -89,10 +89,12 @@ impl JkkWindow {
         let Some(path) = self.repo_path() else { return };
         match what.clone() {
             Ask::NewBranch(from) => {
-                let place = from.as_ref().map_or("当前位置".to_string(), Clone::clone);
+                let place = from
+                    .as_ref()
+                    .map_or("当前位置".to_string(), |b| format!(" {b} "));
                 let prompt = Prompt {
                     title: "New branch".to_string(),
-                    message: format!("从 {place} 新建分支，不切换过去："),
+                    message: format!("从{place}新建分支，不切换过去："),
                     value: String::new(),
                     ok: "Create",
                 };
