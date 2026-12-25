@@ -250,6 +250,11 @@ const NOT_GIT_ONLY: &[(&str, &str, &str)] = &[
     ("ops.rs", "branch_delete_info", "只读：删除对话框要先问"),
     (
         "ops.rs",
+        "discard_plan",
+        "只读：丢弃确认框要先问；真正丢弃走 trait Vcs，护栏在那里",
+    ),
+    (
+        "ops.rs",
         "check_remote_deletable",
         "只读护栏，删远程之前的预检",
     ),

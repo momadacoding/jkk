@@ -73,6 +73,7 @@ fn event(fx: &SvnFixture, kind: &str, paths: &[&str], revision: Option<u64>) {
             revision,
             error: None,
             warned: None,
+            cleared: None,
         },
     )
     .unwrap();
@@ -172,6 +173,7 @@ fn event_at(repo: &str, kind: &str, revision: Option<u64>) {
             revision,
             error: None,
             warned: None,
+            cleared: None,
         },
     )
     .unwrap();

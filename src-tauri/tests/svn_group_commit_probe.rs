@@ -58,6 +58,7 @@ fn event(fx: &SvnFixture, kind: &str, at_ms: i64, paths: &[&str], revision: Opti
             revision,
             error: None,
             warned: None,
+            cleared: None,
         },
     )
     .unwrap();
