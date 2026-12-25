@@ -6,14 +6,18 @@
 // 不弹控制台窗口：与 Tauri 版一致（src-tauri/src/main.rs）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ask;
 #[cfg(feature = "scroll-bench")]
 mod bench;
 mod changes;
 mod checkout;
+mod commit_actions;
+mod delete_branch;
 mod detail;
 mod diff_pane;
 mod fatal;
 mod local_changes;
+mod ops;
 mod paint;
 mod prefs_file;
 mod prepare;
@@ -25,9 +29,11 @@ mod text;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use ask::OpenMenu;
 use changes::{Changes, Nudge};
 use detail::DetailView;
 use diff_pane::PrefsStore;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::theme::{Theme, ThemeMode};
@@ -42,9 +48,11 @@ use jkk_view::graph::model::{GraphModel, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, lane_tint};
 use jkk_view::graph::ref_pills::{build_ref_pills, gone_upstream_tooltip};
 use jkk_view::graph::workdir::{is_unborn_head, unborn_graph_hint, GraphState, WORKDIR_ID};
+use jkk_view::refs::prs::PrIndex;
 use jkk_view::sidebar::rows::{Row, RowKind};
 use jkk_view::sidebar::stash_label::stash_commit;
 use local_changes::LocalChanges;
+use ops::Op;
 use sidebar::{Sidebar, SidebarEvent};
 
 /// 配色与字体，取自 Tauri 版 `src/styles.css`（深色主题）。
@@ -79,6 +87,8 @@ struct Notice {
     text: String,
     /// 操作失败的说明，留到用户关掉或下一次操作；否则点了别处就收起
     keep: bool,
+    /// 说的是做成了，不用红字
+    good: bool,
 }
 
 impl Notice {
@@ -86,6 +96,7 @@ impl Notice {
         Notice {
             text: text.into(),
             keep: true,
+            good: false,
         }
     }
 
@@ -93,6 +104,15 @@ impl Notice {
         Notice {
             text: text.into(),
             keep: false,
+            good: false,
+        }
+    }
+
+    fn done(text: impl Into<String>) -> Self {
+        Notice {
+            text: text.into(),
+            keep: false,
+            good: true,
         }
     }
 }
@@ -110,8 +130,14 @@ struct JkkWindow {
     /// 侧边栏的宽度
     side_split: Entity<ResizableState>,
     notice: Option<Notice>,
-    /// 正在检出到哪里
-    switching: Option<String>,
+    /// 正在做的操作，带编号
+    running: Vec<(u64, Op)>,
+    op_seq: u64,
+    /// 第几次打开仓库。迟到的结果靠它认出是不是上一个仓库的
+    opened: u64,
+    prs: Rc<PrIndex>,
+    /// 提交行上的右键菜单
+    menu: OpenMenu,
     /// 检出后要跟过去、但图上还没有的提交
     follow: Option<String>,
     /// 催当前仓库重读
@@ -156,7 +182,11 @@ impl JkkWindow {
             sidebar,
             side_split: cx.new(|_| ResizableState::default()),
             notice: None,
-            switching: None,
+            running: Vec::new(),
+            op_seq: 0,
+            opened: 0,
+            prs: Rc::default(),
+            menu: OpenMenu::default(),
             follow: None,
             nudge: None,
             split: cx.new(|_| ResizableState::default()),
@@ -200,7 +230,10 @@ impl JkkWindow {
         self.refresh_error = None;
         self.watch_problem = None;
         self.notice = None;
-        self.switching = None;
+        self.running.clear();
+        self.opened += 1;
+        self.prs = Rc::default();
+        self.menu.closed();
         self.follow = None;
         self.nudge = None;
         self.detail.update(cx, |detail, cx| detail.clear(cx));
@@ -221,6 +254,7 @@ impl JkkWindow {
         });
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_repo(Some(path.clone()), cx));
+        self.load_prs(path.clone(), cx);
         // 先开监听再读：读的过程中有变化多半会再读一遍。监听要一小会儿才挂好，
         // 恰好落在那之前、又在读完之后的变化要等下一次才看得到
         let changes = Changes::watch(&path);
@@ -361,7 +395,8 @@ impl JkkWindow {
     fn on_sidebar(&mut self, event: &SidebarEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             SidebarEvent::Select(row) => self.show_row(row, cx),
-            SidebarEvent::Checkout(target) => self.checkout(target.clone(), cx),
+            SidebarEvent::Do(op) => self.start(op.clone(), cx),
+            SidebarEvent::Ask(ask) => self.ask(ask, window, cx),
             SidebarEvent::OpenWorktree(path) => {
                 let dir = PathBuf::from(path);
                 // 目录可能已经被手工删掉，登记还在。换过去只会得到一个打不开的窗口
@@ -518,13 +553,13 @@ impl JkkWindow {
                     .text_color(rgb(theme::META))
                     .child(repo_text),
             )
-            .children(self.switching.as_ref().map(|name| {
+            .children(self.doing().map(|text| {
                 div()
                     .flex_none()
                     .max_w(relative(0.4))
                     .truncate()
                     .text_color(rgb(theme::META))
-                    .child(format!("正在切换到 {name}…"))
+                    .child(text)
             }))
             // 停在没有提交的分支上时，图里没有工作区那一行，从这里进
             .when(matches!(self.load, Load::Loaded(_)), |d| {
@@ -579,7 +614,7 @@ impl JkkWindow {
                         // git 会逐个列出挡路的文件，可能很长
                         .max_h(px(160.))
                         .overflow_y_scroll()
-                        .text_color(rgb(theme::ERROR))
+                        .text_color(rgb(if notice.good { theme::FG } else { theme::ERROR }))
                         .child(notice.text.clone()),
                 )
                 .child(
@@ -605,7 +640,7 @@ impl JkkWindow {
         model.lane_count.clamp(2, MAX_VISIBLE_LANES) as f32 * LANE_WIDTH
     }
 
-    fn row(&self, model: &GraphModel, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn row(&self, model: &GraphModel, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let graph_w = Self::graph_width(model);
         let row_id: SharedString = match model.commits.get(ix) {
             Some(c) => c.id.clone().into(),
@@ -622,7 +657,7 @@ impl JkkWindow {
             .pl(px(graph_w + 8.))
             .hover(|s| s.bg(rgba(theme::HOVER_BG)));
         let Some(c) = model.commits.get(ix) else {
-            return base;
+            return base.into_any_element();
         };
         if ix == 0 && model.head.is_some() {
             return base
@@ -635,7 +670,8 @@ impl JkkWindow {
                     div()
                         .text_color(rgb(theme::WORKDIR))
                         .child(workdir_label(self.local.read(cx).count())),
-                );
+                )
+                .into_any_element();
         }
 
         let base = base
@@ -695,25 +731,39 @@ impl JkkWindow {
                         .child("\u{2601}\u{FE0E}"),
                 )
             });
-            let el = match p.gone_upstream {
-                Some(up) => {
-                    let tip: SharedString = gone_upstream_tooltip(up).into();
-                    el.child(
-                        div()
-                            .ml(px(5.))
-                            .opacity(0.75)
-                            .italic()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::NORMAL)
-                            .child("gone"),
-                    )
-                    .id(SharedString::from(format!("pill-{}", p.key)))
+            let pr = self.prs.badge(p.key, &c.id);
+            let el = el.children(pr.as_ref().map(|b| {
+                div()
+                    .ml(px(5.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(sidebar::pr_color(b.variant)))
+                    .child(b.label.clone())
+            }));
+            let el = el.when(p.gone_upstream.is_some(), |d| {
+                d.child(
+                    div()
+                        .ml(px(5.))
+                        .opacity(0.75)
+                        .italic()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::NORMAL)
+                        .child("gone"),
+                )
+            });
+            let tips = pr.map(|b| b.tooltip);
+            let tips: Vec<String> = tips
+                .into_iter()
+                .chain(p.gone_upstream.map(gone_upstream_tooltip))
+                .collect();
+            let el = if tips.is_empty() || self.menu.is_open() {
+                el.into_any_element()
+            } else {
+                let tip = SharedString::from(tips.join("\n\n"));
+                el.id(SharedString::from(format!("pill-{}", p.key)))
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
                     .into_any_element()
-                }
-                None => el.into_any_element(),
             };
             pills = pills.child(el);
         }
@@ -777,6 +827,8 @@ impl JkkWindow {
                         .child(SharedString::from(text::commit_date_text(c, &self.tz))),
                 ),
         )
+        .context_menu(self.commit_menu(c.id.clone(), cx))
+        .into_any_element()
     }
 
     fn graph(&self, model: &Rc<GraphModel>, cx: &mut Context<Self>) -> AnyElement {

@@ -14,6 +14,12 @@ pub fn delete_remote_branch(path: &str, remote: &str, branch: &str) -> Result<()
     branch::push_delete(path, remote, branch)
 }
 
+/// 只问让不让删，不删任何东西。见 [`branch::check_deletable_on_remote`]。
+pub fn check_deletable(path: &str, remote: &str, branch: &str) -> Result<()> {
+    crate::vcs::require_capability(path, "远程分支", |c| c.remotes)?;
+    branch::check_deletable_on_remote(path, remote, branch)
+}
+
 /// 按 `origin/feat/x` 这种完整简称删除远程分支。
 ///
 /// 侧边栏的远程分支那一栏拿到的就是这个形式，拆分放在后端做——远程名可以带

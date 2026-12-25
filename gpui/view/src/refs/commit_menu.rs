@@ -1,0 +1,149 @@
+//! 提交行的右键菜单。移植自 `src/engine/commitActions.ts` 的 `commitMenu`。
+//! SVN 混合仓库专有的几项（仅本地、按组提交）随 SVN 一起搬。
+
+use jkk_core::engine::graph::CommitNode;
+use jkk_core::vcs::Capabilities;
+
+use crate::changes::confirm::Confirm;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitAction {
+    NewBranch,
+    NewTag,
+    Checkout,
+    CherryPick,
+    Revert,
+    SavePatch,
+    CopyHash,
+    CopyInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub action: CommitAction,
+    pub label: String,
+    /// 灰掉但占着位置：每一行的菜单长得一样，才点得顺手
+    pub disabled: bool,
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(7).collect()
+}
+
+/// 后端没有的功能整条去掉；现在做不了的灰掉。
+pub fn entries(commit: &CommitNode, is_head: bool, caps: &Capabilities) -> Vec<Entry> {
+    use CommitAction::*;
+    let id = short(&commit.id);
+    [
+        (NewBranch, "New Branch Here…".to_string(), true),
+        (NewTag, "New Tag Here…".to_string(), caps.tags),
+        (Checkout, format!("Checkout {id}…"), true),
+        (CherryPick, format!("Cherry Pick {id}…"), caps.cherry_pick),
+        (Revert, format!("Revert {id}…"), true),
+        (SavePatch, "Save as Patch…".to_string(), caps.patches),
+        (CopyHash, "Copy Commit Hash".to_string(), true),
+        (CopyInfo, "Copy Commit Info".to_string(), true),
+    ]
+    .into_iter()
+    .filter(|(_, _, there)| *there)
+    .map(|(action, label, _)| Entry {
+        action,
+        label,
+        disabled: action == Checkout && is_head,
+    })
+    .collect()
+}
+
+/// 会动工作区的三项先问一声；其余为 None。
+pub fn confirm(action: CommitAction, commit: &CommitNode) -> Option<Confirm> {
+    let id = short(&commit.id);
+    let title = commit.message.lines().next().unwrap_or_default();
+    let (what, message, ok) = match action {
+        CommitAction::Checkout => (
+            "Checkout",
+            format!("切换到 {id}？\n{title}\n\nHEAD 会变成游离状态（detached）：之后的新提交不属于任何分支，切走就不容易找回来。"),
+            "Checkout",
+        ),
+        CommitAction::CherryPick => (
+            "Cherry Pick",
+            format!("把 {id} 的改动作为一个新提交，加到当前分支上？\n{title}"),
+            "Cherry Pick",
+        ),
+        CommitAction::Revert => (
+            "Revert",
+            format!("在当前分支上新建一个提交，撤销 {id} 的改动？\n{title}"),
+            "Revert",
+        ),
+        _ => return None,
+    };
+    Some(Confirm {
+        title: format!("{what} {id}"),
+        message,
+        warning: None,
+        ok,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommitAction::*;
+    use super::*;
+    use crate::sidebar::link::tests::commit;
+
+    const ID: &str = "d086703a1b2c3d4e5f60718293a4b5c6d7e8f901";
+
+    fn actions(is_head: bool, caps: &Capabilities) -> Vec<CommitAction> {
+        entries(&commit(ID, 0), is_head, caps)
+            .iter()
+            .map(|e| e.action)
+            .collect()
+    }
+
+    #[test]
+    fn all_eight_in_a_stable_order_even_on_head() {
+        let all = [
+            NewBranch, NewTag, Checkout, CherryPick, Revert, SavePatch, CopyHash, CopyInfo,
+        ];
+        assert_eq!(actions(false, &Capabilities::all()), all);
+        assert_eq!(actions(true, &Capabilities::all()), all);
+    }
+
+    #[test]
+    fn only_checkout_of_head_is_greyed_out() {
+        let greyed = |is_head| -> Vec<CommitAction> {
+            entries(&commit(ID, 0), is_head, &Capabilities::all())
+                .into_iter()
+                .filter(|e| e.disabled)
+                .map(|e| e.action)
+                .collect()
+        };
+        assert_eq!(greyed(true), [Checkout]);
+        assert_eq!(greyed(false), []);
+    }
+
+    #[test]
+    fn what_the_backend_lacks_is_left_out() {
+        let svn = Capabilities {
+            tags: false,
+            cherry_pick: false,
+            patches: false,
+            ..Capabilities::all()
+        };
+        assert_eq!(
+            actions(false, &svn),
+            [NewBranch, Checkout, Revert, CopyHash, CopyInfo]
+        );
+    }
+
+    #[test]
+    fn only_the_three_that_touch_the_working_tree_ask() {
+        let c = commit(ID, 0);
+        let asking: Vec<CommitAction> = actions(false, &Capabilities::all())
+            .into_iter()
+            .filter(|a| confirm(*a, &c).is_some())
+            .collect();
+        assert_eq!(asking, [Checkout, CherryPick, Revert]);
+        assert!(confirm(Checkout, &c).is_some_and(|c| c.message.contains("detached")));
+        assert!(confirm(Revert, &c).is_some_and(|c| c.title == "Revert d086703"));
+    }
+}
