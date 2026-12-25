@@ -10,7 +10,7 @@ import { GraphView } from '@/components/GraphView'
 import { useFocusTrap } from '@/components/useFocusTrap'
 import { ALL_CAPABILITIES } from '@/engine/capabilities'
 import type { PathLookup } from '@/engine/commitSearch'
-import type { CommitNode } from '@/engine/types'
+import type { CommitNode, PullRequest, RefPointer } from '@/engine/types'
 
 // jsdom 没有 ResizeObserver。记下回调，测试里手动触发，模拟标签从隐藏变为可见。
 const resizeCallbacks = new Set<() => void>()
@@ -682,5 +682,53 @@ describe('GraphView 空态提示', () => {
   it('没传 emptyHint：不显示', () => {
     const { el } = renderGraph({ commits: [], selectedId: '', revealSeq: 0 })
     expect(el.querySelector('.graph-empty')).toBeNull()
+  })
+})
+
+describe('GraphView 合并点', () => {
+  // 主干 c0…c99，第 80 行之后插一条已 squash 合并的分支 tip；合并提交是 c5
+  const tip: CommitNode = { id: 'tip', parents: ['c81'], author: 'me', time: 0, message: 'feature' }
+  const withBranch = [...commits.slice(0, 81), tip, ...commits.slice(81)]
+  const refs: RefPointer[] = [['refs/heads/master', 'c0'], ['refs/heads/feat/x', 'tip']].map(([name, hash]) => ({
+    name, hash, kind: 'branch', ahead: null, behind: null, goneUpstream: null,
+  }))
+  const prs: PullRequest[] = [{
+    number: 7, headRefName: 'feat/x', headRefOid: 'tip', title: 't', isDraft: false, state: 'MERGED',
+    url: '', baseRefName: 'master', mergeCommit: { oid: 'c5' },
+  }]
+  const show = (selectedId: string) => {
+    const onSelect = vi.fn()
+    const element = (id: string) => (
+      <GraphView
+        commits={withBranch} refs={refs} pullRequests={prs} selectedId={id} revealSeq={0}
+        onSelect={onSelect} headHash="" changeCount={0} onOpenChanges={() => {}}
+        onCommitAction={() => {}} capabilities={ALL_CAPABILITIES} searchQuery="" onSearchQueryChange={() => {}}
+      />
+    )
+    const view = render(element(selectedId))
+    const el = view.container.querySelector('.graph-view') as HTMLDivElement
+    fireEvent.scroll(el)
+    return { ...view, el, onSelect, select: (id: string) => view.rerender(element(id)) }
+  }
+
+  it('选中已合并的分支头：合并点在屏幕外时给跳转按钮，点了滚过去并高亮，选中不变', () => {
+    const { container, el, onSelect } = show('tip')
+    const jump = container.querySelector('.graph-merge-jump.above') as HTMLButtonElement
+    expect(jump.title).toContain('feat/x 在这个提交合进了 master（PR #7）')
+    fireEvent.click(jump)
+    fireEvent.scroll(el)
+    const rows = container.querySelectorAll('.commit-row.merge-target')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].getAttribute('data-id')).toBe('c5')
+    expect(rows[0].textContent).toContain('合并点')
+    expect(container.querySelector('.graph-merge-jump')).toBeNull()
+    expect(onSelect).not.toHaveBeenCalled()
+  })
+
+  it('改选别的提交，标记和按钮都消失', () => {
+    const { container, select } = show('tip')
+    select('c4')
+    expect(container.querySelector('.merge-target')).toBeNull()
+    expect(container.querySelector('.graph-merge-jump')).toBeNull()
   })
 })

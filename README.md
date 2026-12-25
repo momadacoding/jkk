@@ -357,6 +357,7 @@ cd src-tauri && cargo check
 - [x] 会话还原：重启后自动打开上次的标签，空态页列出最近打开过的仓库
 - [x] Sublime Merge 风格的 commit graph（SVG 渲染、viewport 裁剪）
 - [x] 点击提交查看 diff
+- [x] 单击已合进 master / main 的分支头时，标出带它进主干的提交；squash 合并靠 GitHub PR 记录（需要 `gh`）
 - [x] Staging / unstaging / commit / amend
 - [x] 分支查看、checkout、创建、删除
 - [x] Worktree 查看、切换、创建、删除

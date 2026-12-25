@@ -12,7 +12,7 @@ use std::process::Command;
 
 /// 向 gh 索要的字段，和 [`PullRequest`] 一一对应。
 pub const PR_FIELDS: &str =
-    "number,headRefName,headRefOid,title,isDraft,state,url,baseRefName,mergedAt,isCrossRepository";
+    "number,headRefName,headRefOid,title,isDraft,state,url,baseRefName,mergedAt,isCrossRepository,mergeCommit";
 
 /// 每种状态各取多少条。
 ///
@@ -42,6 +42,12 @@ pub struct LocalRelation {
     pub ahead: usize,
     /// 合并点有、本地分支没有的提交数。
     pub behind: usize,
+}
+
+/// gh 的 `mergeCommit` 对象，只取 oid。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MergeCommit {
+    pub oid: String,
 }
 
 /// 一条 PR。除 `local_relation` 外，字段名对齐 `gh pr list --json` 的输出，
@@ -75,9 +81,9 @@ pub struct PullRequest {
     /// 叠 PR 的 base 是另一个 PR 的 head 分支：父 PR 先合进主干、子 PR 后合的话，子 PR 合进的是
     /// 一条已经没用的分支，改动根本没进主干，但 gh 照样报 MERGED。前端靠这个字段认出这种情况。
     ///
-    /// 下面三个字段的 `#[serde(default)]` 只管 JSON 里缺字段的情况，**兜不住老版本 gh**：
+    /// 下面几个 gh 字段的 `#[serde(default)]` 只管 JSON 里缺字段的情况，**兜不住老版本 gh**：
     /// gh 遇到不认识的 `--json` 字段会整条命令失败，[`list_prs_in_state`] 随之降级成「没有 PR」，
-    /// 所有 PR 徽章一起消失。实测本机 gh 支持这三个字段；更老的 gh 上会出现上述退化。
+    /// 所有 PR 徽章一起消失。实测本机 gh 支持这些字段；更老的 gh 上会出现上述退化。
     #[serde(default)]
     pub base_ref_name: String,
     /// 合并时间（RFC 3339）；没合并的 PR gh 给 `null`。用来判断父子 PR 谁先合并。
@@ -86,6 +92,11 @@ pub struct PullRequest {
     /// 来自 fork 的 PR。它们的 head 分支名常常就叫 `main`，不能当作本仓库里的父 PR。
     #[serde(default)]
     pub is_cross_repository: bool,
+    /// 合并在目标分支上产生的提交；没合并的 PR gh 给 `null`。
+    ///
+    /// squash 合并的新提交和原分支没有父子关系，graph 只能靠它指出分支合到了哪一行。
+    #[serde(default)]
+    pub merge_commit: Option<MergeCommit>,
     /// gh 不给这个字段，由 [`annotate_local_relations`] 在本地补算。
     ///
     /// 只对已合并、能找到同名本地分支、且合并点对象在本地的 PR 才有值；

@@ -253,6 +253,11 @@ export interface PullRequest {
    * 可选是为了兼容没有这个字段的老后端，缺失与 null 同义。
    */
   localRelation?: LocalRelation | null
+  /**
+   * 合并在目标分支上产生的提交（squash 时就是那个新提交）；没合并时为 null。
+   * graph 靠它指出 squash 合并落在哪一行，见 `mergeTarget.ts`。
+   */
+  mergeCommit?: { oid: string } | null
 }
 
 /** 本地分支相对 PR 合并点的领先/落后数，即 `git rev-list --left-right --count <tip>...<合并点>`。 */

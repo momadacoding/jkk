@@ -444,6 +444,7 @@ body {
 
 /* 搜索栏 + 图。图那一层才滚动，搜索栏钉在顶上不跟着走 */
 .graph-pane {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -528,6 +529,40 @@ body {
 .commit-node {
   cursor: pointer;
 }
+
+/* 选中的分支头由这个提交合进主干。用描边而不是只换底色：选中、搜索命中都已经占着底色 */
+.commit-row.merge-target {
+  background: rgba(186, 104, 200, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(206, 147, 216, 0.8);
+}
+
+.merge-target-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 3px;
+  background: #ce93d8;
+  color: #1e1e1e;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+/* 合并点在视口外时的跳转按钮，浮在它所在的那一侧 */
+.graph-merge-jump {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  padding: 2px 12px;
+  border: 1px solid #ce93d8;
+  border-radius: 12px;
+  background: #3a2a3e;
+  color: #f0e0f4;
+  font-size: 12px;
+}
+
+.graph-merge-jump.above { top: 38px; }
+.graph-merge-jump.below { bottom: 20px; }
 
 
 .commit-row {
