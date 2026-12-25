@@ -24,5 +24,15 @@ export default defineConfig({
     host: process.env.TAURI_DEV_HOST || '127.0.0.1',
     port: 5174,
     strictPort: true,
+    /**
+     * 不监视 Rust 目录。vite 默认监视整个仓库，编译过之后 `target` 里有几万个文件，
+     * 首个模块要一分多钟才返回：布局测试超时，`pnpm tauri dev` 白屏。
+     * `.rs` 改动的重新编译由 Tauri CLI 自己监视，不经过这里。
+     *
+     * 不要加 `**\/.claude/**`：worktree 就建在 `.claude/worktrees/` 下，会连 `src/` 一起排除，热更新失效。
+     */
+    watch: {
+      ignored: ['**/src-tauri/**', '**/gpui/**'],
+    },
   },
 })
