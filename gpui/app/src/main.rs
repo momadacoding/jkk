@@ -88,6 +88,13 @@ impl Notice {
             keep: true,
         }
     }
+
+    fn passing(text: impl Into<String>) -> Self {
+        Notice {
+            text: text.into(),
+            keep: false,
+        }
+    }
 }
 
 struct JkkWindow {
@@ -105,6 +112,8 @@ struct JkkWindow {
     notice: Option<Notice>,
     /// 正在检出到哪里
     switching: Option<String>,
+    /// 检出后要跟过去、但图上还没有的提交
+    follow: Option<String>,
     /// 催当前仓库重读
     nudge: Option<Nudge>,
     /// 上下分栏的高度；换仓库时也保留
@@ -148,6 +157,7 @@ impl JkkWindow {
             side_split: cx.new(|_| ResizableState::default()),
             notice: None,
             switching: None,
+            follow: None,
             nudge: None,
             split: cx.new(|_| ResizableState::default()),
             refresh_error: None,
@@ -191,6 +201,7 @@ impl JkkWindow {
         self.watch_problem = None;
         self.notice = None;
         self.switching = None;
+        self.follow = None;
         self.nudge = None;
         self.detail.update(cx, |detail, cx| detail.clear(cx));
         let Some(path) = path.to_str().map(str::to_string) else {
@@ -303,6 +314,12 @@ impl JkkWindow {
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_graph(model, cx));
         self.drop_stale_selection(cx);
+        if let Some(head) = self.follow.take() {
+            // 还没有：这一份是检出之前开始读的，等下一份
+            if !self.reveal(&head, cx) {
+                self.follow = Some(head);
+            }
+        }
         // 空仓库的图上没有任何一行可点
         if empty && self.selected.is_none() {
             self.show_local(cx);
@@ -316,10 +333,19 @@ impl JkkWindow {
         };
         let there = id == WORKDIR_ID
             || model.commits.iter().any(|c| &c.id == id)
-            || self.sidebar.read(cx).stash(id).is_some();
+            || self.sidebar.read(cx).may_have_stash(id);
         if !there {
             self.selected = None;
             self.detail.update(cx, |detail, cx| detail.deselect(cx));
+            self.sidebar.update(cx, |sidebar, cx| sidebar.unlight(cx));
+            cx.notify();
+        }
+    }
+
+    /// 用户转去做别的了：收起不需要留着的提示。
+    fn drop_passing_notice(&mut self, cx: &mut Context<Self>) {
+        if self.notice.as_ref().is_some_and(|n| !n.keep) {
+            self.notice = None;
             cx.notify();
         }
     }
@@ -351,10 +377,8 @@ impl JkkWindow {
 
     /// 侧边栏里点了一行：在图上定位，或看 stash 的内容。
     fn show_row(&mut self, row: &Row, cx: &mut Context<Self>) {
-        if self.notice.as_ref().is_some_and(|n| !n.keep) {
-            self.notice = None;
-            cx.notify();
-        }
+        self.drop_passing_notice(cx);
+        self.follow = None;
         let hash = match &row.kind {
             RowKind::Branch { hash, .. } | RowKind::Remote { hash } | RowKind::Tag { hash } => hash,
             // 还没有提交的 worktree：图上本来就没有它，不是错误
@@ -364,14 +388,11 @@ impl JkkWindow {
             RowKind::Head { .. } | RowKind::Empty | RowKind::Error => return,
         };
         if !self.reveal(hash, cx) {
-            self.notice = Some(Notice {
-                text: format!(
-                    "{} 指向的提交 {} 不在图上：图只读最近的一批提交，或者它不在任何分支上",
-                    row.label,
-                    text::short_hash(hash),
-                ),
-                keep: false,
-            });
+            self.notice = Some(Notice::passing(format!(
+                "{} 指向的提交 {} 不在图上：图只读最近的一批提交，或者它不在任何分支上",
+                row.label,
+                text::short_hash(hash),
+            )));
             cx.notify();
         }
     }
@@ -404,6 +425,8 @@ impl JkkWindow {
     /// 在图上点的：侧边栏里亮着的那行不再是正在看的。
     fn pick(&mut self, id: &str, cx: &mut Context<Self>) {
         self.sidebar.update(cx, |sidebar, cx| sidebar.unlight(cx));
+        self.drop_passing_notice(cx);
+        self.follow = None;
         if id == WORKDIR_ID {
             self.show_local(cx);
         } else {
@@ -841,6 +864,7 @@ impl Render for JkkWindow {
         };
         window.set_window_title(&title);
 
+        let mut notice = self.notice_bar(cx);
         let body = match &self.load {
             Load::Idle => centered("点「打开…」选择一个 git 仓库", theme::META),
             Load::Loading => centered("正在读取提交历史…", theme::META),
@@ -890,7 +914,17 @@ impl Render for JkkWindow {
                                     .fixed()
                                     .child(self.sidebar.clone()),
                             )
-                            .child(resizable_panel().child(main)),
+                            // 提示条只占右边：侧边栏跟着上下移的话，双击的第二下会落到别的行
+                            .child(
+                                resizable_panel().child(
+                                    div()
+                                        .size_full()
+                                        .flex()
+                                        .flex_col()
+                                        .children(notice.take())
+                                        .child(div().flex_1().min_h_0().child(main)),
+                                ),
+                            ),
                     )
                     .into_any_element()
             }
@@ -905,7 +939,7 @@ impl Render for JkkWindow {
             .text_size(px(12.))
             .font_family(theme::UI_FONT)
             .child(self.toolbar(cx))
-            .children(self.notice_bar(cx))
+            .children(notice)
             .child(body)
     }
 }

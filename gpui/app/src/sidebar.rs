@@ -149,6 +149,18 @@ impl Sidebar {
         stashes.iter().find(|s| s.hash == hash)
     }
 
+    /// 这个 stash 可能还在。列表没读出来时不当它没了。
+    pub fn may_have_stash(&self, hash: &str) -> bool {
+        let unread = self.info.as_ref().is_none_or(|i| i.stashes.is_err());
+        unread || self.stash(hash).is_some()
+    }
+
+    /// 图跟到了这条 ref 上：只亮它。
+    pub fn light(&mut self, key: String, cx: &mut Context<Self>) {
+        self.lit = vec![key];
+        cx.notify();
+    }
+
     /// 用户在图上选了别的：侧边栏里亮着的那行不再是正在看的。
     pub fn unlight(&mut self, cx: &mut Context<Self>) {
         if !self.lit.is_empty() {

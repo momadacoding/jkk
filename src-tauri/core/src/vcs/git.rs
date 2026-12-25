@@ -123,8 +123,9 @@ impl Vcs for GitBackend {
 
     fn checkout(&self, rev: &str) -> Result<()> {
         // `--` 不能省：分支刚在别处被删、又恰好有同名的文件或目录时，git 会把名字当路径，
-        // 悄悄还原里面没提交的改动，还返回成功
-        engine::git_cli::run_git(&self.root, &["checkout", rev, "--"])?;
+        // 悄悄还原里面没提交的改动，还返回成功。
+        // `--no-guess`：同样是刚被删的分支，远程上还有同名的，git 会照着它悄悄重建一条
+        engine::git_cli::run_git(&self.root, &["checkout", "--no-guess", rev, "--"])?;
         Ok(())
     }
 

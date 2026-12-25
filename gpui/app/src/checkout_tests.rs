@@ -86,6 +86,16 @@ fn a_remote_branch_becomes_a_local_one_that_tracks_it() {
 }
 
 #[test]
+fn a_deleted_branch_is_not_rebuilt_from_the_remote() {
+    let repo = two_branches("co-guess");
+    repo.git(&["remote", "add", "origin", "."]);
+    repo.git(&["update-ref", "refs/remotes/origin/lost", "side"]);
+    assert!(run(repo.path(), &branch("lost")).is_err());
+    assert_eq!(repo.read_git(&["branch", "--list", "lost"]), "");
+    assert_eq!(head(&repo), "main");
+}
+
+#[test]
 fn a_branch_that_is_gone_is_an_error() {
     let repo = two_branches("co-gone");
     // 名字和文件相同：不能当成「还原这个文件」
