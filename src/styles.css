@@ -2516,8 +2516,6 @@ body {
   color: #1e1e1e;
 }
 
-.ft-badge-spacer { width: 13px; flex-shrink: 0; }
-
 .ft-badge.added { background: #81c784; }
 .ft-badge.modified { background: #e5a341; }
 .ft-badge.deleted { background: #e57373; }

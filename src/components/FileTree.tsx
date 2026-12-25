@@ -95,11 +95,8 @@ function Rows({ nodes, depth, selectedPath, isOpen, onToggle, onSelect, onContex
             onContextMenu={onContextMenu ? (e) => onContextMenu(node.path, e) : undefined}
           >
             <span className="ft-chevron-spacer" />
-            {mark ? (
-              <span className={`ft-badge ${mark.kind}`}>{mark.label}</span>
-            ) : (
-              <span className="ft-badge-spacer" />
-            )}
+            {/* 没有状态时不留角标的空位：整仓文件树里全是这种行，留了就比同层文件夹多缩进一截，像是它的子项 */}
+            {mark && <span className={`ft-badge ${mark.kind}`}>{mark.label}</span>}
             <FileIcon />
             <span className="ft-name">{node.name}</span>
           </div>
