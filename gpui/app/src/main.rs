@@ -67,12 +67,45 @@ mod theme {
     pub const BORDER: u32 = 0x333333;
     /// `--selected-bg: rgba(255, 255, 255, 0.1)`
     pub const HOVER_BG: u32 = 0xffffff1a;
+    /// 选中的提交行，同 `.commit-row.selected` 的 rgba(58, 110, 165, 0.55)
+    pub const SELECTED_ROW_BG: u32 = 0x3a6ea58c;
+    /// 选中的提交行上，作者、hash、日期的字色：原来的灰字在蓝底上看不清
+    pub const SELECTED_ROW_META: u32 = 0xc8d6e8;
     pub const META: u32 = 0x888888;
     pub const HASH: u32 = 0x9a9a9a;
     pub const WORKDIR: u32 = 0xffb74d;
     pub const ERROR: u32 = 0xf48771;
     pub const UI_FONT: &str = "Microsoft YaHei UI";
     pub const MONO_FONT: &str = "Cascadia Mono";
+}
+
+/// 提交行随选中与否变化的颜色。
+struct RowColors {
+    /// 平时的底色；没选中时不画
+    bg: Option<u32>,
+    hover_bg: u32,
+    meta: u32,
+    hash: u32,
+}
+
+/// 选中用蓝底，不和悬停共用淡灰，否则鼠标移到别的行时看不出点的是哪一行。
+/// GPUI 的悬停样式会盖过平时的底色，所以选中行的悬停色也得是蓝的。
+fn row_colors(selected: bool) -> RowColors {
+    if selected {
+        RowColors {
+            bg: Some(theme::SELECTED_ROW_BG),
+            hover_bg: theme::SELECTED_ROW_BG,
+            meta: theme::SELECTED_ROW_META,
+            hash: theme::SELECTED_ROW_META,
+        }
+    } else {
+        RowColors {
+            bg: None,
+            hover_bg: theme::HOVER_BG,
+            meta: theme::META,
+            hash: theme::HASH,
+        }
+    }
 }
 
 /// 图那一列最多画这么多条车道，再多的被裁掉（Tauri 版是横向滚动，1b 先不做）。
@@ -645,6 +678,13 @@ impl JkkWindow {
             Some(c) => c.id.clone().into(),
             None => ix.to_string().into(),
         };
+        let is_workdir = ix == 0 && model.head.is_some();
+        let selected = match model.commits.get(ix) {
+            Some(_) if is_workdir => self.selected.as_deref() == Some(WORKDIR_ID),
+            Some(c) => self.selected.as_deref() == Some(c.id.as_str()),
+            None => false,
+        };
+        let colors = row_colors(selected);
         let base = div()
             // 用提交 id 认行：按下到松开之间刷新了，也不会把点击算到新来的提交头上
             .id(row_id)
@@ -654,16 +694,14 @@ impl JkkWindow {
             .items_center()
             .gap(px(8.))
             .pl(px(graph_w + 8.))
-            .hover(|s| s.bg(rgba(theme::HOVER_BG)));
+            .when_some(colors.bg, |d, bg| d.bg(rgba(bg)))
+            .hover(|s| s.bg(rgba(colors.hover_bg)));
         let Some(c) = model.commits.get(ix) else {
             return base.into_any_element();
         };
-        if ix == 0 && model.head.is_some() {
+        if is_workdir {
             return base
                 .cursor_pointer()
-                .when(self.selected.as_deref() == Some(WORKDIR_ID), |d| {
-                    d.bg(rgba(theme::HOVER_BG))
-                })
                 .on_click(cx.listener(|this, _, _, cx| this.pick(WORKDIR_ID, cx)))
                 .child(
                     div()
@@ -673,15 +711,10 @@ impl JkkWindow {
                 .into_any_element();
         }
 
-        let base = base
-            .cursor_pointer()
-            .when(self.selected.as_deref() == Some(c.id.as_str()), |d| {
-                d.bg(rgba(theme::HOVER_BG))
-            })
-            .on_click(cx.listener({
-                let id = c.id.clone();
-                move |this, _, _, cx| this.pick(&id, cx)
-            }));
+        let base = base.cursor_pointer().on_click(cx.listener({
+            let id = c.id.clone();
+            move |this, _, _, cx| this.pick(&id, cx)
+        }));
 
         let lane = model.rows.get(ix).map(|r| r.lane).unwrap_or(0);
         let lane_rgb = lane_color(lane);
@@ -806,7 +839,7 @@ impl JkkWindow {
                 .gap(px(12.))
                 .pr(px(8.))
                 .text_size(px(11.))
-                .text_color(rgb(theme::META))
+                .text_color(rgb(colors.meta))
                 .child(
                     div()
                         .w(px(120.))
@@ -817,7 +850,7 @@ impl JkkWindow {
                     div()
                         .w(px(60.))
                         .font_family(theme::MONO_FONT)
-                        .text_color(rgb(theme::HASH))
+                        .text_color(rgb(colors.hash))
                         .child(SharedString::from(text::short_hash(&c.id))),
                 )
                 .child(
@@ -1032,4 +1065,31 @@ fn main() {
         .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
     });
+}
+
+#[cfg(test)]
+mod row_color_tests {
+    use super::row_colors;
+
+    #[test]
+    fn selected_row_differs_from_hovered_row() {
+        let selected = row_colors(true);
+        assert!(selected.bg.is_some());
+        assert_ne!(selected.bg, Some(row_colors(false).hover_bg));
+        assert_eq!(row_colors(false).bg, None);
+    }
+
+    /// GPUI 的悬停样式会盖过平时的底色：选中行被悬停时也要保持选中的颜色。
+    #[test]
+    fn selected_row_keeps_its_color_when_hovered() {
+        let selected = row_colors(true);
+        assert_eq!(selected.bg, Some(selected.hover_bg));
+    }
+
+    #[test]
+    fn selected_row_brightens_meta_text() {
+        let (selected, normal) = (row_colors(true), row_colors(false));
+        assert_ne!(selected.meta, normal.meta);
+        assert_ne!(selected.hash, normal.hash);
+    }
 }
