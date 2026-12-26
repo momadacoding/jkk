@@ -56,3 +56,30 @@
 - [ ] Save as Patch：存盘框默认名是 `<短提交号>.patch`
 - [ ] Copy Commit Hash、Copy Commit Info（跑的时候屏幕锁着，系统剪贴板不能用）
 - [ ] 真中文输入法下，组字时按 Enter 只选字，不提交
+
+## 工具栏（PR 4）
+
+2026-12-26 由 Claude 在真窗口里跑，方法同上，远程是本地 bare 仓库。
+
+- [x] Fetch：Pull 旁出现 `↓1`，本地分支不动
+- [x] Pull：快进到上游，图跟过去
+- [x] 两边各有新提交、`pull.ff=only`：不动仓库，提示可以 Ctrl+点击 Pull；Ctrl+点击后用 rebase 接上
+- [x] 推送途中（`pre-push` hook 里 `sleep 15`）：四个按钮变灰，右侧出现「停止」；点了之后远程没有变
+- [x] Ctrl+点击 Push：框里写明目标和会丢几个提交；按 Enter 只关框，远程没有变
+- [x] 远程有没合进来过的提交时点 Force push：被拒绝，远程没有变
+- [x] 推送途中换到别的 worktree 再换回来：「停止」还在，点了能停
+- [x] 配了 `remote.pushDefault` 指向别的远程时 Ctrl+点击 Push：拒绝并说明会推到哪
+- [ ] 改写自己的提交后 Force push 成功（真窗口里没试，有自动用例）
+- [x] 开着不动，到时间自己 Fetch
+- [x] SVN 混合仓库只有 Stash 一个按钮（用假的 `.svn` 目录加配置文件）
+- [ ] 要输密码的远程、断网
+
+## stash（PR 4）
+
+- [x] Stash：连新增文件一起收起，STASHES 里多一条；没有改动时说明没东西可收
+- [ ] Ctrl+点击 Stash：新增文件留在磁盘上（真窗口里没试，有自动用例）
+- [x] 右键 stash：Apply、Pop、Drop
+- [x] Drop：不问就删，提示条上能「撤销」，点了之后原样回来
+- [x] Drop 之后再 Fetch：Fetch 的提示不会盖掉「撤销」
+- [x] Pop 撞上冲突：说明有冲突、stash 还留着
+- [x] 切分支途中新建分支：提示上一次没做完；等它做完点「再试一次」，名字不用重填

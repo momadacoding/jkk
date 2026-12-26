@@ -119,3 +119,30 @@ fn double_click_and_menu_never_offer_a_switch_to_where_we_already_are() {
     assert!(double_click(here).is_none());
     assert!(menu_items(here)[0].disabled);
 }
+
+#[test]
+fn a_stash_menu_carries_that_very_stash() {
+    let repo = Repo::new("side-stash");
+    repo.write("a.txt", b"1\n");
+    repo.commit();
+    repo.write("a.txt", b"2\n");
+    repo.git(&["stash", "push", "-q", "-m", "改到一半"]);
+    let hash = repo.read_git(&["rev-parse", "stash@{0}"]);
+    let rows = all_rows(&repo);
+    let items = menu_items(row(&rows, "改到一半"));
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["Apply", "Pop", "Drop"]);
+    assert!(matches!(
+        &items[0].action,
+        Action::Merge(Op::StashApply(s)) if s.hash == hash
+    ));
+    assert!(matches!(
+        &items[1].action,
+        Action::Merge(Op::StashPop(s)) if s.hash == hash
+    ));
+    // 说明要是原样的：撤销时照它放回去
+    assert!(matches!(
+        &items[2].action,
+        Action::Do(Op::StashDrop(s)) if s.hash == hash && s.message.ends_with(": 改到一半")
+    ));
+}

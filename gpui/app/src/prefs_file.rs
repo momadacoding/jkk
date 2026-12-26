@@ -1,11 +1,13 @@
-//! diff 开关存在哪里。
+//! diff 开关存在哪里，以及从同一个目录读应用设置。
 //!
 //! 与 Tauri 版同一个配置目录（迁移设计「配置文件位置不变」）：发布版 `com.momadacoding.jkk`，
 //! 开发版 `com.momadacoding.jkk.dev`，开发时不碰安装版的配置。
 //! 读写失败都不报错：开关记不住可以接受，diff 面板因此打不开不行。
 
+use jkk_core::engine::app_settings;
 use jkk_view::diff::prefs::DiffPrefs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const APP_DIR: &str = if cfg!(debug_assertions) {
     "com.momadacoding.jkk.dev"
@@ -31,6 +33,15 @@ fn config_dir() -> Option<PathBuf> {
 
 pub fn path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(APP_DIR).join("diffPrefs.json"))
+}
+
+/// 自动 Fetch 的间隔，关着时为 None。设置框还在正式版里，这里只读它存的文件。
+pub fn auto_fetch_interval() -> Option<Duration> {
+    let path = config_dir()?.join(APP_DIR).join("settings.json");
+    let settings = app_settings::load_from(&path);
+    settings
+        .auto_fetch
+        .then(|| Duration::from_secs(u64::from(settings.auto_fetch_minutes) * 60))
 }
 
 pub fn load(path: Option<&Path>) -> DiffPrefs {

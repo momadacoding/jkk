@@ -205,6 +205,53 @@ pub fn push(path: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// 强推之前：确认 [`push`] 只会推 `branch` 到它的上游，不会推到别处、也不会捎带别的分支。
+///
+/// 有上游时 `push` 跑的是不带目标的 `git push`，推到哪由配置说了算（实测 git 2.51.2，2026-12-26：
+/// `remote.pushDefault` 会推到另一个远程，`push.default=matching` 会把所有同名分支一起强推）。
+/// 确认框写的是上游，对不上就不能推。
+pub fn check_force_push_target(path: &str, branch: &str) -> Result<()> {
+    crate::vcs::require_capability(path, "git 远程", |c| c.remotes)?;
+    let config = git2::Repository::open(path)?.config()?.snapshot()?;
+    let get = |key: &str| {
+        config
+            .get_string(key)
+            .ok()
+            .filter(|value| !value.is_empty())
+    };
+    let tracked = get(&format!("branch.{branch}.remote"));
+    let remote = tracked.as_deref().unwrap_or("origin");
+    let push_remote_key = format!("branch.{branch}.pushRemote");
+    let elsewhere = [push_remote_key.as_str(), "remote.pushDefault"]
+        .into_iter()
+        .find_map(|key| get(key).map(|to| (key, to)))
+        // 没有上游时 `push` 写明了推到 origin，这两项不起作用
+        .filter(|(_, to)| tracked.is_some() && to != remote);
+    let same_name = get(&format!("branch.{branch}.merge"))
+        .is_none_or(|merge| merge == format!("refs/heads/{branch}"));
+    let mode = get("push.default").map(|m| m.to_ascii_lowercase());
+    let refspec_key = format!("remote.{remote}.push");
+    let mirror_key = format!("remote.{remote}.mirror");
+
+    let why = if let Some((key, to)) = elsewhere {
+        format!("配置 {key} 会让它推到 {to}，而不是上游所在的 {remote}")
+    } else if get(&refspec_key).is_some() {
+        format!("配置 {refspec_key} 另外指定了推哪些分支、推到哪")
+    } else if config.get_bool(&mirror_key).unwrap_or(false) {
+        format!("配置 {mirror_key} 会把所有分支和 tag 一起推")
+    } else if tracked.is_some() && mode.as_deref() == Some("matching") {
+        "配置 push.default=matching 会把所有同名分支一起推".to_string()
+    } else if tracked.is_some() && mode.as_deref() == Some("current") && !same_name {
+        "配置 push.default=current 会推到远程的同名分支，而不是上游".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(GitError::new(
+        "push_target",
+        format!("{why}。强推会盖掉远程历史，请在命令行里写明远程和分支再推。"),
+    ))
+}
+
 /// 推 tag 用哪个远端。
 ///
 /// tag 不属于任何分支，没有「上游」可问，只能从仓库配置的远端里挑。

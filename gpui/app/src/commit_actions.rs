@@ -31,6 +31,8 @@ impl JkkWindow {
     /// 徽章用的 PR。要连一次网，读不到就不画，不打扰。
     pub fn load_prs(&mut self, path: String, cx: &mut Context<Self>) {
         let opened = self.opened;
+        self.prs_seq += 1;
+        let seq = self.prs_seq;
         let work = cx.background_executor().spawn(async move {
             let caps = vcs::backend_for(&path)?.capabilities();
             if caps.pull_requests {
@@ -42,7 +44,7 @@ impl JkkWindow {
         cx.spawn(async move |this, cx| {
             let Ok(prs) = work.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this.opened == opened {
+                if this.opened == opened && this.prs_seq == seq {
                     this.prs = Rc::new(PrIndex::new(prs));
                     let prs = this.prs.clone();
                     this.sidebar
@@ -73,7 +75,7 @@ impl JkkWindow {
         });
     }
 
-    fn ask_first(&self, confirm: Confirm, op: Op, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask_first(&self, confirm: Confirm, op: Op, window: &mut Window, cx: &mut Context<Self>) {
         let (this, opened) = (cx.weak_entity(), self.opened);
         let danger = confirm.warning.is_some();
         ask::confirm(confirm, danger, window, cx, move |_, cx| {
@@ -260,6 +262,37 @@ impl JkkWindow {
                 self.ask_merge(confirm, op, window, cx);
             }
         }
+    }
+
+    /// 会触发合并、但平时不用确认的：merge driver 没配好才问。
+    pub fn start_merge(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.repo_path() else { return };
+        // 双击的第二下
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        cx.notify();
+        let opened = self.opened;
+        let work = cx
+            .background_executor()
+            .spawn(async move { merge_risk(&check_merge_drivers(&path)) });
+        cx.spawn_in(window, async move |this, cx| {
+            let risk = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.opened != opened {
+                    return;
+                }
+                this.checking = false;
+                cx.notify();
+                match risk {
+                    None => this.start(op, cx),
+                    Some(_) if window.has_active_dialog(cx) => {}
+                    Some(risk) => this.ask_first(risk, op, window, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// 会触发合并的：先查 merge driver 配没配，没配的话一起写进确认框。

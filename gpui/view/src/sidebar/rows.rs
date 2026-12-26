@@ -261,6 +261,13 @@ impl Rows<'_> {
     }
 }
 
+/// 当前分支的 ref。游离 HEAD、还没有提交时没有。
+pub fn current_branch<'a>(info: &Info, refs: &'a [RefPointer]) -> Option<&'a RefPointer> {
+    let head = info.head.as_deref()?;
+    refs.iter()
+        .find(|r| r.kind == "branch" && short_ref_name(&r.name) == head)
+}
+
 fn ref_row(r: &RefPointer, kind: RowKind) -> Row {
     Row {
         key: r.name.clone(),

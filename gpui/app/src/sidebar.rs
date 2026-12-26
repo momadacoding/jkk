@@ -21,7 +21,7 @@ use jkk_view::sidebar::rows::{self, is_open, lit_keys, Fold, Folds, Info, Row, R
 
 use crate::ask::OpenMenu;
 use crate::checkout::Target;
-use crate::ops::Op;
+use crate::ops::{Op, StashRef};
 use crate::theme;
 
 const LINE: f32 = 24.;
@@ -31,6 +31,8 @@ pub enum SidebarEvent {
     Select(Rc<Row>),
     /// 不用再问什么，直接做
     Do(Op),
+    /// 会触发合并：先查 merge driver
+    Merge(Op),
     /// 要先填名字，或先确认
     Ask(Ask),
     /// 在这个窗口打开那个 worktree
@@ -169,6 +171,19 @@ impl Sidebar {
     /// 还没读到时为 None。
     pub fn capabilities(&self) -> Option<Capabilities> {
         self.info.as_ref().map(|i| i.capabilities)
+    }
+
+    /// 当前分支；游离 HEAD、还没读到时为 None。
+    pub fn head(&self) -> Option<String> {
+        self.info.as_ref()?.head.clone()
+    }
+
+    /// 当前分支领先、落后上游几个。
+    pub fn ahead_behind(&self) -> (usize, usize) {
+        let found = self.info.as_ref().zip(self.graph.as_ref());
+        found
+            .and_then(|(info, g)| rows::current_branch(info, &g.refs))
+            .map_or((0, 0), |r| (r.ahead.unwrap_or(0), r.behind.unwrap_or(0)))
     }
 
     pub fn stash(&self, hash: &str) -> Option<&StashEntry> {
@@ -400,6 +415,9 @@ impl Sidebar {
                             Action::Do(op) => {
                                 emit(&this, session, SidebarEvent::Do(op.clone()), cx);
                             }
+                            Action::Merge(op) => {
+                                emit(&this, session, SidebarEvent::Merge(op.clone()), cx);
+                            }
                             Action::Ask(ask) => {
                                 emit(&this, session, SidebarEvent::Ask(ask.clone()), cx);
                             }
@@ -426,6 +444,7 @@ fn emit(this: &WeakEntity<Sidebar>, session: u64, event: SidebarEvent, cx: &mut 
 enum Action {
     Copy(String),
     Do(Op),
+    Merge(Op),
     Ask(Ask),
     Open(String),
 }
@@ -493,6 +512,19 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
             item("Open in this window", *current, Action::Open(path.clone())),
             item("Copy path", false, Action::Copy(path.clone())),
         ],
+        RowKind::Stash { hash, message, .. } => {
+            let stash = StashRef {
+                hash: hash.clone(),
+                label: name,
+                message: message.clone(),
+            };
+            vec![
+                item("Apply", false, Action::Merge(Op::StashApply(stash.clone()))),
+                item("Pop", false, Action::Merge(Op::StashPop(stash.clone()))),
+                // 不确认：删完的提示条上能撤销
+                item("Drop", false, Action::Do(Op::StashDrop(stash))),
+            ]
+        }
         _ => Vec::new(),
     }
 }
@@ -548,7 +580,9 @@ fn tooltip(row: &Row) -> String {
         RowKind::Worktree { path, .. } => {
             format!("{path}\n单击定位到它的 HEAD · 双击在这个窗口打开 · 右键更多操作")
         }
-        RowKind::Stash { message, .. } => format!("{message}\n单击查看内容"),
+        RowKind::Stash { message, .. } => {
+            format!("{message}\n单击查看内容 · 右键更多操作")
+        }
         RowKind::Head { .. } | RowKind::Empty | RowKind::Error => name.clone(),
     }
 }
