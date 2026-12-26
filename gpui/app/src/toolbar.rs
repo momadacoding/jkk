@@ -45,7 +45,7 @@ impl JkkWindow {
             .flex_none()
             .flex()
             .items_center()
-            .gap_3()
+            .gap_2()
             .px_3()
             .bg(rgb(theme::TOOLBAR_BG))
             .border_b_1()
@@ -93,7 +93,8 @@ impl JkkWindow {
                         .rounded_sm()
                         .cursor_pointer()
                         .text_color(rgb(theme::WORKDIR))
-                        .hover(|s| s.bg(rgb(0x3a3d41)))
+                        .bg(rgb(0x3a3d41))
+                        .hover(|s| s.bg(rgb(0x45494e)))
                         .child(workdir_label(self.local.read(cx).count()))
                         .on_click(cx.listener(|this, _, _, cx| this.pick(WORKDIR_ID, cx))),
                 )
@@ -131,14 +132,15 @@ impl JkkWindow {
                     .id(action.label())
                     .flex_none()
                     .flex()
+                    .justify_center()
                     .gap(px(4.))
-                    .px_2()
+                    .px_3()
                     .py_1()
                     .rounded_sm()
                     // 数字出现、消失时后面的按钮不能挪位：双击 Pull 的第二下会落到 Push 上
                     .when(
                         matches!(action, ToolbarAction::Pull | ToolbarAction::Push),
-                        |d| d.min_w(px(72.)),
+                        |d| d.min_w(px(88.)),
                     )
                     .child(action.label())
                     .children(action.badge(ahead, behind).map(|n| {
@@ -149,10 +151,12 @@ impl JkkWindow {
                     .tooltip(move |window, cx| Tooltip::new(action.tooltip()).build(window, cx))
                     .map(|d| {
                         if off {
-                            return d.text_color(rgb(theme::META));
+                            // 底色淡一档：还看得出是按钮，也看得出现在点不了
+                            return d.bg(rgb(0x2d2f31)).text_color(rgb(theme::META));
                         }
                         d.cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x3a3d41)))
+                            .bg(rgb(0x3a3d41))
+                            .hover(|s| s.bg(rgb(0x45494e)))
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 this.on_toolbar(action, event.modifiers().control, window, cx);
                             }))
