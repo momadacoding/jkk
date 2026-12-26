@@ -457,3 +457,45 @@ fn force_push_overwrites_own_rewritten_commit() {
         "remote HEAD {pushed} != local {local}"
     );
 }
+
+/// 确认框写的是「推到上游」。配置会让 git 推到别处、或捎带别的分支时，都要拦下。
+#[test]
+fn force_push_target_must_be_the_upstream_alone() {
+    use app_lib::engine::remote::check_force_push_target as check;
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    let path = d.to_str().unwrap();
+    init(d);
+    // 本机的全局配置不该影响这条用例
+    run_git(d, &["config", "push.default", "simple"]);
+    // 没有上游：push 自己写明 origin 和分支，pushDefault 不起作用
+    run_git(d, &["config", "remote.pushDefault", "fork"]);
+    check(path, "main").unwrap();
+    run_git(d, &["config", "branch.main.remote", "origin"]);
+    run_git(d, &["config", "branch.main.merge", "refs/heads/main"]);
+    assert!(check(path, "main").is_err(), "remote.pushDefault");
+    // 分支自己的 pushRemote 优先，指回上游就没事
+    run_git(d, &["config", "branch.main.pushRemote", "origin"]);
+    check(path, "main").unwrap();
+    run_git(d, &["config", "branch.main.pushRemote", "fork"]);
+    assert!(check(path, "main").is_err(), "pushRemote");
+    run_git(d, &["config", "branch.main.pushRemote", "origin"]);
+
+    run_git(d, &["config", "push.default", "matching"]);
+    assert!(check(path, "main").is_err(), "matching");
+    run_git(d, &["config", "push.default", "current"]);
+    check(path, "main").unwrap();
+    run_git(d, &["config", "branch.main.merge", "refs/heads/other"]);
+    assert!(check(path, "main").is_err(), "current，上游不同名");
+    run_git(d, &["config", "push.default", "upstream"]);
+    check(path, "main").unwrap();
+
+    run_git(
+        d,
+        &["config", "remote.origin.push", "refs/heads/*:refs/heads/*"],
+    );
+    assert!(check(path, "main").is_err(), "remote.origin.push");
+    run_git(d, &["config", "--unset", "remote.origin.push"]);
+    run_git(d, &["config", "remote.origin.mirror", "true"]);
+    assert!(check(path, "main").is_err(), "mirror");
+}

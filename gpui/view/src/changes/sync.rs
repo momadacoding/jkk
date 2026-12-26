@@ -143,7 +143,7 @@ impl Sync {
 }
 
 /// 同一个目录可能写成 `C:\a` 或 `c:/a/`。误判成同一个只会多读一次。
-fn same_repo(a: &str, b: &str) -> bool {
+pub fn same_repo(a: &str, b: &str) -> bool {
     normalize(a) == normalize(b)
 }
 

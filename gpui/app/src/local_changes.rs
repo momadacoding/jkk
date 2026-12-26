@@ -231,6 +231,11 @@ impl LocalChanges {
         Some(loaded.status.unstaged.len() + loaded.status.staged.len())
     }
 
+    /// 正在暂存、提交，或别处正在写。
+    pub fn busy(&self) -> bool {
+        self.sync.busy()
+    }
+
     /// 别处要写这个仓库（检出）：和暂存、提交共用一把锁。正忙时返回 None。
     pub fn begin_outside_write(&mut self, cx: &mut Context<Self>) -> Option<Write> {
         let ticket = self.sync.begin_write(None);

@@ -25,6 +25,7 @@ mod sidebar;
 #[cfg(test)]
 mod test_repo;
 mod text;
+mod toolbar;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -40,6 +41,7 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
+use jkk_core::engine::auto_fetch::AutoFetchStatus;
 use jkk_core::engine::graph;
 use jkk_view::commit::detail::workdir_label;
 use jkk_view::graph::keep_scroll::kept_scroll;
@@ -52,7 +54,7 @@ use jkk_view::refs::prs::PrIndex;
 use jkk_view::sidebar::rows::{Row, RowKind};
 use jkk_view::sidebar::stash_label::stash_commit;
 use local_changes::LocalChanges;
-use ops::Op;
+use ops::{Offer, Running};
 use sidebar::{Sidebar, SidebarEvent};
 
 /// 配色与字体，取自 Tauri 版 `src/styles.css`（深色主题）。
@@ -130,12 +132,21 @@ struct JkkWindow {
     /// 侧边栏的宽度
     side_split: Entity<ResizableState>,
     notice: Option<Notice>,
-    /// 正在做的操作，带编号
-    running: Vec<(u64, Op)>,
+    /// 正在做的操作。换仓库也留着，换回来还看得到、停得掉
+    running: Vec<Running>,
+    /// 还能撤销、还能再试的，各占一行，别的提示冲不掉
+    offers: Vec<Offer>,
     op_seq: u64,
+    /// 点了还没真正开始：在查合并风险，或在算强推会丢什么
+    checking: bool,
+    auto_fetch: Option<AutoFetchStatus>,
+    /// 后台自动 Fetch 的计时
+    _auto_fetch: Option<Task<()>>,
     /// 第几次打开仓库。迟到的结果靠它认出是不是上一个仓库的
     opened: u64,
     prs: Rc<PrIndex>,
+    /// 第几次读 PR。先发的可能后到
+    prs_seq: u64,
     /// 提交行上的右键菜单
     menu: OpenMenu,
     /// 检出后要跟过去、但图上还没有的提交
@@ -183,9 +194,14 @@ impl JkkWindow {
             side_split: cx.new(|_| ResizableState::default()),
             notice: None,
             running: Vec::new(),
+            offers: Vec::new(),
             op_seq: 0,
+            checking: false,
+            auto_fetch: None,
+            _auto_fetch: None,
             opened: 0,
             prs: Rc::default(),
+            prs_seq: 0,
             menu: OpenMenu::default(),
             follow: None,
             nudge: None,
@@ -230,7 +246,10 @@ impl JkkWindow {
         self.refresh_error = None;
         self.watch_problem = None;
         self.notice = None;
-        self.running.clear();
+        self.offers.clear();
+        self.checking = false;
+        self.auto_fetch = None;
+        self._auto_fetch = None;
         self.opened += 1;
         self.prs = Rc::default();
         self.menu.closed();
@@ -255,6 +274,7 @@ impl JkkWindow {
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_repo(Some(path.clone()), cx));
         self.load_prs(path.clone(), cx);
+        self.watch_remote(path.clone(), cx);
         // 先开监听再读：读的过程中有变化多半会再读一遍。监听要一小会儿才挂好，
         // 恰好落在那之前、又在读完之后的变化要等下一次才看得到
         let changes = Changes::watch(&path);
@@ -396,6 +416,7 @@ impl JkkWindow {
         match event {
             SidebarEvent::Select(row) => self.show_row(row, cx),
             SidebarEvent::Do(op) => self.start(op.clone(), cx),
+            SidebarEvent::Merge(op) => self.start_merge(op.clone(), window, cx),
             SidebarEvent::Ask(ask) => self.ask(ask, window, cx),
             SidebarEvent::OpenWorktree(path) => {
                 let dir = PathBuf::from(path);
@@ -514,84 +535,60 @@ impl JkkWindow {
         cx.notify();
     }
 
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let repo_text: SharedString = match &self.repo {
-            Some(p) => p.display().to_string().into(),
-            None => "未打开仓库".into(),
-        };
-        let problem = match &self.refresh_error {
-            Some(e) => Some(format!("刷新失败，显示的是之前的内容：{e}")),
-            None => self.watch_problem.clone(),
-        };
-        div()
-            .h(px(36.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .bg(rgb(theme::TOOLBAR_BG))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .child(
-                div()
-                    .id("open-repo")
-                    .px_3()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(0x3a3d41))
-                    .hover(|s| s.bg(rgb(0x45494e)))
-                    .cursor_pointer()
-                    .child("打开…")
-                    .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(theme::META))
-                    .child(repo_text),
-            )
-            .children(self.doing().map(|text| {
+    /// 能撤销、能再试的，一条一行。
+    fn offer_rows(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let head = self.sidebar.read(cx).head();
+        self.offers
+            .iter()
+            .enumerate()
+            .map(|(ix, offer)| {
+                let (redo, gone) = (offer.op.clone(), offer.op.clone());
                 div()
                     .flex_none()
-                    .max_w(relative(0.4))
-                    .truncate()
-                    .text_color(rgb(theme::META))
-                    .child(text)
-            }))
-            // 停在没有提交的分支上时，图里没有工作区那一行，从这里进
-            .when(matches!(self.load, Load::Loaded(_)), |d| {
-                d.child(
-                    div()
-                        .id("open-local")
-                        .flex_none()
-                        .px_3()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_color(rgb(theme::WORKDIR))
-                        .hover(|s| s.bg(rgb(0x3a3d41)))
-                        .child(workdir_label(self.local.read(cx).count()))
-                        .on_click(cx.listener(|this, _, _, cx| this.pick(WORKDIR_ID, cx))),
-                )
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px_3()
+                    .py(px(4.))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(offer.text(head.as_deref())),
+                    )
+                    .child(
+                        div()
+                            .id(("offer", ix))
+                            .flex_none()
+                            .px(px(8.))
+                            .rounded_sm()
+                            .bg(rgb(0x3a3d41))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x45494e)))
+                            .child(offer.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start(redo.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("offer-close", ix))
+                            .flex_none()
+                            .px(px(4.))
+                            .cursor_pointer()
+                            .text_color(rgb(theme::META))
+                            .hover(|s| s.text_color(rgb(0xffffff)))
+                            .child("关闭")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.offers.retain(|o| o.op != gone);
+                                cx.notify();
+                            })),
+                    )
             })
-            .children(problem.map(|text| {
-                let text = SharedString::from(text);
-                let tip = text.clone();
-                div()
-                    .id("problem")
-                    .flex_shrink(1.)
-                    .min_w_0()
-                    .max_w(relative(0.6))
-                    .truncate()
-                    .text_color(rgb(theme::ERROR))
-                    .child(text)
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                    })
-            }))
+            .collect()
     }
 
     fn notice_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -974,6 +971,7 @@ impl Render for JkkWindow {
                                         .flex()
                                         .flex_col()
                                         .children(notice.take())
+                                        .children(self.offer_rows(cx))
                                         .child(div().flex_1().min_h_0().child(main)),
                                 ),
                             ),
