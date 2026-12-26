@@ -803,7 +803,7 @@ impl Render for LocalChanges {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.drag = None),
             )
-            // 拖到提交图上再松开，也得结束拖动
+            // 拖到这一页外面再松开，也得结束拖动
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.drag = None),

@@ -20,6 +20,7 @@ mod fatal;
 mod holders;
 mod local_changes;
 mod ops;
+mod pages;
 mod paint;
 mod prefs_file;
 mod prepare;
@@ -51,12 +52,13 @@ use jkk_view::graph::lane_branch::format_lane_branch;
 use jkk_view::graph::model::{GraphModel, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, lane_tint};
 use jkk_view::graph::ref_pills::{build_ref_pills, gone_upstream_tooltip};
-use jkk_view::graph::workdir::{is_unborn_head, unborn_graph_hint, GraphState, WORKDIR_ID};
+use jkk_view::graph::workdir::{is_unborn_head, unborn_graph_hint, GraphState};
 use jkk_view::refs::prs::PrIndex;
 use jkk_view::sidebar::rows::{Row, RowKind};
 use jkk_view::sidebar::stash_label::stash_commit;
 use local_changes::LocalChanges;
 use ops::{Offer, Running};
+use pages::Page;
 use sidebar::{Sidebar, SidebarEvent};
 
 /// 配色与字体，取自 Tauri 版 `src/styles.css`（深色主题）。
@@ -159,7 +161,8 @@ struct JkkWindow {
     load: Load,
     scroll: UniformListScrollHandle,
     tz: TimeZone,
-    /// 选中的提交；工作区那一行是 `WORKDIR_ID`
+    page: Page,
+    /// 选中的提交。去看工作区的改动时也留着，回到提交图还在
     selected: Option<String>,
     detail: Entity<DetailView>,
     local: Entity<LocalChanges>,
@@ -222,6 +225,7 @@ impl JkkWindow {
             load: Load::Idle,
             scroll: UniformListScrollHandle::new(),
             tz,
+            page: Page::Commits,
             selected: None,
             detail,
             local,
@@ -277,6 +281,7 @@ impl JkkWindow {
     fn start_load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.repo = Some(path.clone());
         self.scroll = UniformListScrollHandle::new();
+        self.show_page(Page::Commits, cx);
         self.selected = None;
         self.refresh_error = None;
         self.watch_problem = None;
@@ -303,7 +308,6 @@ impl JkkWindow {
         };
         self.load = Load::Loading;
         self.local.update(cx, |local, cx| {
-            local.set_visible(false, cx);
             local.set_repo(Some(path.clone()), window, cx);
         });
         self.sidebar
@@ -388,7 +392,7 @@ impl JkkWindow {
             offset.y = px(-top);
             list.set_offset(offset);
         }
-        if let Some(id) = self.selected.as_ref().filter(|id| *id != WORKDIR_ID) {
+        if let Some(id) = &self.selected {
             // 提交本身不会变，不重读；变的是它在哪条分支上。
             // 不在图上了（被改写、分支删了、挤出条数上限）就收起详情
             if model.commits.iter().any(|c| &c.id == id) {
@@ -397,7 +401,6 @@ impl JkkWindow {
                     .update(cx, |detail, cx| detail.set_branch(branch, cx));
             }
         }
-        let empty = model.commits.is_empty();
         let model = Rc::new(model);
         self.load = Load::Loaded(model.clone());
         self.sidebar
@@ -409,10 +412,6 @@ impl JkkWindow {
                 self.follow = Some(head);
             }
         }
-        // 空仓库的图上没有任何一行可点
-        if empty && self.selected.is_none() {
-            self.show_local(cx);
-        }
     }
 
     /// 选中的提交不在图上、也不是 stash 了：收起详情。
@@ -420,9 +419,8 @@ impl JkkWindow {
         let (Some(id), Load::Loaded(model)) = (&self.selected, &self.load) else {
             return;
         };
-        let there = id == WORKDIR_ID
-            || model.commits.iter().any(|c| &c.id == id)
-            || self.sidebar.read(cx).may_have_stash(id);
+        let there =
+            model.commits.iter().any(|c| &c.id == id) || self.sidebar.read(cx).may_have_stash(id);
         if !there {
             self.selected = None;
             self.detail.update(cx, |detail, cx| detail.deselect(cx));
@@ -470,6 +468,12 @@ impl JkkWindow {
     fn show_row(&mut self, row: &Row, cx: &mut Context<Self>) {
         self.drop_passing_notice(cx);
         self.follow = None;
+        if !matches!(
+            row.kind,
+            RowKind::Head { .. } | RowKind::Empty | RowKind::Error
+        ) {
+            self.show_page(Page::Commits, cx);
+        }
         let hash = match &row.kind {
             RowKind::Branch { hash, .. } | RowKind::Remote { hash } | RowKind::Tag { hash } => hash,
             // 还没有提交的 worktree：图上本来就没有它，不是错误
@@ -496,6 +500,7 @@ impl JkkWindow {
         let Some(ix) = model.commits.iter().position(|c| c.id == id) else {
             return false;
         };
+        self.show_page(Page::Commits, cx);
         self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
         self.select(id, cx);
         cx.notify();
@@ -504,12 +509,11 @@ impl JkkWindow {
 
     fn show_stash(&mut self, hash: &str, cx: &mut Context<Self>) {
         let commit = self.sidebar.read(cx).stash(hash).map(stash_commit);
-        let (Some(commit), Some(repo)) = (commit, self.repo.as_ref().and_then(|p| p.to_str()))
-        else {
+        let (Some(commit), Some(repo)) = (commit, self.repo_path()) else {
             return;
         };
         if self.selected.as_deref() != Some(hash) {
-            self.show_commit(repo.to_string(), commit, None, cx);
+            self.show_commit(repo, commit, None, cx);
         }
     }
 
@@ -518,18 +522,7 @@ impl JkkWindow {
         self.sidebar.update(cx, |sidebar, cx| sidebar.unlight(cx));
         self.drop_passing_notice(cx);
         self.follow = None;
-        if id == WORKDIR_ID {
-            self.show_local(cx);
-        } else {
-            self.select(id, cx);
-        }
-    }
-
-    fn show_local(&mut self, cx: &mut Context<Self>) {
-        self.selected = Some(WORKDIR_ID.to_string());
-        self.local
-            .update(cx, |local, cx| local.set_visible(true, cx));
-        cx.notify();
+        self.select(id, cx);
     }
 
     /// 按 id 选，不按行号：点下去到处理之间图可能刚刷新过，同一行已经是别的提交。
@@ -546,10 +539,6 @@ impl JkkWindow {
         if self.selected.as_deref() == Some(commit.id.as_str()) {
             return;
         }
-        if commit.id == WORKDIR_ID {
-            self.show_local(cx);
-            return;
-        }
         let (commit, repo) = (commit.clone(), repo.to_string());
         let branch = model.lane_branches.get(&commit.id).map(format_lane_branch);
         self.show_commit(repo, commit, branch, cx);
@@ -563,8 +552,6 @@ impl JkkWindow {
         cx: &mut Context<Self>,
     ) {
         self.selected = Some(commit.id.clone());
-        self.local
-            .update(cx, |local, cx| local.set_visible(false, cx));
         self.detail
             .update(cx, |detail, cx| detail.show(repo, commit, branch, cx));
         cx.notify();
@@ -679,11 +666,10 @@ impl JkkWindow {
             None => ix.to_string().into(),
         };
         let is_workdir = ix == 0 && model.head.is_some();
-        let selected = match model.commits.get(ix) {
-            Some(_) if is_workdir => self.selected.as_deref() == Some(WORKDIR_ID),
-            Some(c) => self.selected.as_deref() == Some(c.id.as_str()),
-            None => false,
-        };
+        let selected = model
+            .commits
+            .get(ix)
+            .is_some_and(|c| self.selected.as_deref() == Some(c.id.as_str()));
         let colors = row_colors(selected);
         let base = div()
             // 用提交 id 认行：按下到松开之间刷新了，也不会把点击算到新来的提交头上
@@ -702,7 +688,7 @@ impl JkkWindow {
         if is_workdir {
             return base
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| this.pick(WORKDIR_ID, cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.go_to(Page::Changes, cx)))
                 .child(
                     div()
                         .text_color(rgb(theme::WORKDIR))
@@ -962,29 +948,29 @@ impl Render for JkkWindow {
                 };
                 let model = model.clone();
                 // v_resizable 的面板是横向 flex，图要自己撑满宽高
-                let graph = div().size_full().flex().flex_col().child(
-                    if unborn_graph_hint(state).is_some() {
-                        // 共用的那句提示说的是正式版的布局，这里工作区在下方
-                        centered("还没有提交。下面是工作区的改动", theme::META)
-                    } else {
-                        self.graph(&model, cx)
-                    },
-                );
-                let below = if self.selected.as_deref() == Some(WORKDIR_ID) {
-                    self.local.clone().into_any_element()
-                } else {
-                    self.detail.clone().into_any_element()
+                let graph =
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(match unborn_graph_hint(state) {
+                            Some(hint) => centered(hint, theme::META),
+                            None => self.graph(&model, cx),
+                        });
+                let main = match self.page {
+                    Page::Changes => self.local.clone().into_any_element(),
+                    Page::Commits => v_resizable("main")
+                        .with_state(&self.split)
+                        .child(resizable_panel().child(graph))
+                        .child(
+                            resizable_panel()
+                                .size(px(380.))
+                                .size_range(px(120.)..px(1600.))
+                                .fixed()
+                                .child(self.detail.clone()),
+                        )
+                        .into_any_element(),
                 };
-                let main = v_resizable("main")
-                    .with_state(&self.split)
-                    .child(resizable_panel().child(graph))
-                    .child(
-                        resizable_panel()
-                            .size(px(380.))
-                            .size_range(px(120.)..px(1600.))
-                            .fixed()
-                            .child(below),
-                    );
                 div()
                     .flex_1()
                     .min_h_0()
@@ -996,7 +982,19 @@ impl Render for JkkWindow {
                                     .size(px(260.))
                                     .size_range(px(160.)..px(600.))
                                     .fixed()
-                                    .child(self.sidebar.clone()),
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .flex()
+                                            .flex_col()
+                                            .child(self.nav(cx))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_h_0()
+                                                    .child(self.sidebar.clone()),
+                                            ),
+                                    ),
                             )
                             // 提示条只占右边：侧边栏跟着上下移的话，双击的第二下会落到别的行
                             .child(

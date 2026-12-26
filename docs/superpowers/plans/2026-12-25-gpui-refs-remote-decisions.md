@@ -14,6 +14,7 @@
 | 6 工具栏 | 完成 | `gpui/view/src/remote/`、`gpui/app/src/toolbar.rs` | 见 Task 6、7 |
 | 7 stash 分区的写操作 | 完成 | `gpui/app/src/{ops,sidebar}.rs` | 见 Task 6、7 |
 | 8 worktree 新建与删除 | 完成 | `gpui/view/src/worktree/`、`gpui/app/src/{delete_worktree,holders}.rs`；引擎让 `.worktrees/` 自己忽略自己，新增 `worktree_delete_info` | 见 Task 8 |
+| 计划外：Local Changes 独立成页 | 待用户验收 | `gpui/app/src/pages.rs` | 见「计划外」 |
 | 9 冲突 | 未开始 | | |
 | 10 命令面板 | 未开始 | | |
 
@@ -143,3 +144,16 @@
 - **与正式版不同**：行上没有悬停的删除按钮，在右键菜单里；「关掉标签页再试」改成「等正在做的操作做完」，这个窗口没有标签页。
 - **留给阶段 5**：启动时清理回收站（`prune_trash_background`）GPUI 还没接，现在只在删除之后清。
 - **独立 review**（PR 5）：必修 1 条、建议 6 条，全部改了。必修是浅克隆里从别的 worktree 打开时，会丢的提交会少报。
+
+### 计划外：Local Changes 独立成页
+
+用户要求：点「No changes」那一行，应该直接到改动页，不该还留在提交图上。计划里没有这一项，单独一个 PR，排在冲突（Task 9）前面，冲突文件的入口也要用这一页。
+
+- **侧边栏顶部加「Local Changes」和「All Commits」**，照正式版。工作区那一行、工具栏右侧的改动数按钮也进同一页。
+- **「在哪一页」和「选中哪个提交」分开记**（`pages.rs` 的 `Page`）。原来共用 `selected`，去看一眼改动，选中的提交就没了；现在回来还在，侧边栏里亮着的那行也还在，同正式版。
+- **点分支、tag、worktree、stash 会回到提交图**，同正式版。
+- **HEAD 移动后跟过去**只在提交图这一页发生，正在看改动时不打断（原有规则）。自己点着换页时，还没跟到的也不再跟。
+- **空仓库停在提交图这一页**，用共用的那句提示指到左侧；原来直接显示改动，是因为图上没有一行可点，现在有入口了。
+- **换仓库、换 worktree 回到提交图**。
+- **没有自动用例**：改的都是窗口里的切换，GPUI 这边没有窗口测试，靠真窗口验。
+- **独立 review**：没有必修；建议 5 条，全部改了。
