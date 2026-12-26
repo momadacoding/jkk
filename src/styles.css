@@ -530,12 +530,8 @@ body {
   cursor: pointer;
 }
 
-/* 选中的分支头由这个提交合进主干。用描边而不是只换底色：选中、搜索命中都已经占着底色 */
-.commit-row.merge-target {
-  background: rgba(186, 104, 200, 0.2);
-  box-shadow: inset 0 0 0 1px rgba(206, 147, 216, 0.8);
-}
-
+/* 选中的分支头由这个提交合进主干。只加标签、不动整行的底色和描边：
+   整行高亮表示「选中」，这一行也亮起来就分不清点的是哪一行 */
 .merge-target-badge {
   flex: none;
   padding: 1px 7px;

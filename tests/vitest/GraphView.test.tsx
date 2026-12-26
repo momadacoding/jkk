@@ -3,6 +3,7 @@
 // 侧边栏单击分支 / tag / worktree 要把 graph 定位到目标提交。
 // 回归：目标就是当前选中的提交（打开仓库时默认选中 HEAD）时，滚走之后再点同一个分支，
 // selectedId 没变，定位 effect 不重跑，图停在原地（2026-11-01 用户报告，Fork 会重新定位）。
+import { readFileSync } from 'node:fs'
 import { act, fireEvent, render } from '@testing-library/react'
 import { useRef, useState } from 'react'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -723,6 +724,25 @@ describe('GraphView 合并点', () => {
     expect(rows[0].textContent).toContain('合并点')
     expect(container.querySelector('.graph-merge-jump')).toBeNull()
     expect(onSelect).not.toHaveBeenCalled()
+  })
+
+  it('合并点那一行只有标签，底色和描边与普通行一样：整行高亮只留给选中的行', () => {
+    const style = document.createElement('style')
+    style.textContent = readFileSync('src/styles.css', 'utf8')
+    document.head.append(style)
+    try {
+      const { container, el } = show('tip')
+      fireEvent.click(container.querySelector('.graph-merge-jump') as HTMLButtonElement)
+      fireEvent.scroll(el)
+      const look = (id: string) => {
+        const { background, boxShadow } = getComputedStyle(container.querySelector(`.commit-row[data-id="${id}"]`)!)
+        return { background, boxShadow }
+      }
+      expect(container.querySelector('[data-id="c5"] .merge-target-badge')).not.toBeNull()
+      expect(look('c5')).toEqual(look('c6'))
+    } finally {
+      style.remove()
+    }
   })
 
   it('改选别的提交，标记和按钮都消失', () => {
