@@ -745,6 +745,24 @@ describe('GraphView 合并点', () => {
     }
   })
 
+  it('选中行与悬停行的底色不同：鼠标移到别的行时仍看得出点的是哪一行', () => {
+    const style = document.createElement('style')
+    style.textContent = readFileSync('src/styles.css', 'utf8')
+    document.head.append(style)
+    try {
+      // jsdom 触发不了 :hover，直接从样式表里取两条规则的底色来比
+      const backgroundOf = (selector: string) => Array.from(style.sheet!.cssRules)
+        .filter((r): r is CSSStyleRule => 'selectorText' in r)
+        .filter((r) => r.selectorText.split(',').some((s) => s.trim() === selector))
+        .map((r) => r.style.background).filter(Boolean).at(-1)
+      expect(backgroundOf('.commit-row:hover')).toBeTruthy()
+      expect(backgroundOf('.commit-row.selected')).toBeTruthy()
+      expect(backgroundOf('.commit-row.selected')).not.toBe(backgroundOf('.commit-row:hover'))
+    } finally {
+      style.remove()
+    }
+  })
+
   it('改选别的提交，标记和按钮都消失', () => {
     const { container, select } = show('tip')
     select('c4')

@@ -569,9 +569,22 @@ body {
   box-sizing: border-box;
 }
 
-.commit-row:hover,
-.commit-row.selected {
+.commit-row:hover {
   background: var(--selected-bg);
+}
+
+/* 选中用蓝底（与 .changes-file.selected 同色），不和悬停共用淡灰：鼠标移到别的行时
+   两行一样灰，看不出点的是哪一行。半透明是为了不盖过分支标签和图上的线。
+   必须排在 :hover 之后：两条优先级相同，选中行被悬停时要保持蓝底 */
+.commit-row.selected {
+  background: rgba(58, 110, 165, 0.55);
+}
+
+/* 原来的灰字在蓝底上看不清 */
+.commit-row.selected .commit-author,
+.commit-row.selected .commit-hash,
+.commit-row.selected .commit-date {
+  color: #c8d6e8;
 }
 
 /* HEAD 所在行整行加粗，替代一个专门的 HEAD 标签 */
