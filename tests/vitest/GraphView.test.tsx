@@ -3,14 +3,18 @@
 // 侧边栏单击分支 / tag / worktree 要把 graph 定位到目标提交。
 // 回归：目标就是当前选中的提交（打开仓库时默认选中 HEAD）时，滚走之后再点同一个分支，
 // selectedId 没变，定位 effect 不重跑，图停在原地（2026-11-01 用户报告，Fork 会重新定位）。
+import { readFileSync } from 'node:fs'
 import { act, fireEvent, render } from '@testing-library/react'
 import { useRef, useState } from 'react'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { CommitRow } from '@/components/CommitRow'
 import { GraphView } from '@/components/GraphView'
 import { useFocusTrap } from '@/components/useFocusTrap'
 import { ALL_CAPABILITIES } from '@/engine/capabilities'
 import type { PathLookup } from '@/engine/commitSearch'
+import type { LayoutNode } from '@/engine/graphTypes'
 import type { CommitNode, PullRequest, RefPointer } from '@/engine/types'
+import { WORKDIR_ID } from '@/engine/workdir'
 
 // jsdom 没有 ResizeObserver。记下回调，测试里手动触发，模拟标签从隐藏变为可见。
 const resizeCallbacks = new Set<() => void>()
@@ -711,7 +715,7 @@ describe('GraphView 合并点', () => {
     return { ...view, el, onSelect, select: (id: string) => view.rerender(element(id)) }
   }
 
-  it('选中已合并的分支头：合并点在屏幕外时给跳转按钮，点了滚过去并高亮，选中不变', () => {
+  it('选中已合并的分支头：合并点在屏幕外时给跳转按钮，点了滚过去、那一行带标签，选中不变', () => {
     const { container, el, onSelect } = show('tip')
     const jump = container.querySelector('.graph-merge-jump.above') as HTMLButtonElement
     expect(jump.title).toContain('feat/x 在这个提交合进了 master（PR #7）')
@@ -723,6 +727,73 @@ describe('GraphView 合并点', () => {
     expect(rows[0].textContent).toContain('合并点')
     expect(container.querySelector('.graph-merge-jump')).toBeNull()
     expect(onSelect).not.toHaveBeenCalled()
+  })
+
+  it('合并点那一行只有标签，底色和描边与普通行一样：整行高亮只留给选中的行', () => {
+    const style = document.createElement('style')
+    style.textContent = readFileSync('src/styles.css', 'utf8')
+    document.head.append(style)
+    try {
+      const { container, el } = show('tip')
+      fireEvent.click(container.querySelector('.graph-merge-jump') as HTMLButtonElement)
+      fireEvent.scroll(el)
+      const look = (id: string) => {
+        const { background, boxShadow } = getComputedStyle(container.querySelector(`.commit-row[data-id="${id}"]`)!)
+        return { background, boxShadow }
+      }
+      expect(container.querySelector('[data-id="c5"] .merge-target-badge')).not.toBeNull()
+      expect(look('c5')).toEqual(look('c6'))
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('选中行与悬停行的底色不同：鼠标移到别的行时仍看得出点的是哪一行', () => {
+    const style = document.createElement('style')
+    style.textContent = readFileSync('src/styles.css', 'utf8')
+    document.head.append(style)
+    try {
+      // jsdom 触发不了 :hover，直接从样式表里取两条规则的底色来比
+      const rules = Array.from(style.sheet!.cssRules)
+      const find = (selector: string) => {
+        const index = rules.findIndex((r) => 'selectorText' in r && (r as CSSStyleRule).selectorText
+          .split(',').some((s) => s.trim() === selector))
+        expect(index, selector).toBeGreaterThanOrEqual(0)
+        return { index, background: (rules[index] as CSSStyleRule).style.background }
+      }
+      const hover = find('.commit-row:hover')
+      const selected = find('.commit-row.selected')
+      expect(hover.background).toBeTruthy()
+      expect(selected.background).toBeTruthy()
+      expect(selected.background).not.toBe(hover.background)
+      // 两条优先级相同，排在后面的赢：选中行被悬停时也要保持选中的底色
+      expect(selected.index).toBeGreaterThan(hover.index)
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('选中工作区那一行时，「Commit Changes」的字也调亮', () => {
+    const style = document.createElement('style')
+    style.textContent = readFileSync('src/styles.css', 'utf8')
+    document.head.append(style)
+    try {
+      const metaColor = (selected: boolean) => {
+        const { container, unmount } = render(
+          <CommitRow
+            node={{ commit: { id: WORKDIR_ID } } as LayoutNode} refs={[]} prByBranch={new Map()} prsByHead={new Map()}
+            selected={selected} layoutWidth={0} laneColor="" changeCount={1} isHead={false}
+          />,
+        )
+        const color = getComputedStyle(container.querySelector('.commit-meta')!).color
+        unmount()
+        return color
+      }
+      expect(metaColor(true)).toBe('rgb(200, 214, 232)')
+      expect(metaColor(false)).not.toBe(metaColor(true))
+    } finally {
+      style.remove()
+    }
   })
 
   it('改选别的提交，标记和按钮都消失', () => {
