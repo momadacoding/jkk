@@ -12,13 +12,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jkk_core::engine::stash::{self, StashEntry};
 use jkk_core::engine::{repo, svn_follow, worktree};
-use jkk_core::vcs::{self, RepoKind};
+use jkk_core::vcs::{self, Capabilities, RepoKind};
 use jkk_view::changes::sync::{Landed, Sync};
 use jkk_view::graph::model::GraphModel;
 use jkk_view::graph::ref_pills::gone_upstream_tooltip;
+use jkk_view::refs::prs::{Badge, PrIndex, Variant};
 use jkk_view::sidebar::rows::{self, is_open, lit_keys, Fold, Folds, Info, Row, RowKind};
 
+use crate::ask::OpenMenu;
 use crate::checkout::Target;
+use crate::ops::Op;
 use crate::theme;
 
 const LINE: f32 = 24.;
@@ -26,9 +29,21 @@ const LINE: f32 = 24.;
 pub enum SidebarEvent {
     /// 单击：在图上定位，或看 stash 的内容。不动仓库
     Select(Rc<Row>),
-    Checkout(Target),
+    /// 不用再问什么，直接做
+    Do(Op),
+    /// 要先填名字，或先确认
+    Ask(Ask),
     /// 在这个窗口打开那个 worktree
     OpenWorktree(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    /// 从哪条本地分支开；None 是当前 HEAD
+    NewBranch(Option<String>),
+    Rename(String),
+    Delete(String),
+    DeleteRemote(String),
 }
 
 pub struct Sidebar {
@@ -45,8 +60,8 @@ pub struct Sidebar {
     /// 上一次单击的行。两次点击之间列表可能刷新过，双击要确认点的是同一行
     last_click: Option<String>,
     scroll: UniformListScrollHandle,
-    /// 开着的右键菜单。这时不出悬停提示，否则会盖在菜单上
-    menu: Option<(WeakEntity<PopupMenu>, Subscription)>,
+    menu: OpenMenu,
+    prs: Rc<PrIndex>,
 }
 
 impl EventEmitter<SidebarEvent> for Sidebar {}
@@ -88,7 +103,8 @@ impl Sidebar {
             lit: Vec::new(),
             last_click: None,
             scroll: UniformListScrollHandle::new(),
-            menu: None,
+            menu: OpenMenu::default(),
+            prs: Rc::default(),
         }
     }
 
@@ -99,6 +115,7 @@ impl Sidebar {
         self.graph = None;
         self.lit.clear();
         self.last_click = None;
+        self.prs = Rc::default();
         self.scroll = UniformListScrollHandle::new();
         self.rebuild(cx);
         self.refresh(cx);
@@ -142,6 +159,16 @@ impl Sidebar {
             });
         })
         .detach();
+    }
+
+    pub fn set_prs(&mut self, prs: Rc<PrIndex>, cx: &mut Context<Self>) {
+        self.prs = prs;
+        cx.notify();
+    }
+
+    /// 还没读到时为 None。
+    pub fn capabilities(&self) -> Option<Capabilities> {
+        self.info.as_ref().map(|i| i.capabilities)
     }
 
     pub fn stash(&self, hash: &str) -> Option<&StashEntry> {
@@ -269,6 +296,26 @@ impl Sidebar {
                     )
                     .child(name)
                     .children(count.map(small))
+                    .when(fold == Fold::Branches, |d| {
+                        d.child(
+                            div()
+                                .id("new-branch")
+                                .ml_auto()
+                                .px(px(6.))
+                                .text_color(rgb(theme::META))
+                                .hover(|s| s.text_color(rgb(0xffffff)))
+                                .child("+")
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("从当前位置新建分支").build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    // 不拦的话，这一下还会把分区收起来
+                                    cx.stop_propagation();
+                                    this.last_click = None;
+                                    cx.emit(SidebarEvent::Ask(Ask::NewBranch(None)));
+                                })),
+                        )
+                    })
                     .into_any_element(),
             );
         }
@@ -278,7 +325,16 @@ impl Sidebar {
             RowKind::Branch { current: true, .. } | RowKind::Worktree { current: true, .. }
         );
         let grouped = matches!(row.kind, RowKind::Branch { .. } | RowKind::Remote { .. });
-        let tip = SharedString::from(tooltip(&row));
+        let pr = match &row.kind {
+            RowKind::Branch { hash, .. } => self.prs.badge(&row.key, hash),
+            _ => None,
+        };
+        let mut tip = tooltip(&row);
+        if let Some(pr) = &pr {
+            tip.push_str("\n\n");
+            tip.push_str(&pr.tooltip);
+        }
+        let tip = SharedString::from(tip);
         let el = base
             .pl(px(if grouped { 22. } else { 14. }))
             .map(|d| {
@@ -300,8 +356,9 @@ impl Sidebar {
             .child(name.when(current, |d| {
                 d.font_weight(FontWeight::BOLD).text_color(rgb(0xffffff))
             }))
+            .children(pr.as_ref().map(pr_badge))
             .children(badges(&row))
-            .when(!self.menu_open(), |d| {
+            .when(!self.menu.is_open(), |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             });
         let items = menu_items(&row);
@@ -312,19 +369,12 @@ impl Sidebar {
         Some(el.context_menu(menu).into_any_element())
     }
 
-    /// 那一行刷新没了时菜单跟着消失，不会通知，所以还要看它在不在。
-    fn menu_open(&self) -> bool {
-        self.menu
-            .as_ref()
-            .is_some_and(|(m, _)| m.upgrade().is_some())
-    }
-
     fn menu_opened(&mut self, menu: &Entity<PopupMenu>, cx: &mut Context<Self>) {
         let closed = cx.subscribe(menu, |this, _, _: &DismissEvent, cx| {
-            this.menu = None;
+            this.menu.closed();
             cx.notify();
         });
-        self.menu = Some((menu.downgrade(), closed));
+        self.menu.opened(menu, closed);
         cx.notify();
     }
 
@@ -347,8 +397,11 @@ impl Sidebar {
                             Action::Copy(text) => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                             }
-                            Action::Checkout(target) => {
-                                emit(&this, session, SidebarEvent::Checkout(target.clone()), cx);
+                            Action::Do(op) => {
+                                emit(&this, session, SidebarEvent::Do(op.clone()), cx);
+                            }
+                            Action::Ask(ask) => {
+                                emit(&this, session, SidebarEvent::Ask(ask.clone()), cx);
                             }
                             Action::Open(path) => {
                                 emit(&this, session, SidebarEvent::OpenWorktree(path.clone()), cx);
@@ -372,7 +425,8 @@ fn emit(this: &WeakEntity<Sidebar>, session: u64, event: SidebarEvent, cx: &mut 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Action {
     Copy(String),
-    Checkout(Target),
+    Do(Op),
+    Ask(Ask),
     Open(String),
 }
 
@@ -389,12 +443,27 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
         action,
     };
     let name = row.label.clone();
+    let checkout = |target| Action::Do(Op::Checkout(target));
     match &row.kind {
-        RowKind::Branch { current, .. } => vec![
+        RowKind::Branch {
+            current, baseline, ..
+        } => vec![
             item(
                 &format!("Checkout {name}"),
                 *current,
-                Action::Checkout(Target::Branch(name.clone())),
+                checkout(Target::Branch(name.clone())),
+            ),
+            // 基线改了名或没了，SVN 那边的对照全部失效
+            item("Rename…", *baseline, Action::Ask(Ask::Rename(name.clone()))),
+            item(
+                "New branch from here…",
+                false,
+                Action::Ask(Ask::NewBranch(Some(name.clone()))),
+            ),
+            item(
+                "Delete…",
+                *current || *baseline,
+                Action::Ask(Ask::Delete(name.clone())),
             ),
             item("Copy branch name", false, Action::Copy(name)),
         ],
@@ -402,16 +471,22 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
             item(
                 "Checkout as local branch",
                 false,
-                Action::Checkout(Target::Remote(name.clone())),
+                checkout(Target::Remote(name.clone())),
             ),
-            item("Copy branch name", false, Action::Copy(name)),
+            item("Copy branch name", false, Action::Copy(name.clone())),
+            item(
+                "Delete remote branch…",
+                false,
+                Action::Ask(Ask::DeleteRemote(name)),
+            ),
         ],
         RowKind::Tag { .. } => vec![
             item(
                 &format!("Checkout {name}"),
                 false,
-                Action::Checkout(Target::Tag(name.clone())),
+                checkout(Target::Tag(name.clone())),
             ),
+            item("Push Tag", false, Action::Do(Op::PushTag(name.clone()))),
             item("Copy tag name", false, Action::Copy(name)),
         ],
         RowKind::Worktree { path, current, .. } => vec![
@@ -427,9 +502,9 @@ fn double_click(row: &Row) -> Option<SidebarEvent> {
     let name = || row.label.clone();
     match &row.kind {
         RowKind::Branch { current: false, .. } => {
-            Some(SidebarEvent::Checkout(Target::Branch(name())))
+            Some(SidebarEvent::Do(Op::Checkout(Target::Branch(name()))))
         }
-        RowKind::Tag { .. } => Some(SidebarEvent::Checkout(Target::Tag(name()))),
+        RowKind::Tag { .. } => Some(SidebarEvent::Do(Op::Checkout(Target::Tag(name())))),
         RowKind::Worktree {
             path,
             current: false,
@@ -484,6 +559,21 @@ fn small(text: impl Into<SharedString>) -> Div {
         .text_size(px(10.))
         .text_color(rgb(theme::META))
         .child(text.into())
+}
+
+/// PR 编号的字色，取自 Tauri 版 `.ref-pill-pr`：在 12 种车道色上都够清楚。
+pub fn pr_color(variant: Variant) -> u32 {
+    match variant {
+        Variant::Open => 0x9ae8a4,
+        Variant::Draft => 0xd0d8e0,
+        _ => 0xe2d0fc,
+    }
+}
+
+fn pr_badge(badge: &Badge) -> Div {
+    small(badge.label.clone())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(pr_color(badge.variant)))
 }
 
 /// 名字右边的小标记。

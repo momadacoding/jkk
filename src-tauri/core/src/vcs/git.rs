@@ -103,7 +103,9 @@ impl Vcs for GitBackend {
     }
 
     fn create_branch(&self, name: &str, start_point: Option<&str>) -> Result<()> {
-        let mut args = vec!["branch", name];
+        // `--` 不能省，下面两个也一样：名字是用户填的，填成 `-D` 就成了
+        // `git branch -D <起点>`，删掉起点那条分支还返回成功
+        let mut args = vec!["branch", "--", name];
         if let Some(start) = start_point {
             args.push(start);
         }
@@ -112,12 +114,12 @@ impl Vcs for GitBackend {
     }
 
     fn delete_branch(&self, name: &str) -> Result<()> {
-        engine::git_cli::run_git(&self.root, &["branch", "-D", name])?;
+        engine::git_cli::run_git(&self.root, &["branch", "-D", "--", name])?;
         Ok(())
     }
 
     fn rename_branch(&self, old: &str, new: &str) -> Result<()> {
-        engine::git_cli::run_git(&self.root, &["branch", "-m", old, new])?;
+        engine::git_cli::run_git(&self.root, &["branch", "-m", "--", old, new])?;
         Ok(())
     }
 

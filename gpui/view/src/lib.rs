@@ -6,4 +6,5 @@ pub mod changes;
 pub mod commit;
 pub mod diff;
 pub mod graph;
+pub mod refs;
 pub mod sidebar;

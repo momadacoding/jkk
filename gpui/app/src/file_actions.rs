@@ -5,8 +5,6 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
@@ -17,10 +15,7 @@ use jkk_view::changes::confirm::{self, Confirm, Discard};
 use jkk_view::changes::selection::{self, row_path, Click, Section};
 
 use super::{index, write_index, LocalChanges};
-use crate::theme;
-
-/// 清单超过这么多行就只画看得见的，否则几万个文件的确认框要卡很久才弹出来。
-const PLAIN_LINES: usize = 200;
+use crate::ask;
 
 const CHANGED: &str = "没有丢弃任何文件。这些文件刚刚又变了，请重新丢弃一次";
 
@@ -188,74 +183,12 @@ impl LocalChanges {
     ) {
         let this = cx.weak_entity();
         let session = self.sync.session();
-        let Confirm {
-            title,
-            message,
-            warning,
-            ok,
-        } = confirm;
-        let lines = message.lines().map(|l| (l.to_string(), false));
-        let red = warning.iter().flat_map(|w| {
-            std::iter::once((String::new(), true)).chain(w.lines().map(|l| (l.to_string(), true)))
-        });
-        let lines: Rc<Vec<(SharedString, bool)>> =
-            Rc::new(lines.chain(red).map(|(l, red)| (l.into(), red)).collect());
-        let long = (lines.len() > PLAIN_LINES)
-            .then(|| ListState::new(lines.len(), ListAlignment::Top, px(200.)));
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, action) = (this.clone(), action.clone());
-            let line = |(text, red): &(SharedString, bool)| {
-                div()
-                    .min_h(px(18.))
-                    .text_color(rgb(if *red { theme::ERROR } else { theme::FG }))
-                    .child(text.clone())
-            };
-            // 文件可能很多：内容自己滚，按钮始终看得见
-            let body = match &long {
-                Some(state) => {
-                    let lines = lines.clone();
-                    div()
-                        .h(px(320.))
-                        .child(
-                            list(state.clone(), move |ix, _, _| {
-                                div().children(lines.get(ix).map(line)).into_any_element()
-                            })
-                            .size_full(),
-                        )
-                        .into_any_element()
+        ask::confirm(confirm, true, window, cx, move |_, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if this.sync.session() == session {
+                    this.confirmed(action.clone(), cx);
                 }
-                None => div()
-                    .id("confirm-message")
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .children(lines.iter().map(line))
-                    .into_any_element(),
-            };
-            alert
-                .width(px(560.))
-                .title(title.clone())
-                .child(body)
-                // 控件把 Enter 固定绑在「确定」上，不管焦点在哪个按钮。危险操作不能一个 Enter 就过去：
-                // 这里让它只关框，要继续必须去按那个按钮
-                .on_ok(|_, _, _| true)
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("confirm-cancel")
-                                .label("取消")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(Button::new("confirm-ok").label(ok).danger().on_click(
-                            move |_, window, cx| {
-                                window.close_dialog(cx);
-                                let _ = this.update(cx, |this, cx| {
-                                    if this.sync.session() == session {
-                                        this.confirmed(action.clone(), cx);
-                                    }
-                                });
-                            },
-                        )),
-                )
+            });
         });
     }
 

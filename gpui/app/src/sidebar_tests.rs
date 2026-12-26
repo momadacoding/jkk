@@ -4,6 +4,7 @@
 // 不用 `super::*`：它带进来的 gpui `test` 宏会让 `#[test]` 展开失败
 use super::{double_click, menu_items, read, Action, SidebarEvent};
 use crate::checkout::Target;
+use crate::ops::Op;
 use crate::test_repo::Repo;
 use jkk_core::engine::graph;
 use jkk_view::graph::model::GraphModel;
@@ -83,7 +84,7 @@ fn double_click_and_menu_never_offer_a_switch_to_where_we_already_are() {
     repo.git(&["update-ref", "refs/remotes/origin/x", "HEAD"]);
     let rows = all_rows(&repo);
     let target = |label: &str| match double_click(row(&rows, label)) {
-        Some(SidebarEvent::Checkout(t)) => Some(t),
+        Some(SidebarEvent::Do(Op::Checkout(t))) => Some(t),
         _ => None,
     };
     assert_eq!(target("main"), None);
@@ -98,8 +99,19 @@ fn double_click_and_menu_never_offer_a_switch_to_where_we_already_are() {
     assert!(first("main").0);
     assert_eq!(
         first("origin/x"),
-        (false, Action::Checkout(Target::Remote("origin/x".into())))
+        (
+            false,
+            Action::Do(Op::Checkout(Target::Remote("origin/x".into())))
+        )
     );
+    // 当前分支不能删，但可以改名
+    let disabled = |label: &str| -> Vec<String> {
+        let items = menu_items(row(&rows, label));
+        let off = items.into_iter().filter(|i| i.disabled);
+        off.map(|i| i.label).collect()
+    };
+    assert_eq!(disabled("main"), ["Checkout main", "Delete…"]);
+    assert!(disabled("side").is_empty());
     let here = rows
         .iter()
         .find(|r| matches!(r.kind, RowKind::Worktree { .. }))

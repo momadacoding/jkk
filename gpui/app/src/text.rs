@@ -23,6 +23,17 @@ pub fn time_text(secs: i64, tz: &TimeZone) -> String {
     }
 }
 
+/// 复制到剪贴板的提交信息，排版照 `git show` 的头部。提交号用完整的：缩写换个仓库可能不唯一。
+pub fn commit_info(c: &CommitNode, tz: &TimeZone) -> String {
+    format!(
+        "commit {}\nAuthor: {}\nDate:   {}\n\n{}",
+        c.id,
+        c.author,
+        commit_date_text(c, tz),
+        c.message
+    )
+}
+
 /// git 默认的 7 位缩写；SVN 节点（`svn:N`）显示 `rN`，截短 `svn:12346` 只会得到无意义的 `svn:123`。
 pub fn short_hash(id: &str) -> String {
     match id.strip_prefix("svn:") {
@@ -62,6 +73,14 @@ mod tests {
         // 2026-01-05 08:03:07 UTC
         let c = commit(0, Some(1_767_600_187));
         assert_eq!(commit_date_text(&c, &TimeZone::UTC), "2026/1/5 08:03:07");
+    }
+
+    #[test]
+    fn commit_info_has_the_full_id_and_author_time() {
+        let c = commit(0, Some(1_767_600_187));
+        let info = commit_info(&c, &TimeZone::UTC);
+        assert!(info.starts_with(&format!("commit {}\nAuthor: ", "a".repeat(40))));
+        assert!(info.contains("\nDate:   2026/1/5 08:03:07\n\n"));
     }
 
     #[test]

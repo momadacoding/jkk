@@ -27,11 +27,10 @@ fn two_branches(name: &str) -> Repo {
 }
 
 #[test]
-fn switches_and_reports_the_new_head() {
+fn switches_to_the_branch() {
     let repo = two_branches("co-plain");
-    let now = run(repo.path(), &branch("side")).unwrap();
+    run(repo.path(), &branch("side")).unwrap();
     assert_eq!(head(&repo), "side");
-    assert_eq!(now, repo.read_git(&["rev-parse", "side"]));
 }
 
 #[test]
@@ -65,12 +64,13 @@ fn a_tag_detaches_even_when_a_branch_has_the_same_name() {
     repo.git(&["tag", "-a", "-m", "t", "same", "side"]);
     repo.git(&["branch", "same", "main"]);
     let side = repo.read_git(&["rev-parse", "side"]);
-    let now = run(repo.path(), &Target::Tag("same".into())).unwrap();
-    assert_eq!((head(&repo).as_str(), &now), ("HEAD", &side));
+    let now = || repo.read_git(&["rev-parse", "HEAD"]);
+    run(repo.path(), &Target::Tag("same".into())).unwrap();
+    assert_eq!((head(&repo), now()), ("HEAD".to_string(), side));
     // 从游离 HEAD 回到分支；同名的 tag 不会抢走它
-    let now = run(repo.path(), &branch("same")).unwrap();
+    run(repo.path(), &branch("same")).unwrap();
     assert_eq!(head(&repo), "heads/same");
-    assert_eq!(now, repo.read_git(&["rev-parse", "main"]));
+    assert_eq!(now(), repo.read_git(&["rev-parse", "main"]));
 }
 
 #[test]
