@@ -259,7 +259,7 @@ Commit message 格式：
 | GPUI 前端（`gpui/**`，独立 workspace，工具链 1.100） | 在 `gpui/` 下：`cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` |
 | 提交图布局（`src/engine/{owners,layout,paths,laneBranch,refPills,workdir}.ts` 或 `gpui/view/src/graph/**`） | 上面对应一侧的检查，外加 TS / Rust 对照：`gpui/view/parity/README.md`。过渡期两边必须同步改 |
 | Tauri 命令签名 / `tauri.conf.json` / `capabilities/**` | 前后端两侧全跑，并实际启动 `pnpm tauri dev` 确认相关 invoke 真的通 |
-| UI / 样式 | 在真实窗口或 Vite dev server 现场验证，见 §6.1 |
+| UI / 样式 | 在真实窗口或 Vite dev server 现场验证，见 §6.1；合并前还要用户真实验收，见 §5.4 |
 | 弹框及其样式（`.dialog*`、新增或改动 `src/components/*Dialog.tsx`、`SvnInitWizard`） | 额外跑 `pnpm test:layout`（有头 Edge，量按钮是否够得着）；测试代码 `tests/layout/**` 同样跑它 |
 | 文档 / AI 规范 | markdown 格式和链接合理性；无需跑完整代码测试，除非改动影响代码 |
 
@@ -289,6 +289,20 @@ GPUI（gpui/ 下）：cargo fmt --all --check → cargo clippy --all-targets -- 
 当检查失败指向环境问题（Rust 工具链缺失、`git` 不在 PATH、构建缓存损坏、网络拉取 crate 失败等）时，不要直接判定为代码缺陷。先查找并复用仓库已有的入口和文档（README「环境要求」「开发启动」章节）。
 
 禁止完整输出或读取 `.env`、`.env.*`、`mcp.json`、secret、key、pem 等敏感文件。
+
+### 5.4 界面改动必须由用户真实验收
+
+适用于任何会改变用户所见或操作方式的改动：`src/components/**`、`src/styles.css`、`gpui/**` 的界面代码，以及会改变显示结果的 `src/engine/**`、`src/store/**`、后端改动。按有没有可见变化判断，不按文件目录判断；拿不准就算。
+
+- MUST：**用户在真实窗口里看过并明确说通过，才算完成**。在此之前 PR 保持 Draft，不得合并，也不得宣称「已完成」，只能说「待验收」。自动化测试、截图、独立 review 和 agent 自查都不能代替；事先说过的「测试过了就合并」也不算验收通过。只有用户针对这次改动明确说不用验收，才可以跳过。
+- MUST：交付验收前，agent 先跑完 §5.1 的检查，再**主动把应用启动好**（Tauri 版 `pnpm tauri dev`，GPUI 版在 `gpui/` 下启动），不要等用户来问。确认窗口没有退出、跑的是当前 worktree 的代码，并告诉用户窗口标题，免得和已安装的版本弄混。
+- MUST：同时给一份简单的测试用例：
+  - 不超过 5 步，每步写清「点哪里」和「应该看到什么」；bug 修复的第一步就是用户当初遇到的场景。
+  - 写明用哪个仓库。只看不写的可以用用户自己的仓库；涉及 git / SVN 写操作的，必须事先建好临时 fixture 仓库并给出完整路径。
+  - 说明哪些步骤 agent 已经在真实窗口里走过，哪些没有。
+- MUST：验收没通过就修，修完重新启动并重新给用例。验收通过后又改了可见效果的，要重新验收。
+- MUST：验收结果写进 PR 的 Test plan；没验收时写 `- [ ] 待用户验收`。
+- SHOULD：等验收时继续做其他不依赖它的工作，不要整个停下来。
 
 ## 6. Debugging / Troubleshooting
 
@@ -503,3 +517,4 @@ Review 时优先检查：
 11. 跨平台路径行为（Windows 反斜杠、盘符、大小写）是否被覆盖
 12. 若本 PR 执行 `docs/superpowers/plans/` 下的计划，是否附带 `<计划文件名>-decisions.md`（§2.1）。**先读该文件的「偏离计划」条目再看 diff** —— 与计划不一致但未记录的改动，视为未经说明的偏离，阻断
 13. diff、commit message 和 PR 正文里，是否出现了与用户工作单位相关联的内容，包括近似改写（§11.1）。出现即阻断
+14. 有可见变化的改动，PR 的 Test plan 里是否写明用户已真实验收（§5.4）。没有则可以 review，但不得合并
