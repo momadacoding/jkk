@@ -581,9 +581,8 @@ body {
 }
 
 /* 原来的灰字在蓝底上看不清 */
-.commit-row.selected .commit-author,
-.commit-row.selected .commit-hash,
-.commit-row.selected .commit-date {
+.commit-row.selected .commit-meta,
+.commit-row.selected .commit-hash {
   color: #c8d6e8;
 }
 

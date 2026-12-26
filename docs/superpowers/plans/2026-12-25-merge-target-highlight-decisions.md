@@ -9,7 +9,7 @@
 |---|---|---|---|
 | 1 后端带出 `mergeCommit` | 完成 | `jkk-core` 的 `github.rs` | `src-tauri/tests/github.rs` |
 | 2 判定合并点 | 完成 | `src/engine/mergeTarget.ts` | `tests/vitest/mergeTarget.test.ts` |
-| 3 行高亮与跳转按钮 | 完成 | `GraphView.tsx`、`CommitRow.tsx`、`styles.css` | `GraphView.test.tsx`；有头 Edge 渲染本仓库的历史与 PR 数据 |
+| 3 「合并点」标签与跳转按钮 | 完成 | `GraphView.tsx`、`CommitRow.tsx`、`styles.css` | `GraphView.test.tsx`；有头 Edge 渲染本仓库的历史与 PR 数据 |
 
 ## 决策
 
@@ -38,6 +38,7 @@
 - 没有 PR 记录的 squash 合并认不出来：非 GitHub 仓库、没装 `gh`、超出读取的最近 100 条已合并 PR。
 - 合并提交还没 fetch 到本地、或在图的 5000 条上限之外时不标。
 - 主干只认 `master` / `main`（本地与 `origin`），与提交图固定主干车道的规则一致。
+- GPUI 前端的选中行与悬停行仍共用同一种淡灰（`gpui/app/src/main.rs` 的 `HOVER_BG`），留作后续。
 - GPUI 前端没有 PR 数据通道，本次没有移植；提交图布局没有改动，不需要两侧对照。
 
 ## 为什么安全

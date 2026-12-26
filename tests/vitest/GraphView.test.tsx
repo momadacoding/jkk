@@ -7,11 +7,14 @@ import { readFileSync } from 'node:fs'
 import { act, fireEvent, render } from '@testing-library/react'
 import { useRef, useState } from 'react'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { CommitRow } from '@/components/CommitRow'
 import { GraphView } from '@/components/GraphView'
 import { useFocusTrap } from '@/components/useFocusTrap'
 import { ALL_CAPABILITIES } from '@/engine/capabilities'
 import type { PathLookup } from '@/engine/commitSearch'
+import type { LayoutNode } from '@/engine/graphTypes'
 import type { CommitNode, PullRequest, RefPointer } from '@/engine/types'
+import { WORKDIR_ID } from '@/engine/workdir'
 
 // jsdom 没有 ResizeObserver。记下回调，测试里手动触发，模拟标签从隐藏变为可见。
 const resizeCallbacks = new Set<() => void>()
@@ -712,7 +715,7 @@ describe('GraphView 合并点', () => {
     return { ...view, el, onSelect, select: (id: string) => view.rerender(element(id)) }
   }
 
-  it('选中已合并的分支头：合并点在屏幕外时给跳转按钮，点了滚过去并高亮，选中不变', () => {
+  it('选中已合并的分支头：合并点在屏幕外时给跳转按钮，点了滚过去、那一行带标签，选中不变', () => {
     const { container, el, onSelect } = show('tip')
     const jump = container.querySelector('.graph-merge-jump.above') as HTMLButtonElement
     expect(jump.title).toContain('feat/x 在这个提交合进了 master（PR #7）')
@@ -751,13 +754,43 @@ describe('GraphView 合并点', () => {
     document.head.append(style)
     try {
       // jsdom 触发不了 :hover，直接从样式表里取两条规则的底色来比
-      const backgroundOf = (selector: string) => Array.from(style.sheet!.cssRules)
-        .filter((r): r is CSSStyleRule => 'selectorText' in r)
-        .filter((r) => r.selectorText.split(',').some((s) => s.trim() === selector))
-        .map((r) => r.style.background).filter(Boolean).at(-1)
-      expect(backgroundOf('.commit-row:hover')).toBeTruthy()
-      expect(backgroundOf('.commit-row.selected')).toBeTruthy()
-      expect(backgroundOf('.commit-row.selected')).not.toBe(backgroundOf('.commit-row:hover'))
+      const rules = Array.from(style.sheet!.cssRules)
+      const find = (selector: string) => {
+        const index = rules.findIndex((r) => 'selectorText' in r && (r as CSSStyleRule).selectorText
+          .split(',').some((s) => s.trim() === selector))
+        expect(index, selector).toBeGreaterThanOrEqual(0)
+        return { index, background: (rules[index] as CSSStyleRule).style.background }
+      }
+      const hover = find('.commit-row:hover')
+      const selected = find('.commit-row.selected')
+      expect(hover.background).toBeTruthy()
+      expect(selected.background).toBeTruthy()
+      expect(selected.background).not.toBe(hover.background)
+      // 两条优先级相同，排在后面的赢：选中行被悬停时也要保持选中的底色
+      expect(selected.index).toBeGreaterThan(hover.index)
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('选中工作区那一行时，「Commit Changes」的字也调亮', () => {
+    const style = document.createElement('style')
+    style.textContent = readFileSync('src/styles.css', 'utf8')
+    document.head.append(style)
+    try {
+      const metaColor = (selected: boolean) => {
+        const { container, unmount } = render(
+          <CommitRow
+            node={{ commit: { id: WORKDIR_ID } } as LayoutNode} refs={[]} prByBranch={new Map()} prsByHead={new Map()}
+            selected={selected} layoutWidth={0} laneColor="" changeCount={1} isHead={false}
+          />,
+        )
+        const color = getComputedStyle(container.querySelector('.commit-meta')!).color
+        unmount()
+        return color
+      }
+      expect(metaColor(true)).toBe('rgb(200, 214, 232)')
+      expect(metaColor(false)).not.toBe(metaColor(true))
     } finally {
       style.remove()
     }
