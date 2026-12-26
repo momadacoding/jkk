@@ -453,3 +453,14 @@ fn a_retry_that_follows_head_says_where_it_will_land() {
     let fixed = retry(new_branch("a", Some("refs/heads/main"))).text(Some("topic"));
     assert!(!fixed.contains("topic"), "{fixed}");
 }
+
+#[test]
+fn a_new_worktree_waits_until_head_stops_moving() {
+    let tree = Op::NewWorktree("wt-a".into());
+    let fetch = Op::Fetch { all: false };
+    assert!(tree.waits_for(&PULL));
+    assert!(!tree.waits_for(&fetch));
+    // 反过来不用等：开始建的时候起点就定了
+    assert!(!fetch.waits_for(&tree));
+    assert!(fetch.waits_for(&PULL));
+}

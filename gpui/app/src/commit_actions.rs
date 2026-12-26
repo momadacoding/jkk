@@ -1,23 +1,27 @@
 //! 要先问一句才能做的事：填名字、确认。从侧边栏和提交行的右键菜单来。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use jkk_core::engine::graph::CommitNode;
 use jkk_core::engine::merge_drivers::check_merge_drivers;
+use jkk_core::engine::worktree_ops::DeletedWorktree;
 use jkk_core::engine::{branch, github};
 use jkk_core::vcs;
 use jkk_view::changes::confirm::Confirm;
 use jkk_view::refs::commit_menu::{self, CommitAction};
 use jkk_view::refs::merge_risk::merge_risk;
 use jkk_view::refs::prs::PrIndex;
+use jkk_view::worktree::name;
 
 use crate::ask::{self, Prompt};
 use crate::checkout::Target;
 use crate::delete_branch;
+use crate::delete_worktree;
 use crate::ops::Op;
 use crate::sidebar::Ask;
 use crate::text::{commit_info, short_hash};
@@ -99,6 +103,7 @@ impl JkkWindow {
                     message: format!("从{place}新建分支，不切换过去："),
                     value: String::new(),
                     ok: "Create",
+                    check: None,
                 };
                 // 写全名：有同名 tag 时，短名可能从 tag 开
                 let start = from.map(|b| format!("refs/heads/{b}"));
@@ -114,6 +119,7 @@ impl JkkWindow {
                     message: format!("把分支 {old} 改名为："),
                     value: old.clone(),
                     ok: "Rename",
+                    check: None,
                 };
                 let op = move |new: String| {
                     let old = old.clone();
@@ -136,6 +142,51 @@ impl JkkWindow {
                     ok: "Delete",
                 };
                 self.ask_first(confirm, Op::DeleteRemote(name), window, cx);
+            }
+            Ask::NewWorktree => {
+                let (taken, branches) = self.sidebar.read(cx).names();
+                let born = matches!(&self.load, Load::Loaded(m) if m.head.is_some());
+                let from = if born {
+                    "从当前提交建一条同名分支"
+                } else {
+                    "建一条同名的空分支（这里还没有提交）"
+                };
+                let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                let prompt = Prompt {
+                    title: "New worktree".to_string(),
+                    message: format!("在主仓库的 .worktrees 下新建，同时{from}："),
+                    value: name::default_name(now.map_or(0, |d| d.as_millis())),
+                    ok: "Create",
+                    check: Some(Rc::new(move |n| name::problem(n, &taken, &branches))),
+                };
+                self.ask_name(prompt, |name| Some(Op::NewWorktree(name)), window, cx);
+            }
+            Ask::DeleteWorktree { name, worktree } => {
+                let (this, opened) = (cx.weak_entity(), self.opened);
+                let done = move |deleted: DeletedWorktree, cx: &mut App| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.opened == opened {
+                            let name = deleted.name;
+                            // git 给的一半是正斜杠，混着写没法直接贴进资源管理器
+                            let to = Path::new(&deleted.trash_path)
+                                .components()
+                                .collect::<PathBuf>();
+                            let to = to.display();
+                            let text = format!("已删除 worktree {name}，目录搬到了 {to}");
+                            this.notice = Some(Notice::done(text));
+                            cx.notify();
+                        }
+                    });
+                };
+                let setup = delete_worktree::Setup {
+                    path,
+                    name,
+                    worktree,
+                    local: self.local.clone(),
+                    nudge: self.nudge.clone(),
+                    done: Rc::new(done),
+                };
+                delete_worktree::open(setup, window, cx);
             }
             Ask::Delete(name) => {
                 let Some(caps) = self.sidebar.read(cx).capabilities() else {
@@ -223,6 +274,7 @@ impl JkkWindow {
                     message: format!("在 {short} 上新建分支，不切换过去："),
                     value: String::new(),
                     ok: "Create",
+                    check: None,
                 };
                 let op = move |name| {
                     let start = Some(id.clone());
@@ -236,6 +288,7 @@ impl JkkWindow {
                     message: format!("在 {short} 上新建 tag："),
                     value: String::new(),
                     ok: "Create",
+                    check: None,
                 };
                 let op = move |name| {
                     let hash = id.clone();

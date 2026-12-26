@@ -1190,3 +1190,130 @@ fn a_background_fetch_inside_the_worktree_does_not_block_deletion() {
     assert!(!wt.exists());
     assert_eq!(fetch.join().unwrap().outcome, Outcome::Yielded);
 }
+
+fn status(dir: &std::path::Path) -> String {
+    git_out(dir, &["status", "--porcelain", "-uall"])
+}
+
+/// 仓库没有忽略 `.worktrees/` 时，新建和删除都不能弄出未跟踪文件，否则「全部暂存」会收进去。
+#[test]
+fn worktrees_and_the_trash_never_show_up_as_untracked() {
+    let dir = TempDir::new().unwrap();
+    let main = on_disk_spelling(dir.path()).join("main");
+    fs::create_dir_all(&main).unwrap();
+    run_git(&main, &["init"]);
+    run_git(&main, &["config", "user.email", "test@test.com"]);
+    run_git(&main, &["config", "user.name", "Test"]);
+    fs::write(main.join("a.txt"), "1").unwrap();
+    run_git(&main, &["add", "."]);
+    run_git(&main, &["commit", "-m", "c1"]);
+    let path = main.to_str().unwrap().to_string();
+
+    cmd::create_worktree(path, "wt".into(), Some("wt".into())).unwrap();
+    assert_eq!(status(&main), "");
+    // worktree 里面照常看得到新文件
+    let wt = main.join(".worktrees").join("wt");
+    fs::write(wt.join("new.txt"), "x").unwrap();
+    assert_eq!(status(&wt).trim(), "?? new.txt");
+
+    // 别处建的 worktree、旧版留下的仓库：删除时也要补上
+    fs::remove_file(main.join(".worktrees").join(".gitignore")).unwrap();
+    delete(&main, &wt, true);
+    assert_eq!(status(&main), "");
+}
+
+#[test]
+fn an_existing_ignore_file_in_the_worktrees_folder_is_left_alone() {
+    let (_dir, wt) = repo_with_worktree("keep-ignore");
+    let main = main_of(&wt);
+    let file = main.join(".worktrees").join(".gitignore");
+    fs::write(&file, "mine\n").unwrap();
+    delete(&main, &wt, false);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "mine\n");
+}
+
+/// 停在游离 HEAD 上的提交删完就没有引用了，要能事先数出来。
+#[test]
+fn commits_that_only_a_detached_worktree_holds_are_counted() {
+    use app_lib::engine::worktree_ops::worktree_delete_info;
+    let (_dir, wt) = repo_with_worktree("only-here");
+    let main = main_of(&wt);
+    let info = || worktree_delete_info(main.to_str().unwrap(), wt.to_str().unwrap()).unwrap();
+    run_git(&wt, &["commit", "--allow-empty", "-m", "on branch"]);
+    assert_eq!(
+        (info().branch.as_str(), info().only_here),
+        ("only-here", Some(0))
+    );
+
+    run_git(&wt, &["checkout", "--detach"]);
+    assert_eq!(
+        (info().branch.as_str(), info().only_here),
+        ("detached", Some(0))
+    );
+    run_git(&wt, &["commit", "--allow-empty", "-m", "lost 1"]);
+    run_git(&wt, &["commit", "--allow-empty", "-m", "lost 2"]);
+    assert_eq!(info().only_here, Some(2));
+    // 有 tag 指着就不会丢
+    run_git(&wt, &["tag", "keep"]);
+    assert_eq!(info().only_here, Some(0));
+
+    // 目录已经没了的也数得出来，登记还在
+    run_git(&wt, &["tag", "-d", "keep"]);
+    fs::remove_dir_all(&wt).unwrap();
+    assert_eq!(info().only_here, Some(2));
+}
+
+/// 浅克隆的截断点记在主仓库的 .git 里，从别的 worktree 打开时也要认得。
+#[test]
+fn commits_only_here_are_counted_right_in_a_shallow_clone_opened_from_another_worktree() {
+    use app_lib::engine::worktree_ops::worktree_delete_info;
+    let (dir, wt) = repo_with_worktree("origin-side");
+    let origin = main_of(&wt);
+    for n in 0..3 {
+        run_git(&origin, &["commit", "--allow-empty", "-m", &n.to_string()]);
+    }
+    let main = on_disk_spelling(dir.path()).join("shallow");
+    let url = format!("file:///{}", origin.to_str().unwrap().replace('\\', "/"));
+    let to = main.to_str().unwrap();
+    run_git(dir.path(), &["clone", "--depth", "1", &url, to]);
+    run_git(&main, &["config", "user.email", "test@test.com"]);
+    run_git(&main, &["config", "user.name", "Test"]);
+    let (a, b) = (main.join(".worktrees/a"), main.join(".worktrees/b"));
+    run_git(&main, &["worktree", "add", "--detach", a.to_str().unwrap()]);
+    run_git(&main, &["worktree", "add", b.to_str().unwrap(), "-b", "b"]);
+    for n in 0..3 {
+        run_git(&a, &["commit", "--allow-empty", "-m", &n.to_string()]);
+    }
+    let info = |tree: &std::path::Path| {
+        worktree_delete_info(b.to_str().unwrap(), tree.to_str().unwrap()).unwrap()
+    };
+    assert_eq!(info(&a).only_here, Some(3));
+    assert_eq!(info(&main).only_here, Some(0));
+}
+
+/// stash 一删，只有它指着的提交照样没了，不能算留得住。
+#[test]
+fn a_commit_held_only_by_a_stash_still_counts_as_lost() {
+    use app_lib::engine::worktree_ops::worktree_delete_info;
+    let (_dir, wt) = repo_with_worktree("stash-only");
+    let main = main_of(&wt);
+    run_git(&wt, &["checkout", "--detach"]);
+    run_git(&wt, &["commit", "--allow-empty", "-m", "lost"]);
+    fs::write(wt.join("a.txt"), "changed").unwrap();
+    run_git(&wt, &["stash"]);
+    let info = worktree_delete_info(main.to_str().unwrap(), wt.to_str().unwrap()).unwrap();
+    assert_eq!(info.only_here, Some(1));
+}
+
+/// 一条坏引用不能挡住删除，也不能当成「没有会丢的」。
+#[test]
+fn a_broken_ref_makes_the_count_unknown_instead_of_failing() {
+    use app_lib::engine::worktree_ops::worktree_delete_info;
+    let (_dir, wt) = repo_with_worktree("broken-ref");
+    let main = main_of(&wt);
+    run_git(&wt, &["checkout", "--detach"]);
+    let missing = "1234567890123456789012345678901234567890\n";
+    fs::write(main.join(".git/refs/heads/bad"), missing).unwrap();
+    let info = worktree_delete_info(main.to_str().unwrap(), wt.to_str().unwrap()).unwrap();
+    assert_eq!(info.only_here, None);
+}
