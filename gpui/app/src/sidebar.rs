@@ -46,6 +46,11 @@ pub enum Ask {
     Rename(String),
     Delete(String),
     DeleteRemote(String),
+    NewWorktree,
+    DeleteWorktree {
+        name: String,
+        worktree: String,
+    },
 }
 
 pub struct Sidebar {
@@ -186,6 +191,19 @@ impl Sidebar {
             .map_or((0, 0), |r| (r.ahead.unwrap_or(0), r.behind.unwrap_or(0)))
     }
 
+    /// 已有的 worktree 目录名、本地分支名：新建 worktree 时不能重。
+    pub fn names(&self) -> (Vec<String>, Vec<String>) {
+        let trees = self.info.as_ref().and_then(|i| i.worktrees.as_ref().ok());
+        let refs = self.graph.as_ref().map_or(&[][..], |g| &g.refs);
+        (
+            trees.map_or(Vec::new(), |t| t.iter().map(|w| w.name.clone()).collect()),
+            refs.iter()
+                .filter_map(|r| r.name.strip_prefix("refs/heads/"))
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
     pub fn stash(&self, hash: &str) -> Option<&StashEntry> {
         let stashes = self.info.as_ref()?.stashes.as_ref().ok()?;
         stashes.iter().find(|s| s.hash == hash)
@@ -311,23 +329,21 @@ impl Sidebar {
                     )
                     .child(name)
                     .children(count.map(small))
-                    .when(fold == Fold::Branches, |d| {
+                    .when_some(create(fold), |d, (id, tip, ask)| {
                         d.child(
                             div()
-                                .id("new-branch")
+                                .id(id)
                                 .ml_auto()
                                 .px(px(6.))
                                 .text_color(rgb(theme::META))
                                 .hover(|s| s.text_color(rgb(0xffffff)))
                                 .child("+")
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("从当前位置新建分支").build(window, cx)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     // 不拦的话，这一下还会把分区收起来
                                     cx.stop_propagation();
                                     this.last_click = None;
-                                    cx.emit(SidebarEvent::Ask(Ask::NewBranch(None)));
+                                    cx.emit(SidebarEvent::Ask(ask.clone()));
                                 })),
                         )
                     })
@@ -455,6 +471,15 @@ struct MenuItem {
     action: Action,
 }
 
+/// 分区标题上的「+」：id、提示、点了问什么。
+fn create(fold: Fold) -> Option<(&'static str, &'static str, Ask)> {
+    match fold {
+        Fold::Branches => Some(("new-branch", "从当前位置新建分支", Ask::NewBranch(None))),
+        Fold::Worktrees => Some(("new-worktree", "新建 worktree", Ask::NewWorktree)),
+        _ => None,
+    }
+}
+
 fn menu_items(row: &Row) -> Vec<MenuItem> {
     let item = |label: &str, disabled: bool, action: Action| MenuItem {
         label: label.to_string(),
@@ -508,9 +533,23 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
             item("Push Tag", false, Action::Do(Op::PushTag(name.clone()))),
             item("Copy tag name", false, Action::Copy(name)),
         ],
-        RowKind::Worktree { path, current, .. } => vec![
+        RowKind::Worktree {
+            path,
+            current,
+            main,
+            ..
+        } => vec![
             item("Open in this window", *current, Action::Open(path.clone())),
             item("Copy path", false, Action::Copy(path.clone())),
+            // 正开着的目录搬不走
+            item(
+                "Delete…",
+                *current || *main,
+                Action::Ask(Ask::DeleteWorktree {
+                    name,
+                    worktree: path.clone(),
+                }),
+            ),
         ],
         RowKind::Stash { hash, message, .. } => {
             let stash = StashRef {

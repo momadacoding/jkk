@@ -1,5 +1,6 @@
 //! 两种通用的框：确认，和填一个名字。
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -101,7 +102,11 @@ pub struct Prompt {
     /// 预填的内容，打开时整段选中
     pub value: String,
     pub ok: &'static str,
+    /// 填的不能用时说出原因，框留着让人改
+    pub check: Option<Check>,
 }
+
+pub type Check = Rc<dyn Fn(&str) -> Option<String>>;
 
 /// 填一个名字。去掉首尾空白后是空的就不提交；Enter 等于按确定。
 pub fn prompt(
@@ -113,8 +118,9 @@ pub fn prompt(
     let on_ok = Rc::new(on_ok);
     let input = cx.new(|cx| InputState::new(window, cx));
     input.update(cx, |s, cx| s.set_value(prompt.value.clone(), window, cx));
+    let problem: Rc<RefCell<Option<String>>> = Rc::default();
     let submit = {
-        let input = input.clone();
+        let (input, problem, check) = (input.clone(), problem.clone(), prompt.check.clone());
         move |window: &mut Window, cx: &mut App| {
             let state = input.read(cx);
             // 输入法正在组字时，这个 Enter 是选字
@@ -122,6 +128,13 @@ pub fn prompt(
                 return false;
             }
             let name = state.value().trim().to_string();
+            let why = check.as_ref().and_then(|check| check(&name));
+            let bad = why.is_some();
+            *problem.borrow_mut() = why;
+            window.refresh();
+            if bad {
+                return false;
+            }
             if name.is_empty() {
                 return false;
             }
@@ -144,7 +157,13 @@ pub fn prompt(
                     .flex_col()
                     .gap(px(8.))
                     .child(prompt.message.clone())
-                    .child(Input::new(&shown)),
+                    .child(Input::new(&shown))
+                    .children(
+                        problem
+                            .borrow()
+                            .clone()
+                            .map(|why| div().text_color(rgb(theme::ERROR)).child(why)),
+                    ),
             )
             .on_ok(move |_, window, cx| {
                 by_key(window, cx);

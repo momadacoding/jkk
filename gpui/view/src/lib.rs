@@ -9,3 +9,4 @@ pub mod graph;
 pub mod refs;
 pub mod remote;
 pub mod sidebar;
+pub mod worktree;

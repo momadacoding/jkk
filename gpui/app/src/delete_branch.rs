@@ -18,6 +18,7 @@ use jkk_view::refs::delete::{self, Choice, RemoteBranch, Step, Steps, Targets};
 use jkk_view::refs::prs::PrIndex;
 
 use crate::changes::Nudge;
+use crate::holders::Holders;
 use crate::local_changes::LocalChanges;
 use crate::theme;
 
@@ -110,6 +111,8 @@ pub struct DeleteBranch {
     /// 问过远程的那几条。None 是还在问，或没问到
     probes: Vec<(RemoteBranch, Option<bool>)>,
     busy: bool,
+    /// 上一次因为 worktree 被占着而没删成
+    holders: Option<Entity<Holders>>,
     /// 删完按它关框：关「最上面那个」可能关到别的
     dialog: Option<DialogId>,
 }
@@ -140,6 +143,7 @@ pub fn open(name: String, setup: Setup, window: &mut Window, cx: &mut App) {
         force: None,
         probes: Vec::new(),
         busy: false,
+        holders: None,
         dialog: None,
     });
     view.update(cx, |this, cx| this.load(cx));
@@ -254,11 +258,15 @@ impl DeleteBranch {
         .detach();
     }
 
+    fn ending(&self, cx: &App) -> bool {
+        self.holders.as_ref().is_some_and(|h| h.read(cx).ending())
+    }
+
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(shown), Some(info)) = (self.shown.clone(), self.info()) else {
             return;
         };
-        if self.busy {
+        if self.busy || self.ending(cx) {
             return;
         }
         cx.notify();
@@ -272,6 +280,12 @@ impl DeleteBranch {
         let targets = self.targets(&info);
         self.busy = true;
         self.error = None;
+        if let Some(holders) = &self.holders {
+            holders.update(cx, |h, cx| {
+                h.locked = true;
+                cx.notify();
+            });
+        }
         let (path, name, merged) = (self.path.clone(), self.name.clone(), self.merged_heads());
         let (done, asked) = (self.done.clone(), targets.clone());
         let work = cx
@@ -281,6 +295,7 @@ impl DeleteBranch {
             let (done, result) = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
+                this.holders = None;
                 cx.notify();
                 let ok = result.is_ok();
                 this.local
@@ -300,6 +315,14 @@ impl DeleteBranch {
                         match e.code.as_str() {
                             // 这两种确认之后可以继续；锁住、被占用的再点也没用
                             "worktree_dirty" | "worktree_broken" => this.force = targets.worktree,
+                            "worktree_busy" => {
+                                let path = this.path.clone();
+                                this.holders = targets.worktree.map(|tree| {
+                                    let holders = cx.new(|cx| Holders::new(path, tree, cx));
+                                    cx.observe(&holders, |_, _, cx| cx.notify()).detach();
+                                    holders
+                                });
+                            }
                             CHANGED => {
                                 this.force = None;
                                 this.load(cx);
@@ -359,11 +382,13 @@ impl DeleteBranch {
                         Checkbox::new("also-worktree")
                             .label(format!("同时删除 worktree {}", tree.name))
                             .checked(self.also_worktree)
-                            .disabled(self.busy)
+                            .disabled(self.busy || self.ending(cx))
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.also_worktree = *checked;
                                 // 取消勾选等于收回确认：再勾上时要重新查一次改动
                                 this.force = None;
+                                // 不删它了，就不该还能去结束占着它的程序
+                                this.holders = None;
                                 cx.notify();
                             })),
                     )
@@ -387,7 +412,7 @@ impl Render for DeleteBranch {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let info = self.info();
         let targets = info.as_ref().map(|i| self.targets(i)).unwrap_or_default();
-        let ready = info.is_some() && !self.busy;
+        let ready = info.is_some() && !self.busy && !self.ending(cx);
         let done = self.done.iter().map(|s| match s {
             Step::Worktree => "worktree",
             Step::Remote => "远程分支",
@@ -425,6 +450,7 @@ impl Render for DeleteBranch {
                         .child(e),
                 )
             })
+            .children(self.holders.clone())
             .children(status.map(|s| div().text_color(rgb(theme::META)).child(s)))
             .child(
                 div()
@@ -442,7 +468,12 @@ impl Render for DeleteBranch {
                             .label(label)
                             .danger()
                             .disabled(!ready)
-                            .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                // 双击的第二下可能正好落在刚换上的「仍要删除」上
+                                if event.click_count() < 2 {
+                                    this.confirm(window, cx);
+                                }
+                            })),
                     ),
             )
     }
