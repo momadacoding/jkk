@@ -10,11 +10,11 @@ use jkk_core::engine::auto_fetch::Outcome;
 use jkk_core::engine::{remote, upstream};
 use jkk_core::error::GitError;
 use jkk_view::commit::detail::workdir_label;
-use jkk_view::graph::workdir::WORKDIR_ID;
 use jkk_view::remote::auto_fetch::auto_fetch_note;
 use jkk_view::remote::toolbar::{self, ToolbarAction};
 
 use crate::ops::Op;
+use crate::pages::Page;
 use crate::{prefs_file, theme, JkkWindow, Load, Notice};
 
 /// 多久问一次要不要自动 Fetch。到没到期由引擎判断。
@@ -82,7 +82,6 @@ impl JkkWindow {
                     .child(text)
             }))
             .children(self.stop_button(cx))
-            // 停在没有提交的分支上时，图里没有工作区那一行，从这里进
             .when(matches!(self.load, Load::Loaded(_)), |d| {
                 d.child(
                     div()
@@ -96,7 +95,7 @@ impl JkkWindow {
                         .bg(rgb(0x3a3d41))
                         .hover(|s| s.bg(rgb(0x45494e)))
                         .child(workdir_label(self.local.read(cx).count()))
-                        .on_click(cx.listener(|this, _, _, cx| this.pick(WORKDIR_ID, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.go_to(Page::Changes, cx))),
                 )
             })
             .children(problem.map(|text| {
