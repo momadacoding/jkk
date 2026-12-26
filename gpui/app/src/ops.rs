@@ -2,7 +2,9 @@
 
 use gpui_kit::*;
 use jkk_core::engine::git_remote::{self, was_ended};
-use jkk_core::engine::{commit_ops, git_read, remote, remote_branch, repo, stash, upstream};
+use jkk_core::engine::{
+    commit_ops, git_read, remote, remote_branch, repo, stash, upstream, worktree_ops,
+};
 use jkk_core::error::GitError;
 use jkk_core::vcs;
 use jkk_view::changes::sync::same_repo;
@@ -56,6 +58,8 @@ pub enum Op {
     StashDrop(StashRef),
     /// 删掉的放回去
     StashRestore(StashRef),
+    /// 在 `.worktrees/` 下新建，连同一条同名分支，从当前 HEAD 开
+    NewWorktree(String),
 }
 
 /// 用户点的那一条 stash。序号会变，认提交号。
@@ -91,6 +95,7 @@ impl Op {
             Op::StashApply(s) => format!("应用 stash「{}」", s.label),
             Op::StashPop(s) => format!("弹出 stash「{}」", s.label),
             Op::StashDrop(s) => format!("删除 stash「{}」", s.label),
+            Op::NewWorktree(name) => format!("新建 worktree {name}"),
             // 放不回去时，只有靠提交号还能手工找回
             Op::StashRestore(s) => format!("恢复 stash「{}」（{}）", s.label, s.hash),
         }
@@ -104,7 +109,8 @@ impl Op {
             | Op::SavePatch { .. }
             | Op::Fetch { .. }
             | Op::Push { .. }
-            | Op::StashApply(_) => Some(format!("已{}", self.what())),
+            | Op::StashApply(_)
+            | Op::NewWorktree(_) => Some(format!("已{}", self.what())),
             // 图和侧边栏自己会变。多一条提示反而把图往下推一行
             _ => None,
         }
@@ -125,14 +131,28 @@ impl Op {
                 | Op::SavePatch { .. }
                 | Op::Fetch { .. }
                 | Op::Push { .. }
+                // 签出一个大仓库要一阵，动的又是别的目录
+                | Op::NewWorktree(_)
         )
+    }
+
+    /// `other` 正在做，这一件不能同时开始。要占写锁的另外由锁来挡。
+    fn waits_for(&self, other: &Op) -> bool {
+        self == other
+            || (self.is_sync() && other.is_sync())
+            // rebase 途中 HEAD 是中间的提交，这时建的分支会从那里开出去
+            || (matches!(self, Op::NewWorktree(_)) && other.moves_head())
     }
 
     /// 作用在执行那一刻的当前分支上，切走了就会落到别处。
     fn uses_head(&self) -> bool {
         matches!(
             self,
-            Op::NewBranch { start: None, .. } | Op::CherryPick(_) | Op::Revert(_) | Op::Pull { .. }
+            Op::NewBranch { start: None, .. }
+                | Op::NewWorktree(_)
+                | Op::CherryPick(_)
+                | Op::Revert(_)
+                | Op::Pull { .. }
         )
     }
 
@@ -276,6 +296,8 @@ pub fn run(path: &str, op: &Op) -> Result<String, GitError> {
         Op::StashDrop(s) => {
             vcs::backend_for(path)?.stash_drop(stash_index(path, s)?, &s.hash)?;
         }
+        // 写明建分支：不写的话，恰好有同名分支时 git 会直接检出那一条
+        Op::NewWorktree(name) => worktree_ops::create_worktree(path, name, Some(name))?,
         Op::StashRestore(s) => vcs::backend_for(path)?.stash_store(&s.hash, &s.message)?,
     }
     Ok(repo::open(path).map(|r| r.head_hash).unwrap_or_default())
@@ -369,9 +391,7 @@ impl JkkWindow {
     pub fn start(&mut self, op: Op, cx: &mut Context<Self>) {
         let Some(path) = self.repo_path() else { return };
         cx.notify();
-        let again = self
-            .running_here()
-            .any(|r| r.op == op || (r.op.is_sync() && op.is_sync()));
+        let again = self.running_here().any(|r| op.waits_for(&r.op));
         let ticket = if op.exclusive() && !again {
             self.local
                 .update(cx, |local, cx| local.begin_outside_write(cx))

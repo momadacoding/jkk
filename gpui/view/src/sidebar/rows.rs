@@ -80,6 +80,8 @@ pub enum RowKind {
         head: String,
         branch: String,
         current: bool,
+        /// 主工作区，不能删
+        main: bool,
     },
     Stash {
         index: usize,
@@ -183,6 +185,7 @@ pub fn build(
                 head: w.head.clone(),
                 branch: w.branch.clone(),
                 current: normalize(&w.path) == normalize(repo),
+                main: w.is_main,
             },
         }));
     }

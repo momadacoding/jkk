@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 ///
 /// 这里存的是工作树，不能无限攒。被忽略的大目录（node_modules、构建产物）进回收站
 /// 之后会被后台删掉（见 [`ignored_entries`]），剩下的一般不大，但个数上限照样要有。
-const TRASH_KEEP: usize = 5;
+pub const TRASH_KEEP: usize = 5;
 
 /// 新槽位落在这个目录，旧版（0.2.1 及更早）的回收站是隔壁的 [`TRASH_DIR_LEGACY`]。
 ///
@@ -219,10 +219,76 @@ pub fn terminate_worktree_holder(
     crate::engine::process_holders::terminate_holder(Path::new(worktree_path), pid, held_path)
 }
 
+/// 让 `.worktrees/` 自己忽略自己：里面放一个只有 `*` 的 `.gitignore`。
+///
+/// 仓库没忽略它时，新建的 worktree 和回收站都是未跟踪文件，「全部暂存」会把 worktree 当成
+/// 内嵌仓库、把回收站里的文件一个个收进去（实测 git 2.51.2，2026-12-27）。`*` 连这个文件自己
+/// 也忽略掉，不用动用户的 `.gitignore`；worktree 有自己的根，里面的状态不受上层规则影响。
+///
+/// 已经有这个文件就不动它。写不成也不算错：只是回到没忽略的样子，不该挡住新建和删除。
+fn ignore_worktrees_dir(main_repo_dir: &Path) {
+    use std::io::Write as _;
+    let dir = main_repo_dir.join(".worktrees");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(".gitignore"));
+    if let Ok(mut file) = file {
+        let _ = file.write_all(b"*\n");
+    }
+}
+
+/// 删除之前要让人知道的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeDeleteInfo {
+    /// 检出着的分支；游离 HEAD 时是 `detached`
+    pub branch: String,
+    /// 只有它的 HEAD 指着的提交有几个：不在任何分支、tag 上，删掉之后就找不到了。
+    /// 停在分支上时是 0；None 是数不出来（仓库里有坏引用、缺对象），不能当成没有
+    pub only_here: Option<usize>,
+}
+
+/// 用 libgit2 数，不用 `rev-list --not --all`：`--all` 会把每个 worktree 的 HEAD 也算上，
+/// 永远数出 0（实测 git 2.51.2，2026-12-27）。
+pub fn worktree_delete_info(path: &str, worktree_path: &str) -> Result<WorktreeDeleteInfo> {
+    crate::vcs::require_capability(path, "worktree", |c| c.worktrees)?;
+    let tree = crate::engine::worktree::read_worktrees(path)?
+        .into_iter()
+        .find(|w| same_path(&w.path, worktree_path))
+        .ok_or_else(|| GitError::new("worktree_gone", "它已经不在 worktree 列表里了"))?;
+    let only_here = if tree.branch == "detached" {
+        count_only_here(&common_git_dir(path)?, &tree.head).ok()
+    } else {
+        Some(0)
+    };
+    Ok(WorktreeDeleteInfo {
+        branch: tree.branch,
+        only_here,
+    })
+}
+
+/// 从 `head` 能走到、从任何分支和 tag 都走不到的提交数。
+///
+/// 要用共用的 `.git` 打开：浅克隆的截断点记在那里，从别的 worktree 打开时 libgit2 找不到，
+/// 走到边界就报错。逐项取结果，错误不能混进计数里。
+/// `refs/stash` 不算留得住：那条 stash 一删，提交照样没有引用。
+fn count_only_here(common: &Path, head: &str) -> std::result::Result<usize, git2::Error> {
+    let repo = git2::Repository::open(common)?;
+    let mut walk = repo.revwalk()?;
+    walk.push(git2::Oid::from_str(head)?)?;
+    for refs in ["refs/heads/*", "refs/tags/*", "refs/remotes/*"] {
+        walk.hide_glob(refs)?;
+    }
+    walk.try_fold(0, |n, oid| oid.map(|_| n + 1))
+}
+
 pub fn create_worktree(path: &str, name: &str, branch: Option<&str>) -> Result<()> {
     // 不走 trait Vcs：SVN 混合仓库由这一行拦（第 69 条）。读列表的命令不拦，打开仓库要用
     crate::vcs::require_capability(path, "worktree", |c| c.worktrees)?;
-    let worktree_path = main_repo(path)?.join(".worktrees").join(name);
+    let main = main_repo(path)?;
+    ignore_worktrees_dir(&main);
+    let worktree_path = main.join(".worktrees").join(name);
     let target = worktree_path.to_string_lossy().to_string();
 
     let mut args: Vec<&str> = vec!["worktree", "add", &target];
@@ -941,6 +1007,7 @@ pub fn delete_worktree(path: &str, worktree_path: &str, force: bool) -> Result<D
         .to_string();
 
     let main = main_repo(path)?;
+    ignore_worktrees_dir(&main);
     let slot = new_trash_slot(&main.join(".worktrees").join(TRASH_DIR), &name)?;
 
     // meta 在任何搬移之前落盘。进行中槽位靠 MARK_DELETING 标记对清理不可见，先写 meta
