@@ -427,6 +427,11 @@ impl LocalChanges {
                         .flex_col()
                         .gap(px(6.))
                         .p(px(10.))
+                        .child(
+                            line(file.clone(), theme::FG)
+                                .truncate()
+                                .font_weight(FontWeight::BOLD),
+                        )
                         .child(line(view.heading, theme::WORKDIR))
                         .when(!view.body.is_empty(), |d| {
                             d.child(line(view.body, theme::FG))

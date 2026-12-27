@@ -349,6 +349,9 @@ impl LocalChanges {
     }
 
     fn rebuild_marks(&mut self) {
+        // 没有选中时右侧默认显示第一个文件，标出是哪个
+        let shown = self.selection.rows.is_empty().then(|| self.active());
+        let shown = shown.flatten();
         for section in [Section::Unstaged, Section::Staged] {
             let view = &mut self.sections[index(section)];
             let selected: &[String] = if self.selection.section == Some(section) {
@@ -357,6 +360,9 @@ impl LocalChanges {
                 &[]
             };
             view.marks = marks(&view.keys, selected);
+            if let Some(shown) = shown.as_ref().filter(|a| a.section == section) {
+                selection::mark_shown(&mut view.marks, &view.keys, &shown.row);
+            }
         }
     }
 
@@ -718,6 +724,13 @@ impl LocalChanges {
                 Mark::Selected => d.bg(rgb(0x37414d)),
                 // 上层文件夹被选中：动作会连它一起动
                 Mark::Covered => d.bg(rgb(0x2b3138)),
+                // 竖条而不是整行底色：它没有被选中，按钮和 Delete 都不会动它
+                Mark::Shown => d
+                    .border_l_2()
+                    .border_color(rgb(0x5a9bd5))
+                    .pl(px(4. + row.depth as f32 * 14.))
+                    .bg(rgb(0x2b3138))
+                    .hover(|s| s.bg(rgb(0x2a2a2a))),
                 Mark::None => d.hover(|s| s.bg(rgb(0x2a2a2a))),
             })
             .on_mouse_down(
