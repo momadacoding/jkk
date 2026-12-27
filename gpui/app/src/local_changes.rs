@@ -412,10 +412,9 @@ impl LocalChanges {
             Section::Unstaged => self.conflict_of(&active.row),
             Section::Staged => None,
         };
-        if let Some(view) = conflict.filter(|v| !v.show_diff) {
-            // 说明和按钮在面板上方，这里没有可看的就空着
-            let text = view.same_as_head.unwrap_or_default();
-            self.pane.update(cx, |pane, cx| pane.note(text, cx));
+        if conflict.is_some_and(|v| !v.show_diff) {
+            // 这时不画面板；清掉上一个文件的内容，免得之后闪一下
+            self.pane.update(cx, |pane, cx| pane.note("", cx));
             return;
         }
         let key = scope.clone();
@@ -800,6 +799,10 @@ impl LocalChanges {
 
 impl Render for LocalChanges {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (notice, show_diff) = match self.conflict_notice(cx) {
+            Some((notice, show_diff)) => (Some(notice), show_diff),
+            None => (None, true),
+        };
         let root = div()
             .size_full()
             .flex()
@@ -886,8 +889,11 @@ impl Render for LocalChanges {
                                 .size_full()
                                 .flex()
                                 .flex_col()
-                                .children(self.conflict_notice(cx))
-                                .child(div().flex_1().min_h_0().child(self.pane.clone())),
+                                .children(notice)
+                                // 没有 diff 时整块不画：只剩一排管不到任何东西的按钮
+                                .when(show_diff, |d| {
+                                    d.child(div().flex_1().min_h_0().child(self.pane.clone()))
+                                }),
                         ),
                     ),
             ),

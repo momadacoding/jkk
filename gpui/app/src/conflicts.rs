@@ -348,8 +348,8 @@ impl LocalChanges {
         picks
     }
 
-    /// 右侧顶部那一块：这是什么冲突，能怎么办。
-    pub(super) fn conflict_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 右侧顶部那一块：这是什么冲突，能怎么办；以及下面还要不要显示 diff。
+    pub(super) fn conflict_notice(&self, cx: &mut Context<Self>) -> Option<(AnyElement, bool)> {
         let file = self.active()?.row;
         let view = self.conflict_of(&file)?;
         let state = self.loaded.as_ref()?.state;
@@ -411,8 +411,9 @@ impl LocalChanges {
             Some(Err(e)) => Some(format!("外部工具的配置读不出来：{e}")),
             _ => None,
         };
+        let show_diff = view.show_diff;
         let line = |text: String, color: u32| div().text_color(rgb(color)).child(text);
-        Some(
+        Some((
             div()
                 .id("conflict-notice")
                 .flex_none()
@@ -430,6 +431,7 @@ impl LocalChanges {
                         .when(!view.body.is_empty(), |d| {
                             d.child(line(view.body, theme::FG))
                         })
+                        .children(view.same_as_head.map(|t| line(t.to_string(), theme::FG)))
                         .children(config_problem.map(|t| line(t, theme::ERROR)))
                         .children(tool_note.map(|t| line(t, theme::FG)))
                         .when(!buttons.is_empty(), |d| {
@@ -437,7 +439,8 @@ impl LocalChanges {
                         }),
                 )
                 .into_any_element(),
-        )
+            show_diff,
+        ))
     }
 }
 
