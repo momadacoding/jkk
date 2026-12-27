@@ -22,7 +22,7 @@ fn path_of(repo: &Repo, name: &str) -> String {
 }
 
 fn add(repo: &Repo, name: &str) -> Result<String, jkk_core::error::GitError> {
-    run_op(repo.path(), &Op::NewWorktree(name.into()))
+    run_op(repo.path(), &Op::NewWorktree(name.into())).map(|done| done.head)
 }
 
 #[test]

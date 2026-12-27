@@ -35,6 +35,11 @@ pub fn path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(APP_DIR).join("diffPrefs.json"))
 }
 
+/// 外部工具的配置，与正式版共用。编辑它的入口还在正式版里。
+pub fn external_tools() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(APP_DIR).join("externalTools.json"))
+}
+
 /// 自动 Fetch 的间隔，关着时为 None。设置框还在正式版里，这里只读它存的文件。
 pub fn auto_fetch_interval() -> Option<Duration> {
     let path = config_dir()?.join(APP_DIR).join("settings.json");

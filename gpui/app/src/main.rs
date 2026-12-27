@@ -19,6 +19,7 @@ mod diff_pane;
 mod fatal;
 mod holders;
 mod local_changes;
+mod operation_bar;
 mod ops;
 mod pages;
 mod paint;
@@ -128,6 +129,8 @@ struct Notice {
     keep: bool,
     /// 说的是做成了，不用红字
     good: bool,
+    /// 说的是仓库停在半路，收尾之后就过时了
+    halfway: bool,
 }
 
 impl Notice {
@@ -136,6 +139,7 @@ impl Notice {
             text: text.into(),
             keep: true,
             good: false,
+            halfway: false,
         }
     }
 
@@ -144,6 +148,7 @@ impl Notice {
             text: text.into(),
             keep: false,
             good: false,
+            halfway: false,
         }
     }
 
@@ -152,6 +157,7 @@ impl Notice {
             text: text.into(),
             keep: false,
             good: true,
+            halfway: false,
         }
     }
 }
@@ -170,6 +176,8 @@ struct JkkWindow {
     /// 侧边栏的宽度
     side_split: Entity<ResizableState>,
     notice: Option<Notice>,
+    /// 上一次看时仓库停在半路
+    was_halfway: bool,
     /// 正在做的操作。换仓库也留着，换回来还看得到、停得掉
     running: Vec<Running>,
     /// 还能撤销、还能再试的，各占一行，别的提示冲不掉
@@ -211,7 +219,11 @@ impl JkkWindow {
         let detail = cx.new(|cx| DetailView::new(tz.clone(), prefs.clone(), cx));
         let local = cx.new(|cx| LocalChanges::new(prefs, window, cx));
         // 工作区那一行和工具栏写着改动数
-        cx.observe(&local, |_, _, cx| cx.notify()).detach();
+        cx.observe(&local, |this, _, cx| {
+            this.drop_halfway_notice(cx);
+            cx.notify();
+        })
+        .detach();
         let sidebar = cx.new(|_| Sidebar::new());
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| {
             this.on_sidebar(event, window, cx);
@@ -232,6 +244,7 @@ impl JkkWindow {
             sidebar,
             side_split: cx.new(|_| ResizableState::default()),
             notice: None,
+            was_halfway: false,
             running: Vec::new(),
             offers: Vec::new(),
             op_seq: 0,
@@ -286,6 +299,7 @@ impl JkkWindow {
         self.refresh_error = None;
         self.watch_problem = None;
         self.notice = None;
+        self.was_halfway = false;
         self.offers.clear();
         self.checking = false;
         self.auto_fetch = None;
@@ -1005,6 +1019,7 @@ impl Render for JkkWindow {
                                         .size_full()
                                         .flex()
                                         .flex_col()
+                                        .children(self.operation_bar(cx))
                                         .children(notice.take())
                                         .children(self.offer_rows(cx))
                                         .child(div().flex_1().min_h_0().child(main)),

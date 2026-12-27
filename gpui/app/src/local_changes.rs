@@ -4,6 +4,8 @@
 
 #[path = "commit_box.rs"]
 mod commit_box;
+#[path = "conflicts.rs"]
+mod conflicts;
 #[path = "file_actions.rs"]
 mod file_actions;
 
@@ -17,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jkk_core::engine::conflicts::{read_conflicts, ConflictInfo};
 use jkk_core::engine::diff::{self, StatusData};
+use jkk_core::engine::external_tools_config::ExternalToolsConfig;
 use jkk_core::engine::repo;
 use jkk_core::engine::repo_watch::OwnIndexWrite;
 use jkk_core::error::GitError;
@@ -36,6 +39,7 @@ use crate::diff_pane::{DiffPane, PrefsStore, Shown};
 use crate::prepare::{prepare, Prepared};
 use crate::theme;
 use commit_box::CommitBox;
+use conflicts::OpenTool;
 use file_actions::Action;
 
 /// 读回来的一份工作区状态。
@@ -44,6 +48,8 @@ struct Loaded {
     changes: Changes,
     /// 冲突文件的分类；没读到时为 None
     conflicts: Option<Vec<ConflictInfo>>,
+    /// 外部合并工具的配置，或读不出来的原因。没有冲突时不读
+    tools: Option<Result<ExternalToolsConfig, String>>,
     /// 每个区里文件的增删行数。冲突文件没有：引擎给它的永远是 0/0
     counts: [HashMap<String, (usize, usize)>; 2],
     kind: RepoKind,
@@ -95,6 +101,8 @@ pub struct LocalChanges {
     visible: bool,
     /// 上一次操作还没完时又双击了哪个区，要说一声，不能没反应
     too_soon: Option<Section>,
+    /// 正开着的外部合并工具。换仓库也留着，换回来还看得到
+    open_tools: Vec<OpenTool>,
     commit_box: CommitBox,
     prefs: DiffPrefs,
     pane: Entity<DiffPane>,
@@ -126,7 +134,9 @@ fn read(path: &str) -> Result<Loaded, String> {
             .map(|f| (f.path.clone(), (f.additions, f.deletions)))
             .collect()
     });
+    let conflicted = status.unstaged.iter().any(|f| f.status == "conflicted");
     Ok(Loaded {
+        tools: conflicted.then(conflicts::read_tools),
         changes: Changes::build(&status),
         // 读不出来就当没读到，暂存前会因此多问一次
         conflicts: read_conflicts(path).ok(),
@@ -188,6 +198,7 @@ impl LocalChanges {
             last_click: None,
             visible: false,
             too_soon: None,
+            open_tools: Vec::new(),
             commit_box: CommitBox::new(window, cx),
             prefs: prefs_store.read(cx).get(),
             pane: cx.new(|cx| DiffPane::new(prefs_store, cx)),
@@ -397,18 +408,14 @@ impl LocalChanges {
             self.pane.update(cx, |pane, cx| pane.note(text, cx));
             return;
         };
-        let conflicted = loaded
-            .status
-            .unstaged
-            .iter()
-            .any(|f| f.path == active.row && f.status == "conflicted");
-        if conflicted {
-            self.pane.update(cx, |pane, cx| {
-                pane.note(
-                    "这个文件有冲突。这个窗口还不能处理冲突，请先在正式版或合并工具里解决，再回来暂存。",
-                    cx,
-                );
-            });
+        let conflict = match active.section {
+            Section::Unstaged => self.conflict_of(&active.row),
+            Section::Staged => None,
+        };
+        if let Some(view) = conflict.filter(|v| !v.show_diff) {
+            // 说明和按钮在面板上方，这里没有可看的就空着
+            let text = view.same_as_head.unwrap_or_default();
+            self.pane.update(cx, |pane, cx| pane.note(text, cx));
             return;
         }
         let key = scope.clone();
@@ -873,7 +880,16 @@ impl Render for LocalChanges {
                             .fixed()
                             .child(lists),
                     )
-                    .child(resizable_panel().child(self.pane.clone())),
+                    .child(
+                        resizable_panel().child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .children(self.conflict_notice(cx))
+                                .child(div().flex_1().min_h_0().child(self.pane.clone())),
+                        ),
+                    ),
             ),
         )
         .child(commit)
