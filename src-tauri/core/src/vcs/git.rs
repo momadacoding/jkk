@@ -124,6 +124,7 @@ impl Vcs for GitBackend {
     }
 
     fn checkout(&self, rev: &str) -> Result<()> {
+        engine::repo::refuse_leaving_operation(&self.root)?;
         // `--` 不能省：分支刚在别处被删、又恰好有同名的文件或目录时，git 会把名字当路径，
         // 悄悄还原里面没提交的改动，还返回成功。
         // `--no-guess`：同样是刚被删的分支，远程上还有同名的，git 会照着它悄悄重建一条
@@ -136,6 +137,7 @@ impl Vcs for GitBackend {
     }
 
     fn stash_push(&self, message: Option<&str>, include_untracked: bool) -> Result<()> {
+        engine::repo::refuse_stash_during_operation(&self.root)?;
         engine::stash::push(&self.root, message, include_untracked)
     }
 

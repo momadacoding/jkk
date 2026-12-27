@@ -3,6 +3,7 @@
 
 // 不用 `super::*`：它带进来的 gpui `test` 宏会让 `#[test]` 展开失败
 use super::commit_box::commit;
+use super::conflicts::Asked;
 use super::file_actions::discard_files;
 use super::{index, read, write_index, Loaded, Section};
 use crate::test_repo::Repo;
@@ -389,4 +390,38 @@ fn a_nested_repository_is_refused_not_ignored() {
     let picked = files(&l, Section::Unstaged);
     let why = discard_targets(&picked, Section::Unstaged, &l.status).unwrap_err();
     assert!(why.contains("独立的 git 仓库"), "{why}");
+}
+
+/// 框开着时别处放弃了合并、改做 cherry-pick，同一个文件又冲突：不能当成框里问的那次。
+#[test]
+fn a_confirmation_only_counts_for_the_conflict_it_asked_about() {
+    let repo = Repo::new("asked");
+    repo.write("img.bin", b"PNG\0base");
+    repo.commit();
+    repo.git(&["branch", "-M", "main"]);
+    repo.git(&["checkout", "-q", "-b", "side"]);
+    repo.write("img.bin", b"PNG\0side");
+    repo.commit();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("img.bin", b"PNG\0main");
+    repo.commit();
+    let stop = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    };
+    stop(&["merge", "side"]);
+    let info = jkk_core::engine::conflicts::read_conflicts(repo.path()).unwrap();
+    let asked = Asked {
+        state: "merge",
+        info: info[0].clone(),
+    };
+    asked.check(repo.path()).unwrap();
+    repo.git(&["merge", "--abort"]);
+    stop(&["cherry-pick", "side"]);
+    let e = asked.check(repo.path()).unwrap_err();
+    assert_eq!(e.code, "conflict_changed");
 }

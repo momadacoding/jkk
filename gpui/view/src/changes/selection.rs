@@ -464,6 +464,16 @@ pub enum Mark {
     Selected,
     /// 自己没被选，但上层文件夹被选了，动作会连它一起动
     Covered,
+    /// 没有选中任何行，右侧默认显示的是它。只是说明在看谁，动作不会动它
+    Shown,
+}
+
+/// 没有选中时，标出右侧默认显示的那一行。它在收起的文件夹里时没有行可标。
+pub fn mark_shown(marks: &mut [Mark], visible: &[String], row: &str) {
+    let at = visible.iter().position(|key| key == row);
+    if let Some(mark) = at.and_then(|ix| marks.get_mut(ix)) {
+        *mark = Mark::Shown;
+    }
 }
 
 /// 看得见的每一行的标记，与 `visible` 一一对应。
@@ -893,5 +903,17 @@ mod tests {
         // 收起的是另一个区的目录
         let other = sel(Staged, &["src/a.ts"]);
         assert_eq!(prune_hidden(&other, Unstaged, &closed), other);
+    }
+
+    /// 处理完一个冲突后选中清空，右侧换成下一个文件：左边得看得出是哪一个。
+    #[test]
+    fn the_file_shown_by_default_is_marked_but_not_selected() {
+        let visible: Vec<String> = ["src/", "src/a", "b"].map(String::from).into();
+        let mut m = marks(&visible, &[]);
+        mark_shown(&mut m, &visible, "src/a");
+        assert_eq!(m, [Mark::None, Mark::Shown, Mark::None]);
+        let mut m = marks(&visible, &[]);
+        mark_shown(&mut m, &visible, "hidden/c");
+        assert_eq!(m, [Mark::None; 3]);
     }
 }

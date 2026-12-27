@@ -4,7 +4,8 @@
 //! 也包括 libgit2 分不清的 `ApplyMailboxOrRebase`。前端传来的 `expected` 只用来核对「用户点按钮时
 //! 看到的还是不是现在这个操作」。
 
-use crate::engine::git_cli::{git_command, run_git_env};
+use crate::engine::git_cli::{git_command, run_git, run_git_env};
+use crate::engine::git_read::unmerged_paths;
 use crate::engine::{proc, repo, svn_journal, svn_lock};
 use crate::error::{GitError, Result};
 use git2::{Repository, RepositoryState as S};
@@ -196,8 +197,113 @@ fn step_needs_editor(line: &str) -> bool {
 /// 前端负责二次确认。有冲突也照样能放弃，不检查。
 pub fn abort_operation(path: &str, expected: &str) -> Result<()> {
     let op = precheck(path, expected)?;
-    run_git_env(path, &[op, "--abort"], &[("GIT_EDITOR", "true")])?;
+    run_git_env(path, &[op, "--abort"], &[("GIT_EDITOR", "true")]).map_err(explain_stuck_abort)?;
     Ok(())
+}
+
+/// 放弃会盖掉没提交的内容时，git 整个拒绝，什么都不动（实测 git 2.51.2）。
+///
+/// 不能建议「先暂存」：`--abort` 会丢掉已经暂存的，照做就等于丢弃。
+fn explain_stuck_abort(e: GitError) -> GitError {
+    let hint = if e.message.contains("not uptodate") {
+        "放弃会覆盖下面这个文件里没提交的改动，git 没敢动，什么都没做。\
+         要留就先把它复制到仓库外面；然后丢弃它的改动，再放弃。暂存它没有用，已暂存的也会丢。"
+    } else if e
+        .message
+        .to_lowercase()
+        // rebase 报复数、小写，merge 报单数、首字母大写
+        .contains("untracked working tree file")
+    {
+        "放弃会覆盖下面这些未跟踪的文件，git 没敢动，什么都没做。先把它们挪到别处，再放弃。"
+    } else {
+        return e;
+    };
+    GitError::new(&e.code, format!("{hint}\n\n{}", e.message))
+}
+
+/// 分支原来的提交里有、现在的 index 里没有的路径，磁盘上却有一份被忽略的文件：
+/// `rebase --abort` 会不声不响地盖掉它（实测 git 2.51.2；没被忽略的 git 会拒绝）。
+fn ignored_overwritten(repo: &Repository) -> Result<Vec<String>> {
+    let orig = ["rebase-merge", "rebase-apply"]
+        .iter()
+        .find_map(|d| std::fs::read_to_string(repo.path().join(d).join("orig-head")).ok());
+    let (Some(orig), Some(root)) = (orig, repo.workdir()) else {
+        return Ok(Vec::new());
+    };
+    let tree = repo
+        .find_commit(git2::Oid::from_str(orig.trim())?)?
+        .tree()?;
+    let index = repo.index()?;
+    let mut out = Vec::new();
+    for delta in repo
+        .diff_tree_to_index(Some(&tree), Some(&index), None)?
+        .deltas()
+    {
+        if delta.status() != git2::Delta::Deleted {
+            continue;
+        }
+        let Some(path) = delta.old_file().path() else {
+            continue;
+        };
+        if std::fs::symlink_metadata(root.join(path)).is_ok() && repo.is_path_ignored(path)? {
+            out.push(path.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(out)
+}
+
+/// 放弃会做什么，算给确认框看；真正动手前再算一遍，和框里写的不一样就不做。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AbortPlan {
+    /// `repo::state` 的取值
+    pub state: String,
+    /// 除了冲突和已暂存的，还会丢掉改动的文件。
+    ///
+    /// 只有 rebase 会：它的 `--abort` 是 `reset --hard`，和冲突无关的文件也一起还原，
+    /// 挡在路上的被忽略文件也会被盖掉。
+    /// 其余几种留着没暂存的改动（实测 git 2.51.2，`git am` 同样）。
+    pub lost: Vec<String>,
+    /// 是哪一次操作：HEAD 与各个 `*_HEAD` 指着的提交。光看状态分不清「这次合并」和「下一次合并」
+    mark: Vec<Option<git2::Oid>>,
+}
+
+pub fn abort_plan(path: &str, expected: &str) -> Result<AbortPlan> {
+    let op = precheck(path, expected)?;
+    let repo = Repository::open(path)?;
+    let mut lost = Vec::new();
+    if op == "rebase" {
+        let conflicted = unmerged_paths(path)?;
+        lost.extend(
+            run_git(path, &["diff", "--name-only", "-z"])?
+                .split('\0')
+                .filter(|p| !p.is_empty() && !conflicted.iter().any(|c| c == p))
+                .map(str::to_string),
+        );
+        lost.extend(ignored_overwritten(&repo)?);
+    }
+    let heads = [
+        "HEAD",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+    ];
+    Ok(AbortPlan {
+        state: expected.to_string(),
+        lost,
+        mark: heads.map(|h| repo.refname_to_id(h).ok()).to_vec(),
+    })
+}
+
+/// 按确认过的计划放弃。
+pub fn abort_planned(path: &str, plan: &AbortPlan) -> Result<()> {
+    if abort_plan(path, &plan.state)? != *plan {
+        return Err(GitError::new(
+            "operation_changed",
+            "仓库刚刚又变了，什么都没做。请重新点一次",
+        ));
+    }
+    abort_operation(path, &plan.state)
 }
 
 #[cfg(test)]

@@ -81,7 +81,7 @@ impl JkkWindow {
 
     pub fn ask_first(&self, confirm: Confirm, op: Op, window: &mut Window, cx: &mut Context<Self>) {
         let (this, opened) = (cx.weak_entity(), self.opened);
-        let danger = confirm.warning.is_some();
+        let danger = confirm.warning.is_some() || matches!(op, Op::Abort(_));
         ask::confirm(confirm, danger, window, cx, move |_, cx| {
             let _ = this.update(cx, |this, cx| {
                 if this.opened == opened {

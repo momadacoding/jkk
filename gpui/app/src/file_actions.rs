@@ -14,6 +14,7 @@ use jkk_core::vcs;
 use jkk_view::changes::confirm::{self, Confirm, Discard};
 use jkk_view::changes::selection::{self, row_path, Click, Section};
 
+use super::conflicts::{Asked, Pick, Resolution};
 use super::{index, write_index, LocalChanges};
 use crate::ask;
 
@@ -25,6 +26,8 @@ pub(super) enum Action {
     /// Unstaged 里的暂存，Staged 里的取消暂存
     Move(Section, Vec<String>),
     Discard(Section, Discard),
+    /// 冲突文件整个取一种结果，只有一个文件。问过的话，动手前核对还是不是那一次冲突
+    Resolve(Resolution, Option<Asked>, Vec<String>),
 }
 
 impl Action {
@@ -32,6 +35,7 @@ impl Action {
         match self {
             Action::Move(section, paths) => (*section, paths),
             Action::Discard(section, discard) => (*section, &discard.files),
+            Action::Resolve(_, _, files) => (Section::Unstaged, files),
         }
     }
 
@@ -40,6 +44,10 @@ impl Action {
         match self {
             Action::Move(section, paths) => write_index(repo, *section, paths),
             Action::Discard(section, d) => discard_files(repo, *section, &d.files, &d.plan),
+            Action::Resolve(how, asked, files) => {
+                asked.as_ref().map_or(Ok(()), |a| a.check(repo))?;
+                files.iter().try_for_each(|f| how.run(repo, f))
+            }
         }
     }
 }
@@ -152,7 +160,7 @@ impl LocalChanges {
     }
 
     /// 上一次写操作还没完：在区头说一声，不排队。
-    fn too_busy(&mut self, section: Section, cx: &mut Context<Self>) -> bool {
+    pub(super) fn too_busy(&mut self, section: Section, cx: &mut Context<Self>) -> bool {
         let busy = self.sync.busy();
         if busy {
             self.too_soon = Some(section);
@@ -203,9 +211,7 @@ impl LocalChanges {
         move |menu, _, cx| {
             let targets = this.update(cx, |this, cx| this.pick_for_menu(section, &key, cx));
             match targets {
-                Ok(Some((files, copied, session))) => {
-                    fill_menu(menu, this.clone(), section, files, copied, session)
-                }
+                Ok(Some(picked)) => fill_menu(menu, this.clone(), section, picked),
                 // 行已经不在了：空菜单不会弹出来
                 _ => menu,
             }
@@ -213,13 +219,12 @@ impl LocalChanges {
     }
 
     /// 右键点中一行：点在已选中的行上时整片保持不变，免得选了五个却只动到一个。
-    /// 返回会动到的文件、要复制的路径、当前会话。
     fn pick_for_menu(
         &mut self,
         section: Section,
         key: &str,
         cx: &mut Context<Self>,
-    ) -> Option<(Vec<String>, Vec<String>, u64)> {
+    ) -> Option<Picked> {
         let keys = &self.sections[index(section)].keys;
         if !keys.iter().any(|k| k == key) {
             return None;
@@ -234,18 +239,56 @@ impl LocalChanges {
             .selected_files(&self.selection);
         // 复制的是选中的行本身：选中文件夹就复制文件夹路径
         let copied = self.selection.rows.iter().map(|r| row_path(r).to_string());
-        Some((files, copied.collect(), self.sync.session()))
+        let copied = copied.collect();
+        let resolve = match (section, files.as_slice()) {
+            (Section::Unstaged, [file]) => self.conflict_picks(file),
+            _ => Vec::new(),
+        };
+        Some(Picked {
+            files,
+            copied,
+            resolve,
+            session: self.sync.session(),
+        })
     }
 }
 
+/// 右键点中了什么。
+struct Picked {
+    /// 会动到的文件
+    files: Vec<String>,
+    /// 要复制的路径
+    copied: Vec<String>,
+    /// 点中的是一个冲突文件时，解决它的办法
+    resolve: Vec<(String, Pick)>,
+    session: u64,
+}
+
 fn fill_menu(
-    menu: PopupMenu,
+    mut menu: PopupMenu,
     this: WeakEntity<LocalChanges>,
     section: Section,
-    files: Vec<String>,
-    copied: Vec<String>,
-    session: u64,
+    picked: Picked,
 ) -> PopupMenu {
+    let Picked {
+        files,
+        copied,
+        resolve,
+        session,
+    } = picked;
+    if let ([file], false) = (files.as_slice(), resolve.is_empty()) {
+        for (text, pick) in resolve {
+            let (this, file) = (this.clone(), file.clone());
+            menu = menu.item(PopupMenuItem::new(text).on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.sync.session() == session {
+                        this.resolve(pick.clone(), file.clone(), window, cx);
+                    }
+                });
+            }));
+        }
+        menu = menu.separator();
+    }
     let count = match files.len() {
         n if n > 1 => format!(" ({n})"),
         _ => String::new(),

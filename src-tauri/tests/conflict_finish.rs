@@ -4,7 +4,9 @@
 //!
 //! 每条都在临时 fixture 仓库里跑真实的 git（AGENTS.md 总规则）。
 use app_lib::engine::conflicts::{self, Side};
-use app_lib::engine::operation::{abort_operation, continue_operation, ContinueOutcome};
+use app_lib::engine::operation::{
+    abort_operation, abort_plan, abort_planned, continue_operation, ContinueOutcome,
+};
 use app_lib::engine::repo;
 use std::fs;
 use std::path::Path;
@@ -796,4 +798,332 @@ fn abort_in_linked_worktree() {
     assert_restored(&wt, &home, &before, &[("a.txt", b"main\n")]);
     // 主工作区不受影响
     assert_eq!(state(dir.path()), "normal");
+}
+
+// ---------- 放弃之前先算会丢什么 ----------
+
+/// rebase --abort 是 reset --hard：和冲突无关的文件，里面没提交的改动也一起丢。
+#[test]
+fn rebase_abort_plan_lists_unrelated_unsaved_edits() {
+    let dir = repo_dir();
+    let d = dir.path();
+    write(d, "其他 文件.txt", b"base");
+    binary_rebase_conflict(d, "img.bin");
+    assert!(abort_plan(p(d), "rebase").unwrap().lost.is_empty());
+    write(d, "其他 文件.txt", b"mine");
+    write(d, "untracked.txt", b"kept");
+    let plan = abort_plan(p(d), "rebase").unwrap();
+    assert_eq!(plan.lost, ["其他 文件.txt"]);
+    abort_planned(p(d), &plan).unwrap();
+    assert_eq!(fs::read(d.join("其他 文件.txt")).unwrap(), b"base");
+    assert_eq!(fs::read(d.join("untracked.txt")).unwrap(), b"kept");
+}
+
+/// merge --abort 会留住没暂存的改动，不能吓唬人说要丢。
+#[test]
+fn merge_abort_keeps_unrelated_unstaged_edits() {
+    let dir = repo_dir();
+    let d = dir.path();
+    write(d, "other.txt", b"base");
+    binary_merge_conflict(d, "img.bin");
+    write(d, "other.txt", b"mine");
+    let plan = abort_plan(p(d), "merge").unwrap();
+    assert!(plan.lost.is_empty());
+    abort_planned(p(d), &plan).unwrap();
+    assert_eq!(state(d), "normal");
+    assert_eq!(fs::read(d.join("other.txt")).unwrap(), b"mine");
+}
+
+/// 确认框开着时又改了文件，或那次操作已经换成了另一次：什么都不做。
+#[test]
+fn abort_is_refused_when_the_plan_is_out_of_date() {
+    let dir = repo_dir();
+    let d = dir.path();
+    write(d, "other.txt", b"base");
+    binary_rebase_conflict(d, "img.bin");
+    let plan = abort_plan(p(d), "rebase").unwrap();
+    write(d, "other.txt", b"mine");
+    let e = abort_planned(p(d), &plan).unwrap_err();
+    assert_eq!(e.code, "operation_changed");
+    assert_eq!(fs::read(d.join("other.txt")).unwrap(), b"mine");
+    assert_eq!(state(d), "rebase");
+
+    let dir = repo_dir();
+    let d = dir.path();
+    binary_merge_conflict(d, "img.bin");
+    let plan = abort_plan(p(d), "merge").unwrap();
+    write(d, "img.bin", b"PNG\0merged");
+    commit_all(d, "merged");
+    git(d, &["checkout", "-q", "-b", "third", "HEAD~1"]);
+    write(d, "img.bin", b"PNG\0third");
+    commit_all(d, "third");
+    git(d, &["checkout", "-q", "main"]);
+    assert!(!git_out(d, &["merge", "third"]).status.success());
+    let e = abort_planned(p(d), &plan).unwrap_err();
+    assert_eq!(e.code, "operation_changed");
+    assert_eq!(state(d), "merge");
+}
+
+/// 合并带来的文件暂存后又改过：git 拒绝放弃，要说清卡在哪。
+#[test]
+fn abort_blocked_by_an_edited_staged_file_explains_in_chinese() {
+    let dir = repo_dir();
+    let d = dir.path();
+    let home = diverge(d, "img.bin", BASE, MAIN, FEAT);
+    git(d, &["checkout", "-q", "feat"]);
+    write(d, "b.txt", b"theirs");
+    commit_all(d, "feat2");
+    git(d, &["checkout", "-q", &home]);
+    assert!(!git_out(d, &["merge", "feat"]).status.success());
+    write(d, "b.txt", b"mine");
+    let e = abort_operation(p(d), "merge").unwrap_err();
+    assert!(e.message.contains("复制到仓库外面"), "{}", e.message);
+    assert!(e.message.contains("b.txt"), "{}", e.message);
+    assert_eq!(fs::read(d.join("b.txt")).unwrap(), b"mine");
+    assert_eq!(state(d), "merge");
+}
+
+// ---------- 停在半路时不能切走、不能 stash ----------
+
+/// 三种操作各停在「冲突已经解决、只差收尾」：这时 git checkout 和 git stash 都会成功，
+/// 同时悄悄清掉合并状态（实测 git 2.51），之后提交就只有一个父提交。
+#[test]
+fn checkout_and_stash_are_refused_while_halfway() {
+    for (args, name) in [
+        (&["merge", "feat"][..], "merge"),
+        (&["cherry-pick", "feat"], "cherry-pick"),
+        (&["revert", "HEAD~1"], "revert"),
+    ] {
+        let dir = repo_dir();
+        let d = dir.path();
+        diverge(d, "img.bin", BASE, MAIN, FEAT);
+        if name == "revert" {
+            write(d, "img.bin", FEAT);
+            commit_all(d, "again");
+        }
+        assert!(!git_out(d, args).status.success());
+        write(d, "img.bin", b"PNG\0resolved");
+        git(d, &["add", "img.bin"]);
+        let tip = head(d);
+        let vcs = app_lib::vcs::backend_for(p(d)).unwrap();
+        for e in [
+            vcs.checkout("feat").unwrap_err(),
+            vcs.checkout(&tip).unwrap_err(),
+            vcs.stash_push(None, true).unwrap_err(),
+        ] {
+            assert_eq!(e.code, "operation_in_progress", "{}", e.message);
+        }
+        assert_eq!(state(d), name);
+        assert_eq!(git(d, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert_eq!(git(d, &["stash", "list"]), "");
+        assert_eq!(stage0(d, "img.bin"), b"PNG\0resolved");
+    }
+}
+
+/// rebase 停着时切走，之后 --continue 会把剩下的提交接到别的分支上。
+/// stash 只在没有暂存内容时可用：解决好的冲突被收走，--continue 会跳过这个提交。
+#[test]
+fn rebase_refuses_checkout_and_stashing_the_resolution() {
+    let dir = repo_dir();
+    let d = dir.path();
+    write(d, "other.txt", b"base");
+    binary_rebase_conflict(d, "img.bin");
+    write(d, "img.bin", b"PNG\0resolved");
+    git(d, &["add", "img.bin"]);
+    let vcs = app_lib::vcs::backend_for(p(d)).unwrap();
+    assert_eq!(
+        vcs.checkout("main").unwrap_err().code,
+        "operation_in_progress"
+    );
+    let e = vcs.stash_push(None, false).unwrap_err();
+    assert!(e.message.contains("消失"), "{}", e.message);
+    assert_eq!(stage0(d, "img.bin"), b"PNG\0resolved");
+    // 当前这个提交已经提交好，剩下的只是没暂存的改动：rebase --continue 要求先收走
+    git(d, &["commit", "-qm", "resolved"]);
+    write(d, "other.txt", b"mine");
+    vcs.stash_push(None, false).unwrap();
+    assert_eq!(state(d), "rebase");
+}
+
+#[test]
+fn checking_out_a_remote_branch_is_refused_while_merging() {
+    let dir = repo_dir();
+    let d = dir.path();
+    binary_merge_conflict(d, "img.bin");
+    git(d, &["checkout", "-q", "--ours", "img.bin"]);
+    git(d, &["add", "img.bin"]);
+    git(d, &["remote", "add", "origin", p(d)]);
+    git(d, &["update-ref", "refs/remotes/origin/new", "HEAD"]);
+    let e = app_lib::engine::remote_branch::checkout_remote_branch(p(d), "origin/new").unwrap_err();
+    assert_eq!(e.code, "operation_in_progress");
+    assert_eq!(state(d), "merge");
+    assert_eq!(git(d, &["branch", "--list", "new"]), "");
+}
+
+/// feat 上三个提交，在 main 上一次挑后两个，停在第一个的冲突上。
+fn pick_two_stopped_at_the_first(d: &Path) {
+    let home = diverge(d, "img.bin", BASE, MAIN, FEAT);
+    git(d, &["checkout", "-q", "feat"]);
+    write(d, "later.txt", b"later");
+    commit_all(d, "later");
+    git(d, &["checkout", "-q", &home]);
+    assert!(!git_out(d, &["cherry-pick", "feat~1", "feat"])
+        .status
+        .success());
+    assert_eq!(state(d), "cherry-pick-sequence");
+}
+
+/// 一次挑多个：停着时不能切走；中途直接提交之后状态看着是 normal，剩下的还没挑，同样不能切走。
+#[test]
+fn a_half_done_sequence_refuses_checkout() {
+    let dir = repo_dir();
+    let d = dir.path();
+    pick_two_stopped_at_the_first(d);
+    write(d, "img.bin", b"PNG\0resolved");
+    git(d, &["add", "img.bin"]);
+    let vcs = app_lib::vcs::backend_for(p(d)).unwrap();
+    let code = |r: Result<(), app_lib::error::GitError>| r.unwrap_err().code;
+    assert_eq!(code(vcs.checkout("feat")), "operation_in_progress");
+    assert!(vcs.stash_push(None, true).is_err());
+    git(d, &["commit", "-qm", "resolved"]);
+    assert_eq!(state(d), "normal");
+    assert_eq!(code(vcs.checkout("feat")), "operation_in_progress");
+    git(d, &["cherry-pick", "--continue"]);
+    vcs.checkout("feat").unwrap();
+}
+
+/// 停在 `git am` 上：main 与补丁都改了 a.txt。
+fn am_stopped(d: &Path) {
+    diverge(d, "a.txt", b"base\n", b"main\n", b"feat\n");
+    let patch = git(d, &["format-patch", "-1", "feat", "--stdout"]);
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("one.patch");
+    fs::write(&file, format!("{patch}\n")).unwrap();
+    assert!(!git_out(d, &["am", p(&file)]).status.success());
+    assert_eq!(state(d), "am");
+}
+
+#[test]
+fn am_refuses_checkout() {
+    let dir = repo_dir();
+    let d = dir.path();
+    am_stopped(d);
+    let vcs = app_lib::vcs::backend_for(p(d)).unwrap();
+    let e = vcs.checkout("feat").unwrap_err();
+    assert_eq!(e.code, "operation_in_progress");
+    assert_eq!(state(d), "am");
+}
+
+/// 除了 rebase，放弃都留着没暂存的改动：计划里不能说会丢。
+#[test]
+fn aborting_anything_but_a_rebase_keeps_unstaged_edits() {
+    for name in ["cherry-pick", "cherry-pick-sequence", "revert", "am"] {
+        let dir = repo_dir();
+        let d = dir.path();
+        write(d, "other.txt", b"base");
+        match name {
+            "cherry-pick" => {
+                diverge(d, "img.bin", BASE, MAIN, FEAT);
+                assert!(!git_out(d, &["cherry-pick", "feat"]).status.success());
+            }
+            "cherry-pick-sequence" => pick_two_stopped_at_the_first(d),
+            "revert" => {
+                diverge(d, "img.bin", BASE, MAIN, FEAT);
+                write(d, "img.bin", FEAT);
+                commit_all(d, "again");
+                assert!(!git_out(d, &["revert", "HEAD~1"]).status.success());
+            }
+            _ => am_stopped(d),
+        }
+        write(d, "other.txt", b"mine");
+        let plan = abort_plan(p(d), name).unwrap();
+        assert!(plan.lost.is_empty(), "{name}");
+        abort_planned(p(d), &plan).unwrap();
+        assert_eq!(state(d), "normal", "{name}");
+        assert_eq!(fs::read(d.join("other.txt")).unwrap(), b"mine", "{name}");
+    }
+}
+
+/// 一次挑多个、改了已经挑完的文件但没暂存：放弃同样被拦，照提示做不会丢东西。
+#[test]
+fn a_blocked_sequence_abort_never_suggests_staging() {
+    let dir = repo_dir();
+    let d = dir.path();
+    let home = diverge(d, "img.bin", BASE, MAIN, FEAT);
+    git(d, &["checkout", "-q", "-b", "two", &format!("{home}~1")]);
+    write(d, "picked.txt", b"one");
+    commit_all(d, "clean");
+    write(d, "img.bin", b"PNG\0two");
+    commit_all(d, "conflicting");
+    git(d, &["checkout", "-q", &home]);
+    assert!(!git_out(d, &["cherry-pick", "two~1", "two"])
+        .status
+        .success());
+    write(d, "picked.txt", b"mine");
+    let e = abort_operation(p(d), "cherry-pick-sequence").unwrap_err();
+    assert!(e.message.contains("暂存它没有用"), "{}", e.message);
+    assert_eq!(fs::read(d.join("picked.txt")).unwrap(), b"mine");
+}
+
+/// 分支后面的提交里有同名文件：rebase --abort 会盖掉被忽略的那一份，先列出来。
+#[test]
+fn rebase_abort_plan_lists_ignored_files_in_the_way() {
+    let dir = repo_dir();
+    let d = dir.path();
+    let home = diverge(d, "img.bin", BASE, MAIN, FEAT);
+    git(d, &["checkout", "-q", "feat"]);
+    write(d, "local.cfg", b"tracked");
+    commit_all(d, "later");
+    assert!(!git_out(d, &["rebase", &home]).status.success());
+    fs::write(d.join(".git/info/exclude"), "*.cfg\n").unwrap();
+    assert!(abort_plan(p(d), "rebase").unwrap().lost.is_empty());
+    write(d, "local.cfg", b"mine");
+    let plan = abort_plan(p(d), "rebase").unwrap();
+    assert_eq!(plan.lost, ["local.cfg"]);
+    abort_planned(p(d), &plan).unwrap();
+    assert_eq!(fs::read(d.join("local.cfg")).unwrap(), b"tracked");
+}
+
+/// rebase 停在 edit：提交已经在分支上，暂存着的只是要追加的改动，stash 不会弄丢提交。
+#[test]
+fn stashing_at_a_rebase_edit_stop_is_allowed() {
+    let dir = repo_dir();
+    let d = dir.path();
+    write(d, "a.txt", b"one\n");
+    commit_all(d, "one");
+    write(d, "a.txt", b"two\n");
+    commit_all(d, "two");
+    let out = std::process::Command::new("git")
+        .current_dir(d)
+        .env("GIT_SEQUENCE_EDITOR", "sed -i s/^pick/edit/")
+        .args(["rebase", "-i", "HEAD~1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(state(d), "rebase");
+    write(d, "a.txt", b"amended\n");
+    git(d, &["add", "a.txt"]);
+    let vcs = app_lib::vcs::backend_for(p(d)).unwrap();
+    vcs.stash_push(None, false).unwrap();
+    git(d, &["rebase", "--continue"]);
+    assert_eq!(git(d, &["log", "-1", "--format=%s"]), "two");
+}
+
+/// 合并里删掉的文件，原地又放了一份新的：git 不敢放弃，要有中文说明。
+#[test]
+fn merge_abort_blocked_by_an_untracked_file_explains_in_chinese() {
+    let dir = repo_dir();
+    let d = dir.path();
+    write(d, "gone.txt", b"base");
+    let home = diverge(d, "img.bin", BASE, MAIN, FEAT);
+    git(d, &["checkout", "-q", "feat"]);
+    git(d, &["rm", "-q", "gone.txt"]);
+    commit_all(d, "delete");
+    git(d, &["checkout", "-q", &home]);
+    assert!(!git_out(d, &["merge", "feat"]).status.success());
+    write(d, "gone.txt", b"mine");
+    let e = abort_operation(p(d), "merge").unwrap_err();
+    assert!(e.message.contains("未跟踪的文件"), "{}", e.message);
+    assert_eq!(fs::read(d.join("gone.txt")).unwrap(), b"mine");
+    assert_eq!(state(d), "merge");
 }

@@ -2,6 +2,7 @@
 
 use gpui_kit::*;
 use jkk_core::engine::git_remote::{self, was_ended};
+use jkk_core::engine::operation::{self, AbortPlan, ContinueOutcome};
 use jkk_core::engine::{
     commit_ops, git_read, remote, remote_branch, repo, stash, upstream, worktree_ops,
 };
@@ -60,6 +61,10 @@ pub enum Op {
     StashRestore(StashRef),
     /// 在 `.worktrees/` 下新建，连同一条同名分支，从当前 HEAD 开
     NewWorktree(String),
+    /// 停在半路的操作接着做。值是界面上看到的 `repo::state`
+    Continue(&'static str),
+    /// 放弃停在半路的操作，会丢的都在框里写过
+    Abort(AbortPlan),
 }
 
 /// 用户点的那一条 stash。序号会变，认提交号。
@@ -96,6 +101,8 @@ impl Op {
             Op::StashPop(s) => format!("弹出 stash「{}」", s.label),
             Op::StashDrop(s) => format!("删除 stash「{}」", s.label),
             Op::NewWorktree(name) => format!("新建 worktree {name}"),
+            Op::Continue(state) => format!("继续 {}", state.trim_end_matches("-sequence")),
+            Op::Abort(plan) => format!("放弃 {}", plan.state.trim_end_matches("-sequence")),
             // 放不回去时，只有靠提交号还能手工找回
             Op::StashRestore(s) => format!("恢复 stash「{}」（{}）", s.label, s.hash),
         }
@@ -156,10 +163,20 @@ impl Op {
         )
     }
 
+    /// 针对的是正停着的那一次。等到能做时停着的可能已经是另一次，不能留着再试。
+    fn finishes(&self) -> bool {
+        matches!(self, Op::Continue(_) | Op::Abort(_))
+    }
+
     fn moves_head(&self) -> bool {
         matches!(
             self,
-            Op::Checkout(_) | Op::CherryPick(_) | Op::Revert(_) | Op::Pull { .. }
+            Op::Checkout(_)
+                | Op::CherryPick(_)
+                | Op::Revert(_)
+                | Op::Pull { .. }
+                | Op::Continue(_)
+                | Op::Abort(_)
         )
     }
 }
@@ -224,8 +241,18 @@ fn add_offer(offers: &mut Vec<Offer>, new: Offer) {
     }
 }
 
-/// 在后台线程调用。返回做完之后 HEAD 的提交；读不到时为空，操作本身已经成功。
-pub fn run(path: &str, op: &Op) -> Result<String, GitError> {
+/// 做完之后的样子。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Done {
+    /// HEAD 的提交；读不到时为空，操作本身已经成功
+    pub head: String,
+    /// 接着做下一个提交时又撞上了几个冲突
+    pub next_conflicts: usize,
+}
+
+/// 在后台线程调用。
+pub fn run(path: &str, op: &Op) -> Result<Done, GitError> {
+    let mut next_conflicts = 0;
     match op {
         Op::Checkout(target) => checkout::run(path, target)?,
         Op::NewBranch { name, start } => {
@@ -299,8 +326,29 @@ pub fn run(path: &str, op: &Op) -> Result<String, GitError> {
         // 写明建分支：不写的话，恰好有同名分支时 git 会直接检出那一条
         Op::NewWorktree(name) => worktree_ops::create_worktree(path, name, Some(name))?,
         Op::StashRestore(s) => vcs::backend_for(path)?.stash_store(&s.hash, &s.message)?,
+        Op::Continue(state) => {
+            let outcome = operation::continue_operation(path, state).map_err(explain_svn)?;
+            if let ContinueOutcome::Stopped { conflicts } = outcome {
+                next_conflicts = conflicts;
+            }
+        }
+        Op::Abort(plan) => operation::abort_planned(path, plan).map_err(explain_svn)?,
     }
-    Ok(repo::open(path).map(|r| r.head_hash).unwrap_or_default())
+    Ok(Done {
+        head: repo::open(path).map(|r| r.head_hash).unwrap_or_default(),
+        next_conflicts,
+    })
+}
+
+/// SVN 的更新或交付没收尾时，引擎叫人去点 SVN 横幅，这个窗口还没有。
+pub fn explain_svn(e: GitError) -> GitError {
+    if e.code != "svn_sync_unfinished" {
+        return e;
+    }
+    GitError::new(
+        &e.code,
+        "上次 SVN 更新或交付还没有收尾。这个窗口还做不了，请到正式版里处理",
+    )
 }
 
 /// 那一条现在排第几。git 只认序号，而界面上的列表可能是旧的。
@@ -352,6 +400,15 @@ fn diverged(path: &str, e: GitError) -> GitError {
     }
 }
 
+/// 仓库因为这次操作停在了半路。
+const HALFWAY: &str = "stopped_halfway";
+
+/// 去掉 git 的 `hint:`：占满半屏，教的是命令行里怎么收尾，这些横幅上都有按钮。
+fn without_hints(message: &str) -> String {
+    let lines = message.lines().filter(|l| !l.starts_with("hint:"));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// 有冲突时 git 停在半路，要说清仓库现在的样子。
 ///
 /// `before` 是动手前的状态。原来就停着的不归这次管：叫人去 Abort 会丢掉上一次解好的冲突。
@@ -362,12 +419,13 @@ fn stopped_halfway(path: &str, before: &str, e: GitError) -> GitError {
     }
     // rebase 不是提交一下就能收尾的；被停下的命令做到哪一步说不准
     if now == "rebase" || was_ended(&e) {
+        // 被停下的保留原来的 code，后面靠它认出「中途被结束」
+        let code = if was_ended(&e) { &e.code } else { HALFWAY };
         return GitError::new(
-            &e.code,
+            code,
             format!(
-                "仓库停在半路，这个窗口还不能继续或放弃，请到正式版里点 Continue 或 Abort。\n{}",
-                // 引擎说的横幅这个窗口还没有
-                e.message.replace("，可以在顶部横幅里继续或放弃", "")
+                "仓库停在半路。有冲突就先解决、暂存，再点上方横幅里的「继续」；不要了就点「放弃」。\n{}",
+                without_hints(&e.message)
             ),
         );
     }
@@ -375,14 +433,13 @@ fn stopped_halfway(path: &str, before: &str, e: GitError) -> GitError {
     let todo = if git_read::unmerged_paths(path).is_ok_and(|p| p.is_empty()) {
         "没有冲突，原因见下面 git 的说明。现在提交就算完成，改动已经在当前分支上时会多一个空提交"
     } else {
-        "多半是有冲突。解决冲突、暂存之后提交就算完成"
+        "多半是有冲突。点上方横幅打开冲突文件，解决、暂存之后提交就算完成"
     };
     GitError::new(
-        &e.code,
+        HALFWAY,
         format!(
-            "仓库停在半路，{todo}；\
-             要放弃的话，这个窗口还做不到，请到正式版里点 Abort。\n{}",
-            e.message
+            "仓库停在半路，{todo}；不要了就点横幅里的「放弃」。\n{}",
+            without_hints(&e.message)
         ),
     )
 }
@@ -399,6 +456,11 @@ impl JkkWindow {
             None
         };
         if again || (op.exclusive() && ticket.is_none()) {
+            if op.finishes() {
+                let text = format!("上一次操作还没完成，没有{}。请再点一次", op.what());
+                self.notice = Some(Notice::passing(text));
+                return;
+            }
             // 带着这次要做的事：填好的名字、确认过的框不用再来一遍
             add_offer(&mut self.offers, Offer { op, failed: true });
             return;
@@ -440,7 +502,10 @@ impl JkkWindow {
                     this.reread(cx);
                 }
                 match result {
-                    Ok(head) if here => {
+                    Ok(Done {
+                        head,
+                        next_conflicts,
+                    }) if here => {
                         this.drop_passing_notice(cx);
                         let moved = before.as_deref() != Some(head.as_str());
                         if let Some(done) = op.done() {
@@ -450,6 +515,12 @@ impl JkkWindow {
                             this.load_prs(repo.clone(), cx);
                         }
                         match &op {
+                            // 横幅可能看着没变：解决了一个，又来一个
+                            Op::Continue(_) if next_conflicts > 0 => {
+                                this.notice = Some(Notice::done(format!(
+                                    "上一个提交已经处理好，下一个提交又有 {next_conflicts} 个文件有冲突"
+                                )));
+                            }
                             Op::Pull { .. } if !moved => {
                                 this.notice = Some(Notice::done("上游没有新提交"));
                             }
@@ -487,7 +558,10 @@ impl JkkWindow {
                             format!("没有{what}")
                         };
                         let why = e.message.trim_end();
-                        this.notice = Some(Notice::error(format!("{place}{how}：{why}")));
+                        this.notice = Some(Notice {
+                            halfway: here && e.code == HALFWAY,
+                            ..Notice::error(format!("{place}{how}：{why}"))
+                        });
                         if here && matches!(op, Op::StashRestore(_)) {
                             add_offer(&mut this.offers, Offer { op, failed: true });
                         }

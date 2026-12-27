@@ -40,6 +40,7 @@ pub fn delete_remote_ref(path: &str, remote_branch: &str) -> Result<()> {
 /// 留下的分支，静默把它重置到远程会丢掉本地提交。
 pub fn checkout_remote_branch(path: &str, remote_branch: &str) -> Result<String> {
     crate::vcs::require_capability(path, "远程分支", |c| c.remotes)?;
+    crate::engine::repo::refuse_leaving_operation(path)?;
     let (local, exists) = branch::local_target_for(path, remote_branch)?;
     if exists {
         // `--`：见 `GitBackend::checkout`

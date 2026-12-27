@@ -51,7 +51,7 @@ pub enum NotTextReason {
     BinaryContent,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictInfo {
     pub path: String,

@@ -5,6 +5,7 @@
 use super::{add_offer, run, Offer, Op, StashRef, MAX_UNDO};
 use crate::checkout::Target;
 use crate::test_repo::Repo;
+use jkk_core::engine::{operation, repo};
 
 /// main 上 a.txt 是 1，side 从它长出一步改成 2，当前在 main。
 fn two_branches(name: &str) -> Repo {
@@ -84,7 +85,7 @@ fn renaming_the_current_branch_keeps_it_checked_out() {
         old: "main".into(),
         new: "trunk/x".into(),
     };
-    assert_eq!(run(repo.path(), &op).unwrap(), tip);
+    assert_eq!(run(repo.path(), &op).unwrap().head, tip);
     assert_eq!(repo.read_git(&["branch", "--show-current"]), "trunk/x");
 }
 
@@ -123,10 +124,12 @@ fn cherry_pick_and_revert_move_head() {
     // 岔开一步，不然挑过来的提交和原来的是同一个
     repo.write("b.txt", b"b\n");
     repo.commit();
-    let picked = run(repo.path(), &Op::CherryPick(side.clone())).unwrap();
+    let picked = run(repo.path(), &Op::CherryPick(side.clone()))
+        .unwrap()
+        .head;
     assert_eq!(picked, at(&repo, "main"));
     assert_eq!(std::fs::read(repo.0.join("a.txt")).unwrap(), b"2\n");
-    let undone = run(repo.path(), &Op::Revert(picked.clone())).unwrap();
+    let undone = run(repo.path(), &Op::Revert(picked.clone())).unwrap().head;
     assert_ne!(undone, picked);
     assert_eq!(std::fs::read(repo.0.join("a.txt")).unwrap(), b"1\n");
 }
@@ -188,7 +191,7 @@ fn checking_out_a_commit_detaches() {
     let repo = two_branches("op-commit");
     let side = at(&repo, "side");
     let op = Op::Checkout(Target::Commit(side.clone()));
-    assert_eq!(run(repo.path(), &op).unwrap(), side);
+    assert_eq!(run(repo.path(), &op).unwrap().head, side);
     assert_eq!(repo.read_git(&["branch", "--show-current"]), "");
 }
 
@@ -225,10 +228,10 @@ fn fetch_brings_news_without_moving_the_branch_and_pull_moves_it() {
     run(repo.path(), &Op::Fetch { all: false }).unwrap();
     assert_eq!(at(&repo, "origin/main"), new);
     assert_eq!(at(&repo, "main"), old);
-    assert_eq!(run(repo.path(), &PULL).unwrap(), new);
+    assert_eq!(run(repo.path(), &PULL).unwrap().head, new);
     assert!(repo.0.join("b.txt").exists());
     // 没有新东西也算成功，HEAD 不动
-    assert_eq!(run(repo.path(), &PULL).unwrap(), new);
+    assert_eq!(run(repo.path(), &PULL).unwrap().head, new);
 }
 
 #[test]
@@ -463,4 +466,96 @@ fn a_new_worktree_waits_until_head_stops_moving() {
     // 反过来不用等：开始建的时候起点就定了
     assert!(!fetch.waits_for(&tree));
     assert!(fetch.waits_for(&PULL));
+}
+
+fn stopped_plan(repo: &Repo, state: &str) -> Op {
+    Op::Abort(operation::abort_plan(repo.path(), state).unwrap())
+}
+
+#[test]
+fn a_resolved_conflict_can_be_continued() {
+    let repo = two_branches("op-continue");
+    repo.write("a.txt", b"3\n");
+    repo.commit();
+    let side = at(&repo, "side");
+    let e = run(repo.path(), &Op::CherryPick(side)).unwrap_err();
+    assert!(e.message.contains("横幅"), "{}", e.message);
+    assert!(!e.message.contains("hint:"), "{}", e.message);
+    // 还有冲突：不做，也不动仓库
+    assert!(run(repo.path(), &Op::Continue("cherry-pick")).is_err());
+    repo.write("a.txt", b"both\n");
+    repo.git(&["add", "a.txt"]);
+    let done = run(repo.path(), &Op::Continue("cherry-pick")).unwrap();
+    assert_eq!(done.head, at(&repo, "main"));
+    assert_eq!(done.next_conflicts, 0);
+    assert_eq!(repo::state(repo.path()).unwrap(), "normal");
+}
+
+#[test]
+fn continuing_a_rebase_reports_the_next_conflict() {
+    let repo = two_branches("op-continue-next");
+    repo.write("a.txt", b"3\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "side"]);
+    repo.write("a.txt", b"4\n");
+    repo.commit();
+    let rebase = std::process::Command::new("git")
+        .current_dir(&repo.0)
+        .args(["rebase", "-q", "main"])
+        .output()
+        .unwrap();
+    assert!(!rebase.status.success());
+    repo.write("a.txt", b"first\n");
+    repo.git(&["add", "a.txt"]);
+    let done = run(repo.path(), &Op::Continue("rebase")).unwrap();
+    assert_eq!(done.next_conflicts, 1);
+    assert_eq!(repo::state(repo.path()).unwrap(), "rebase");
+}
+
+#[test]
+fn aborting_puts_everything_back_and_only_for_the_operation_that_was_asked_about() {
+    let repo = two_branches("op-abort");
+    repo.write("a.txt", b"3\n");
+    repo.commit();
+    let (main, side) = (at(&repo, "main"), at(&repo, "side"));
+    assert!(run(repo.path(), &Op::CherryPick(side.clone())).is_err());
+    let abort = stopped_plan(&repo, "cherry-pick");
+    assert_eq!(run(repo.path(), &abort).unwrap().head, main);
+    assert_eq!(std::fs::read(repo.0.join("a.txt")).unwrap(), b"3\n");
+    // 框还开着，别处已经提交过、又撞上了另一次
+    repo.write("a.txt", b"5\n");
+    repo.commit();
+    assert!(run(repo.path(), &Op::CherryPick(side)).is_err());
+    assert_eq!(
+        run(repo.path(), &abort).unwrap_err().code,
+        "operation_changed"
+    );
+    assert_eq!(repo::state(repo.path()).unwrap(), "cherry-pick");
+}
+
+/// 合并解好了、只差提交时切走或 stash，git 会照做，同时忘掉正在合并。
+#[test]
+fn leaving_a_resolved_merge_is_refused() {
+    let repo = two_branches("op-leave-merge");
+    repo.git(&["checkout", "-q", "-b", "third"]);
+    repo.write("c.txt", b"c\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.git(&["merge", "-q", "--no-ff", "--no-commit", "third"]);
+    for op in [
+        Op::Checkout(Target::Branch("side".into())),
+        Op::StashPush { untracked: true },
+    ] {
+        let e = run(repo.path(), &op).unwrap_err();
+        assert!(e.message.contains("merge"), "{op:?} {}", e.message);
+    }
+    assert!(!at(&repo, "MERGE_HEAD").is_empty());
+}
+
+/// 收尾针对的是正停着的那一次，等一会儿再试可能已经是另一次了。
+#[test]
+fn finishing_is_never_kept_for_a_retry() {
+    assert!(Op::Continue("merge").finishes());
+    assert!(!Op::Checkout(Target::Branch("side".into())).finishes());
+    assert!(Op::Continue("merge").exclusive());
 }

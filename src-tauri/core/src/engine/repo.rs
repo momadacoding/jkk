@@ -130,6 +130,74 @@ pub fn commit_extra_args(path: &str, amend: bool) -> Result<&'static [&'static s
     })
 }
 
+/// 停在合并、rebase 等中间时，不让切到别处。
+///
+/// `git checkout` 在冲突都解决之后会成功，同时悄悄删掉 `MERGE_HEAD`：之后的提交只有一个父提交，
+/// git 从此以为没合并过（2026-12-27 实测 git 2.51.2）。rebase 停着时切走，`--continue` 会把剩下的提交
+/// 接到别的分支上。`git switch` 本来就拒绝这些情况，这里与它一致。
+///
+/// 一次挑多个提交时，解决冲突后直接提交，`CHERRY_PICK_HEAD` 就没了，`state` 报 normal，
+/// 剩下的还记在 `sequencer/todo` 里，切走同样会接错分支。
+pub fn refuse_leaving_operation(path: &str) -> Result<()> {
+    match state(path)? {
+        "normal" => {
+            if Repository::open(path)?
+                .path()
+                .join("sequencer/todo")
+                .is_file()
+            {
+                return Err(GitError::new(
+                    "operation_in_progress",
+                    "上次一次处理多个提交（cherry-pick 或 revert）还没做完，现在切走，剩下的会接到别的分支上。\
+                     请在命令行里运行 git status，按它的提示用 --continue 做完，或用 --abort 放弃",
+                ));
+            }
+            Ok(())
+        }
+        now @ ("rebase" | "am") => Err(in_progress(now, "现在切走，剩下的提交会接到别的分支上")),
+        now => Err(in_progress(now, "现在切走，进行到一半的状态会丢")),
+    }
+}
+
+/// `git stash` 内部是 `reset --hard`，会删掉 `MERGE_HEAD` 等，见 [`refuse_leaving_operation`]。
+/// rebase 与 `git am` 的状态在单独的目录里，不受影响；但暂存着的是当前这个提交的内容，
+/// 收走之后 rebase 的 `--continue` 会当它是空的，跳过这个提交；am 会报没有改动（实测 git 2.51.2）。
+/// 停在 `edit` 上的不拦：提交已经在分支上，暂存着的只是要追加的改动。
+pub fn refuse_stash_during_operation(path: &str) -> Result<()> {
+    match state(path)? {
+        "normal" => Ok(()),
+        now @ ("rebase" | "am") => {
+            let repo = Repository::open(path)?;
+            if repo.index()?.has_conflicts() {
+                return Err(in_progress(now, "还有没解决的冲突，不能 stash"));
+            }
+            if repo.path().join("rebase-merge/amend").is_file() {
+                return Ok(());
+            }
+            let head = repo.head()?.peel_to_tree()?;
+            let staged = repo.diff_tree_to_index(Some(&head), None, None)?;
+            if staged.deltas().len() == 0 {
+                return Ok(());
+            }
+            let why = if now == "am" {
+                "暂存着的是当前这个补丁的内容，收进 stash 之后就没法继续了"
+            } else {
+                "暂存着的是当前这个提交的内容，收进 stash 之后这个提交会从分支上消失"
+            };
+            Err(in_progress(now, why))
+        }
+        now => Err(in_progress(now, "现在 stash，进行到一半的状态会丢")),
+    }
+}
+
+fn in_progress(state: &str, why: &str) -> GitError {
+    let op = state.trim_end_matches("-sequence");
+    GitError::new(
+        "operation_in_progress",
+        format!("仓库正停在 {op} 中间。{why}。先把它做完，或者放弃它"),
+    )
+}
+
 /// 仓库是否停在某个需要用户收尾的操作中间（前端据此显示顶部横幅）。
 ///
 /// 交给 libgit2 判断而不是自己拼 `<path>/.git/MERGE_HEAD`：linked worktree 里
