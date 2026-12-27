@@ -15,7 +15,19 @@ const APP_DIR: &str = if cfg!(debug_assertions) {
     "com.momadacoding.jkk"
 };
 
+#[cfg(test)]
+thread_local! {
+    /// 测试各用各的临时目录。没设时当作没有配置目录：测试决不能读写用户真的配置
+    pub static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn config_dir() -> Option<PathBuf> {
+    TEST_DIR.with_borrow(Clone::clone)
+}
+
 /// 各平台的用户配置目录，取值与 Tauri 的 `config_dir()` 相同。
+#[cfg(not(test))]
 fn config_dir() -> Option<PathBuf> {
     let var = |name: &str| {
         std::env::var_os(name)

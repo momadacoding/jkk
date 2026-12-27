@@ -16,11 +16,11 @@ pub enum PaletteEvent {
 }
 
 pub struct Palette {
-    input: Entity<InputState>,
+    pub input: Entity<InputState>,
     entries: Vec<Entry>,
     recent: Vec<String>,
     shown: Vec<(usize, Match)>,
-    at: usize,
+    pub at: usize,
     scroll: ScrollHandle,
     /// 关掉时焦点还给它
     pub before: Option<FocusHandle>,

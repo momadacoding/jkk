@@ -21,5 +21,9 @@ gpui-kit = "1.0.0"
 # 本地时间。gpui-component 已经依赖 jiff 1（默认 feature 含系统时区），不新增 crate
 jiff = "1"
 
+[dev-dependencies]
+# 开出测试用的窗口，模拟按键和点击；只在测试时编进来
+gpui-kit = { version = "1.0.0", features = ["test-support"] }
+
 [lints]
 workspace = true

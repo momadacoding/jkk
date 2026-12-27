@@ -649,3 +649,7 @@ impl Render for Shell {
             .children(self.palette.clone())
     }
 }
+
+#[cfg(test)]
+#[path = "shell_tests.rs"]
+mod tests;
