@@ -748,3 +748,29 @@ fn exit_cleans_workspace_and_releases_lock() {
     assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"v2\n");
     drop(external_launch::try_lock(p(dir.path()), "a.txt", "x").unwrap());
 }
+
+/// stash 收起的新增文件不在 stash 自己的树里，右边要去第三个父提交里取。
+#[test]
+fn stashed_new_file_and_rename_export_their_content() {
+    let dir = repo();
+    commit_file(dir.path(), "k.txt", b"same\n", "c1");
+    fs::remove_file(dir.path().join("k.txt")).unwrap();
+    fs::write(dir.path().join("k2.txt"), "same\n").unwrap();
+    fs::write(dir.path().join("new.txt"), "hello\n").unwrap();
+    git(dir.path(), &["stash", "push", "-q", "-u"]);
+    let oid = git(dir.path(), &["rev-parse", "stash@{0}"]);
+
+    let target = |file: &str, old: Option<&str>| DiffTarget::Commit {
+        oid: oid.clone(),
+        file: file.into(),
+        old_file: old.map(Into::into),
+    };
+    let (left, right, _, _, ws) = prepare(dir.path(), &target("new.txt", None));
+    assert_eq!(left, b"");
+    assert_eq!(fs::read(&right).unwrap(), b"hello\n");
+    ws.remove().unwrap();
+    let (left, right, _, _, ws) = prepare(dir.path(), &target("k2.txt", Some("k.txt")));
+    assert_eq!(left, b"same\n");
+    assert_eq!(fs::read(&right).unwrap(), b"same\n");
+    ws.remove().unwrap();
+}

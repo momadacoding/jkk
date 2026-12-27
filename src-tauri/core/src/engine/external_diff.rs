@@ -1,6 +1,7 @@
 //! 外部 diff：把两侧准备成文件，交给配置里的工具打开。
 
 use crate::engine::blob_export::{ensure_regular_file, export_filtered, side_file_name};
+use crate::engine::diff::stash_untracked;
 use crate::engine::external_launch::{
     expand_template, spawn_watched, try_lock, ExitReport, TempWorkspace,
 };
@@ -244,10 +245,15 @@ pub fn prepare_diff(
                 None => format!("{old}（无父提交）"),
             };
             let summary = commit.summary().unwrap_or("");
+            let mut tree = commit.tree()?;
+            // 改动列表里有 stash 收起的新增文件，这里也得取得到
+            if tree.get_path(Path::new(file)).is_err() {
+                tree = stash_untracked(&commit)?.unwrap_or(tree);
+            }
             (
                 blob_in_tree(parent_tree.as_ref(), old),
                 old,
-                blob_in_tree(Some(&commit.tree()?), file),
+                blob_in_tree(Some(&tree), file),
                 file.as_str(),
                 left_title,
                 format!("{file}（{} {summary}）", short(&commit)),

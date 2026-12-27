@@ -453,3 +453,170 @@ fn drop_refuses_when_the_index_now_holds_another_stash() {
     let err = cmd::stash_drop(p.clone(), 0, older).unwrap_err();
     assert_eq!(err.code, "stash_changed", "{}", err.message);
 }
+
+fn stash_files(dir: &std::path::Path) -> Vec<(String, String)> {
+    let p = dir.to_str().unwrap();
+    let scope = format!("commit:{}", oid_at(p, 0));
+    let data = app_lib::engine::diff::read_diff(p, scope).unwrap();
+    let pair = |f: app_lib::engine::diff::FileDiff| (f.path, f.status);
+    data.files.into_iter().map(pair).collect()
+}
+
+fn owned(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    let own = |(a, b): &(&str, &str)| (a.to_string(), b.to_string());
+    files.iter().map(own).collect()
+}
+
+/// 新增文件在 stash 的第三个父提交里，只和第一个父提交比就成了「没有改动」。
+#[test]
+fn a_stash_of_only_new_files_shows_them_with_their_content() {
+    let dir = repo();
+    let p = dir.path().to_str().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/new.txt"), "hello\n").unwrap();
+    stash::push(p, None, true).unwrap();
+    assert_eq!(stash_files(dir.path()), owned(&[("sub/new.txt", "added")]));
+
+    // 单独读一个文件的那条路也要读得到
+    let scope = format!("commit:{}", oid_at(p, 0));
+    let one =
+        app_lib::engine::diff::read_diff_file(p, &scope, "sub/new.txt", None, &Default::default())
+            .unwrap();
+    let lines: Vec<_> = one.files[0].hunks[0].lines.iter().collect();
+    assert_eq!(lines.len(), 1);
+    assert!(format!("{:?}", lines[0]).contains("hello"));
+}
+
+#[test]
+fn a_stash_shows_modified_and_new_files_together() {
+    let dir = repo();
+    fs::write(dir.path().join("a.txt"), "changed").unwrap();
+    fs::write(dir.path().join("0.txt"), "new").unwrap();
+    fs::write(dir.path().join("z.txt"), "new").unwrap();
+    stash::push(dir.path().to_str().unwrap(), None, true).unwrap();
+    assert_eq!(
+        stash_files(dir.path()),
+        owned(&[
+            ("0.txt", "added"),
+            ("a.txt", "modified"),
+            ("z.txt", "added")
+        ])
+    );
+}
+
+/// 从暂存区移除、磁盘上还在的文件：第一个父提交里有，未跟踪那份里也有。
+#[test]
+fn a_file_untracked_before_stashing_is_listed_once() {
+    let dir = repo();
+    run_git(dir.path(), &["rm", "-q", "--cached", "a.txt"]);
+    fs::write(dir.path().join("a.txt"), "other").unwrap();
+    stash::push(dir.path().to_str().unwrap(), None, true).unwrap();
+    assert_eq!(stash_files(dir.path()), owned(&[("a.txt", "modified")]));
+    let p = dir.path().to_str().unwrap();
+    let scope = format!("commit:{}", oid_at(p, 0));
+    let data = app_lib::engine::diff::read_diff(p, scope).unwrap();
+    let hunks = format!("{:?}", data.files[0].hunks);
+    assert!(hunks.contains("other"), "{hunks}");
+}
+
+/// 合并三条分支的提交也有三个父提交，不能当成 stash。
+#[test]
+fn an_octopus_merge_is_not_taken_for_a_stash() {
+    let dir = repo();
+    let d = dir.path();
+    let main = git_out(d, &["branch", "--show-current"]);
+    for name in ["one", "two"] {
+        run_git(d, &["checkout", "-q", "-b", name, &main]);
+        fs::write(d.join(name), name).unwrap();
+        run_git(d, &["add", "."]);
+        run_git(d, &["commit", "-q", "-m", name]);
+    }
+    run_git(d, &["checkout", "-q", &main]);
+    run_git(d, &["commit", "-q", "--allow-empty", "-m", "side"]);
+    run_git(d, &["merge", "-q", "--no-edit", "one", "two"]);
+    // 第三个父提交里得有合并结果没有的文件，误当成 stash 时才看得出来
+    run_git(d, &["rm", "-q", "two"]);
+    run_git(d, &["commit", "-q", "--amend", "--no-edit"]);
+    let p = d.to_str().unwrap();
+    let head = git_out(d, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git_out(d, &["rev-list", "--parents", "-1", "HEAD"])
+            .split(' ')
+            .count(),
+        4
+    );
+    let data = app_lib::engine::diff::read_diff(p, format!("commit:{head}")).unwrap();
+    let paths: Vec<_> = data.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["one"]);
+}
+
+/// 三个父提交、第三个是无关历史的根提交，也不是 stash：靠说明区分。
+#[test]
+fn merging_an_unrelated_root_commit_is_not_taken_for_a_stash() {
+    let dir = repo();
+    let d = dir.path();
+    let base = git_out(d, &["rev-parse", "HEAD"]);
+    let tree = git_out(d, &["rev-parse", "HEAD^{tree}"]);
+    let side = git_out(d, &["commit-tree", &tree, "-p", &base, "-m", "side"]);
+    // 第三个父提交里得有合并结果没有的文件，误当成 stash 时才看得出来
+    fs::write(d.join("only-root.txt"), "x").unwrap();
+    run_git(d, &["add", "only-root.txt"]);
+    let other = git_out(d, &["write-tree"]);
+    let root = git_out(d, &["commit-tree", &other, "-m", "unrelated"]);
+    let args = ["commit-tree", &tree, "-p", &base, "-p", &side, "-p", &root];
+    let merge = git_out(d, &[&args[..], &["-m", "merge"]].concat());
+    let scope = format!("commit:{merge}");
+    let data = app_lib::engine::diff::read_diff(d.to_str().unwrap(), scope).unwrap();
+    assert_eq!(data.files.len(), 0);
+}
+
+/// 没有 `git add` 的改名：删掉的在第一份里，新建的在未跟踪那份里，要合成一条。
+#[test]
+fn an_unstaged_rename_in_a_stash_is_one_entry() {
+    let dir = repo();
+    fs::write(dir.path().join("a.txt"), "line one\nline two\n").unwrap();
+    run_git(dir.path(), &["commit", "-qam", "c2"]);
+    fs::rename(dir.path().join("a.txt"), dir.path().join("b.txt")).unwrap();
+    stash::push(dir.path().to_str().unwrap(), None, true).unwrap();
+    assert_eq!(stash_files(dir.path()), owned(&[("b.txt", "renamed")]));
+}
+
+/// 移出暂存区但内容没变：和 HEAD 一样，不能显示成整份新增。
+#[test]
+fn a_file_untracked_with_unchanged_content_is_not_listed() {
+    let dir = repo();
+    run_git(dir.path(), &["rm", "-q", "--cached", "a.txt"]);
+    fs::write(dir.path().join("new.txt"), "new").unwrap();
+    stash::push(dir.path().to_str().unwrap(), None, true).unwrap();
+    assert_eq!(stash_files(dir.path()), owned(&[("new.txt", "added")]));
+}
+
+/// 看 diff 只读，不能往用户的仓库里写对象。
+#[test]
+fn reading_a_stash_writes_nothing_into_the_repository() {
+    let dir = repo();
+    fs::write(dir.path().join("new.txt"), "new").unwrap();
+    stash::push(dir.path().to_str().unwrap(), None, true).unwrap();
+    let before = git_out(dir.path(), &["count-objects", "-v"]);
+    assert_eq!(stash_files(dir.path()).len(), 1);
+    assert_eq!(git_out(dir.path(), &["count-objects", "-v"]), before);
+}
+
+/// 新增文件太多时只列文件，点到哪个再读哪个。
+#[test]
+fn a_stash_with_too_many_new_files_lists_them_and_reads_one_on_demand() {
+    let dir = repo();
+    let p = dir.path().to_str().unwrap();
+    let count = app_lib::engine::diff::SUMMARY_FILE_LIMIT + 1;
+    for n in 0..count {
+        fs::write(dir.path().join(format!("n{n}.txt")), format!("no {n}")).unwrap();
+    }
+    stash::push(p, None, true).unwrap();
+    let scope = format!("commit:{}", oid_at(p, 0));
+    let data = app_lib::engine::diff::read_diff(p, scope.clone()).unwrap();
+    assert!(data.summary_only);
+    assert_eq!(data.files.len(), count);
+    let one = app_lib::engine::diff::read_diff_file(p, &scope, "n7.txt", None, &Default::default())
+        .unwrap();
+    assert!(format!("{:?}", one.files[0].hunks).contains("no 7"));
+}

@@ -8,9 +8,9 @@ use jkk_core::engine::{
 use jkk_core::error::GitError;
 use jkk_core::vcs;
 use jkk_view::changes::sync::same_repo;
-use jkk_view::graph::workdir::WORKDIR_ID;
 
 use crate::checkout::{self, Target};
+use crate::pages::Page;
 use crate::text::short_hash;
 use crate::{JkkWindow, Load, Notice};
 
@@ -534,7 +534,7 @@ impl JkkWindow {
 
     /// HEAD 移动之后让图跟过去。正在看工作区的改动时不打断。
     fn follow_head(&mut self, head: String, key: Option<String>, cx: &mut Context<Self>) {
-        if self.selected.as_deref() == Some(WORKDIR_ID) {
+        if self.page == Page::Changes {
             return;
         }
         self.sidebar.update(cx, |sidebar, cx| match key {
