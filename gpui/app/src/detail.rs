@@ -58,6 +58,10 @@ pub struct DetailView {
     branch: Option<String>,
     tz: TimeZone,
     tab: Tab,
+    /// 看的是 stash。它不在图上，点下去图不会动，所以直接翻到改动那一页，并标明是 stash
+    stash: bool,
+    /// 看 stash 时在哪一页，和看提交时的分开记
+    stash_tab: Tab,
     /// 完整说明；没读回来时先显示标题
     message: Option<String>,
     changes: Changes,
@@ -108,6 +112,8 @@ impl DetailView {
             branch: None,
             tz,
             tab: Tab::Commit,
+            stash: false,
+            stash_tab: Tab::Changes,
             message: None,
             changes: Changes::Loading,
             tree: Vec::new(),
@@ -145,9 +151,11 @@ impl DetailView {
         repo: String,
         commit: CommitNode,
         branch: Option<String>,
+        stash: bool,
         cx: &mut Context<Self>,
     ) {
         let id = commit.id.clone();
+        self.stash = stash;
         self.repo = repo.clone();
         self.commit = Some(commit);
         self.gone = false;
@@ -190,6 +198,22 @@ impl DetailView {
     pub fn show_changes_tab(&mut self, cx: &mut Context<Self>) {
         self.tab = Tab::Changes;
         cx.notify();
+    }
+
+    fn tab_mut(&mut self) -> &mut Tab {
+        if self.stash {
+            &mut self.stash_tab
+        } else {
+            &mut self.tab
+        }
+    }
+
+    fn shown_tab(&self) -> Tab {
+        if self.stash {
+            self.stash_tab
+        } else {
+            self.tab
+        }
     }
 
     /// 看的提交不在图上了。标签页、目录展开和看的文件留着，接着点改写后的提交时还用得上。
@@ -287,7 +311,7 @@ impl DetailView {
         if changed {
             self.open_file(cx);
         }
-        self.tab = Tab::Changes;
+        *self.tab_mut() = Tab::Changes;
         cx.notify();
     }
 
@@ -359,6 +383,19 @@ impl DetailView {
                             .text_center()
                             .child(avatar_letter(&commit.author)),
                     )
+                    .when(self.stash, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .rounded(px(3.))
+                                .bg(rgb(0x34383c))
+                                .text_color(rgb(theme::WORKDIR))
+                                .text_size(px(11.))
+                                .line_height(px(18.))
+                                .child("Stash"),
+                        )
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -423,7 +460,7 @@ impl DetailView {
     }
 
     fn tab_button(&self, tab: Tab, label: String, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.tab == tab;
+        let active = self.shown_tab() == tab;
         div()
             .id(match tab {
                 Tab::Commit => "tab-commit",
@@ -441,7 +478,7 @@ impl DetailView {
             .cursor_pointer()
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.tab = tab;
+                *this.tab_mut() = tab;
                 cx.notify();
             }))
     }
@@ -763,7 +800,7 @@ impl Render for DetailView {
             }
             _ => "Changes".to_string(),
         };
-        let page = match self.tab {
+        let page = match self.shown_tab() {
             Tab::Commit => self.commit_page(&commit, cx),
             Tab::Changes => self.changes_page(cx),
         };

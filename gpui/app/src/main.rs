@@ -513,7 +513,7 @@ impl JkkWindow {
             return;
         };
         if self.selected.as_deref() != Some(hash) {
-            self.show_commit(repo, commit, None, cx);
+            self.show_commit(repo, commit, None, true, cx);
         }
     }
 
@@ -541,7 +541,7 @@ impl JkkWindow {
         }
         let (commit, repo) = (commit.clone(), repo.to_string());
         let branch = model.lane_branches.get(&commit.id).map(format_lane_branch);
-        self.show_commit(repo, commit, branch, cx);
+        self.show_commit(repo, commit, branch, false, cx);
     }
 
     fn show_commit(
@@ -549,11 +549,13 @@ impl JkkWindow {
         repo: String,
         commit: graph::CommitNode,
         branch: Option<String>,
+        stash: bool,
         cx: &mut Context<Self>,
     ) {
         self.selected = Some(commit.id.clone());
-        self.detail
-            .update(cx, |detail, cx| detail.show(repo, commit, branch, cx));
+        self.detail.update(cx, |detail, cx| {
+            detail.show(repo, commit, branch, stash, cx)
+        });
         cx.notify();
     }
 
