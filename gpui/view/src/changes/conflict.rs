@@ -143,10 +143,18 @@ fn base_view(info: &ConflictInfo) -> ConflictView {
             ..ConflictView::default()
         },
         ConflictCase::NotTextMerged if info.reason == Some(NotTextReason::BinaryContent) => {
+            let mut actions = vec![Take(Side::Ours), Take(Side::Theirs)];
+            // git 停下时工作区里就是 HEAD 那一版，这时 Stage 等于不声不响地选了 HEAD
+            let body = if info.same_as_head {
+                "整个文件取其中一边，立即暂存。也可以自己换好文件，这里会出现 Stage。"
+            } else {
+                actions.push(Stage);
+                "工作区里的文件和 HEAD 那一版不同。用它就点 Stage；也可以整个取其中一边，立即暂存。"
+            };
             ConflictView {
                 heading: "二进制文件冲突".into(),
-                body: "整个文件取其中一边，立即暂存；也可以自己换好文件再 Stage。".into(),
-                actions: vec![Take(Side::Ours), Take(Side::Theirs), Stage],
+                body: body.into(),
+                actions,
                 ..ConflictView::default()
             }
         }
@@ -265,6 +273,18 @@ mod tests {
                 vec![Keep, Delete],
                 vec![],
             ]
+        );
+    }
+
+    /// 工作区里还是 HEAD 那一版时，Stage 等于悄悄选了 HEAD。
+    #[test]
+    fn a_binary_conflict_offers_stage_only_after_the_file_was_replaced() {
+        let mut i = not_text(NotTextReason::BinaryContent);
+        assert!(conflict_view(Some(&i), true).actions.contains(&Stage));
+        i.same_as_head = true;
+        assert_eq!(
+            conflict_view(Some(&i), true).actions,
+            [Take(Side::Ours), Take(Side::Theirs)]
         );
     }
 
