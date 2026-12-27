@@ -1,8 +1,10 @@
 //! 右侧显示哪一页：提交图，或工作区的改动。入口在侧边栏顶部，同正式版的 `SidebarNav`。
 
+use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::icons::icon;
 use crate::{theme, JkkWindow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,37 +33,58 @@ impl JkkWindow {
 
     pub fn nav(&self, cx: &mut Context<Self>) -> Div {
         let changes = match self.local.read(cx).count() {
-            Some(n) if n > 0 => format!("Local Changes ({n})"),
-            _ => "Local Changes".to_string(),
+            Some(n) if n > 0 => Some(n.to_string()),
+            _ => None,
         };
-        let item = |id: &'static str, page: Page, label: String| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .px(px(8.))
-                .py(px(4.))
-                .cursor_pointer()
-                .map(|d| {
-                    if self.page == page {
-                        d.bg(rgb(0x37414d)).text_color(rgb(0xffffff))
-                    } else {
-                        d.hover(|s| s.bg(rgb(0x2a2a2a)))
-                    }
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.go_to(page, cx)))
-        };
+        let item =
+            |id: &'static str, page: Page, name, label: &'static str, count: Option<String>| {
+                let on = self.page == page;
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_color(rgb(theme::MID))
+                    .map(|d| {
+                        if on {
+                            d.bg(rgba(theme::SELECTED_BG))
+                                .text_color(rgb(theme::FG))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        } else {
+                            d.hover(|s| s.bg(rgba(theme::HOVER_BG)))
+                        }
+                    })
+                    .child(icon(name, 15.).when(on, |i| i.text_color(rgb(theme::ACCENT))))
+                    .child(label)
+                    .children(count.map(|n| div().ml_auto().text_size(px(11.)).child(n)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.go_to(page, cx)))
+            };
         div()
             .flex_none()
-            .py(px(3.))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .child(item("nav-changes", Page::Changes, changes))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(8.))
+            .pt(px(8.))
+            .pb(px(2.))
+            .bg(rgb(theme::RAIL))
             .child(item(
                 "nav-commits",
                 Page::Commits,
-                "All Commits".to_string(),
+                IconName::GitCommitHorizontal,
+                "提交历史",
+                None,
+            ))
+            .child(item(
+                "nav-changes",
+                Page::Changes,
+                IconName::SquarePen,
+                "本地改动",
+                changes,
             ))
     }
 }

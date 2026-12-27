@@ -96,7 +96,8 @@ fn ring(center: Point<Pixels>, r: f32, stroke: f32, fill: Hsla, border: Hsla, wi
 }
 
 fn paint_node(shape: NodeShape, c: Point<Pixels>, lane: Hsla, window: &mut Window) {
-    let white: Hsla = rgb(0xffffff).into();
+    // 描边用底色：点和线之间留一圈缝，不再是一圈白边
+    let gap: Hsla = rgb(theme::BG).into();
     match shape {
         // 工作区伪行：空心虚线圆，和真实提交的实心圆明确区分
         NodeShape::Workdir => {
@@ -122,8 +123,13 @@ fn paint_node(shape: NodeShape, c: Point<Pixels>, lane: Hsla, window: &mut Windo
             ring(c, r, 3.0, rgb(theme::BG).into(), lane, window);
         }
         NodeShape::Commit { head } => {
-            let (r, stroke) = if head { (6.5, 2.5) } else { (5.0, 1.5) };
-            ring(c, r, stroke, lane, white, window);
+            if head {
+                // 当前提交：点外面再套一圈同色的环，不靠颜色也认得出
+                ring(c, 7.0, 2.0, gap, lane, window);
+                ring(c, 4.0, 0.0, lane, lane, window);
+            } else {
+                ring(c, 5.0, 1.5, lane, gap, window);
+            }
         }
         // SVN 节点：菱形，半对角线取圆半径的 1.3 倍，面积与圆点大致相当
         NodeShape::Svn { head } => {
@@ -151,7 +157,9 @@ fn paint_node(shape: NodeShape, c: Point<Pixels>, lane: Hsla, window: &mut Windo
             }
             edge.close();
             if let Ok(p) = edge.build() {
-                window.paint_path(p, white);
+                // 当前提交的菱形描亮边，和别的版本区分开
+                let edge_color = if head { rgb(theme::FG).into() } else { gap };
+                window.paint_path(p, edge_color);
             }
         }
     }

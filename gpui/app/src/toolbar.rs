@@ -1,7 +1,8 @@
-//! 顶部工具栏：打开仓库、Fetch / Pull / Push / Stash、正在做什么，以及后台自动 Fetch。
+//! 仓库头：在哪条分支、Fetch / Pull / Push / Stash、正在做什么；最下面的状态栏；后台自动 Fetch。
 
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -9,12 +10,11 @@ use gpui_kit::*;
 use jkk_core::engine::auto_fetch::Outcome;
 use jkk_core::engine::{remote, upstream};
 use jkk_core::error::GitError;
-use jkk_view::commit::detail::workdir_label;
 use jkk_view::remote::auto_fetch::auto_fetch_note;
 use jkk_view::remote::toolbar::{self, ToolbarAction};
 
+use crate::icons::icon;
 use crate::ops::Op;
-use crate::pages::Page;
 use crate::{prefs_file, theme, JkkWindow, Load, Notice};
 
 /// 多久问一次要不要自动 Fetch。到没到期由引擎判断。
@@ -22,95 +22,182 @@ const TICK: Duration = Duration::from_secs(60);
 /// 引擎说别的仓库正在自动 Fetch 时，多久再问。
 const BUSY_RETRY: Duration = Duration::from_secs(5);
 
+/// 顶栏按钮共同的样子。颜色各自定。
+fn button(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(32.))
+        .px(px(11.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .rounded(px(7.))
+}
+
+fn picture(action: ToolbarAction) -> IconName {
+    match action {
+        ToolbarAction::Fetch => IconName::RefreshCw,
+        ToolbarAction::Pull => IconName::ArrowDownToLine,
+        ToolbarAction::Push => IconName::ArrowUpFromLine,
+        ToolbarAction::Stash => IconName::Archive,
+    }
+}
+
+/// 仓库头左边那块的宽。写死：检出别的分支时，右边的按钮不能跟着名字长短挪位。
+const WHERE_WIDTH: f32 = 240.;
+
 impl JkkWindow {
+    /// 从左到右：在哪条分支、和远端差多少，四个同步按钮，正在做什么。
     pub fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let repo_text: SharedString = match &self.repo {
-            Some(p) => p.display().to_string().into(),
-            None => "未打开仓库".into(),
-        };
-        let note = self
-            .auto_fetch
-            .as_ref()
-            .and_then(|s| auto_fetch_note(s, &self.tz));
-        let repo_tip = SharedString::from(match note {
-            Some(note) => format!("{repo_text}\n{note}"),
-            None => repo_text.to_string(),
-        });
         let problem = match &self.refresh_error {
             Some(e) => Some(format!("刷新失败，显示的是之前的内容：{e}")),
             None => self.watch_problem.clone(),
         };
         div()
-            .h(px(36.))
+            .h(px(52.))
             .flex_none()
             .flex()
             .items_center()
-            .gap_2()
-            .px_3()
-            .bg(rgb(theme::TOOLBAR_BG))
+            .gap(px(8.))
+            .px(px(14.))
             .border_b_1()
             .border_color(rgb(theme::BORDER))
+            .child(self.whereabouts(cx))
             .child(
                 div()
-                    .id("open-repo")
-                    .px_3()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(0x3a3d41))
-                    .hover(|s| s.bg(rgb(0x45494e)))
-                    .cursor_pointer()
-                    .child("打开…")
-                    .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(24.))
+                    .mx(px(4.))
+                    .bg(rgb(theme::BORDER)),
             )
             .children(self.sync_buttons(cx))
+            // 右边这几样靠右站：出现、消失都不挪动左边的按钮
             .child(
                 div()
-                    .id("repo-path")
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(rgb(theme::META))
-                    .child(repo_text)
-                    .tooltip(move |window, cx| Tooltip::new(repo_tip.clone()).build(window, cx)),
+                    .flex()
+                    .justify_end()
+                    .children(problem.map(|text| {
+                        let text = SharedString::from(text);
+                        let tip = text.clone();
+                        div()
+                            .id("problem")
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(theme::ERROR))
+                            .child(text)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })),
             )
             .children(self.doing().map(|text| {
                 div()
                     .flex_none()
-                    .max_w(relative(0.4))
-                    .truncate()
-                    .text_color(rgb(theme::META))
-                    .child(text)
+                    .max_w(relative(0.3))
+                    .h(px(28.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .bg(rgba(theme::SELECTED_BG))
+                    .child(div().min_w_0().truncate().child(text))
             }))
             .children(self.stop_button(cx))
-            .when(matches!(self.load, Load::Loaded(_)), |d| {
-                d.child(
-                    div()
-                        .id("open-local")
-                        .flex_none()
-                        .px_3()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_color(rgb(theme::WORKDIR))
-                        .bg(rgb(0x3a3d41))
-                        .hover(|s| s.bg(rgb(0x45494e)))
-                        .child(workdir_label(self.local.read(cx).count()))
-                        .on_click(cx.listener(|this, _, _, cx| this.go_to(Page::Changes, cx))),
-                )
-            })
-            .children(problem.map(|text| {
-                let text = SharedString::from(text);
-                let tip = text.clone();
+            .child(
+                button("open-repo")
+                    .bg(rgb(theme::RAISED))
+                    .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
+                    .cursor_pointer()
+                    .child(icon(IconName::FolderOpen, 15.))
+                    .child("打开…")
+                    .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
+            )
+    }
+
+    fn whereabouts(&self, cx: &mut Context<Self>) -> Div {
+        let sidebar = self.sidebar.read(cx);
+        let caps = sidebar.capabilities();
+        let (color, name, note) = match (&self.load, caps) {
+            (Load::Loaded(model), Some(caps)) => {
+                let head = model.head.as_deref().unwrap_or_default();
+                let name = sidebar
+                    .head()
+                    .unwrap_or_else(|| format!("游离 HEAD {}", head.get(..7).unwrap_or_default()));
+                // 还没有提交的分支没有 ref，不能说成「不在分支上」
+                let note = if head.is_empty() {
+                    "还没有提交".to_string()
+                } else {
+                    toolbar::sync_note(sidebar.current(), &caps)
+                };
+                (sidebar.color_at(head), name, note)
+            }
+            (Load::Failed(_), _) => (None, "打不开".to_string(), String::new()),
+            (Load::Idle, _) => (None, "没有打开的仓库".to_string(), String::new()),
+            _ => (None, "正在读取…".to_string(), String::new()),
+        };
+        div()
+            .flex_none()
+            .w(px(WHERE_WIDTH))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
                 div()
-                    .id("problem")
-                    .flex_shrink(1.)
+                    .flex_none()
+                    .size(px(12.))
+                    .rounded_full()
+                    .border_3()
+                    .border_color(rgb(color.unwrap_or(theme::DISABLED))),
+            )
+            .child(
+                div()
+                    .flex_1()
                     .min_w_0()
-                    .max_w(relative(0.6))
-                    .truncate()
-                    .text_color(rgb(theme::ERROR))
-                    .child(text)
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            }))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .line_height(px(15.))
+                            .text_color(rgb(theme::META))
+                            .child(note),
+                    ),
+            )
+    }
+
+    /// 窗口最下面一行：仓库在哪、上次自动 Fetch。
+    pub fn status_bar(&self, cx: &mut Context<Self>) -> Div {
+        let path = match &self.repo {
+            Some(p) => p.display().to_string(),
+            None => "没有打开的仓库".to_string(),
+        };
+        let note = self.auto_fetch.as_ref();
+        let note = note.and_then(|s| auto_fetch_note(s, &self.tz));
+        div()
+            .flex_none()
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .px(px(14.))
+            .bg(rgb(theme::RAIL))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .text_size(px(11.))
+            .text_color(rgb(theme::META))
+            .child(div().min_w_0().truncate().child(path))
+            .children(note.map(|note| div().min_w_0().truncate().child(note)))
+            .child(self.activity_button(cx))
     }
 
     fn sync_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -120,45 +207,52 @@ impl JkkWindow {
         };
         let (ahead, behind) = sidebar.ahead_behind();
         let syncing = self.checking || self.syncing().is_some();
-        let writing = self.local.read(cx).busy();
+        let local = self.local.read(cx);
+        let writing = local.busy();
+        let halfway = local
+            .operation()
+            .is_some_and(|(state, _)| state != "normal");
+        let next = toolbar::next(ahead, behind, halfway);
         toolbar::visible(&caps)
             .into_iter()
             .map(|action| {
                 // Fetch 和 Push 不碰工作区，正在暂存、提交时也能点
                 let off = syncing
                     || (writing && matches!(action, ToolbarAction::Pull | ToolbarAction::Stash));
-                div()
-                    .id(action.label())
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .gap(px(4.))
-                    .px_3()
-                    .py_1()
-                    .rounded_sm()
+                let go = next == Some(action) && !off;
+                button(action.label())
                     // 数字出现、消失时后面的按钮不能挪位：双击 Pull 的第二下会落到 Push 上
                     .when(
                         matches!(action, ToolbarAction::Pull | ToolbarAction::Push),
-                        |d| d.min_w(px(88.)),
+                        |d| d.min_w(px(100.)),
                     )
+                    .child(icon(picture(action), 15.))
                     .child(action.label())
                     .children(action.badge(ahead, behind).map(|n| {
                         div()
-                            .text_color(rgb(if off { theme::META } else { theme::WORKDIR }))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(!off && !go, |d| d.text_color(rgb(theme::ACCENT)))
                             .child(n)
                     }))
                     .tooltip(move |window, cx| Tooltip::new(action.tooltip()).build(window, cx))
                     .map(|d| {
                         if off {
                             // 底色淡一档：还看得出是按钮，也看得出现在点不了
-                            return d.bg(rgb(0x2d2f31)).text_color(rgb(theme::META));
+                            return d.bg(rgb(theme::RAISED_OFF)).text_color(rgb(theme::META));
                         }
-                        d.cursor_pointer()
-                            .bg(rgb(0x3a3d41))
-                            .hover(|s| s.bg(rgb(0x45494e)))
-                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        let d = if go {
+                            d.bg(rgb(theme::ACCENT))
+                                .text_color(rgb(theme::ON_ACCENT))
+                                .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
+                        } else {
+                            d.text_color(rgb(theme::MID))
+                                .hover(|s| s.bg(rgba(theme::HOVER_BG)).text_color(rgb(theme::FG)))
+                        };
+                        d.cursor_pointer().on_click(cx.listener(
+                            move |this, event: &ClickEvent, window, cx| {
                                 this.on_toolbar(action, event.modifiers().control, window, cx);
-                            }))
+                            },
+                        ))
                     })
                     .into_any_element()
             })
@@ -230,21 +324,12 @@ impl JkkWindow {
         .detach();
     }
 
-    /// 只在连远程的三个跑着时出现。放在路径右边：出现、消失都不挪动左边的按钮。
+    /// 只在连远程的三个跑着时出现。靠右站：出现、消失都不挪动左边的按钮。
     fn stop_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let stopping = self.syncing()?;
-        let button = div()
-            .id("stop-sync")
-            .flex_none()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .bg(rgb(0x3a3d41))
-            .child(if stopping {
-                "停止中…"
-            } else {
-                "■ 停止"
-            })
+        let button = button("stop-sync")
+            .bg(rgb(theme::RAISED))
+            .child(if stopping { "停止中…" } else { "停止" })
             .tooltip(|window, cx| {
                 let text = "结束正在跑的 git。已经完成的部分不会撤销：\n\
                             push 可能已经到了远程，pull 可能已经取回";
@@ -255,7 +340,7 @@ impl JkkWindow {
                     return d.text_color(rgb(theme::META));
                 }
                 d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x45494e)))
+                    .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
                     .on_click(cx.listener(|this, _, _, cx| this.stop_sync(cx)))
             });
         Some(button.into_any_element())

@@ -76,7 +76,7 @@ pub fn open(setup: Setup, window: &mut Window, cx: &mut App) {
         let busy = view.clone();
         dialog
             .width(px(560.))
-            .title("Delete Worktree")
+            .title("删除工作区")
             .overlay_closable(false)
             .close_button(false)
             // Enter 不执行：要删必须去按那个按钮
@@ -208,7 +208,7 @@ impl DeleteWorktree {
         let lost = what.map(|what| {
             div().text_color(rgb(theme::ERROR)).child(format!(
                 "它停在游离 HEAD 上，{what}。\n\
-                 要留下的话先取消，打开这个 worktree，用 BRANCHES 旁边的「+」建一条分支。"
+                 要留下的话先取消，打开这个 worktree，用「分支」旁边的「+」建一条分支。"
             ))
         });
         div()
@@ -234,7 +234,7 @@ impl Render for DeleteWorktree {
         } else {
             None
         };
-        let label = if self.force { "仍要删除" } else { "Delete" };
+        let label = if self.force { "仍要删除" } else { "删除" };
         div()
             .flex()
             .flex_col()

@@ -152,7 +152,7 @@ pub fn open(name: String, setup: Setup, window: &mut Window, cx: &mut App) {
         let busy = view.clone();
         dialog
             .width(px(560.))
-            .title("Delete Branch")
+            .title("删除分支")
             .overlay_closable(false)
             .close_button(false)
             // Enter 不执行：要删必须去按那个按钮
@@ -432,7 +432,7 @@ impl Render for DeleteBranch {
         let label = if targets.force_worktree {
             "仍要删除"
         } else {
-            "Delete"
+            "删除"
         };
         div()
             .flex()

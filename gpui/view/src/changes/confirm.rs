@@ -167,7 +167,7 @@ pub fn describe_discard(
         let both = kept.iter().filter(|f| edited.contains(*f)).count();
         if both > 0 {
             parts.push(format!(
-                "其中 {both} 个文件在磁盘上还有没暂存的内容，会一起丢掉。只想移出暂存区的话，用 Unstage。"
+                "其中 {both} 个文件在磁盘上还有没暂存的内容，会一起丢掉。只想移出暂存区的话，用「取消暂存」。"
             ));
         }
     }
@@ -183,11 +183,11 @@ pub fn describe_discard(
         ));
     }
     let confirm = Confirm {
-        title: "Discard changes".to_string(),
+        title: "丢弃改动".to_string(),
         message: parts.join("\n\n"),
         warning: (!gone.is_empty())
             .then(|| listed(&format!("永久删除，无法恢复（{}）：", gone.len()), &gone)),
-        ok: "Discard",
+        ok: "丢弃",
     };
     Discard {
         files,

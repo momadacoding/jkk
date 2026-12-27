@@ -386,11 +386,11 @@ impl LocalChanges {
                     .child(text)
                     .map(|d| {
                         if off {
-                            return d.bg(rgb(0x2d2f31)).text_color(rgb(theme::META));
+                            return d.bg(rgb(theme::RAISED_OFF)).text_color(rgb(theme::META));
                         }
-                        d.bg(rgb(0x3a3d41))
+                        d.bg(rgb(theme::RAISED))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x45494e)))
+                            .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
                             .when(action == ConflictAction::Delete, |d| {
                                 d.text_color(rgb(theme::ERROR))
                             })
@@ -432,7 +432,7 @@ impl LocalChanges {
                                 .truncate()
                                 .font_weight(FontWeight::BOLD),
                         )
-                        .child(line(view.heading, theme::WORKDIR))
+                        .child(line(view.heading, theme::WARN))
                         .when(!view.body.is_empty(), |d| {
                             d.child(line(view.body, theme::FG))
                         })

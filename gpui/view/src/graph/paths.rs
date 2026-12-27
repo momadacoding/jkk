@@ -6,10 +6,10 @@ use super::layout::LayoutNode;
 use super::owners::WORKDIR_ID;
 use std::collections::HashMap;
 
-/// 按 lane 分配的高区分度调色板（0xRRGGBB），12 色循环。与 TS 版逐色相同。
-pub const LANE_PALETTE: [u32; 12] = [
-    0x4fc3f7, 0x81c784, 0xffb74d, 0xba68c8, 0xe57373, 0x64b5f6, 0xfff176, 0x4db6ac, 0xff8a65,
-    0x90a4ae, 0xa1887f, 0x7986cb,
+/// 按 lane 分配的调色板（0xRRGGBB），8 色循环，亮度相近，哪条线都不比别的抢眼。
+/// 与 TS 版不同色：GPUI 版照 2026-12-27 定稿的新界面，布局算法仍两边一致。
+pub const LANE_PALETTE: [u32; 8] = [
+    0x56c2f5, 0xf79083, 0xe2b851, 0xb9a0f5, 0x62d1a6, 0xf092c5, 0x86acff, 0xb6ca6a,
 ];
 
 /// lane 的确定性颜色：只由 lane 决定，与计算顺序、视口无关。
@@ -431,7 +431,7 @@ mod tests {
     fn tint_rgb_matches_lane_line_color() {
         // 取值若和 lane_color 脱钩，标签底色就成了无意义的装饰
         assert_eq!(lane_tint(lane_color(1), 1.0) >> 8, lane_color(1));
-        assert_eq!(lane_color(1), 0x81c784);
+        assert_eq!(lane_color(1), 0xf79083);
     }
 
     // ---- filterPathsToBand ----

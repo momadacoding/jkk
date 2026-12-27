@@ -85,8 +85,6 @@ impl JkkWindow {
                     if let Some(id) = first {
                         this.select(&id, cx);
                     }
-                    this.detail
-                        .update(cx, |detail, cx| detail.show_changes_tab(cx));
                 });
             });
             return;

@@ -61,9 +61,9 @@ pub fn banner(state: &str, conflicts: usize) -> Option<Banner> {
     let kind = kind(state)?;
     let Kind { name, command, .. } = kind;
     let head = if kind.sequence {
-        format!("{command} in progress（一次处理多个提交）")
+        format!("{command} 进行中（一次处理多个提交）")
     } else {
-        format!("{command} in progress")
+        format!("{command} 进行中")
     };
     let finished_by_commit = matches!(state, "merge" | "cherry-pick" | "revert");
     let text = if conflicts > 0 {
@@ -188,24 +188,24 @@ mod tests {
 
     #[test]
     fn the_banner_counts_conflicts_or_says_how_to_finish() {
-        assert_eq!(text("merge", 3), "merge in progress · 3 个文件有冲突");
+        assert_eq!(text("merge", 3), "merge 进行中 · 3 个文件有冲突");
         assert_eq!(
             text("merge", 0),
-            "merge in progress · 没有未解决的冲突，提交以完成合并"
+            "merge 进行中 · 没有未解决的冲突，提交以完成合并"
         );
         assert_eq!(
             text("cherry-pick", 0),
-            "cherry-pick in progress · 没有未解决的冲突，提交以完成 cherry-pick"
+            "cherry-pick 进行中 · 没有未解决的冲突，提交以完成 cherry-pick"
         );
         // 停在 edit 上本来就没有冲突，提交一下也不算完
-        assert_eq!(text("rebase", 0), "rebase in progress");
+        assert_eq!(text("rebase", 0), "rebase 进行中");
         assert_eq!(
             text("cherry-pick-sequence", 0),
-            "cherry-pick in progress（一次处理多个提交）"
+            "cherry-pick 进行中（一次处理多个提交）"
         );
         assert_eq!(
             text("revert-sequence", 2),
-            "revert in progress（一次处理多个提交） · 2 个文件有冲突"
+            "revert 进行中（一次处理多个提交） · 2 个文件有冲突"
         );
     }
 

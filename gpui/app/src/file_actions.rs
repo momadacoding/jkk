@@ -294,12 +294,12 @@ fn fill_menu(
         _ => String::new(),
     };
     let verb = match section {
-        Section::Unstaged => "Stage",
-        Section::Staged => "Unstage",
+        Section::Unstaged => "暂存",
+        Section::Staged => "取消暂存",
     };
     let copy = match copied.len() {
-        n if n > 1 => format!("Copy paths ({n})"),
-        _ => "Copy path".to_string(),
+        n if n > 1 => format!("复制路径 ({n})"),
+        _ => "复制路径".to_string(),
     };
     let files = Rc::new(files);
     let (this2, files2) = (this.clone(), files.clone());
@@ -313,7 +313,7 @@ fn fill_menu(
         }),
     )
     .item(
-        PopupMenuItem::new(format!("Discard changes{count}…（Del）"))
+        PopupMenuItem::new(format!("丢弃改动{count}…（Del）"))
             .danger()
             .on_click(move |_, window, cx| {
                 let _ = this2.update(cx, |this, cx| {

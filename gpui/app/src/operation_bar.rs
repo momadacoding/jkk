@@ -1,11 +1,13 @@
 //! 合并、rebase 等停在半路时，右边顶部的横幅：还剩几个冲突、继续、放弃。
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use jkk_core::engine::operation::abort_plan;
 use jkk_view::changes::operation::{banner, describe_abort};
 
+use crate::icons::icon;
 use crate::ops::Op;
 use crate::pages::Page;
 use crate::{theme, JkkWindow, Notice};
@@ -22,19 +24,19 @@ impl JkkWindow {
                 .id(id)
                 .flex_none()
                 .px(px(10.))
-                .py(px(2.))
-                .rounded_sm()
+                .py(px(3.))
+                .rounded(px(6.))
                 // 横幅是黄底，光靠底色看不出是按钮
                 .border_1()
-                .border_color(rgb(0x7a6a35))
+                .border_color(rgb(theme::WARN_BORDER))
                 .child(label)
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
             if off {
-                d.text_color(rgb(0x9a8c5c))
+                d.text_color(rgb(theme::META))
             } else {
-                d.bg(rgb(0x3a3d41))
+                d.bg(rgb(theme::RAISED))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x45494e)))
+                    .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
             }
         };
         let go_off = busy || b.continue_blocked.is_some();
@@ -48,14 +50,18 @@ impl JkkWindow {
             go
         } else {
             let more = b.replays_more;
-            go.on_click(cx.listener(move |this, _, window, cx| {
-                let op = Op::Continue(state);
-                if more {
-                    this.start_merge(op, window, cx);
-                } else {
-                    this.start(op, cx);
-                }
-            }))
+            go.bg(rgb(theme::ACCENT))
+                .border_color(rgb(theme::ACCENT))
+                .text_color(rgb(theme::ON_ACCENT))
+                .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let op = Op::Continue(state);
+                    if more {
+                        this.start_merge(op, window, cx);
+                    } else {
+                        this.start(op, cx);
+                    }
+                }))
         };
         let stop = button(
             "operation-abort",
@@ -77,9 +83,9 @@ impl JkkWindow {
             .child(b.text);
         let text = if conflicts > 0 {
             text.cursor_pointer()
-                .hover(|s| s.text_color(rgb(0xffffff)))
+                .hover(|s| s.text_color(rgb(theme::FG)))
                 .tooltip(|window, cx| {
-                    Tooltip::new("打开 Local Changes，选中第一个冲突文件").build(window, cx)
+                    Tooltip::new("打开本地改动，选中第一个冲突文件").build(window, cx)
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go_to(Page::Changes, cx);
@@ -97,10 +103,11 @@ impl JkkWindow {
                 .gap(px(8.))
                 .px_3()
                 .py(px(5.))
-                .bg(rgb(0x4a3d16))
-                .text_color(rgb(0xf0e2b8))
+                .bg(rgb(theme::WARN_BG))
+                .text_color(rgb(theme::FG))
                 .border_b_1()
                 .border_color(rgb(theme::BORDER))
+                .child(icon(IconName::TriangleAlert, 15.).text_color(rgb(theme::WARN)))
                 .child(text)
                 .child(go)
                 .child(stop),

@@ -7,6 +7,7 @@ pub mod layout;
 pub mod model;
 pub mod owners;
 pub mod paths;
+pub mod pending;
 pub mod ref_pills;
 pub mod workdir;
 

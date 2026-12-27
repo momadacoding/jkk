@@ -501,6 +501,8 @@ impl JkkWindow {
                     // 失败也重读：git 可能停在半路
                     this.reread(cx);
                 }
+                let failed = result.as_ref().err().map(|e| e.message.as_str());
+                this.activity.add(&repo, op.what().to_string(), failed);
                 match result {
                     Ok(Done {
                         head,

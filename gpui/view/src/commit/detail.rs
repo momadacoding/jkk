@@ -65,9 +65,9 @@ pub fn avatar_letter(author: &str) -> String {
 /// 工作区伪行的文字。`count` 为 None = 还没读回来或读失败，这时不能说「没有改动」。
 pub fn workdir_label(count: Option<usize>) -> String {
     match count {
-        None => "Local Changes".to_string(),
-        Some(0) => "No changes".to_string(),
-        Some(n) => format!("{n} changes"),
+        None => "本地改动".to_string(),
+        Some(0) => "没有改动".to_string(),
+        Some(n) => format!("{n} 个改动"),
     }
 }
 
@@ -179,8 +179,8 @@ mod tests {
 
     #[test]
     fn an_unread_status_is_not_reported_as_no_changes() {
-        assert_eq!(workdir_label(None), "Local Changes");
-        assert_eq!(workdir_label(Some(0)), "No changes");
-        assert_eq!(workdir_label(Some(3)), "3 changes");
+        assert_eq!(workdir_label(None), "本地改动");
+        assert_eq!(workdir_label(Some(0)), "没有改动");
+        assert_eq!(workdir_label(Some(3)), "3 个改动");
     }
 }

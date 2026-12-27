@@ -49,22 +49,45 @@ pub fn auto_fetch_interval() -> Option<Duration> {
         .then(|| Duration::from_secs(u64::from(settings.auto_fetch_minutes) * 60))
 }
 
+/// 详情放在哪。只有 GPUI 版有这个开关，单独一个文件，正式版不会读到。
+fn layout_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(APP_DIR).join("gpuiLayout.json"))
+}
+
+/// 用户把详情放到了下面还是右边；没选过时为 None，跟着窗口宽度走。
+pub fn detail_below() -> Option<bool> {
+    let raw = std::fs::read_to_string(layout_path()?).ok()?;
+    raw.contains("\"detailBelow\":true")
+        .then_some(true)
+        .or_else(|| raw.contains("\"detailBelow\":false").then_some(false))
+}
+
+pub fn save_detail_below(below: bool) {
+    write(
+        layout_path().as_deref(),
+        &format!("{{\"detailBelow\":{below}}}"),
+    );
+}
+
 pub fn load(path: Option<&Path>) -> DiffPrefs {
     path.and_then(|p| std::fs::read_to_string(p).ok())
         .map(|raw| DiffPrefs::parse(&raw))
         .unwrap_or_default()
 }
 
-/// 先写旁边的临时文件再改名：写到一半退出也不会留下半份存档。
 pub fn save(path: Option<&Path>, prefs: DiffPrefs) {
+    write(path, &prefs.to_json());
+}
+
+/// 先写旁边的临时文件再改名：写到一半退出也不会留下半份存档。
+fn write(path: Option<&Path>, text: &str) {
     let Some(path) = path else { return };
     let write = || -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let written =
-            std::fs::write(&temp, prefs.to_json()).and_then(|()| std::fs::rename(&temp, path));
+        let written = std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, path));
         if written.is_err() {
             let _ = std::fs::remove_file(&temp);
         }

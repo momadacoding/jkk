@@ -18,11 +18,11 @@ use super::stash_label::shorten_stash_message;
 use super::tag_order::sort_tags;
 use crate::graph::ref_pills::{gone_upstream_name, short_ref_name};
 
-/// 能收起的一段：四个分区，以及分支里的两组。
+/// 能收起的分区。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fold {
+    /// 本地分支
     Branches,
-    Local,
     Remote,
     Tags,
     Worktrees,
@@ -34,6 +34,8 @@ pub struct Info {
     /// 当前分支；游离 HEAD 时为 None
     pub head: Option<String>,
     pub capabilities: Capabilities,
+    /// 当前分支的上游短名，如 `origin/main`；没有时为 None
+    pub upstream: Option<String>,
     /// 读不出来时是原因。一个分区读不出来不该连累别的
     pub worktrees: Result<Vec<Worktree>, String>,
     pub stashes: Result<Vec<StashEntry>, String>,
@@ -45,8 +47,27 @@ pub struct Info {
 pub struct Row {
     /// 认行用，也用来记哪一行被点中
     pub key: String,
+    /// 全名。动作都用它
     pub label: String,
+    /// 全名开头有几个字节已经写在上面的文件夹行里，画的时候省掉。0 是没归组
+    pub folded: usize,
     pub kind: RowKind,
+}
+
+impl Row {
+    fn new(key: String, label: impl Into<String>, kind: RowKind) -> Self {
+        Row {
+            key,
+            label: label.into(),
+            folded: 0,
+            kind,
+        }
+    }
+
+    /// 画出来的名字。
+    pub fn shown(&self) -> &str {
+        self.label.get(self.folded..).unwrap_or(&self.label)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +78,8 @@ pub enum RowKind {
         count: Option<usize>,
         open: bool,
     },
+    /// 同一个前缀的几条分支上面的一行，只是个标题
+    Group,
     Branch {
         hash: String,
         current: bool,
@@ -100,7 +123,7 @@ pub type Folds = HashMap<Fold, bool>;
 
 pub fn is_open(folds: &Folds, fold: Fold, stashes: usize) -> bool {
     folds.get(&fold).copied().unwrap_or(match fold {
-        Fold::Branches | Fold::Local | Fold::Worktrees => true,
+        Fold::Branches | Fold::Worktrees => true,
         // 展开就把下面的分区挤出屏幕，平时也不常看
         Fold::Remote | Fold::Tags => false,
         Fold::Stashes => stashes > 0,
@@ -121,90 +144,81 @@ fn is_protected_baseline(name: &str, caps: &Capabilities) -> bool {
     caps.vcs == "svn" && name == BASELINE_BRANCH
 }
 
+/// `filter` 不为空时只留名字里有它的，不分大小写；分区这时都展开，一条都没有的分区不画。
 pub fn build(
     info: &Info,
     refs: &[RefPointer],
     commits: &[CommitNode],
     repo: &str,
     folds: &Folds,
+    filter: &str,
 ) -> Vec<Row> {
     let stashes = info.stashes.as_ref().map_or(0, Vec::len);
     let mut out = Rows {
         rows: Vec::new(),
         folds,
         stashes,
+        filter: filter.trim().to_lowercase(),
     };
-    let of_kind =
-        |kind: &str| -> Vec<&RefPointer> { refs.iter().filter(|r| r.kind == kind).collect() };
+    let of_kind = |kind: &'static str| refs.iter().filter(move |r| r.kind == kind);
 
-    let local = of_kind("branch");
-    let remote = if info.capabilities.remotes {
-        of_kind("remote")
-    } else {
-        Vec::new()
-    };
-    if out.head("BRANCHES", Fold::Branches, Some(local.len() + remote.len())) {
-        if out.head("Local", Fold::Local, Some(local.len())) {
-            out.rows.extend(local.iter().map(|r| branch_row(r, info)));
-        }
-        if info.capabilities.remotes && out.head("Remote", Fold::Remote, Some(remote.len())) {
-            out.rows.extend(remote.iter().map(|r| {
-                ref_row(
-                    r,
-                    RowKind::Remote {
-                        hash: r.hash.clone(),
-                    },
-                )
-            }));
-        }
+    let local = of_kind("branch").map(|r| branch_row(r, info)).collect();
+    out.section("分支", Fold::Branches, None, local);
+    if info.capabilities.remotes {
+        let remote = of_kind("remote").map(|r| {
+            let hash = r.hash.clone();
+            ref_row(r, RowKind::Remote { hash })
+        });
+        out.section("远程分支", Fold::Remote, None, remote.collect());
     }
-
     if info.capabilities.tags {
-        let mut tags = of_kind("tag");
-        if out.head("TAGS", Fold::Tags, Some(tags.len())) {
+        let mut tags: Vec<_> = of_kind("tag").collect();
+        // 收起时不排：仓库可能有几千个 tag
+        if out.open(Fold::Tags) {
             sort_tags(&mut tags, commits);
-            out.empty_if(tags.is_empty(), "tags", "没有 tag");
-            out.rows.extend(tags.iter().map(|r| {
-                ref_row(
-                    r,
-                    RowKind::Tag {
-                        hash: r.hash.clone(),
-                    },
-                )
-            }));
         }
+        let tags = tags.into_iter().map(|r| {
+            let hash = r.hash.clone();
+            ref_row(r, RowKind::Tag { hash })
+        });
+        out.section("标签", Fold::Tags, Some("没有标签"), tags.collect());
     }
-
     if info.capabilities.worktrees {
-        let list = out.read("WORKTREES", Fold::Worktrees, "worktrees", &info.worktrees);
-        out.rows.extend(list.iter().map(|w| Row {
-            key: worktree_key(&w.path),
-            label: w.name.clone(),
-            kind: RowKind::Worktree {
-                path: w.path.clone(),
-                head: w.head.clone(),
-                branch: w.branch.clone(),
-                current: normalize(&w.path) == normalize(repo),
-                main: w.is_main,
+        out.read(
+            "工作区 worktree",
+            Fold::Worktrees,
+            None,
+            &info.worktrees,
+            |w| {
+                let kind = RowKind::Worktree {
+                    path: w.path.clone(),
+                    head: w.head.clone(),
+                    branch: w.branch.clone(),
+                    current: normalize(&w.path) == normalize(repo),
+                    main: w.is_main,
+                };
+                Row::new(worktree_key(&w.path), &w.name, kind)
             },
-        }));
+        );
     }
-
-    let list = out.read("STASHES", Fold::Stashes, "stashes", &info.stashes);
-    out.empty_if(
-        info.stashes.is_ok() && stashes == 0 && out.open(Fold::Stashes),
-        "stashes",
-        "没有 stash",
-    );
-    out.rows.extend(list.iter().map(|s| Row {
-        key: stash_key(&s.hash),
-        label: shorten_stash_message(&s.message).to_string(),
-        kind: RowKind::Stash {
-            index: s.index,
-            hash: s.hash.clone(),
-            message: s.message.clone(),
+    out.read(
+        "Stash",
+        Fold::Stashes,
+        Some("没有 stash"),
+        &info.stashes,
+        |s| {
+            let kind = RowKind::Stash {
+                index: s.index,
+                hash: s.hash.clone(),
+                message: s.message.clone(),
+            };
+            Row::new(stash_key(&s.hash), shorten_stash_message(&s.message), kind)
         },
-    }));
+    );
+    if out.rows.is_empty() {
+        out.rows
+            .push(Row::new("empty".to_string(), "没有匹配的", RowKind::Empty));
+    }
     out.rows
 }
 
@@ -212,56 +226,118 @@ struct Rows<'a> {
     rows: Vec<Row>,
     folds: &'a Folds,
     stashes: usize,
+    /// 小写
+    filter: String,
 }
 
 impl Rows<'_> {
     fn open(&self, fold: Fold) -> bool {
-        is_open(self.folds, fold, self.stashes)
+        !self.filter.is_empty() || is_open(self.folds, fold, self.stashes)
     }
 
-    /// 加一行标题，返回它是不是展开的。
-    fn head(&mut self, label: &str, fold: Fold, count: Option<usize>) -> bool {
+    fn matches(&self, row: &Row) -> bool {
+        let has = |text: &str| text.to_lowercase().contains(&self.filter);
+        // 工作区也按它检出的分支找
+        self.filter.is_empty()
+            || has(&row.label)
+            || matches!(&row.kind, RowKind::Worktree { branch, .. } if has(branch))
+    }
+
+    fn head(&mut self, label: &str, fold: Fold, count: Option<usize>) {
         let open = self.open(fold);
-        self.rows.push(Row {
-            key: format!("head {label}"),
-            label: label.to_string(),
-            kind: RowKind::Head { fold, count, open },
-        });
-        open
+        self.rows.push(Row::new(
+            format!("head {label}"),
+            label,
+            RowKind::Head { fold, count, open },
+        ));
     }
 
-    fn empty_if(&mut self, empty: bool, name: &str, label: &str) {
-        if empty {
-            self.rows.push(Row {
-                key: format!("empty {name}"),
-                label: label.to_string(),
-                kind: RowKind::Empty,
-            });
+    /// `empty`：展开着却一条都没有时说什么。
+    fn section(&mut self, label: &str, fold: Fold, empty: Option<&str>, mut list: Vec<Row>) {
+        list.retain(|row| self.matches(row));
+        if list.is_empty() && !self.filter.is_empty() {
+            return;
         }
+        self.head(label, fold, Some(list.len()));
+        if !self.open(fold) {
+            return;
+        }
+        if let (true, Some(text)) = (list.is_empty(), empty) {
+            self.rows
+                .push(Row::new(format!("empty {label}"), text, RowKind::Empty));
+        }
+        self.rows.extend(if fold == Fold::Branches {
+            grouped(list)
+        } else {
+            list
+        });
     }
 
-    /// 可能读不出来的分区：加标题，返回该画的条目。读不出来时原因总是画出来，收起也一样。
-    fn read<'a, T>(
+    /// 可能读不出来的分区。读不出来时原因总是画出来，收起、筛选时也一样。
+    fn read<T>(
         &mut self,
         label: &str,
         fold: Fold,
-        name: &str,
-        list: &'a Result<Vec<T>, String>,
-    ) -> &'a [T] {
-        let open = self.head(label, fold, list.as_ref().ok().map(Vec::len));
+        empty: Option<&str>,
+        list: &Result<Vec<T>, String>,
+        row: impl Fn(&T) -> Row,
+    ) {
         match list {
-            Ok(list) if open => list,
-            Ok(_) => &[],
+            Ok(list) => self.section(label, fold, empty, list.iter().map(row).collect()),
             Err(e) => {
-                self.rows.push(Row {
-                    key: format!("error {name}"),
-                    label: format!("读取失败：{e}"),
-                    kind: RowKind::Error,
-                });
-                &[]
+                self.head(label, fold, None);
+                self.rows.push(Row::new(
+                    format!("error {label}"),
+                    format!("读取失败：{e}"),
+                    RowKind::Error,
+                ));
             }
         }
     }
+}
+
+/// 当前分支排最前，没有前缀的随后，再是按前缀归的组。只有一条的前缀不成组。
+/// 当前分支不进组：它总在第一行，不用找。
+fn grouped(list: Vec<Row>) -> Vec<Row> {
+    let prefix = |row: &Row| -> Option<String> {
+        if let RowKind::Branch { current: true, .. } | RowKind::Branch { baseline: true, .. } =
+            row.kind
+        {
+            return None;
+        }
+        let at = row.label.find('/')?;
+        row.label.get(..=at).map(str::to_string)
+    };
+    let mut sizes: HashMap<String, usize> = HashMap::new();
+    for p in list.iter().filter_map(prefix) {
+        *sizes.entry(p).or_default() += 1;
+    }
+    let (mut top, mut plain) = (Vec::new(), Vec::new());
+    let mut groups: Vec<(String, Vec<Row>)> = Vec::new();
+    // 前缀 → 在 `groups` 里的下标。几百个前缀时也不用逐个找
+    let mut place: HashMap<String, usize> = HashMap::new();
+    for mut row in list {
+        match prefix(&row).filter(|p| sizes.get(p).is_some_and(|n| *n > 1)) {
+            Some(p) => {
+                row.folded = p.len();
+                let at = *place.entry(p.clone()).or_insert_with(|| {
+                    groups.push((p, Vec::new()));
+                    groups.len() - 1
+                });
+                if let Some((_, rows)) = groups.get_mut(at) {
+                    rows.push(row);
+                }
+            }
+            None if matches!(row.kind, RowKind::Branch { current: true, .. }) => top.push(row),
+            None => plain.push(row),
+        }
+    }
+    top.append(&mut plain);
+    for (p, mut rows) in groups {
+        top.push(Row::new(format!("group {p}"), p, RowKind::Group));
+        top.append(&mut rows);
+    }
+    top
 }
 
 /// 当前分支的 ref。游离 HEAD、还没有提交时没有。
@@ -272,11 +348,7 @@ pub fn current_branch<'a>(info: &Info, refs: &'a [RefPointer]) -> Option<&'a Ref
 }
 
 fn ref_row(r: &RefPointer, kind: RowKind) -> Row {
-    Row {
-        key: r.name.clone(),
-        label: short_ref_name(&r.name).to_string(),
-        kind,
-    }
+    Row::new(r.name.clone(), short_ref_name(&r.name), kind)
 }
 
 fn branch_row(r: &RefPointer, info: &Info) -> Row {
@@ -333,6 +405,7 @@ mod tests {
         Info {
             head: Some("main".to_string()),
             capabilities,
+            upstream: None,
             worktrees: Ok(vec![
                 worktree("repo", "main", "c1"),
                 worktree("wt-x", "feat/x", "c2"),
@@ -375,7 +448,7 @@ mod tests {
 
     fn rows(info: &Info, folds: &Folds) -> Vec<Row> {
         let commits = [commit("c2", 2), commit("c1", 1)];
-        build(info, &refs(), &commits, REPO, folds)
+        build(info, &refs(), &commits, REPO, folds, "")
     }
 
     fn labels(rows: &[Row]) -> Vec<&str> {
@@ -388,19 +461,19 @@ mod tests {
         assert_eq!(
             labels(&rows(&i, &Folds::new())),
             [
-                "BRANCHES",
-                "Local",
+                "分支",
                 "main",
                 "feat/x",
                 "old",
+                "svn/",
                 "svn/base",
                 "svn/base-backup",
-                "Remote",
-                "TAGS",
-                "WORKTREES",
+                "远程分支",
+                "标签",
+                "工作区 worktree",
                 "repo",
                 "wt-x",
-                "STASHES",
+                "Stash",
             ]
         );
         // 有 stash 时才默认展开
@@ -410,7 +483,15 @@ mod tests {
         let folded = Folds::from([(Fold::Stashes, false), (Fold::Branches, false)]);
         assert_eq!(
             labels(&rows(&i, &folded)),
-            ["BRANCHES", "TAGS", "WORKTREES", "repo", "wt-x", "STASHES"]
+            [
+                "分支",
+                "远程分支",
+                "标签",
+                "工作区 worktree",
+                "repo",
+                "wt-x",
+                "Stash"
+            ]
         );
     }
 
@@ -426,27 +507,85 @@ mod tests {
         assert_eq!(
             labels(&rows(&i, &open)),
             [
-                "BRANCHES",
-                "TAGS",
+                "分支",
+                "远程分支",
+                "标签",
                 "v2",
                 "v1",
-                "WORKTREES",
-                "STASHES",
+                "工作区 worktree",
+                "Stash",
                 "没有 stash"
             ]
         );
-        let none = build(&i, &[], &[], REPO, &open);
+        let none = build(&i, &[], &[], REPO, &open, "");
         assert_eq!(
             labels(&none),
             [
-                "BRANCHES",
-                "TAGS",
-                "没有 tag",
-                "WORKTREES",
-                "STASHES",
+                "分支",
+                "远程分支",
+                "标签",
+                "没有标签",
+                "工作区 worktree",
+                "Stash",
                 "没有 stash"
             ]
         );
+    }
+
+    #[test]
+    fn branches_with_the_same_prefix_share_a_group() {
+        let mut list = refs();
+        list.push(pointer("refs/heads/feat/y", "c2", "branch"));
+        list.push(pointer("refs/heads/fix/一", "c2", "branch"));
+        list.push(pointer("refs/heads/fix/二", "c2", "branch"));
+        let mut i = info(Capabilities::all());
+        i.head = Some("fix/一".to_string());
+        let folds = Folds::from([(Fold::Worktrees, false)]);
+        let rows = build(&i, &list, &[], REPO, &folds, "");
+        let shown: Vec<_> = rows.iter().map(Row::shown).take(11).collect();
+        // 当前分支提到最前，它那组只剩一条，就不成组了；组里省掉前缀
+        assert_eq!(
+            shown,
+            [
+                "分支",
+                "fix/一",
+                "main",
+                "old",
+                "fix/二",
+                "feat/",
+                "x",
+                "y",
+                "svn/",
+                "base",
+                "base-backup"
+            ]
+        );
+        // 动作用的还是全名
+        assert!(labels(&rows).contains(&"feat/x"));
+    }
+
+    #[test]
+    fn a_filter_opens_every_part_and_hides_what_does_not_match() {
+        let i = info(Capabilities::all());
+        let find = |text: &str| {
+            let commits = [commit("c2", 2), commit("c1", 1)];
+            let folds = Folds::from([(Fold::Branches, false)]);
+            let rows = build(&i, &refs(), &commits, REPO, &folds, text);
+            rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            find(" MAIN "),
+            [
+                "分支",
+                "main",
+                "远程分支",
+                "origin/main",
+                "工作区 worktree",
+                "repo"
+            ]
+        );
+        assert_eq!(find("v2"), ["标签", "v2"]);
+        assert_eq!(find("没有这个"), ["没有匹配的"]);
     }
 
     #[test]
@@ -478,17 +617,15 @@ mod tests {
         assert_eq!(
             labels(&rows),
             [
-                "BRANCHES",
-                "Local",
+                "分支",
                 "main",
                 "feat/x",
                 "old",
                 "svn/base",
                 "svn/base-backup",
-                "STASHES",
+                "Stash",
             ]
         );
-        // 总数里不算没显示的远程分支
         assert!(matches!(rows[0].kind, RowKind::Head { count: Some(5), .. }));
         let marked = |want: fn(&RowKind) -> bool| -> Vec<&str> {
             let hit = rows.iter().filter(|r| want(&r.kind));

@@ -1,6 +1,7 @@
 //! 工具栏的四个按钮。移植自 `src/engine/toolbarActions.ts`
 //! （测试对应 `tests/vitest/toolbarActions.test.ts`）。
 
+use jkk_core::engine::refs::RefPointer;
 use jkk_core::engine::upstream::UpstreamInfo;
 use jkk_core::vcs::Capabilities;
 
@@ -58,6 +59,36 @@ impl ToolbarAction {
     }
 }
 
+/// 现在该点哪个：先把别人的拿下来，再推自己的。操作停在半路时哪个都不该点。
+pub fn next(ahead: usize, behind: usize, halfway: bool) -> Option<ToolbarAction> {
+    match (behind, ahead) {
+        _ if halfway => None,
+        (1.., _) => Some(Pull),
+        (0, 1..) => Some(Push),
+        _ => None,
+    }
+}
+
+/// 仓库头上分支名下面的一句：和远端差多少。
+pub fn sync_note(branch: Option<&RefPointer>, caps: &Capabilities) -> String {
+    let Some(r) = branch else {
+        return "不在任何分支上".to_string();
+    };
+    if !caps.remotes {
+        return "SVN 工作副本".to_string();
+    }
+    if r.gone_upstream.is_some() {
+        return "上游分支已删除".to_string();
+    }
+    match (r.behind.unwrap_or(0), r.ahead.unwrap_or(0)) {
+        _ if r.ahead.is_none() => "还没有上游".to_string(),
+        (0, 0) => "和上游一致".to_string(),
+        (0, up) => format!("{up} 个待推送"),
+        (down, 0) => format!("{down} 个待拉取"),
+        (down, up) => format!("{down} 个待拉取，{up} 个待推送"),
+    }
+}
+
 /// 强推是工具栏上唯一可能盖掉远程历史的动作，推之前先问。
 pub fn force_push(info: &UpstreamInfo) -> Confirm {
     let branch = &info.branch;
@@ -90,6 +121,7 @@ pub fn force_push(info: &UpstreamInfo) -> Confirm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sidebar::link::tests::pointer;
 
     const ALL: [ToolbarAction; 4] = [Fetch, Pull, Push, Stash];
 
@@ -142,6 +174,29 @@ mod tests {
         assert_eq!(Push.badge(0, 3), None);
         assert_eq!(Fetch.badge(2, 3), None);
         assert_eq!(Stash.badge(2, 3), None);
+    }
+
+    #[test]
+    fn the_next_step_is_pull_before_push() {
+        assert_eq!(next(2, 3, false), Some(Pull));
+        assert_eq!(next(2, 0, false), Some(Push));
+        assert_eq!(next(0, 0, false), None);
+        assert_eq!(next(2, 3, true), None);
+    }
+
+    #[test]
+    fn the_note_tells_no_upstream_from_up_to_date() {
+        let note = |ahead, behind, gone: Option<&str>| {
+            let mut r = pointer("refs/heads/main", "c1", "branch");
+            (r.ahead, r.behind) = (ahead, behind);
+            r.gone_upstream = gone.map(str::to_string);
+            sync_note(Some(&r), &caps(true))
+        };
+        assert_eq!(note(None, None, None), "还没有上游");
+        assert_eq!(note(Some(0), Some(0), None), "和上游一致");
+        assert_eq!(note(Some(2), Some(3), None), "3 个待拉取，2 个待推送");
+        assert_eq!(note(None, None, Some("refs/remotes/o/x")), "上游分支已删除");
+        assert_eq!(sync_note(None, &caps(true)), "不在任何分支上");
     }
 
     #[test]

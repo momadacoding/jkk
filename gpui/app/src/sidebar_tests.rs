@@ -14,7 +14,7 @@ fn all_rows(repo: &Repo) -> Vec<Row> {
     let info = read(repo.path()).unwrap();
     let g = GraphModel::build(graph::load(repo.path()).unwrap());
     let open = Folds::from([(Fold::Remote, true), (Fold::Tags, true)]);
-    build(&info, &g.refs, &g.commits, repo.path(), &open)
+    build(&info, &g.refs, &g.commits, repo.path(), &open, "")
 }
 
 fn row<'a>(rows: &'a [Row], label: &str) -> &'a Row {
@@ -110,7 +110,7 @@ fn double_click_and_menu_never_offer_a_switch_to_where_we_already_are() {
         let off = items.into_iter().filter(|i| i.disabled);
         off.map(|i| i.label).collect()
     };
-    assert_eq!(disabled("main"), ["Checkout main", "Delete…"]);
+    assert_eq!(disabled("main"), ["切换到 main", "删除…"]);
     assert!(disabled("side").is_empty());
     let here = rows
         .iter()
@@ -131,7 +131,10 @@ fn a_stash_menu_carries_that_very_stash() {
     let rows = all_rows(&repo);
     let items = menu_items(row(&rows, "改到一半"));
     let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
-    assert_eq!(labels, ["Apply", "Pop", "Drop"]);
+    assert_eq!(
+        labels,
+        ["取回，保留这条", "取回并删除这条", "删除（可撤销）"]
+    );
     assert!(matches!(
         &items[0].action,
         Action::Merge(Op::StashApply(s)) if s.hash == hash

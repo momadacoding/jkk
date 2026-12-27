@@ -99,10 +99,10 @@ impl JkkWindow {
                     .as_ref()
                     .map_or("当前位置".to_string(), |b| format!(" {b} "));
                 let prompt = Prompt {
-                    title: "New branch".to_string(),
+                    title: "新建分支".to_string(),
                     message: format!("从{place}新建分支，不切换过去："),
                     value: String::new(),
-                    ok: "Create",
+                    ok: "新建",
                     check: None,
                 };
                 // 写全名：有同名 tag 时，短名可能从 tag 开
@@ -115,10 +115,10 @@ impl JkkWindow {
             }
             Ask::Rename(old) => {
                 let prompt = Prompt {
-                    title: "Rename branch".to_string(),
+                    title: "分支改名".to_string(),
                     message: format!("把分支 {old} 改名为："),
                     value: old.clone(),
-                    ok: "Rename",
+                    ok: "改名",
                     check: None,
                 };
                 let op = move |new: String| {
@@ -134,12 +134,12 @@ impl JkkWindow {
                     .spawn(async move { branch::prefetch_remote_default_for_ref(&path, &asked) })
                     .detach();
                 let confirm = Confirm {
-                    title: "Delete remote branch".to_string(),
+                    title: "删除远程分支".to_string(),
                     message: format!("从远程仓库删除分支 {name}？"),
                     warning: Some(
                         "远程分支是共享的，别人下次 fetch --prune 之后也会少这一条。".to_string(),
                     ),
-                    ok: "Delete",
+                    ok: "删除",
                 };
                 self.ask_first(confirm, Op::DeleteRemote(name), window, cx);
             }
@@ -153,10 +153,10 @@ impl JkkWindow {
                 };
                 let now = SystemTime::now().duration_since(UNIX_EPOCH);
                 let prompt = Prompt {
-                    title: "New worktree".to_string(),
+                    title: "新建工作区".to_string(),
                     message: format!("在主仓库的 .worktrees 下新建，同时{from}："),
                     value: name::default_name(now.map_or(0, |d| d.as_millis())),
-                    ok: "Create",
+                    ok: "新建",
                     check: Some(Rc::new(move |n| name::problem(n, &taken, &branches))),
                 };
                 self.ask_name(prompt, |name| Some(Op::NewWorktree(name)), window, cx);
@@ -270,10 +270,10 @@ impl JkkWindow {
             }
             CommitAction::NewBranch => {
                 let prompt = Prompt {
-                    title: "New branch".to_string(),
+                    title: "新建分支".to_string(),
                     message: format!("在 {short} 上新建分支，不切换过去："),
                     value: String::new(),
-                    ok: "Create",
+                    ok: "新建",
                     check: None,
                 };
                 let op = move |name| {
@@ -284,10 +284,10 @@ impl JkkWindow {
             }
             CommitAction::NewTag => {
                 let prompt = Prompt {
-                    title: "New tag".to_string(),
-                    message: format!("在 {short} 上新建 tag："),
+                    title: "新建标签".to_string(),
+                    message: format!("在 {short} 上新建标签："),
                     value: String::new(),
-                    ok: "Create",
+                    ok: "新建",
                     check: None,
                 };
                 let op = move |name| {
