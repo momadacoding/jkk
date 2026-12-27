@@ -14,7 +14,7 @@
 | 6 工具栏 | 完成 | `gpui/view/src/remote/`、`gpui/app/src/toolbar.rs` | 见 Task 6、7 |
 | 7 stash 分区的写操作 | 完成 | `gpui/app/src/{ops,sidebar}.rs` | 见 Task 6、7 |
 | 8 worktree 新建与删除 | 完成 | `gpui/view/src/worktree/`、`gpui/app/src/{delete_worktree,holders}.rs`；引擎让 `.worktrees/` 自己忽略自己，新增 `worktree_delete_info` | 见 Task 8 |
-| 计划外：Local Changes 独立成页 | 待用户验收 | `gpui/app/src/pages.rs` | 见「计划外」 |
+| 计划外：Local Changes 独立成页 | 用户已验收（PR 290） | `gpui/app/src/pages.rs` | 见「计划外」 |
 | 9 冲突 | 未开始 | | |
 | 10 命令面板 | 未开始 | | |
 
