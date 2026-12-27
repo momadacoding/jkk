@@ -60,7 +60,7 @@ pub struct DetailView {
     tab: Tab,
     /// 看的是 stash。它不在图上，点下去图不会动，所以直接翻到改动那一页，并标明是 stash
     stash: bool,
-    /// 看 stash 时在哪一页，和看提交时的分开记
+    /// 看 stash 时在哪一页，和看提交时的分开记。每点一条都从改动那一页看起
     stash_tab: Tab,
     /// 完整说明；没读回来时先显示标题
     message: Option<String>,
@@ -156,6 +156,7 @@ impl DetailView {
     ) {
         let id = commit.id.clone();
         self.stash = stash;
+        self.stash_tab = Tab::Changes;
         self.repo = repo.clone();
         self.commit = Some(commit);
         self.gone = false;

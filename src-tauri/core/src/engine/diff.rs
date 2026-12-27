@@ -499,8 +499,8 @@ pub fn read_diff(path: &str, scope: String) -> Result<DiffData> {
 /// 读出的文件超过 `WIDE_CONTEXT_FILE_LIMIT` 个时上下文不按 `view` 调大，见那里。
 pub fn read_diff_with(path: &str, scope: String, view: &DiffViewOptions) -> Result<DiffData> {
     let repo = Repository::open(path)?;
-    if let Some((old, new)) = scope_trees(&repo, &scope)? {
-        return tree_diff(&repo, old.as_ref(), &new, view);
+    if let Some(trees) = scope_trees(&repo, &scope)? {
+        return tree_diff(&repo, &trees, view);
     }
     // 空仓库没有 HEAD，此时与空树比较
     let tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
@@ -545,16 +545,70 @@ fn bad_scope(scope: &str) -> crate::error::GitError {
     crate::error::GitError::new("bad_diff_scope", format!("无法解析的 diff 范围：{scope}"))
 }
 
-/// `commit:` / `range:` scope 要比的两棵树（旧、新）；别的 scope 返回 `None`。
+/// `commit:` / `range:` scope 要比的两侧。
+struct ScopeTrees<'r> {
+    old: Option<git2::Tree<'r>>,
+    new: git2::Tree<'r>,
+    /// 带新增文件的 stash：`new` 加上它收起的新增文件，比的时候用它代替 `new`
+    stash: Option<git2::Index>,
+}
+
+impl ScopeTrees<'_> {
+    fn diff<'r>(
+        &self,
+        repo: &'r Repository,
+        opts: Option<&mut DiffOptions>,
+    ) -> std::result::Result<git2::Diff<'r>, git2::Error> {
+        let old = self.old.as_ref();
+        match &self.stash {
+            Some(index) => repo.diff_tree_to_index(old, Some(index), opts),
+            None => repo.diff_tree_to_tree(old, Some(&self.new), opts),
+        }
+    }
+}
+
+/// `tree` 加上 `untracked` 里它没有的文件。只在内存里，不往仓库写对象。
 ///
-/// `commit:<oid>` 比它和第一个父提交，根提交和空树比。
+/// 同一路径两边都有的以 `tree` 为准（文件被换成同名目录时以新增的为准）：`git rm --cached` 之后还在磁盘上的文件，git 在两边存的都是磁盘上那份
+/// （2026-12-27 实测 git 2.51.2）。不用 `Diff::merge` 合两份 diff：同一路径会得到没有内容的「修改」。
+fn with_untracked(
+    tree: &git2::Tree,
+    untracked: &git2::Tree,
+) -> std::result::Result<git2::Index, git2::Error> {
+    let mut index = git2::Index::new()?;
+    index.read_tree(tree)?;
+    let mut extra = git2::Index::new()?;
+    extra.read_tree(untracked)?;
+    let known: std::collections::HashSet<Vec<u8>> = index.iter().map(|e| e.path).collect();
+    for entry in extra.iter().filter(|e| !known.contains(&e.path)) {
+        index.add(&entry)?;
+    }
+    Ok(index)
+}
+
+/// 带 `-u` 的 stash 把新增文件放在第三个父提交里，那是个只装着它们的根提交。
+/// 不看它的话，只收了新增文件的 stash 会显示成「没有改动」。
+///
+/// 合并三条分支的提交也有三个父提交，所以还要核对它没有父提交、说明是 git 写的那句。
+pub(crate) fn stash_untracked<'r>(
+    commit: &git2::Commit<'r>,
+) -> std::result::Result<Option<git2::Tree<'r>>, git2::Error> {
+    if commit.parent_count() != 3 {
+        return Ok(None);
+    }
+    let third = commit.parent(2)?;
+    let from_stash =
+        third.parent_count() == 0 && third.message_bytes().starts_with(b"untracked files on ");
+    from_stash.then(|| third.tree()).transpose()
+}
+
+/// `commit:` / `range:` scope 要比的树；别的 scope 返回 `None`。
+///
+/// `commit:<oid>` 比它和第一个父提交，根提交和空树比；stash 另加它收起的新增文件。
 /// `range:<a>..<b>`：两个任意 commit 之间。SVN 节点用它比前后两版本地基线——交付录的
 /// 基线以交付树为父（spec §8.2.2），`commit:<基线>` 比的是它和交付树，恰好漏掉
 /// 「这一版交付了什么」。解析不了必须报错：落到 `read_diff_with` 的默认分支会把工作区改动当成节点的变化
-fn scope_trees<'r>(
-    repo: &'r Repository,
-    scope: &str,
-) -> Result<Option<(Option<git2::Tree<'r>>, git2::Tree<'r>)>> {
+fn scope_trees<'r>(repo: &'r Repository, scope: &str) -> Result<Option<ScopeTrees<'r>>> {
     if let Some(hash) = scope.strip_prefix("commit:") {
         let commit = repo.find_commit(git2::Oid::from_str(hash)?)?;
         let parent_tree = if commit.parent_count() > 0 {
@@ -562,7 +616,15 @@ fn scope_trees<'r>(
         } else {
             None
         };
-        return Ok(Some((parent_tree, commit.tree()?)));
+        let new = commit.tree()?;
+        let stash = stash_untracked(&commit)?
+            .map(|untracked| with_untracked(&new, &untracked))
+            .transpose()?;
+        return Ok(Some(ScopeTrees {
+            old: parent_tree,
+            new,
+            stash,
+        }));
     }
     if let Some(range) = scope.strip_prefix("range:") {
         let (from, to) = range
@@ -571,7 +633,11 @@ fn scope_trees<'r>(
             .ok_or_else(|| bad_scope(scope))?;
         let old = repo.find_commit(git2::Oid::from_str(from)?)?.tree()?;
         let new = repo.find_commit(git2::Oid::from_str(to)?)?.tree()?;
-        return Ok(Some((Some(old), new)));
+        return Ok(Some(ScopeTrees {
+            old: Some(old),
+            new,
+            stash: None,
+        }));
     }
     Ok(None)
 }
@@ -581,13 +647,8 @@ fn scope_trees<'r>(
 /// 先只建 delta 列表数一下：这一步不读 blob，5 万个文件也只要十几毫秒。超过 `SUMMARY_FILE_LIMIT`
 /// 就只列文件（`summary_only`）；没超过的走原来的路，结果与第 73 条之前相同。没超过时 delta 会
 /// 再建一遍（`build_limited` 要按选项重建），tree 对 tree 只比 OID，这一遍可以忽略。
-fn tree_diff(
-    repo: &Repository,
-    old: Option<&git2::Tree>,
-    new: &git2::Tree,
-    view: &DiffViewOptions,
-) -> Result<DiffData> {
-    let raw = repo.diff_tree_to_tree(old, Some(new), None)?;
+fn tree_diff(repo: &Repository, trees: &ScopeTrees, view: &DiffViewOptions) -> Result<DiffData> {
+    let raw = trees.diff(repo, None)?;
     if raw.deltas().len() > SUMMARY_FILE_LIMIT {
         // 与没超上限时的 `find_similar(None)` 同一口径：用户把 `diff.renames` 关了就不配改名。
         // 取不到或不是布尔值（`copies`）按开着算，与 libgit2 的默认一致
@@ -601,7 +662,7 @@ fn tree_diff(
     let (diff, used) = build_limited(
         view,
         true,
-        |v| repo.diff_tree_to_tree(old, Some(new), Some(&mut v.options())),
+        |v| trees.diff(repo, Some(&mut v.options())),
         find_renames,
     )?;
     let mut data = diff_to_data(diff)?;
@@ -706,7 +767,7 @@ pub fn read_diff_file(
         ));
     }
     let repo = Repository::open(path)?;
-    let Some((old, new)) = scope_trees(&repo, scope)? else {
+    let Some(trees) = scope_trees(&repo, scope)? else {
         return Err(bad_scope(scope));
     };
     let mut opts = view.options();
@@ -716,7 +777,7 @@ pub fn read_diff_file(
     }
     // 字面量匹配：`f[1].txt` 不能当成模式去匹配 `f1.txt`
     opts.disable_pathspec_match(true);
-    let mut diff = repo.diff_tree_to_tree(old.as_ref(), Some(&new), Some(&mut opts))?;
+    let mut diff = trees.diff(&repo, Some(&mut opts))?;
     diff.find_similar(Some(git2::DiffFindOptions::new().renames(true)))?;
     // 字面量 pathspec 仍按目录前缀匹配，只留路径恰好是 `file` 的那一项
     diff_to_data_only(diff, Some(file))
