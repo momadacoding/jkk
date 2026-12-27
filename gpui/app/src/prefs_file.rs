@@ -35,15 +35,34 @@ pub fn path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(APP_DIR).join("diffPrefs.json"))
 }
 
-/// 外部工具的配置，与正式版共用。编辑它的入口还在正式版里。
+/// 外部工具的配置，与正式版共用。
 pub fn external_tools() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(APP_DIR).join("externalTools.json"))
 }
 
-/// 自动 Fetch 的间隔，关着时为 None。设置框还在正式版里，这里只读它存的文件。
+/// 自定义命令，与正式版共用。
+pub fn custom_commands() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(APP_DIR).join("customCommands.json"))
+}
+
+/// 应用设置，与正式版共用。
+pub fn settings() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(APP_DIR).join("settings.json"))
+}
+
+/// 开着哪些仓库。
+pub fn session() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(APP_DIR).join("gpuiSession.json"))
+}
+
+/// 正式版记的那一份，只读。
+pub fn stable_session() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(APP_DIR).join("session.json"))
+}
+
+/// 自动 Fetch 的间隔，关着时为 None。
 pub fn auto_fetch_interval() -> Option<Duration> {
-    let path = config_dir()?.join(APP_DIR).join("settings.json");
-    let settings = app_settings::load_from(&path);
+    let settings = app_settings::load_from(&settings()?);
     settings
         .auto_fetch
         .then(|| Duration::from_secs(u64::from(settings.auto_fetch_minutes) * 60))

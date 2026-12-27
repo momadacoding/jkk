@@ -35,6 +35,9 @@ pub const COVERED_BG: u32 = 0x56c2f514;
 /// 悬停，6% 的白
 pub const HOVER_BG: u32 = 0xffffff0f;
 
+/// 命令窗口后面压暗的一层，45% 的黑
+pub const SHADE_BG: u32 = 0x00000073;
+
 pub const ADDED: u32 = 0x74d6a2;
 pub const DELETED: u32 = 0xf79a96;
 /// 已合并的 PR、改名和复制的文件

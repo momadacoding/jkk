@@ -25,11 +25,11 @@ use crate::delete_worktree;
 use crate::ops::Op;
 use crate::sidebar::Ask;
 use crate::text::{commit_info, short_hash};
-use crate::{JkkWindow, Load, Notice};
+use crate::{JkkWindow, Load, Notice, RepoEvent};
 
 impl JkkWindow {
     pub fn repo_path(&self) -> Option<String> {
-        self.repo.as_ref()?.to_str().map(str::to_string)
+        self.repo.to_str().map(str::to_string)
     }
 
     /// 徽章用的 PR。要连一次网，读不到就不画，不打扰。
@@ -163,6 +163,7 @@ impl JkkWindow {
             }
             Ask::DeleteWorktree { name, worktree } => {
                 let (this, opened) = (cx.weak_entity(), self.opened);
+                let gone = worktree.clone();
                 let done = move |deleted: DeletedWorktree, cx: &mut App| {
                     let _ = this.update(cx, |this, cx| {
                         if this.opened == opened {
@@ -176,6 +177,8 @@ impl JkkWindow {
                             this.notice = Some(Notice::done(text));
                             cx.notify();
                         }
+                        // 开着它的标签页没有目录可看了
+                        cx.emit(RepoEvent::Deleted(gone.clone()));
                     });
                 };
                 let setup = delete_worktree::Setup {

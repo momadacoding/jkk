@@ -106,15 +106,7 @@ impl JkkWindow {
                     .child(div().min_w_0().truncate().child(text))
             }))
             .children(self.stop_button(cx))
-            .child(
-                button("open-repo")
-                    .bg(rgb(theme::RAISED))
-                    .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
-                    .cursor_pointer()
-                    .child(icon(IconName::FolderOpen, 15.))
-                    .child("打开…")
-                    .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
-            )
+            .child(self.command_buttons(cx))
     }
 
     fn whereabouts(&self, cx: &mut Context<Self>) -> Div {
@@ -135,7 +127,6 @@ impl JkkWindow {
                 (sidebar.color_at(head), name, note)
             }
             (Load::Failed(_), _) => (None, "打不开".to_string(), String::new()),
-            (Load::Idle, _) => (None, "没有打开的仓库".to_string(), String::new()),
             _ => (None, "正在读取…".to_string(), String::new()),
         };
         div()
@@ -177,10 +168,7 @@ impl JkkWindow {
 
     /// 窗口最下面一行：仓库在哪、上次自动 Fetch。
     pub fn status_bar(&self, cx: &mut Context<Self>) -> Div {
-        let path = match &self.repo {
-            Some(p) => p.display().to_string(),
-            None => "没有打开的仓库".to_string(),
-        };
+        let path = self.repo.display().to_string();
         let note = self.auto_fetch.as_ref();
         let note = note.and_then(|s| auto_fetch_note(s, &self.tz));
         div()
@@ -259,7 +247,7 @@ impl JkkWindow {
             .collect()
     }
 
-    fn on_toolbar(
+    pub fn on_toolbar(
         &mut self,
         action: ToolbarAction,
         ctrl: bool,

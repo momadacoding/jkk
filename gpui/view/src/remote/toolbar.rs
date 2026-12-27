@@ -36,6 +36,17 @@ impl ToolbarAction {
         }
     }
 
+    /// 命令窗口里的名字：Ctrl+点击 的做法单独成一条，要写全。
+    pub fn full_label(self, ctrl: bool) -> &'static str {
+        match (self, ctrl) {
+            (_, false) => self.label(),
+            (Fetch, true) => "Fetch all",
+            (Pull, true) => "Pull (rebase)",
+            (Push, true) => "Force push…",
+            (Stash, true) => "Stash tracked",
+        }
+    }
+
     /// Ctrl+点击 做什么只能从这里发现。
     pub fn tooltip(self) -> &'static str {
         match self {

@@ -43,7 +43,7 @@ pub enum SidebarEvent {
     Merge(Op),
     /// 要先填名字，或先确认
     Ask(Ask),
-    /// 在这个窗口打开那个 worktree
+    /// 在标签页里打开那个 worktree
     OpenWorktree(String),
 }
 
@@ -254,6 +254,15 @@ impl Sidebar {
                 .map(str::to_string)
                 .collect(),
         )
+    }
+
+    pub fn refs(&self) -> &[RefPointer] {
+        self.graph.as_ref().map_or(&[], |g| &g.refs)
+    }
+
+    pub fn worktrees(&self) -> &[worktree::Worktree] {
+        let trees = self.info.as_ref().and_then(|i| i.worktrees.as_ref().ok());
+        trees.map_or(&[], Vec::as_slice)
     }
 
     pub fn stash(&self, hash: &str) -> Option<&StashEntry> {
@@ -640,7 +649,7 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
             main,
             ..
         } => vec![
-            item("在这个窗口打开", *current, Action::Open(path.clone())),
+            item("在标签页打开", *current, Action::Open(path.clone())),
             item("复制路径", false, Action::Copy(path.clone())),
             // 正开着的目录搬不走
             item(
@@ -726,7 +735,7 @@ fn tooltip(row: &Row) -> String {
         RowKind::Remote { .. } => format!("{name}\n单击定位 · 右键检出为本地分支"),
         RowKind::Tag { .. } => format!("{name}\n单击定位 · 双击检出（游离 HEAD）· 右键更多操作"),
         RowKind::Worktree { path, .. } => {
-            format!("{path}\n单击定位到它的 HEAD · 双击在这个窗口打开 · 右键更多操作")
+            format!("{path}\n单击定位到它的 HEAD · 双击在标签页打开 · 右键更多操作")
         }
         RowKind::Stash { message, .. } => {
             format!("{message}\n单击查看内容 · 右键更多操作")

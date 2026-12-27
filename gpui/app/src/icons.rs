@@ -12,11 +12,14 @@ icon_assets!(
         Archive,
         ArrowDownToLine,
         ArrowUpFromLine,
+        Code,
         FolderTree,
         GitBranch,
         GitCommitHorizontal,
+        LocateFixed,
         SquarePen,
-        Tag
+        Tag,
+        X
     ]
 );
 

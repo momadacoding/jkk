@@ -12,6 +12,7 @@ mod ask;
 mod bench;
 mod changes;
 mod checkout;
+mod commands;
 mod commit_actions;
 mod delete_branch;
 mod delete_worktree;
@@ -26,8 +27,13 @@ mod operation_bar;
 mod ops;
 mod pages;
 mod paint;
+mod palette;
 mod prefs_file;
 mod prepare;
+mod search_bar;
+mod session_file;
+mod settings;
+mod shell;
 mod sidebar;
 #[cfg(test)]
 mod test_repo;
@@ -59,6 +65,7 @@ use jkk_view::graph::paths::{lane_color, lane_tint};
 use jkk_view::graph::ref_pills::{build_ref_pills, gone_upstream_tooltip};
 use jkk_view::graph::workdir::{is_unborn_head, unborn_graph_hint, GraphState};
 use jkk_view::refs::prs::PrIndex;
+use jkk_view::shell::palette::{scope_entries, Scope};
 use jkk_view::sidebar::rows::{Row, RowKind};
 use jkk_view::sidebar::stash_label::stash_commit;
 use local_changes::LocalChanges;
@@ -107,6 +114,8 @@ enum Columns {
     All,
     AuthorAndDate,
     Date,
+    /// 只到哪一天
+    Day,
 }
 
 impl Columns {
@@ -114,14 +123,13 @@ impl Columns {
         match width {
             w if w >= 860. => Columns::All,
             w if w >= 640. => Columns::AuthorAndDate,
-            _ => Columns::Date,
+            w if w >= 460. => Columns::Date,
+            _ => Columns::Day,
         }
     }
 }
 
 enum Load {
-    /// 还没选仓库
-    Idle,
     Loading,
     Loaded(Rc<GraphModel>),
     Failed(String),
@@ -167,8 +175,19 @@ impl Notice {
     }
 }
 
+/// 要外框来做的事。
+pub enum RepoEvent {
+    /// 在标签页里打开这个目录
+    Open(String),
+    /// 这个目录刚被删掉
+    Deleted(String),
+}
+
+impl EventEmitter<RepoEvent> for JkkWindow {}
+
+/// 一个标签页：一个仓库的全部界面。
 struct JkkWindow {
-    repo: Option<PathBuf>,
+    repo: PathBuf,
     load: Load,
     scroll: UniformListScrollHandle,
     tz: TimeZone,
@@ -189,6 +208,8 @@ struct JkkWindow {
     offers: Vec<Offer>,
     op_seq: u64,
     activity: activity::Activity,
+    commands: Entity<commands::Commands>,
+    search: search_bar::Search,
     /// 点了还没真正开始：在查合并风险，或在算强推会丢什么
     checking: bool,
     auto_fetch: Option<AutoFetchStatus>,
@@ -224,7 +245,14 @@ struct JkkWindow {
 }
 
 impl JkkWindow {
-    fn new(repo: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        repo: PathBuf,
+        commands: Entity<commands::Commands>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&commands, |_, _, cx| cx.notify()).detach();
+        let search = search_bar::Search::new(window, cx);
         // 读不到系统时区时退回 UTC，不让窗口起不来
         let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
         let prefs = cx.new(|_| PrefsStore::load());
@@ -255,8 +283,8 @@ impl JkkWindow {
         cx.observe(&sidebar, |this, _, cx| this.drop_stale_selection(cx))
             .detach();
         let mut this = JkkWindow {
-            repo: None,
-            load: Load::Idle,
+            repo: repo.clone(),
+            load: Load::Loading,
             scroll: UniformListScrollHandle::new(),
             tz,
             page: Page::Commits,
@@ -271,6 +299,8 @@ impl JkkWindow {
             offers: Vec::new(),
             op_seq: 0,
             activity: activity::Activity::default(),
+            commands,
+            search,
             checking: false,
             auto_fetch: None,
             _auto_fetch: None,
@@ -290,35 +320,12 @@ impl JkkWindow {
             bench: bench::Bench::from_env(),
             _task: None,
         };
-        match repo {
-            Some(path) => this.start_load(path, window, cx),
-            None => this.prompt_open(window, cx),
-        }
+        this.start_load(repo, window, cx);
         this
     }
 
-    fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("打开仓库".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            // 取消、或平台对话框出错：什么都不做，留在当前仓库
-            let Ok(Ok(Some(mut paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.pop() else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.start_load(path, window, cx);
-            });
-        })
-        .detach();
-    }
-
     fn start_load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.repo = Some(path.clone());
+        self.repo.clone_from(&path);
         self.scroll = UniformListScrollHandle::new();
         self.show_page(Page::Commits, cx);
         self.selected = None;
@@ -446,6 +453,8 @@ impl JkkWindow {
         self.load = Load::Loaded(model.clone());
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_graph(model, cx));
+        self.refresh_search();
+        self.read_paths(cx);
         self.drop_stale_selection(cx);
         if let Some(head) = self.follow.take() {
             // 还没有：这一份是检出之前开始读的，等下一份
@@ -496,7 +505,7 @@ impl JkkWindow {
                 let dir = PathBuf::from(path);
                 // 目录可能已经被手工删掉，登记还在。换过去只会得到一个打不开的窗口
                 if dir.is_dir() {
-                    self.start_load(dir, window, cx);
+                    cx.emit(RepoEvent::Open(path.clone()));
                 } else {
                     self.notice = Some(Notice::error(format!("目录不存在，打不开：{path}")));
                     cx.notify();
@@ -573,7 +582,7 @@ impl JkkWindow {
         };
         let (Some(commit), Some(repo)) = (
             model.commits.iter().find(|c| c.id == id),
-            self.repo.as_ref().and_then(|p| p.to_str()),
+            self.repo.to_str(),
         ) else {
             return;
         };
@@ -598,6 +607,30 @@ impl JkkWindow {
             detail.show(repo, commit, branch, stash, cx)
         });
         cx.notify();
+    }
+
+    /// 仓库停在合并、rebase 的半路。
+    fn halfway(&self, cx: &App) -> bool {
+        let state = self.local.read(cx).operation();
+        state.is_some_and(|(state, _)| state != "normal")
+    }
+
+    /// 命令窗口里和这个仓库有关的条目。
+    fn palette_entries(&self, cx: &App) -> Vec<jkk_view::shell::palette::Entry> {
+        let sidebar = self.sidebar.read(cx);
+        let (Load::Loaded(_), Some(caps)) = (&self.load, sidebar.capabilities()) else {
+            return Vec::new();
+        };
+        let head = sidebar.head();
+        scope_entries(&Scope {
+            refs: sidebar.refs(),
+            head: head.as_deref(),
+            worktrees: sidebar.worktrees(),
+            path: self.repo.to_str().unwrap_or_default(),
+            caps,
+            busy: self.checking || self.syncing().is_some(),
+            commands: &self.commands.read(cx).list,
+        })
     }
 
     fn below(&self, window: &Window) -> bool {
@@ -739,6 +772,7 @@ impl JkkWindow {
             .items_center()
             .gap(px(8.))
             .pl(px(graph_w + 8.))
+            .when(self.search.misses(ix) && !selected, |d| d.opacity(0.35))
             .when_some(colors.bg, |d, bg| d.bg(rgba(bg)))
             .hover(|s| s.bg(rgba(colors.hover_bg)));
         let Some(c) = model.commits.get(ix) else {
@@ -838,12 +872,12 @@ impl JkkWindow {
                         .child("上游已删"),
                 )
             });
-            let tips = pr.map(|b| b.tooltip);
-            let tips: Vec<String> = tips
-                .into_iter()
+            // 名字可能缩短了，悬停看全名
+            let tips: Vec<String> = std::iter::once(p.label.to_string())
+                .chain(pr.map(|b| b.tooltip))
                 .chain(p.gone_upstream.map(gone_upstream_tooltip))
                 .collect();
-            let el = if tips.is_empty() || self.menu.is_open() {
+            let el = if self.menu.is_open() {
                 el.into_any_element()
             } else {
                 let tip = SharedString::from(tips.join("\n\n"));
@@ -856,6 +890,10 @@ impl JkkWindow {
             pills = pills.child(el);
         }
 
+        let mut date = text::commit_date_text(c, &self.tz);
+        if self.columns == Columns::Day {
+            date = date.split(' ').next().unwrap_or_default().to_string();
+        }
         let pending = self.sidebar.read(cx).is_pending(&c.id);
         base.when(pending, |d| {
             d.child(
@@ -894,8 +932,9 @@ impl JkkWindow {
         })
         .child(
             div()
-                .flex_shrink(1.)
-                .min_w_0()
+                // 挤的时候说明先让：完整的说明右边就有，分支名只在这儿
+                .flex_shrink(4.)
+                .min_w(px(72.))
                 .truncate()
                 .when(is_head, |d| {
                     d.font_weight(FontWeight::BOLD).text_color(rgb(theme::FG))
@@ -912,14 +951,17 @@ impl JkkWindow {
                 .pr(px(8.))
                 .text_size(px(11.))
                 .text_color(rgb(colors.meta))
-                .when(self.columns != Columns::Date, |d| {
-                    d.child(
-                        div()
-                            .w(px(120.))
-                            .truncate()
-                            .child(SharedString::from(c.author.clone())),
-                    )
-                })
+                .when(
+                    matches!(self.columns, Columns::All | Columns::AuthorAndDate),
+                    |d| {
+                        d.child(
+                            div()
+                                .w(px(120.))
+                                .truncate()
+                                .child(SharedString::from(c.author.clone())),
+                        )
+                    },
+                )
                 .when(self.columns == Columns::All, |d| {
                     d.child(
                         div()
@@ -931,8 +973,12 @@ impl JkkWindow {
                 })
                 .child(
                     div()
-                        .w(px(140.))
-                        .child(SharedString::from(text::commit_date_text(c, &self.tz))),
+                        .w(px(if self.columns == Columns::Day {
+                            72.
+                        } else {
+                            140.
+                        }))
+                        .child(SharedString::from(date)),
                 ),
         )
         .context_menu(self.commit_menu(c.id.clone(), cx))
@@ -990,7 +1036,9 @@ impl JkkWindow {
 
 fn pill(label: SharedString) -> Div {
     div()
-        .flex_none()
+        // 放不下时先缩名字，缩到认不出再让外层切掉
+        .flex_shrink(1.)
+        .min_w(px(44.))
         .flex()
         .items_center()
         .gap_1()
@@ -1001,7 +1049,7 @@ fn pill(label: SharedString) -> Div {
         .line_height(px(16.))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
 }
 
 fn centered(message: impl Into<SharedString>, color: u32) -> AnyElement {
@@ -1020,40 +1068,28 @@ impl Render for JkkWindow {
         #[cfg(feature = "scroll-bench")]
         self.bench_tick(window, cx);
 
-        let title = match &self.repo {
-            Some(p) => format!(
-                "jkk（GPUI 预览） — {}",
-                p.file_name()
-                    .map(|n| n.to_string_lossy())
-                    .unwrap_or_default()
-            ),
-            None => "jkk（GPUI 预览）".to_string(),
-        };
-        window.set_window_title(&title);
-
         let mut notice = self.notice_bar(cx);
         let body = match &self.load {
-            Load::Idle => centered("点「打开…」选择一个 git 仓库", theme::META),
             Load::Loading => centered("正在读取提交历史…", theme::META),
             Load::Failed(msg) => centered(format!("打不开这个仓库：{msg}"), theme::ERROR),
             Load::Loaded(model) => {
                 let state = GraphState {
-                    path: self.repo.as_ref().and_then(|p| p.to_str()),
+                    path: self.repo.to_str(),
                     loading: false,
                     head_hash: model.head.as_deref().unwrap_or(""),
                     commit_count: model.commits.len(),
                 };
                 let model = model.clone();
                 // v_resizable 的面板是横向 flex，图要自己撑满宽高
-                let graph =
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .child(match unborn_graph_hint(state) {
-                            Some(hint) => centered(hint, theme::META),
-                            None => self.graph(&model, cx),
-                        });
+                let graph = div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.search_bar(cx))
+                    .child(match unborn_graph_hint(state) {
+                        Some(hint) => centered(hint, theme::META),
+                        None => self.graph(&model, cx),
+                    });
                 let main = match self.page {
                     Page::Changes => self.local.clone().into_any_element(),
                     Page::Commits => {
@@ -1180,7 +1216,7 @@ fn main() {
             ..Default::default()
         };
         let opening = open_window(options, cx, move |window, cx| {
-            cx.new(|cx| JkkWindow::new(repo, window, cx))
+            cx.new(|cx| shell::Shell::new(repo, window, cx))
         });
         cx.spawn(async move |_| {
             if let Err(e) = opening.await {
