@@ -11,8 +11,7 @@ mod svn_fixtures;
 use app_lib::commands::svn::{svn_migrate_eol, svn_rebuild_baseline};
 use app_lib::engine::git_cli::run_git;
 use app_lib::engine::svn_attributes::has_eol_rule;
-use app_lib::engine::svn_baseline::parse_trailer;
-use app_lib::engine::svn_basemap::read_base_map;
+use app_lib::engine::svn_basemap::{parse_trailer, read_base_map};
 use app_lib::engine::svn_cli::run_svn;
 use app_lib::engine::svn_health::Health;
 use app_lib::engine::svn_init::{

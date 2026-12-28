@@ -37,7 +37,9 @@ use crate::engine::svn_sync_check::check_git_idle;
 use crate::engine::svn_sync_check::list_paths;
 use crate::engine::svn_sync_check::rev_parse;
 use crate::engine::svn_sync_in::new_opid;
-use crate::engine::svn_sync_out::{classify_commit_failure, commit_targets, CommitFailure};
+use crate::engine::svn_sync_out::{
+    classify_commit_failure, commit_targets, parse_committed_rev, CommitFailure,
+};
 use crate::engine::svn_sync_out_check::DeliverChange;
 use crate::engine::svn_util::now_secs;
 use crate::engine::svn_wc::{enumerate_wcs, peg_safe};
@@ -1564,15 +1566,6 @@ fn unknown_text(j: &Journal, stderr: &str) -> String {
     )
 }
 
-fn parse_committed_rev(stdout: &str) -> Option<u64> {
-    let rest = &stdout[stdout.find("Committed revision ")? + "Committed revision ".len()..];
-    rest.chars()
-        .take_while(char::is_ascii_digit)
-        .collect::<String>()
-        .parse()
-        .ok()
-}
-
 /// 按组提交没收尾、且 F 里还有文件停在「只含这一组」的版本（T）上时，拒绝会把磁盘内容写进 git 或
 /// 换掉磁盘的操作（暂存、提交、检出、stash、丢弃）。这时提交，等于在分支上把别的组的改动悄悄撤掉
 /// （独立 review 第二轮第 4 条）。磁盘已经写回（拿不准、但已写回）时放行：断网几小时也能照常干活。
@@ -1611,24 +1604,4 @@ pub(crate) fn refuse_while_files_at_target(repo: &str) -> Result<()> {
             list_paths(&at_target)
         ),
     ))
-}
-
-/// 别的流程（更新、交付、跟进）碰到按组提交留下的 journal 时给的错误。它们的「继续 / 放弃」
-/// 一步都不能套用：按组提交没切过分支、没 stash，只在 F 上写过文件。
-pub(crate) fn group_commit_unsupported() -> GitError {
-    GitError::new(
-        "svn_group_commit_unfinished",
-        "这条记录是「按组提交」留下的，按组提交没有收尾。请用顶部横幅上的「恢复」处理，\
-         不要手工去动文件或分支。",
-    )
-}
-
-/// 别的流程在入口处发现 journal 时报的错：按组提交留下的换成 [`group_commit_unsupported`]，其余照旧用
-/// 调用方给的 `otherwise`。那些流程原来的文案说「继续」或「放弃」，按组提交的横幅上只有「恢复」。
-pub(crate) fn unfinished_for(j: &Journal, otherwise: GitError) -> GitError {
-    if j.flow == Flow::GroupCommit {
-        group_commit_unsupported()
-    } else {
-        otherwise
-    }
 }

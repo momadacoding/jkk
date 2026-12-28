@@ -148,7 +148,7 @@ pub fn load(path: &str) -> Result<GraphData> {
             baseline_gone: mixed
                 .filter(|m| !m.gone.is_empty())
                 .map(|m| m.gone.len() as u32),
-            delivered_rev: crate::engine::svn_baseline::parse_delivered_rev(full),
+            delivered_rev: crate::engine::svn_basemap::parse_delivered_rev(full),
             local_only: parse_local_only(full),
         });
         if commits.len() >= limit {

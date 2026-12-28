@@ -14,7 +14,9 @@
 use crate::engine::git_cli::{
     run_git, run_git_code, run_git_env, run_git_stdin, run_git_stdin_env,
 };
-use crate::engine::svn_basemap::{format_message, parse_message, BaseMap, MAX_MAP_ENTRIES};
+use crate::engine::svn_basemap::{
+    format_message, parse_delivered_rev, parse_message, BaseMap, MAX_MAP_ENTRIES,
+};
 use crate::engine::svn_config::BASELINE_BRANCH;
 use crate::engine::svn_nested::NestedGit;
 use crate::error::{GitError, Result};
@@ -1023,67 +1025,6 @@ pub fn git_dir(repo_root: &str) -> Result<PathBuf> {
     crate::engine::git_read::git_dir(repo_root)
 }
 
-/// 基线 commit 里那一行权威记账（spec §6.4.1）。
-#[derive(Debug, Clone, PartialEq)]
-pub struct Trailer {
-    /// **Repository Root**，不是某个工作副本的 URL。
-    ///
-    /// 白名单可能分布在同一个仓库的多个嵌套工作副本里，各自 URL 不同，没有哪一个
-    /// 能代表整体；`Repository Root` + `uuid` 对它们是共有的（spec §6.4.1）。
-    pub url: String,
-    /// 记账单位 N，取自 `nodeRevs`（不是 `svn info .` 的 revision）。
-    pub rev: u64,
-    /// 仓库 UUID。URL 会因代理 / 镜像 / `http` 与 `https` 写法不同而不可靠，
-    /// UUID 是仓库身份的唯一可靠依据（spec §6.2.1）。
-    pub uuid: String,
-}
-
-/// 格式化成 `git svn` 的原生 trailer 行。
-///
-/// 沿用 `git svn` 的格式而不是自定义 `Svn-Rev:`：UUID 白送、
-/// `git log --grep=^git-svn-id` 这个标准用法照常可用、将来真要迁移时有现成锚点
-/// （spec §6.4.1）。
-pub fn format_trailer(t: &Trailer) -> String {
-    format!("git-svn-id: {}@{} {}", t.url, t.rev, t.uuid)
-}
-
-/// 从 commit message 里读回 trailer；读不出来就是 `None`。
-///
-/// 对应 spec §6.4.1 的正则 `^git-svn-id: (\S+)@(\d+) ([0-9a-fA-F-]+)$`。
-/// **三个字段缺一不可，解析失败即视为该 commit 不是 baseline——不猜、不部分接受。**
-/// 手写而不是引 `regex`：只为这一条式子加一个 crate 不划算（`AGENTS.md` §1.2）。
-///
-/// # 两处容易写错的地方
-///
-/// - **取最后一个 `@`**。`svn+ssh://user@host/repo` 是完全正常的 URL，
-///   按第一个 `@` 切会把 rev 读成 `host/repo@12346`，整条基线被判成「不是 baseline」。
-/// - **行尾可能有 `\r`**。message 经不同工具往返时会带上 CR，正则的 `$` 对不上
-///   就凭空少一条基线。这里先 `trim_end` 再判。
-pub fn parse_trailer(message: &str) -> Option<Trailer> {
-    for raw in message.lines() {
-        let Some(rest) = raw.trim_end().strip_prefix("git-svn-id: ") else {
-            continue;
-        };
-        // `<url>@<rev> <uuid>`：uuid 前只有一个空格，且 `$` 锚定意味着它后面
-        // 不能再有别的东西——所以按第一个空格切，右边整段都必须是 uuid。
-        let (left, uuid) = rest.split_once(' ')?;
-        if uuid.is_empty() || !uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-            return None;
-        }
-        // `(\S+)` 是贪婪的，等价于取**最后一个** `@`
-        let (url, rev) = left.rsplit_once('@')?;
-        if url.is_empty() || url.chars().any(char::is_whitespace) {
-            return None;
-        }
-        return Some(Trailer {
-            url: url.to_string(),
-            rev: rev.parse::<u64>().ok()?,
-            uuid: uuid.to_string(),
-        });
-    }
-    None
-}
-
 fn baseline_ref() -> String {
     format!("refs/heads/{BASELINE_BRANCH}")
 }
@@ -1106,25 +1047,6 @@ pub fn create_baseline_commit(
     map: &BaseMap,
 ) -> Result<String> {
     create_baseline_commit_with(repo_root, tree, parent, map, &[], None)
-}
-
-impl From<&Trailer> for BaseMap {
-    /// 旧格式的单值记账。
-    fn from(t: &Trailer) -> Self {
-        BaseMap::single(t.url.clone(), t.uuid.clone(), t.rev)
-    }
-}
-
-/// 交付录的基线额外记的那一行：真正提交出去的 revision。
-pub(crate) const DELIVERED_REV_KEY: &str = "Delivered-Rev:";
-
-/// 读回 `Delivered-Rev: N`；不是交付录的基线就是 `None`。逐行完整匹配，与 `parse_trailer` 同样先去行尾 `\r`。
-pub fn parse_delivered_rev(message: &str) -> Option<u64> {
-    message.lines().find_map(|raw| {
-        raw.trim_end()
-            .strip_prefix(DELIVERED_REV_KEY)
-            .and_then(|r| r.trim().parse::<u64>().ok())
-    })
 }
 
 /// 用 `TREE` 建一个记账为 `map` 的基线 commit，**不动任何 ref**。
