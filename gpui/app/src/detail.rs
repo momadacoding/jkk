@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -33,14 +33,13 @@ use crate::diff_pane::{self, DiffPane, PrefsStore, Shown};
 use crate::file_menu::{FileAsk, FileMenu, Tools};
 use crate::icons::icon;
 use crate::measure::width_probe;
+use crate::panes::{self, Fixed, Pane};
 use crate::prepare::{prepare, prepare_on_demand, Prepared};
 use crate::{text, theme};
 
 /// 文件行高。虚拟列表要求每行一样高
 pub const FILE_ROW_HEIGHT: f32 = 20.;
 
-/// 文件列默认多宽。文件名用不了多少地方，宽度都留给 diff
-pub const FILES_WIDTH: f32 = 240.;
 /// 面板窄于这个宽度，文件和 diff 就上下叠：再左右排，diff 一行放不下几个字
 const STACK_BELOW: f32 = 480.;
 
@@ -96,9 +95,9 @@ pub struct DetailView {
     /// 右侧正显示的文件。存下来而不是渲染时现找：几万个文件时每行找一遍要十几毫秒
     active: Option<String>,
     /// 分栏宽度自己拿着：交给控件的话，只要有一帧没画分栏（正在读取、切标签页）就会重置
-    split: Entity<ResizableState>,
+    split: Pane<Fixed>,
     /// 上下叠时文件那一块的高度
-    stack: Entity<ResizableState>,
+    stack: Pane<Fixed>,
     stacked: bool,
     /// 这个面板在图的下面，不在右边。由主窗口定
     pub below: bool,
@@ -127,7 +126,8 @@ impl DetailView {
             cx.emit(DetailEvent::File(ask.clone()));
         })
         .detach();
-        let [split, stack] = [(), ()].map(|()| cx.new(|_| ResizableState::default()));
+        let split = Pane::<Fixed>::new(&panes::COMMIT_FILES, cx);
+        let stack = Pane::<Fixed>::new(&panes::COMMIT_FILES_STACKED, cx);
         Self::empty(
             tz,
             split,
@@ -141,8 +141,8 @@ impl DetailView {
 
     fn empty(
         tz: TimeZone,
-        split: Entity<ResizableState>,
-        stack: Entity<ResizableState>,
+        split: Pane<Fixed>,
+        stack: Pane<Fixed>,
         prefs: DiffPrefs,
         prefs_store: Entity<PrefsStore>,
         pane: Entity<DiffPane>,
@@ -691,29 +691,15 @@ impl DetailView {
                     .vertical_scrollbar(&self.tree_scroll),
             );
         let diff = resizable_panel().child(self.pane.clone());
-        let split = if self.stacked {
-            v_resizable("commit-changes-stacked")
-                .with_state(&self.stack)
-                .child(
-                    resizable_panel()
-                        .size(px(140.))
-                        .size_range(px(60.)..px(600.))
-                        .fixed()
-                        .child(files),
-                )
-                .child(diff)
+        let (split, pane) = if self.stacked {
+            (v_resizable("commit-changes-stacked"), &self.stack)
         } else {
-            h_resizable("commit-changes")
-                .with_state(&self.split)
-                .child(
-                    resizable_panel()
-                        .size(px(FILES_WIDTH))
-                        .size_range(px(160.)..px(900.))
-                        .fixed()
-                        .child(files),
-                )
-                .child(diff)
+            (h_resizable("commit-changes"), &self.split)
         };
+        let split = split
+            .with_state(&pane.state)
+            .child(pane.panel(cx).child(files))
+            .child(diff);
         div()
             .flex_1()
             .min_h_0()

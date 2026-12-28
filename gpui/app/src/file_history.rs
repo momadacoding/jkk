@@ -5,7 +5,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, ResizableState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -20,6 +20,7 @@ use jkk_view::history::{blame_for_entry, delivered_label, initial_entry, BlameRe
 use crate::blame::{BlameEvent, BlamePane};
 use crate::detail::{note, status_style};
 use crate::diff_pane::{DiffPane, PrefsStore, Shown};
+use crate::panes::{Fixed, Pane};
 use crate::prepare::{prepare, Prepared};
 use crate::{text, theme};
 
@@ -49,7 +50,7 @@ pub struct FileHistory {
     prefs: DiffPrefs,
     pane: Entity<DiffPane>,
     blame: Entity<BlamePane>,
-    split: Entity<ResizableState>,
+    split: Pane<Fixed>,
     scroll: UniformListScrollHandle,
     task: Option<Task<()>>,
 }
@@ -62,7 +63,7 @@ impl FileHistory {
         target: Target,
         tz: TimeZone,
         prefs_store: Entity<PrefsStore>,
-        split: Entity<ResizableState>,
+        split: Pane<Fixed>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&prefs_store, |this: &mut Self, store, cx| {
@@ -458,12 +459,8 @@ impl FileHistory {
             .flex_col()
             .children(bar)
             .child(div().flex_1().min_h_0().child(self.pane.clone()));
-        let list = resizable_panel()
-            .size(px(360.))
-            .size_range(px(200.)..px(900.))
-            .fixed()
-            .child(self.list(log, cx));
-        let split = h_resizable("file-history-split").with_state(&self.split);
+        let list = self.split.panel(cx).child(self.list(log, cx));
+        let split = h_resizable("file-history-split").with_state(&self.split.state);
         div()
             .size_full()
             .flex()

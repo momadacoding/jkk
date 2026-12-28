@@ -82,6 +82,12 @@ impl PrIndex {
         &self.prs
     }
 
+    /// 从这条分支开出的本仓库 PR。
+    pub fn from_branch(&self, head: &str) -> impl Iterator<Item = &PullRequest> {
+        let list = self.by_head.get(head).into_iter().flatten();
+        list.filter_map(|ix| self.prs.get(*ix))
+    }
+
     fn shown_for(&self, name: &str) -> Option<&PullRequest> {
         // 只标本地分支：远程那个标签常在同一行，两边都标是重复
         let branch = name.strip_prefix("refs/heads/")?;
@@ -134,10 +140,7 @@ impl PrIndex {
         }
         let mine = merged_time(pr)?;
         let mut parents: Vec<&PullRequest> = self
-            .by_head
-            .get(&pr.base_ref_name)?
-            .iter()
-            .filter_map(|ix| self.prs.get(*ix))
+            .from_branch(&pr.base_ref_name)
             .filter(|p| p.number != pr.number)
             .collect();
         parents.sort_by_key(|p| std::cmp::Reverse(p.number));
@@ -162,7 +165,7 @@ impl PrIndex {
     }
 }
 
-fn merged_time(pr: &PullRequest) -> Option<Timestamp> {
+pub fn merged_time(pr: &PullRequest) -> Option<Timestamp> {
     pr.merged_at.as_deref()?.parse().ok()
 }
 
