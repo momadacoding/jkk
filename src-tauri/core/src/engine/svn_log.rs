@@ -26,7 +26,9 @@
 //! 与 `svn info` / `svn status`（**必须**加空 peg 后缀）正好相反。这是本仓库
 //! 第三处 peg 规则互相矛盾的地方，另两处见 `svn_wc::peg_safe` 的文档。
 
-use crate::engine::svn_cli::{run_svn, run_svn_bytes};
+use crate::engine::svn_cli::{
+    run_svn, run_svn_deadline, run_svn_deadline_bytes, SVN_QUERY_TIMEOUT,
+};
 use crate::engine::svn_xml::{parse_log, SvnLogEntry};
 use crate::error::{GitError, Result};
 
@@ -143,18 +145,11 @@ pub fn changed_only_by_others(
     }
     let target = format!("{url}@{to}");
     let range = format!("{}:{to}", from + 1);
-    let log = run_svn(
+    // 有时限：在跟进的准备阶段里跑，服务器接了连接却不应答时不能一直卡着
+    let log = run_svn_deadline(
         repo_root,
-        &[
-            "log",
-            "--xml",
-            "-q",
-            "--non-interactive",
-            "-r",
-            &range,
-            "--",
-            &target,
-        ],
+        &["log", "--xml", "-q", "-r", &range, "--", &target],
+        SVN_QUERY_TIMEOUT,
     )?;
     let entries = parse_log(&log)?;
     let me = me.to_lowercase();
@@ -166,25 +161,15 @@ pub fn changed_only_by_others(
         return Ok(false);
     }
     let at = from.to_string();
-    let old = run_svn_bytes(
+    match run_svn_deadline_bytes(
         repo_root,
-        &[
-            "cat",
-            "--ignore-keywords",
-            "--non-interactive",
-            "-r",
-            &at,
-            "--",
-            &target,
-        ],
-    )?;
-    if old.code == 0 {
-        return Ok(old.stdout == at_from || to_lf(&old.stdout) == to_lf(at_from));
+        &["cat", "--ignore-keywords", "-r", &at, "--", &target],
+        SVN_QUERY_TIMEOUT,
+    ) {
+        Ok(old) => Ok(old == at_from || to_lf(&old) == to_lf(at_from)),
+        Err(e) if e.message.contains("E195012") => Ok(false),
+        Err(e) => Err(e),
     }
-    if old.stderr.contains("E195012") {
-        return Ok(false);
-    }
-    Err(GitError::new("svn_failed", old.stderr.trim()))
 }
 
 /// 首屏与每次「加载更多」拉多少条（spec §10.2：首屏最近 200 条，不做无限滚动）。
