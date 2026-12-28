@@ -73,11 +73,16 @@ impl JkkWindow {
             return false;
         };
         let ids: Vec<&str> = model.commits.iter().map(|c| c.id.as_str()).collect();
-        let at = self.selected.as_ref().and_then(|id| {
+        let row = match &self.selected {
             // 正在看的是 stash 时不在图上
-            ids.iter().position(|c| c == id)
-        });
-        let Some(row) = at.and_then(|at| step(&ids, at, up)) else {
+            Some(id) => ids
+                .iter()
+                .position(|c| c == id)
+                .and_then(|at| step(&ids, at, up)),
+            // 选着的提交被改写掉了，或者仓库刚有第一个提交：从当前提交开始
+            None => (0..ids.len()).find(|ix| model.is_head(*ix)),
+        };
+        let Some(row) = row else {
             return false;
         };
         let Some(id) = ids.get(row).map(|id| id.to_string()) else {

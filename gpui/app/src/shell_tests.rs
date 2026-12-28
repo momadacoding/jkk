@@ -843,3 +843,56 @@ fn the_layout_is_the_same_next_time(cx: &mut TestAppContext) {
         [(jkk_view::sidebar::rows::Fold::Remote, true)]
     );
 }
+
+/// 搜到的正好是已经选着的那条，滚走之后也要滚回来。
+#[gpui_kit::test]
+fn a_hit_that_is_already_selected_is_scrolled_back_to(cx: &mut TestAppContext) {
+    let a = long("hit-again", 80);
+    a.git(&["commit", "-q", "--allow-empty", "-m", "needle"]);
+    let _config = Config::opened("hit-again", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let top = |cx: &VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            -f32::from(v.scroll.0.borrow().base_handle.offset().y)
+        })
+    };
+    // 第 0 行是工作区，当前提交在第 1 行
+    let head = jkk_view::graph::model::ROW_HEIGHT;
+    let away = |cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| {
+            v.scroll.scroll_to_item(80, gpui_kit::ScrollStrategy::Top);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(top(cx) > head);
+    };
+    away(cx);
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    assert!(top(cx) <= head);
+    away(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(top(cx) <= head);
+}
+
+/// 选中的提交被改写掉之后，方向键从当前提交重新开始。
+#[gpui_kit::test]
+fn arrows_start_from_head_when_nothing_is_selected(cx: &mut TestAppContext) {
+    let a = long("arrows-amend", 3);
+    let _config = Config::opened("arrows-amend", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    a.git(&["commit", "-q", "--amend", "--allow-empty", "-m", "new"]);
+    let graph = jkk_core::engine::graph::load(a.path()).unwrap();
+    view.update(cx, |v, cx| {
+        v.show_graph(Ok(crate::GraphModel::build(graph)), cx);
+        assert_eq!(v.selected, None);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    let picked = view.read_with(cx, |v, _| v.selected.clone());
+    assert_eq!(picked, Some(a.read_git(&["rev-parse", "HEAD"])));
+}
