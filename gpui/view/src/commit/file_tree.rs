@@ -1,6 +1,6 @@
 //! 改动文件的目录树。移植自 `src/engine/fileTree.ts`，测试对应 `tests/vitest/fileTree.test.ts`。
 //!
-//! `treeFilePaths` / `openAncestors` / `collectDirPaths` 只有「本地改动」用得到，阶段 2 再移植。
+//! `treeFilePaths` / `collectDirPaths` 只有「本地改动」用得到，没有移植。
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -121,6 +121,12 @@ fn into_nodes(level: Level, prefix: &str) -> (Vec<TreeNode>, bool) {
     });
     let conflict = ranked.first().is_some_and(|(c, _)| *c);
     (ranked.into_iter().map(|(_, n)| n).collect(), conflict)
+}
+
+/// 这个文件的各级上级目录，从外到里。
+pub fn open_ancestors(path: &str) -> impl Iterator<Item = String> + '_ {
+    path.match_indices('/')
+        .map(|(at, _)| path[..at].to_string())
 }
 
 /// ASCII 标点在 ICU 默认排序里的次序，都排在数字和字母前面。
@@ -341,6 +347,13 @@ mod tests {
             ["src/", "  a/", "  b.ts", "README.md"]
         );
         assert_eq!(render(&t, &|d| d != "src"), ["src/", "README.md"]);
+    }
+
+    #[test]
+    fn ancestors_go_from_the_root_down() {
+        let of = |path| open_ancestors(path).collect::<Vec<_>>();
+        assert_eq!(of("a/b/c.txt"), ["a", "a/b"]);
+        assert!(of("c.txt").is_empty());
     }
 
     #[test]

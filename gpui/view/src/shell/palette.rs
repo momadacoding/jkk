@@ -1,7 +1,7 @@
 //! 命令窗口（Ctrl+P）：条目从哪来、怎么匹配、怎么排。移植自 `src/engine/commandPalette.ts` 与
 //! `paletteEntries.ts`（测试对应 `tests/vitest/` 下同名的两个）。
 //!
-//! 「文件历史」「Blame」和 SVN 的条目没有移植：GPUI 版还没有这些功能。
+//! SVN 的条目没有移植：GPUI 版还没有这些功能。
 
 use std::collections::HashMap;
 
@@ -12,6 +12,7 @@ use jkk_core::engine::session::RecentRepo;
 use jkk_core::engine::worktree::Worktree;
 use jkk_core::vcs::Capabilities;
 
+use crate::history::Tab;
 use crate::remote::toolbar::{visible, ToolbarAction};
 
 /// 顺序就是同分时分组的先后。
@@ -21,6 +22,8 @@ pub enum Group {
     Branch,
     Worktree,
     Command,
+    /// 第二步里选的文件，不和别的混在一起
+    File,
 }
 
 impl Group {
@@ -30,6 +33,7 @@ impl Group {
             Group::Branch => "分支",
             Group::Worktree => "工作区",
             Group::Command => "命令",
+            Group::File => "文件",
         }
     }
 }
@@ -53,6 +57,9 @@ pub enum Act {
     Changes,
     Search,
     NewBranch,
+    /// 先选一个文件，再看它的历史或 Blame
+    PickFile(Tab),
+    File(Tab, String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +147,8 @@ pub struct Scope<'a> {
     pub caps: Capabilities,
     /// 有同步操作在跑
     pub busy: bool,
+    /// 还没有提交
+    pub unborn: bool,
     pub commands: &'a [CustomCommand],
 }
 
@@ -195,6 +204,19 @@ pub fn scope_entries(s: &Scope) -> Vec<Entry> {
             Act::NewBranch,
         ),
     ]);
+    for (id, label, keywords, tab) in [
+        (
+            "file-history",
+            "文件历史…",
+            "file history log",
+            Tab::History,
+        ),
+        ("blame", "Blame…", "annotate", Tab::Blame),
+    ] {
+        let mut e = Entry::command(id, label, keywords, Act::PickFile(tab));
+        e.blocked = s.unborn.then_some("还没有提交");
+        out.push(e);
+    }
     out.extend(s.commands.iter().enumerate().map(|(ix, c)| {
         let id = format!("custom:{ix}:{}", c.id);
         let entry = Entry::new(id, Group::Command, c.label.clone(), Act::Custom(ix));
@@ -297,6 +319,37 @@ pub fn rank(entries: &[Entry], query: &str, recent: &[String]) -> Vec<(usize, Ma
     }
     found.truncate(LIMIT);
     found.into_iter().map(|(ix, _, m)| (ix, m)).collect()
+}
+
+/// 第二步选文件：在整个路径里找，落在文件名里的字多加分。同分时短的在前：
+/// 文件名正好是查询词的那个，通常就是要找的。
+pub fn rank_files(paths: &[String], query: &str, tab: Tab) -> Vec<(Entry, Match)> {
+    let entry = |path: &String, hit| {
+        let act = Act::File(tab, path.clone());
+        (
+            Entry::new(format!("file:{path}"), Group::File, path, act),
+            hit,
+        )
+    };
+    if query.trim().is_empty() {
+        let first = paths.iter().take(LIMIT);
+        return first.map(|p| entry(p, Match::default())).collect();
+    }
+    let mut found: Vec<_> = paths
+        .iter()
+        .filter_map(|path| {
+            let mut hit = fuzzy(query, path)?;
+            let name = path.rfind('/').map_or(0, |at| path[..=at].chars().count());
+            hit.score += 3. * hit.positions.iter().filter(|p| **p >= name).count() as f32;
+            Some((path, hit))
+        })
+        .collect();
+    found.sort_by(|(a, a_hit), (b, b_hit)| {
+        let score = b_hit.score.total_cmp(&a_hit.score);
+        score.then(a.len().cmp(&b.len()))
+    });
+    found.truncate(LIMIT);
+    found.into_iter().map(|(p, hit)| entry(p, hit)).collect()
 }
 
 /// 用过的挪到最前。只在这次打开期间记着。
@@ -454,6 +507,7 @@ mod tests {
             path: &trees[0].path,
             caps,
             busy,
+            unborn: false,
             commands: &[command.clone(), command],
         })
     }
@@ -505,5 +559,44 @@ mod tests {
         assert!(!list.iter().any(|e| e.id.starts_with("remote:")));
         assert!(!list.iter().any(|e| e.group == Group::Worktree));
         assert!(!list.iter().any(|e| e.id == "cmd:Push"));
+    }
+
+    #[test]
+    fn files_whose_name_matches_come_first() {
+        let paths = ["map/readme.txt", "src/map.rs", "src/big-map.rs", "none"];
+        let paths = paths.map(String::from);
+        let names = |q| {
+            let found = rank_files(&paths, q, Tab::Blame);
+            found.into_iter().map(|(e, _)| e.label).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("map"),
+            ["src/map.rs", "src/big-map.rs", "map/readme.txt"]
+        );
+        // 没输入时照原来的次序列
+        assert_eq!(names(" ").len(), 4);
+        let (entry, hit) = rank_files(&paths, "map", Tab::Blame).remove(0);
+        assert_eq!(entry.act, Act::File(Tab::Blame, "src/map.rs".into()));
+        assert_eq!(hit.positions, [4, 5, 6]);
+    }
+
+    #[test]
+    fn files_cannot_be_picked_before_the_first_commit() {
+        let blocked = |unborn| {
+            let entries = scope_entries(&Scope {
+                refs: &[],
+                head: None,
+                worktrees: &[],
+                path: "repo",
+                caps: Capabilities::all(),
+                busy: false,
+                unborn,
+                commands: &[],
+            });
+            let hit = entries.iter().find(|e| e.act == Act::PickFile(Tab::Blame));
+            hit.and_then(|e| e.blocked)
+        };
+        assert_eq!(blocked(true), Some("还没有提交"));
+        assert_eq!(blocked(false), None);
     }
 }

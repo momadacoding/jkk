@@ -11,11 +11,10 @@ use gpui_kit::*;
 use jkk_core::engine::app_settings::{
     self, AppSettings, AUTO_FETCH_MAX_MINUTES, AUTO_FETCH_MIN_MINUTES,
 };
-use jkk_core::engine::{external_tools_config, launcher};
 use jkk_core::error::GitError;
 
 use crate::commands::{self, Commands};
-use crate::{prefs_file, theme};
+use crate::{external, prefs_file, theme};
 
 struct Settings {
     auto_fetch: bool,
@@ -111,15 +110,6 @@ fn save(view: &Entity<Settings>, window: &mut Window, cx: &mut App) {
     if saved {
         window.close_dialog(cx);
     }
-}
-
-fn edit_tools() -> Result<(), GitError> {
-    let path = prefs_file::external_tools()
-        .ok_or_else(|| GitError::new("external_tools", "找不到放配置的目录"))?;
-    if !path.exists() {
-        external_tools_config::load_from(&path)?;
-    }
-    launcher::open_in_default_app(&path.to_string_lossy())
 }
 
 impl Settings {
@@ -231,9 +221,9 @@ impl Render for Settings {
                             Button::new("edit-tools")
                                 .small()
                                 .label("编辑外部工具…")
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.open_file(edit_tools, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_file(external::edit_config, cx)
+                                })),
                         ),
                     ),
             )

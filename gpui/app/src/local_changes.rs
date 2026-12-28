@@ -138,7 +138,7 @@ fn read(path: &str) -> Result<Loaded, String> {
     });
     let conflicted = status.unstaged.iter().any(|f| f.status == "conflicted");
     Ok(Loaded {
-        tools: conflicted.then(conflicts::read_tools),
+        tools: conflicted.then(crate::external::read_tools),
         changes: Changes::build(&status),
         // 读不出来就当没读到，暂存前会因此多问一次
         conflicts: read_conflicts(path).ok(),

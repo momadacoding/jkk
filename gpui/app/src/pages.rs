@@ -3,22 +3,60 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use jkk_view::history::{Tab, Target};
 
+use crate::file_history::{FileHistory, HistoryEvent};
 use crate::icons::icon;
-use crate::{theme, JkkWindow};
+use crate::{theme, JkkWindow, Notice};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Commits,
     Changes,
+    /// 一个文件的历史与 Blame，看的是 `JkkWindow::history`
+    File,
 }
 
 impl JkkWindow {
     pub fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        if page != Page::File {
+            self.history = None;
+        }
         self.local
             .update(cx, |local, cx| local.set_visible(page == Page::Changes, cx));
         cx.notify();
+    }
+
+    /// 打开一个文件的历史或 Blame。
+    pub fn open_history(&mut self, target: Target, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo_path() else { return };
+        if self.page != Page::File {
+            self.history_from = self.page;
+        }
+        self.follow = None;
+        let (tz, prefs) = (self.tz.clone(), self.prefs.clone());
+        let split = self.history_split.clone();
+        let view = cx.new(|cx| FileHistory::new(repo, target, tz, prefs, split, cx));
+        cx.subscribe(&view, |this, _, event, cx| match event {
+            HistoryEvent::Close => this.go_to(this.history_from, cx),
+            HistoryEvent::Reveal(id) => this.reveal_or_say(id, "这个提交", cx),
+        })
+        .detach();
+        self.history = Some(view);
+        self.show_page(Page::File, cx);
+    }
+
+    /// 从命令窗口选了一个文件。
+    pub fn open_file(&mut self, tab: Tab, path: &str, cx: &mut Context<Self>) {
+        self.drop_passing_notice(cx);
+        match self.local.read(cx).history_of(path) {
+            Ok(target) => self.open_history(target.on(tab), cx),
+            Err(why) => {
+                self.notice = Some(Notice::passing(format!("{path}：{why}")));
+                cx.notify();
+            }
+        }
     }
 
     /// 用户点着换页。

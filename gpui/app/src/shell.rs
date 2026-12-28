@@ -236,7 +236,7 @@ impl Shell {
                 return true;
             }
             let plain = plain || (key.key == "tab" && m.shift);
-            return plain && palette.update(cx, |p, cx| p.key(&key.key, cx));
+            return plain && palette.update(cx, |p, cx| p.key(&key.key, window, cx));
         }
         // 别的框开着时不插手
         if window.has_active_dialog(cx) {
@@ -288,7 +288,8 @@ impl Shell {
         }
         entries.extend(app_entries());
         let used = self.used.clone();
-        let palette = cx.new(|cx| Palette::new(entries, used, window, cx));
+        let repo = self.view().and_then(|v| v.read(cx).repo_path());
+        let palette = cx.new(|cx| Palette::new(entries, used, repo, window, cx));
         cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
             this.close_palette(window, cx);
             if let PaletteEvent::Run { id, act } = event {
@@ -330,7 +331,9 @@ impl Shell {
             Act::Changes => view.go_to(Page::Changes, cx),
             Act::Search => view.focus_search(window, cx),
             Act::NewBranch => view.ask(&Ask::NewBranch(None), window, cx),
-            Act::Open(_) | Act::PickRepo | Act::Settings => {}
+            Act::File(tab, path) => view.open_file(tab, &path, cx),
+            // 前三个上面处理过，选文件在命令窗口里自己接着做
+            Act::Open(_) | Act::PickRepo | Act::Settings | Act::PickFile(_) => {}
         });
     }
 

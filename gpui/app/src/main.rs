@@ -10,6 +10,8 @@ mod activity;
 mod ask;
 #[cfg(feature = "scroll-bench")]
 mod bench;
+mod blame;
+mod browse;
 mod changes;
 mod checkout;
 mod commands;
@@ -18,7 +20,10 @@ mod delete_branch;
 mod delete_worktree;
 mod detail;
 mod diff_pane;
+mod external;
 mod fatal;
+mod file_history;
+mod file_menu;
 mod holders;
 mod icons;
 mod local_changes;
@@ -48,6 +53,8 @@ use ask::OpenMenu;
 use changes::{Changes, Nudge};
 use detail::{DetailEvent, DetailView};
 use diff_pane::PrefsStore;
+use file_history::FileHistory;
+use file_menu::FileAsk;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::scroll::ScrollbarMode;
@@ -192,6 +199,13 @@ struct JkkWindow {
     scroll: UniformListScrollHandle,
     tz: TimeZone,
     page: Page,
+    /// 正在看哪个文件的历史，只在 `Page::File` 时有
+    history: Option<Entity<FileHistory>>,
+    /// 从哪一页进的文件历史，返回时回到那里
+    history_from: Page,
+    history_split: Entity<ResizableState>,
+    /// diff 的开关，全窗口一份
+    prefs: Entity<PrefsStore>,
     /// 选中的提交。去看工作区的改动时也留着，回到提交图还在
     selected: Option<String>,
     detail: Entity<DetailView>,
@@ -257,7 +271,11 @@ impl JkkWindow {
         let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
         let prefs = cx.new(|_| PrefsStore::load());
         let detail = cx.new(|cx| DetailView::new(tz.clone(), prefs.clone(), cx));
-        let local = cx.new(|cx| LocalChanges::new(prefs, window, cx));
+        let local = cx.new(|cx| LocalChanges::new(prefs.clone(), window, cx));
+        cx.subscribe(&local, |this: &mut Self, _, ask: &FileAsk, cx| {
+            this.on_file(ask, cx)
+        })
+        .detach();
         // 工作区那一行和工具栏写着改动数
         cx.observe(&local, |this, _, cx| {
             this.drop_halfway_notice(cx);
@@ -265,7 +283,8 @@ impl JkkWindow {
         })
         .detach();
         cx.subscribe_in(&detail, window, |this, _, event, window, cx| match event {
-            DetailEvent::Reveal(id) => this.show_parent(id, cx),
+            DetailEvent::Reveal(id) => this.reveal_or_say(id, "父提交", cx),
+            DetailEvent::File(ask) => this.on_file(ask, cx),
             DetailEvent::Move => {
                 let below = !this.below(window);
                 this.detail_below = Some(below);
@@ -288,6 +307,10 @@ impl JkkWindow {
             scroll: UniformListScrollHandle::new(),
             tz,
             page: Page::Commits,
+            history: None,
+            history_from: Page::Commits,
+            history_split: cx.new(|_| ResizableState::default()),
+            prefs,
             selected: None,
             detail,
             local,
@@ -400,6 +423,9 @@ impl JkkWindow {
                         let asked = this.update(cx, |this, cx| {
                             this.local.update(cx, |local, cx| local.refresh(cx));
                             this.sidebar.update(cx, |sidebar, cx| sidebar.refresh(cx));
+                            if let Some(history) = &this.history {
+                                history.update(cx, |history, cx| history.changed(false, cx));
+                            }
                         });
                         if asked.is_err() {
                             return;
@@ -429,6 +455,9 @@ impl JkkWindow {
         };
         self.refresh_error = None;
         if let Load::Loaded(old) = &self.load {
+            if let Some(history) = self.history.as_ref().filter(|_| old.head != model.head) {
+                history.update(cx, |history, cx| history.changed(true, cx));
+            }
             let list = &self.scroll.0.borrow().base_handle;
             let mut offset = list.offset();
             let top = kept_scroll(
@@ -618,7 +647,7 @@ impl JkkWindow {
     /// 命令窗口里和这个仓库有关的条目。
     fn palette_entries(&self, cx: &App) -> Vec<jkk_view::shell::palette::Entry> {
         let sidebar = self.sidebar.read(cx);
-        let (Load::Loaded(_), Some(caps)) = (&self.load, sidebar.capabilities()) else {
+        let (Load::Loaded(model), Some(caps)) = (&self.load, sidebar.capabilities()) else {
             return Vec::new();
         };
         let head = sidebar.head();
@@ -629,6 +658,7 @@ impl JkkWindow {
             path: self.repo.to_str().unwrap_or_default(),
             caps,
             busy: self.checking || self.syncing().is_some(),
+            unborn: model.head.is_none(),
             commands: &self.commands.read(cx).list,
         })
     }
@@ -638,11 +668,12 @@ impl JkkWindow {
             .unwrap_or_else(|| f32::from(window.viewport_size().width) < SIDE_BY_SIDE_FROM)
     }
 
-    fn show_parent(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// 在图上定位；不在图上就留在原地，说明原因。
+    fn reveal_or_say(&mut self, id: &str, what: &str, cx: &mut Context<Self>) {
         self.drop_passing_notice(cx);
         if !self.reveal(id, cx) {
             self.notice = Some(Notice::passing(format!(
-                "父提交 {} 不在图上：图只读最近的一批提交",
+                "{what} {} 不在图上：图只读最近的一批提交",
                 text::short_hash(id)
             )));
             cx.notify();
@@ -1092,6 +1123,10 @@ impl Render for JkkWindow {
                     });
                 let main = match self.page {
                     Page::Changes => self.local.clone().into_any_element(),
+                    Page::File => div()
+                        .size_full()
+                        .children(self.history.clone())
+                        .into_any_element(),
                     Page::Commits => {
                         let below = self.below(window);
                         self.detail.update(cx, |detail, _| detail.below = below);

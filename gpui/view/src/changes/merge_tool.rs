@@ -1,4 +1,4 @@
-//! 冲突文件交给哪个外部工具，以及工具退出后要不要说一声。移植自 `src/engine/externalTools.ts`。
+//! 一个文件交给哪个外部工具对比或合并，以及工具退出后要不要说一声。移植自 `src/engine/externalTools.ts`。
 
 use jkk_core::engine::external_launch::ExternalToolExited;
 use jkk_core::engine::external_tools_config::{ExternalTool, ExternalToolsConfig};
@@ -32,35 +32,57 @@ fn matches_pattern(pattern: &str, name: &str) -> bool {
         .is_some_and(|rest| rest.iter().all(|c| *c == '*'))
 }
 
-/// 这个文件该用哪个工具合并：第一条命中的规则说了算，规则没写 merge 就用默认的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    Diff,
+    Merge,
+}
+
+impl Job {
+    /// 这个工具配了做这件事的参数。
+    fn can(self, tool: &ExternalTool) -> bool {
+        match self {
+            Job::Diff => tool.diff_args.is_some(),
+            Job::Merge => tool.merge_args.is_some(),
+        }
+    }
+}
+
+/// 这个文件该用哪个工具：第一条命中的规则说了算，规则没写这件事就用默认的。
 ///
-/// 选中的工具做不了合并、或配置里找不到时返回 None，不换别的：规则存在的意义
-/// 就是不让场景文件落到文本合并工具手里。
-fn chosen<'a>(cfg: &'a ExternalToolsConfig, path: &str) -> Option<&'a ExternalTool> {
+/// 选中的工具做不了、或配置里找不到时返回 None，不换别的：规则存在的意义
+/// 就是不让场景文件落到文本工具手里。
+fn chosen<'a>(cfg: &'a ExternalToolsConfig, path: &str, job: Job) -> Option<&'a ExternalTool> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let rule = cfg
         .rules
         .iter()
         .find(|r| r.patterns.iter().any(|p| matches_pattern(p, name)));
-    let id = rule
-        .and_then(|r| r.merge.as_ref())
-        .or(cfg.default_merge.as_ref())?;
+    let id = match job {
+        Job::Diff => rule
+            .and_then(|r| r.diff.as_ref())
+            .or(cfg.default_diff.as_ref()),
+        Job::Merge => rule
+            .and_then(|r| r.merge.as_ref())
+            .or(cfg.default_merge.as_ref()),
+    }?;
     cfg.tools
         .iter()
         .find(|t| t.id == *id)
-        .filter(|t| t.merge_args.is_some())
+        .filter(|t| job.can(t))
 }
 
-/// 能合并这个文件的工具：按规则选中的那个，和其余能做合并的。
-pub fn merge_tools<'a>(
+/// 能处理这个文件的工具：按规则选中的那个，和其余做得了的。
+pub fn tools_for<'a>(
     cfg: &'a ExternalToolsConfig,
     path: &str,
+    job: Job,
 ) -> (Option<&'a ExternalTool>, Vec<&'a ExternalTool>) {
-    let first = chosen(cfg, path);
+    let first = chosen(cfg, path, job);
     let others = cfg
         .tools
         .iter()
-        .filter(|t| t.merge_args.is_some() && first.is_none_or(|f| f.id != t.id))
+        .filter(|t| job.can(t) && first.is_none_or(|f| f.id != t.id))
         .collect();
     (first, others)
 }
@@ -140,7 +162,7 @@ mod tests {
     #[test]
     fn the_first_matching_rule_picks_the_tool() {
         let cfg = config();
-        let id = |path| chosen(&cfg, path).map(|t| t.id.as_str());
+        let id = |path| chosen(&cfg, path, Job::Merge).map(|t| t.id.as_str());
         assert_eq!(id("Assets/Main.unity"), Some("yaml"));
         assert_eq!(id("Assets\\Main.unity"), Some("yaml"));
         assert_eq!(id("dir.unity/a.txt"), Some("bc"));
@@ -152,19 +174,37 @@ mod tests {
             default_merge: None,
             ..config()
         };
-        assert!(chosen(&none, "a.txt").is_none());
+        assert!(chosen(&none, "a.txt", Job::Merge).is_none());
     }
 
     #[test]
     fn the_other_tools_are_still_offered() {
         let cfg = config();
         let ids = |path| {
-            let (first, others) = merge_tools(&cfg, path);
+            let (first, others) = tools_for(&cfg, path, Job::Merge);
             let others: Vec<&str> = others.iter().map(|t| t.id.as_str()).collect();
             (first.map(|t| t.id.as_str()), others)
         };
         assert_eq!(ids("a.unity"), (Some("yaml"), vec!["bc"]));
         assert_eq!(ids("a.dat"), (None, vec!["bc", "yaml"]));
+    }
+
+    #[test]
+    fn comparing_has_its_own_rules_and_default() {
+        let mut cfg = config();
+        cfg.default_diff = Some("bc".into());
+        cfg.rules[0].diff = Some("viewer".into());
+        for tool in &mut cfg.tools {
+            tool.diff_args = (tool.id != "yaml").then(Vec::new);
+        }
+        let ids = |path| {
+            let (first, others) = tools_for(&cfg, path, Job::Diff);
+            let others: Vec<&str> = others.iter().map(|t| t.id.as_str()).collect();
+            (first.map(|t| t.id.as_str()), others)
+        };
+        assert_eq!(ids("a.txt"), (Some("bc"), vec!["viewer"]));
+        // 同一条规则，对比和合并用的不是同一个工具
+        assert_eq!(ids("a.unity"), (Some("viewer"), vec!["bc"]));
     }
 
     #[test]

@@ -9,11 +9,17 @@ use gpui_kit::{
     AppContext as _, ClipboardItem, Entity, Focusable as _, TestAppContext, VisualTestContext,
 };
 use jkk_core::engine::app_settings::{self, AppSettings};
+use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::session::{self, Session};
+use jkk_view::history::{BlameRev, Tab};
 
 use super::Shell;
+use crate::blame::BlameEvent;
 use crate::checkout::Target;
+use crate::file_history::HistoryEvent;
+use crate::file_menu::FileAsk;
 use crate::ops::Op;
+use crate::pages::Page;
 use crate::sidebar::Ask;
 use crate::test_repo::Repo;
 use crate::{prefs_file, JkkWindow};
@@ -260,4 +266,248 @@ fn searching_steps_through_hits_and_escape_clears(cx: &mut TestAppContext) {
     assert!(!view.read_with(cx, |v, _| v.search.active()));
     // 清空只是不搜了，选中的留着
     assert_eq!(picked(cx), Some(nth("2")));
+}
+
+/// 一个改过名的文件：先加、再改、再改名并改一行；另一条分支上还有别的提交。
+fn renamed(name: &str) -> Repo {
+    let a = Repo::new(name);
+    a.write("old.txt", b"one\ntwo\nthree\n");
+    a.write("other.txt", b"x\n");
+    a.commit();
+    a.write("old.txt", b"one\nTWO\nthree\n");
+    a.commit();
+    a.git(&["mv", "old.txt", "new.txt"]);
+    a.write("new.txt", b"one\nTWO\nthree\nfour\n");
+    a.commit();
+    a
+}
+
+#[gpui_kit::test]
+fn a_file_picked_in_the_palette_opens_its_history(cx: &mut TestAppContext) {
+    let a = renamed("history");
+    let _config = Config::opened("history", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let nth = |n: &str| a.read_git(&["rev-parse", &format!("HEAD~{n}")]);
+
+    cx.simulate_keystrokes("ctrl-p");
+    cx.simulate_input("文件历史");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let palette = shell.read_with(cx, |s, _| s.palette.clone()).unwrap();
+    let typed = |cx: &VisualTestContext| palette.read_with(cx, |p, cx| p.input.read(cx).value());
+    assert_eq!(typed(cx), "");
+    // Esc 先退回上一步，原来输入的还在
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(typed(cx), "文件历史");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_input("new");
+    // 不等筛完就按：执行的得是筛出来的，不是上一次的第一条
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.palette.is_none()));
+
+    let history = view.read_with(cx, |v, _| v.history.clone()).unwrap();
+    let selected = |cx: &VisualTestContext| {
+        history.read_with(cx, |h, _| {
+            let e = h.selected().unwrap();
+            (e.id.clone(), e.path.clone())
+        })
+    };
+    assert_eq!(selected(cx), (nth("0"), "new.txt".to_string()));
+
+    // 仓库里又多了一个提交：列表跟着变，看着的那条不动
+    let seen = nth("0");
+    a.write("new.txt", b"five\n");
+    a.commit();
+    history.update(cx, |h, cx| h.changed(true, cx));
+    cx.run_until_parked();
+    assert_eq!(selected(cx).0, nth("0"));
+    assert_ne!(seen, nth("0"));
+
+    cx.update(|window, cx| window.click("history-back", cx));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.history.is_none() && v.page == Page::Commits));
+}
+
+#[gpui_kit::test]
+fn blame_goes_back_through_a_rename(cx: &mut TestAppContext) {
+    let a = renamed("blame");
+    let _config = Config::opened("blame", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let nth = |n: &str| a.read_git(&["rev-parse", &format!("HEAD~{n}")]);
+
+    a.write("new.txt", b"one\nTWO\nthree\nfour\nfive\n");
+    view.update(cx, |v, cx| v.open_file(Tab::Blame, "new.txt", cx));
+    cx.run_until_parked();
+    let history = view.read_with(cx, |v, _| v.history.clone()).unwrap();
+    let pane = history.read_with(cx, |h, _| h.blame_pane());
+    let commits = |cx: &VisualTestContext| pane.read_with(cx, |p, _| p.commits());
+    let pending = "0".repeat(40);
+    assert_eq!(
+        commits(cx),
+        [nth("2"), nth("1"), nth("2"), nth("0"), pending]
+    );
+
+    // 工作区变了，看着工作区那一版的要跟着变
+    a.write("new.txt", b"one\nTWO\nthree\nfour\n");
+    history.update(cx, |h, cx| h.changed(false, cx));
+    cx.run_until_parked();
+    assert_eq!(commits(cx).len(), 4);
+
+    let old = BlameRev {
+        rev: Some(nth("1")),
+        path: "old.txt".into(),
+    };
+    pane.update(cx, |p, cx| p.look_at(old, cx));
+    cx.run_until_parked();
+    assert_eq!(commits(cx), [nth("2"), nth("1"), nth("2")]);
+    cx.update(|window, cx| window.click("blame-back", cx));
+    cx.run_until_parked();
+    assert_eq!(commits(cx).len(), 4);
+    pane.read_with(cx, |p, _| assert_eq!(p.rev().rev, None));
+
+    // 点一段：历史里有这个提交，就看它的改动
+    pane.update(cx, |_, cx| cx.emit(BlameEvent::Commit(nth("1"))));
+    cx.run_until_parked();
+    history.read_with(cx, |h, _| {
+        assert_eq!(h.selected().unwrap().id, nth("1"));
+        assert!(h.tab == Tab::History);
+    });
+    // 在图上定位：回到提交图，选中它
+    history.update(cx, |_, cx| cx.emit(HistoryEvent::Reveal(nth("1"))));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.selected, Some(nth("1")));
+        assert!(v.history.is_none() && v.page == Page::Commits);
+    });
+}
+
+#[gpui_kit::test]
+fn a_new_file_has_no_history_and_says_so(cx: &mut TestAppContext) {
+    let a = repo("history-new");
+    a.write("new.txt", b"1\n");
+    let _config = Config::opened("history-new", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    view.update(cx, |v, cx| v.open_file(Tab::History, "new.txt", cx));
+    view.read_with(cx, |v, _| {
+        assert!(v.history.is_none());
+        assert!(v.notice.as_ref().unwrap().text.contains("新文件还没有历史"));
+    });
+}
+
+#[gpui_kit::test]
+fn the_file_tree_shows_the_repository_as_it_was(cx: &mut TestAppContext) {
+    let a = renamed("tree");
+    let _config = Config::opened("tree", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let nth = |n: &str| a.read_git(&["rev-parse", &format!("HEAD~{n}")]);
+
+    view.update(cx, |v, cx| v.pick(&nth("0"), cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.click("tab-files", cx));
+    cx.run_until_parked();
+    let browser = view.read_with(cx, |v, cx| v.detail.read(cx).browser());
+    let seen = |cx: &VisualTestContext| browser.read_with(cx, |b, _| b.seen());
+    // 从改动里接着看同一个文件的全文，不只是改到的几行
+    assert_eq!(seen(cx), ("new.txt".to_string(), "19 B，4 行".to_string()));
+
+    // 换到更早的提交：那时还没有这个名字
+    view.update(cx, |v, cx| v.pick(&nth("2"), cx));
+    cx.run_until_parked();
+    assert_eq!(seen(cx).1, "刚才看的文件不在这个提交里");
+}
+
+#[gpui_kit::test]
+fn right_clicking_a_changed_file_leads_to_its_history(cx: &mut TestAppContext) {
+    let a = renamed("menu");
+    let _config = Config::opened("menu", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let nth = |n: &str| a.read_git(&["rev-parse", &format!("HEAD~{n}")]);
+    view.update(cx, |v, cx| v.pick(&nth("2"), cx));
+    cx.run_until_parked();
+
+    // 第一个提交加了两个文件，第二行是 other.txt
+    cx.update(|window, cx| window.within("file-tree").right_click(1usize, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        let history = v.history.as_ref().unwrap().read(cx);
+        assert_eq!(history.selected().unwrap().path, "other.txt");
+    });
+}
+
+/// 外部对比真的启动一个程序：工具换成 `cp`，看它拿到的两份内容。
+#[cfg(unix)]
+#[gpui_kit::test]
+fn comparing_hands_both_versions_to_the_tool(cx: &mut TestAppContext) {
+    let a = renamed("compare");
+    let config = Config::opened("compare", &[&a]);
+    let out = config.0.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let tools = format!(
+        r#"{{"version": 1, "defaultDiff": "cp", "defaultMerge": null, "rules": [], "tools": [
+            {{"id": "cp", "label": "CP", "program": "cp", "diffArgs": ["$LOCAL", "$REMOTE", "{}"]}},
+            {{"id": "bad", "label": "BAD", "program": "false", "diffArgs": []}}]}}"#,
+        out.display()
+    );
+    std::fs::write(prefs_file::external_tools().unwrap(), tools).unwrap();
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+
+    let head = a.read_git(&["rev-parse", "HEAD"]);
+    let ask = |tool: &str| FileAsk::Compare {
+        tool: tool.into(),
+        target: DiffTarget::Commit {
+            oid: head.clone(),
+            file: "new.txt".into(),
+            old_file: Some("old.txt".into()),
+        },
+    };
+    view.update(cx, |v, cx| v.on_file(&ask("cp"), cx));
+    let copied = || {
+        let files = std::fs::read_dir(&out).unwrap();
+        let mut texts: Vec<_> = files
+            .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+            .collect();
+        texts.sort_by_key(String::len);
+        texts
+    };
+    let wait = |cx: &mut VisualTestContext, done: &dyn Fn(&VisualTestContext) -> bool| {
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    wait(cx, &|_| copied().len() == 2);
+    assert_eq!(copied(), ["one\nTWO\nthree\n", "one\nTWO\nthree\nfour\n"]);
+    let said = |cx: &VisualTestContext| {
+        view.read_with(cx, |v, _| v.notice.as_ref().map(|n| n.text.clone()))
+    };
+    assert_eq!(said(cx), None);
+
+    // 工具出了毛病要说，正常结束不打扰
+    // 上一次的锁要等 cp 退出后才放开，早了会说这个文件还开着
+    for _ in 0..50 {
+        view.update(cx, |v, cx| {
+            v.notice = None;
+            v.on_file(&ask("bad"), cx);
+        });
+        wait(cx, &|cx| said(cx).is_some());
+        if said(cx).unwrap().contains("BAD") {
+            break;
+        }
+    }
+    let said = said(cx).unwrap();
+    assert!(said.contains("对比 new.txt：BAD 退出码 1"), "{said}");
 }

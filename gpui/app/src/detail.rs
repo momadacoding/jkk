@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -16,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
 use jkk_core::engine::diff::{self, DiffData};
+use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::graph::{self, CommitNode};
 use jkk_view::commit::detail::{active_file, avatar_letter, diff_scope, rewritten_time};
 use jkk_view::commit::file_tree::{
@@ -24,8 +26,11 @@ use jkk_view::commit::file_tree::{
 
 use jkk_view::diff::eol::count_changes;
 use jkk_view::diff::prefs::DiffPrefs;
+use jkk_view::history::target_for_commit;
 
+use crate::browse::Browser;
 use crate::diff_pane::{self, DiffPane, PrefsStore, Shown};
+use crate::file_menu::{FileAsk, FileMenu, Tools};
 use crate::icons::icon;
 use crate::measure::width_probe;
 use crate::prepare::{prepare, prepare_on_demand, Prepared};
@@ -35,7 +40,7 @@ use crate::{text, theme};
 pub const FILE_ROW_HEIGHT: f32 = 20.;
 
 /// 文件列默认多宽。文件名用不了多少地方，宽度都留给 diff
-const FILES_WIDTH: f32 = 240.;
+pub const FILES_WIDTH: f32 = 240.;
 /// 面板窄于这个宽度，文件和 diff 就上下叠：再左右排，diff 一行放不下几个字
 const STACK_BELOW: f32 = 480.;
 
@@ -44,6 +49,8 @@ pub enum DetailEvent {
     Reveal(String),
     /// 详情在右边和在下面之间换
     Move,
+    /// 文件的右键菜单里选了一项
+    File(FileAsk),
 }
 
 /// 一个提交的改动，连同列表要用的增删行数（读完就在后台算好，渲染时不再数）。
@@ -53,6 +60,13 @@ struct Loaded {
     counts: Vec<[(usize, usize); 2]>,
     /// 路径 → 在 `data.files` 里的下标。文件树按路径找行数
     index: HashMap<String, usize>,
+}
+
+/// 说明下面看什么。换提交后留在原来那页
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Changes,
+    Files,
 }
 
 enum Changes {
@@ -92,6 +106,8 @@ pub struct DetailView {
     prefs: DiffPrefs,
     prefs_store: Entity<PrefsStore>,
     pane: Entity<DiffPane>,
+    tab: Tab,
+    browser: Entity<Browser>,
     message_scroll: ScrollHandle,
     tree_scroll: UniformListScrollHandle,
     message_task: Option<Task<()>>,
@@ -106,6 +122,11 @@ impl DetailView {
         })
         .detach();
         let pane = cx.new(|cx| DiffPane::new(prefs_store.clone(), cx));
+        let browser = cx.new(Browser::new);
+        cx.subscribe(&browser, |_, _, ask: &FileAsk, cx| {
+            cx.emit(DetailEvent::File(ask.clone()));
+        })
+        .detach();
         let [split, stack] = [(), ()].map(|()| cx.new(|_| ResizableState::default()));
         Self::empty(
             tz,
@@ -114,6 +135,7 @@ impl DetailView {
             prefs_store.read(cx).get(),
             prefs_store,
             pane,
+            browser,
         )
     }
 
@@ -124,6 +146,7 @@ impl DetailView {
         prefs: DiffPrefs,
         prefs_store: Entity<PrefsStore>,
         pane: Entity<DiffPane>,
+        browser: Entity<Browser>,
     ) -> Self {
         DetailView {
             repo: String::new(),
@@ -146,6 +169,8 @@ impl DetailView {
             prefs,
             prefs_store,
             pane,
+            tab: Tab::Changes,
+            browser,
             message_scroll: ScrollHandle::new(),
             tree_scroll: UniformListScrollHandle::new(),
             message_task: None,
@@ -163,6 +188,7 @@ impl DetailView {
             self.prefs,
             self.prefs_store.clone(),
             self.pane.clone(),
+            self.browser.clone(),
         );
         cx.notify();
     }
@@ -195,8 +221,15 @@ impl DetailView {
 
         if diff_scope(&id).is_none() {
             self.changes = Changes::Failed("这种节点的改动还不能显示".to_string());
+            self.tab = Tab::Changes;
             return;
         }
+        self.browser.update(cx, |browser, cx| {
+            browser.set_commit(repo.clone(), id.clone(), cx);
+            if self.tab == Tab::Files {
+                browser.show(None, cx);
+            }
+        });
 
         // 说明和改动分开读：大提交的 diff 要读几秒，说明不该跟着等
         let work = cx
@@ -547,6 +580,59 @@ impl DetailView {
             .on_click(cx.listener(|_, _, _, cx| cx.emit(DetailEvent::Move)))
     }
 
+    #[cfg(test)]
+    pub fn browser(&self) -> Entity<Browser> {
+        self.browser.clone()
+    }
+
+    fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.tab, tab) != tab && tab == Tab::Files {
+            // 从改动里接着看同一个文件的全文
+            let file = self.active.clone();
+            self.browser.update(cx, |b, cx| b.show(file, cx));
+        }
+        cx.notify();
+    }
+
+    fn tabs(&self, cx: &mut Context<Self>) -> Div {
+        let changes = match &self.changes {
+            Changes::Ready(l) => format!("改动 {}", l.data.files.len()),
+            _ => "改动".to_string(),
+        };
+        let tab = |id: &'static str, label: String, tab: Tab, cx: &mut Context<Self>| {
+            let on = self.tab == tab;
+            div()
+                .id(id)
+                .px(px(10.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .map(|d| {
+                    if on {
+                        d.bg(rgb(theme::RAISED)).text_color(rgb(theme::FG))
+                    } else {
+                        d.text_color(rgb(theme::META))
+                            .hover(|s| s.text_color(rgb(theme::FG)))
+                    }
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.show_tab(tab, cx)))
+                .test_support()
+        };
+        div()
+            .flex_none()
+            .flex()
+            .gap(px(4.))
+            .px(px(10.))
+            .py(px(5.))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(tab("tab-changes", changes, Tab::Changes, cx))
+            .child(tab("tab-files", "文件树".to_string(), Tab::Files, cx))
+    }
+
     fn changes_page(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.changes {
             Changes::Loading => {
@@ -580,10 +666,6 @@ impl DetailView {
             )),
             _ => None,
         };
-        let count = match &self.changes {
-            Changes::Ready(l) => l.data.files.len(),
-            _ => 0,
-        };
         let list = uniform_list(
             "file-tree",
             self.rows.len(),
@@ -598,15 +680,8 @@ impl DetailView {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .text_size(px(11.))
-                    .text_color(rgb(theme::META))
-                    .child(format!("{count} 个文件")),
-            )
+            // 文件数写在标签上
+            .pt(px(4.))
             .child(
                 div()
                     .relative()
@@ -672,70 +747,117 @@ impl DetailView {
 
     fn tree_row(&self, ix: usize, row: &TreeRow, cx: &mut Context<Self>) -> AnyElement {
         let path = row.path.clone();
-        let base = div()
-            .id(ix)
-            .h(px(FILE_ROW_HEIGHT))
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .pl(px(8. + row.depth as f32 * 12.))
-            // 让开滚动条
-            .pr(px(14.))
-            .cursor_pointer();
-        let name = div().flex_1().min_w_0().truncate().child(row.name.clone());
-        match &row.kind {
-            RowKind::Dir { open } => {
-                let open = *open;
-                base.hover(|s| s.bg(rgba(theme::HOVER_BG)))
-                    .child(
-                        icon(
-                            if open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            },
-                            11.,
-                        )
-                        .text_color(rgb(theme::META)),
-                    )
-                    .child(name.text_color(rgb(theme::META)))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.toggle_dir(path.clone(), open, cx)),
-                    )
-                    .into_any_element()
-            }
-            RowKind::File { status } => {
-                let selected = self.active.as_deref() == Some(row.path.as_str());
-                base.when(selected, |d| d.bg(rgba(theme::SELECTED_BG)))
-                    .when(!selected, |d| d.hover(|s| s.bg(rgba(theme::HOVER_BG))))
-                    // 折叠箭头的位置留空，同层的名字才对得齐
-                    .child(div().flex_none().w(px(10.)))
-                    .when_some(status.as_deref(), |d, status| {
-                        let (label, color) = status_style(status);
-                        d.child(
-                            div()
-                                .flex_none()
-                                .size(px(13.))
-                                .rounded(px(2.))
-                                .bg(rgb(color))
-                                .text_color(rgb(theme::BG))
-                                .text_size(px(10.))
-                                .line_height(px(13.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_center()
-                                .child(label),
-                        )
-                    })
-                    .child(name)
-                    .children(
-                        self.count(&row.path)
-                            .map(|(added, deleted)| line_counts(added, deleted)),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick(path.clone(), cx)))
-                    .into_any_element()
-            }
+        let selected = self.active.as_deref() == Some(row.path.as_str());
+        let base = file_row(ix, row, selected);
+        match row.kind {
+            RowKind::Dir { open } => base
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.toggle_dir(path.clone(), open, cx)),
+                )
+                .into_any_element(),
+            RowKind::File { .. } => base
+                .children(
+                    self.count(&row.path)
+                        .map(|(added, deleted)| line_counts(added, deleted)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.pick(path.clone(), cx)))
+                .test_support()
+                .context_menu(self.file_menu(row.path.clone(), cx))
+                .into_any_element(),
         }
+    }
+
+    fn file_menu(
+        &self,
+        path: String,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let this = cx.weak_entity();
+        move |menu, window, cx| {
+            let found = this.update(cx, |this, cx| {
+                // 右键点的和右边显示的是同一个文件，免得对着甲的菜单看着乙的改动
+                this.pick(path.clone(), cx);
+                this.menu_for(&path)
+            });
+            let Ok(Some(shared)) = found else { return menu };
+            let (send, copied) = (this.clone(), path.clone());
+            let menu = shared.fill(menu, window, cx, move |ask, cx| {
+                let _ = send.update(cx, |_, cx| cx.emit(DetailEvent::File(ask)));
+            });
+            menu.item(PopupMenuItem::new("复制路径").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+            }))
+        }
+    }
+
+    fn menu_for(&self, path: &str) -> Option<FileMenu> {
+        let (Changes::Ready(loaded), Some(commit)) = (&self.changes, &self.commit) else {
+            return None;
+        };
+        let file = loaded.data.files.get(*loaded.index.get(path)?)?;
+        Some(FileMenu {
+            path: path.to_string(),
+            history: Some(Ok(target_for_commit(
+                path,
+                &commit.id,
+                file.status == "deleted",
+            ))),
+            tools: Tools::Diff(DiffTarget::Commit {
+                oid: commit.id.clone(),
+                file: path.to_string(),
+                old_file: file.old_path.clone(),
+            }),
+        })
+    }
+}
+
+/// 文件树的一行：折叠箭头或状态角标，加名字。右边的行数和点击由各页自己加。
+pub fn file_row(ix: usize, row: &TreeRow, selected: bool) -> Stateful<Div> {
+    let base = div()
+        .id(ix)
+        .h(px(FILE_ROW_HEIGHT))
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .pl(px(8. + row.depth as f32 * 12.))
+        // 让开滚动条
+        .pr(px(14.))
+        .cursor_pointer();
+    let name = div().flex_1().min_w_0().truncate().child(row.name.clone());
+    match &row.kind {
+        RowKind::Dir { open } => {
+            let arrow = if *open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            base.hover(|s| s.bg(rgba(theme::HOVER_BG)))
+                .child(icon(arrow, 11.).text_color(rgb(theme::META)))
+                .child(name.text_color(rgb(theme::META)))
+        }
+        RowKind::File { status } => base
+            .when(selected, |d| d.bg(rgba(theme::SELECTED_BG)))
+            .when(!selected, |d| d.hover(|s| s.bg(rgba(theme::HOVER_BG))))
+            // 折叠箭头的位置留空，同层的名字才对得齐
+            .child(div().flex_none().w(px(10.)))
+            .when_some(status.as_deref(), |d, status| {
+                let (label, color) = status_style(status);
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(px(13.))
+                        .rounded(px(2.))
+                        .bg(rgb(color))
+                        .text_color(rgb(theme::BG))
+                        .text_size(px(10.))
+                        .line_height(px(13.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_center()
+                        .child(label),
+                )
+            })
+            .child(name),
     }
 }
 
@@ -774,8 +896,21 @@ impl Render for DetailView {
                 )
                 .child(self.move_button(cx));
         };
-        root.child(self.header(&commit, cx))
-            .child(self.changes_page(cx))
+        let root = root.child(self.header(&commit, cx));
+        // SVN 节点不是 git 提交，没有树可看
+        if diff_scope(&commit.id).is_none() {
+            return root.child(self.changes_page(cx));
+        }
+        let page = match self.tab {
+            Tab::Changes => self.changes_page(cx),
+            Tab::Files => {
+                let stacked = self.stacked;
+                self.browser.update(cx, |b, _| b.stacked = stacked);
+                let page = div().flex_1().min_h_0();
+                page.child(self.browser.clone()).into_any_element()
+            }
+        };
+        root.child(self.tabs(cx)).child(page)
     }
 }
 
