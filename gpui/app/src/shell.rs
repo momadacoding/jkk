@@ -1,5 +1,6 @@
 //! 窗口的外框：仓库标签页、命令窗口、设置。每个标签页是一个 `JkkWindow`，切走之后照样在后台更新。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -8,13 +9,16 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use jkk_core::engine::path::normalize;
 use jkk_core::engine::session::RecentRepo;
+use jkk_view::changes::commit::Draft;
 use jkk_view::shell::palette::{app_entries, basename, repo_entries, touch, Act};
 use jkk_view::shell::tabs::Tabs;
 
 use crate::ask::OpenMenu;
 use crate::checkout::Target;
 use crate::commands::Commands;
+use crate::diff_pane::PrefsStore;
 use crate::icons::icon;
 use crate::ops::Op;
 use crate::pages::Page;
@@ -27,6 +31,12 @@ pub struct Shell {
     tabs: Tabs<Option<Entity<JkkWindow>>>,
     recent: Vec<RecentRepo>,
     commands: Entity<Commands>,
+    /// diff 的开关，所有标签页共用一份：各存各的会互相盖掉
+    prefs: Entity<PrefsStore>,
+    /// 关掉的标签页里没提交的说明，再打开时还给它。只在这次打开期间记着
+    drafts: HashMap<String, Draft>,
+    /// 标签页多了左右滚
+    strip: ScrollHandle,
     palette: Option<Entity<Palette>>,
     /// 命令窗口里最近用过的
     used: Vec<String>,
@@ -63,6 +73,9 @@ impl Shell {
             tabs: Tabs::default(),
             recent: Vec::new(),
             commands,
+            prefs: cx.new(|_| PrefsStore::load()),
+            drafts: HashMap::new(),
+            strip: ScrollHandle::new(),
             palette: None,
             used: Vec::new(),
             touched: false,
@@ -94,7 +107,7 @@ impl Shell {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.restoring = false;
                 this.recent = view.recent;
-                // 等的时候用户已经自己开了：以他开的为准，不再插进来
+                // 等的时候用户可能已经自己开了一个
                 if !this.touched {
                     for path in view.tabs {
                         this.tabs.open(path, || None);
@@ -105,6 +118,16 @@ impl Shell {
                         Some(path) => this.open(path, window, cx),
                         None => this.show_active(window, cx),
                     }
+                } else {
+                    // 停在他开的那个上，上次的补在后面，现在一起存
+                    let mine = this.tabs.active().map(|t| t.path.clone());
+                    for path in view.tabs.into_iter().chain(asked) {
+                        this.tabs.open(path, || None);
+                    }
+                    if let Some(ix) = mine.and_then(|p| this.tabs.find(&p)) {
+                        this.tabs.activate(ix);
+                    }
+                    this.changed(window, cx);
                 }
                 cx.notify();
             });
@@ -119,7 +142,14 @@ impl Shell {
     /// 换到了别的标签页：第一次看到它时才去读。
     fn show_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
-        let commands = self.commands.clone();
+        let active = self.tabs.active_index();
+        self.strip.scroll_to_item(active);
+        for (ix, tab) in self.tabs.list().iter().enumerate() {
+            if let Some(view) = &tab.view {
+                view.update(cx, |view, cx| view.set_shown(ix == active, cx));
+            }
+        }
+        let (commands, prefs) = (self.commands.clone(), self.prefs.clone());
         let Some(tab) = self.tabs.active_mut() else {
             return;
         };
@@ -127,8 +157,19 @@ impl Shell {
             return;
         }
         let path = PathBuf::from(&tab.path);
-        let view = cx.new(|cx| JkkWindow::new(path, commands, window, cx));
-        cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+        let view = cx.new(|cx| JkkWindow::new(path, commands, prefs, window, cx));
+        if let Some(draft) = self.drafts.remove(&normalize(&tab.path)) {
+            let local = view.read(cx).local.clone();
+            local.update(cx, |local, cx| local.restore_draft(draft, window, cx));
+        }
+        cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
+            RepoEvent::FailedUnseen(why) => {
+                let list = this.tabs.list().iter();
+                let mut list = list.filter(|t| t.view.as_ref() == Some(view));
+                let name = list.next().map_or("", |t| basename(&t.path));
+                this.note = Some(format!("{name} {why}"));
+                cx.notify();
+            }
             RepoEvent::Open(path) => this.open(path.clone(), window, cx),
             RepoEvent::Deleted(path) => {
                 if let Some(ix) = this.tabs.find(path) {
@@ -148,6 +189,10 @@ impl Shell {
         self.touched = true;
         self.note = None;
         self.show_active(window, cx);
+        // 上次的还没读回来，现在存会把它们盖掉。读回来时再存
+        if self.restoring {
+            return;
+        }
         let ticket = session_file::ticket();
         let tabs: Vec<_> = self.tabs.list().iter().map(|t| t.path.clone()).collect();
         let active = self.tabs.active().map(|t| t.path.clone());
@@ -177,7 +222,11 @@ impl Shell {
     /// 正在跑操作的仓库先不关：结果没人接，成没成都不知道。
     fn busy(&mut self, ix: usize, cx: &mut Context<Self>) -> bool {
         let tab = self.tabs.list().get(ix);
-        let doing = tab.and_then(|t| t.view.as_ref()?.read(cx).doing());
+        let doing = tab.and_then(|t| {
+            let view = t.view.as_ref()?.read(cx);
+            let writing = || view.local.read(cx).busy().then(|| "正在写入…".to_string());
+            view.doing().or_else(writing)
+        });
         let Some(doing) = doing else { return false };
         let name = tab.map_or("", |t| basename(&t.path));
         self.note = Some(format!("{name} {doing} 等它做完再关"));
@@ -185,8 +234,21 @@ impl Shell {
         true
     }
 
+    /// 中键误点一下就关了，写了一半的说明不能跟着没。
+    fn keep_draft(&mut self, ix: usize, cx: &App) {
+        let Some(tab) = self.tabs.list().get(ix) else {
+            return;
+        };
+        let Some(view) = &tab.view else { return };
+        let draft = view.read(cx).local.read(cx).draft(cx);
+        if draft != Draft::default() {
+            self.drafts.insert(normalize(&tab.path), draft);
+        }
+    }
+
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.busy(ix, cx) {
+            self.keep_draft(ix, cx);
             self.tabs.close(ix);
             self.changed(window, cx);
         }
@@ -197,6 +259,9 @@ impl Shell {
         let n = self.tabs.list().len();
         if (0..n).any(|ix| Some(ix) != keep && self.busy(ix, cx)) {
             return;
+        }
+        for ix in (0..n).filter(|ix| Some(*ix) != keep) {
+            self.keep_draft(ix, cx);
         }
         match keep {
             Some(ix) => self.tabs.close_others(ix),
@@ -219,10 +284,21 @@ impl Shell {
             };
             let Some(path) = paths.pop() else { return };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.open(path.to_string_lossy().into_owned(), window, cx);
+                this.open_picked(path.to_string_lossy().into_owned(), window, cx);
             });
         })
         .detach();
+    }
+
+    /// 选文件夹时，原来的标签页可能刚弹出确认框。这时换标签页，框就盖在新仓库上了。
+    fn open_picked(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            let name = basename(&path);
+            self.note = Some(format!("没有打开 {name}：先处理弹出来的框，再点一次「+」"));
+            cx.notify();
+            return;
+        }
+        self.open(path, window, cx);
     }
 
     /// 窗口里不管焦点在哪都管用的键。返回有没有用上。
@@ -230,6 +306,10 @@ impl Shell {
         let m = &key.modifiers;
         let plain = !m.modified();
         let ctrl = m.secondary(cx) && m.number_of_modifiers() == 1;
+        // 别的框开着时不插手。确认框可能弹在命令窗口上面，键要归它
+        if window.has_active_dialog(cx) {
+            return false;
+        }
         if let Some(palette) = self.palette.clone() {
             if ctrl && key.key == "p" {
                 self.close_palette(window, cx);
@@ -238,16 +318,14 @@ impl Shell {
             let plain = plain || (key.key == "tab" && m.shift);
             return plain && palette.update(cx, |p, cx| p.key(&key.key, window, cx));
         }
-        // 别的框开着时不插手
-        if window.has_active_dialog(cx) {
-            return false;
-        }
         match key.key.as_str() {
             "p" if ctrl => self.open_palette(window, cx),
             "," if ctrl => settings::open(self.commands.clone(), window, cx),
             "tab" if m.control && (m.number_of_modifiers() == 1 || m.shift) => {
-                self.tabs.step(m.shift);
-                self.changed(window, cx);
+                if self.tabs.list().len() > 1 {
+                    self.tabs.step(m.shift);
+                    self.changed(window, cx);
+                }
             }
             name => {
                 let Some(view) = self.view().cloned() else {
@@ -349,7 +427,7 @@ impl Shell {
             .id(SharedString::from(format!("tab {}", tab.path)))
             .group("tab")
             .flex_shrink(1.)
-            .min_w(px(80.))
+            .min_w(px(130.))
             .max_w(px(220.))
             .h(px(30.))
             .pl(px(12.))
@@ -473,8 +551,16 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .overflow_hidden()
-                    .children(tabs)
+                    .child(
+                        div()
+                            .id("tab-strip")
+                            .min_w_0()
+                            .flex()
+                            .gap(px(4.))
+                            .overflow_x_scroll()
+                            .track_scroll(&self.strip)
+                            .children(tabs),
+                    )
                     .child(
                         square("open-repo", IconName::Plus, "打开仓库…").on_click(
                             cx.listener(|this, _, window, cx| this.pick_repo(window, cx)),

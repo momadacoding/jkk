@@ -93,7 +93,7 @@ impl LocalChanges {
     }
 
     /// 先让引擎算出会发生什么，再弹确认框。
-    fn discard(
+    pub(super) fn discard(
         &mut self,
         section: Section,
         paths: &[String],
@@ -132,6 +132,11 @@ impl LocalChanges {
                 cx.notify();
                 if this.sync.session() != session || this.too_busy(section, cx) {
                     return;
+                }
+                // 切到了别的标签页或别的页：框会盖在不相干的内容上，点下去动的却是这里
+                if !this.visible {
+                    let why = "没有丢弃：确认之前切到了别处，要的话再丢弃一次";
+                    return this.refuse(why.to_string(), cx);
                 }
                 // 等的时候开了别的框：不盖上去，免得本来要点那个框的一下落在 Discard 上
                 if window.has_active_dialog(cx) {

@@ -25,6 +25,7 @@ use jkk_core::engine::repo;
 use jkk_core::engine::repo_watch::OwnIndexWrite;
 use jkk_core::error::GitError;
 use jkk_core::vcs::{self, RepoKind};
+use jkk_view::changes::commit::Draft;
 use jkk_view::changes::commit::Facts;
 use jkk_view::changes::confirm::stage_conflicts;
 use jkk_view::changes::selection::{
@@ -84,6 +85,11 @@ struct SectionView {
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
 }
+
+/// 暂存、提交之类没做成。外框要在看不见这一页时替它说。
+pub struct WriteFailed(pub String);
+
+impl EventEmitter<WriteFailed> for LocalChanges {}
 
 pub struct LocalChanges {
     /// 当前仓库，以及读写的先后
@@ -229,6 +235,30 @@ impl LocalChanges {
         self.rebuild_rows();
         self.pane.update(cx, |pane, cx| pane.clear(cx));
         self.refresh(cx);
+    }
+
+    /// 对未暂存的第一个文件按 Delete，给测试用。
+    #[cfg(test)]
+    pub fn discard_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let loaded = self.loaded.as_ref();
+        let first = loaded.and_then(|l| l.status.unstaged.first().map(|f| f.path.clone()));
+        let first: Vec<_> = first.into_iter().collect();
+        self.discard(Section::Unstaged, &first, window, cx);
+    }
+
+    #[cfg(test)]
+    pub fn commit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit(window, cx);
+    }
+
+    /// 提交框里还没提交的说明。
+    pub fn draft(&self, cx: &App) -> Draft {
+        self.commit_box.draft(cx)
+    }
+
+    pub fn restore_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_box.fill(draft, window, cx);
+        cx.notify();
     }
 
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -500,6 +530,9 @@ impl LocalChanges {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 // 失败也要重读：git 可能写了一部分
+                if let Err(e) = &result {
+                    cx.emit(WriteFailed(e.message.clone()));
+                }
                 if this.sync.end_write(ticket, result.is_ok()) {
                     this.write_error = result.err().map(|e| e.message);
                     this.refresh(cx);

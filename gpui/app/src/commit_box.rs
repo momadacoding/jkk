@@ -19,7 +19,7 @@ use jkk_view::changes::commit::{
     commit_gate, enter_action, refuse_kind, Draft, Drafts, EnterAction, Field, Gate,
 };
 
-use super::{Loaded, LocalChanges};
+use super::{Loaded, LocalChanges, WriteFailed};
 use crate::theme;
 
 pub(super) struct CommitBox {
@@ -60,7 +60,7 @@ impl CommitBox {
         }
     }
 
-    fn draft(&self, cx: &App) -> Draft {
+    pub(super) fn draft(&self, cx: &App) -> Draft {
         Draft {
             subject: self.subject.read(cx).value().to_string(),
             description: self.description.read(cx).value().to_string(),
@@ -68,7 +68,12 @@ impl CommitBox {
         }
     }
 
-    fn fill(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<LocalChanges>) {
+    pub(super) fn fill(
+        &mut self,
+        draft: Draft,
+        window: &mut Window,
+        cx: &mut Context<LocalChanges>,
+    ) {
         self.amend = draft.amend;
         self.subject
             .update(cx, |s, cx| s.set_value(draft.subject, window, cx));
@@ -161,7 +166,7 @@ impl LocalChanges {
         }
     }
 
-    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_commit(cx) {
             return;
         }
@@ -186,6 +191,9 @@ impl LocalChanges {
                 let boxed = &mut this.commit_box;
                 if let Some(i) = boxed.committing.iter().position(|r| *r == repo) {
                     boxed.committing.remove(i);
+                }
+                if let Err(e) = &result {
+                    cx.emit(WriteFailed(format!("没有提交：{}", e.message)));
                 }
                 let here = this.sync.end_write(ticket, result.is_ok());
                 // 没提交上的，写好的说明留着

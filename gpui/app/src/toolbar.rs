@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jkk_core::engine::auto_fetch::Outcome;
@@ -297,7 +296,7 @@ impl JkkWindow {
                 cx.notify();
                 match info {
                     // 等的时候开了别的框：不盖上去
-                    Ok(_) if window.has_active_dialog(cx) => {}
+                    Ok(_) if !this.may_ask("强制推送", window, cx) => {}
                     Ok(info) => {
                         let (confirm, branch) = (toolbar::force_push(&info), info.branch);
                         let force = true;

@@ -23,9 +23,15 @@ impl JkkWindow {
         if page != Page::File {
             self.history = None;
         }
-        self.local
-            .update(cx, |local, cx| local.set_visible(page == Page::Changes, cx));
+        self.sync_local(cx);
         cx.notify();
+    }
+
+    /// 本地改动看得见没有：要在这一页，标签页也要正显示着。
+    pub fn sync_local(&mut self, cx: &mut Context<Self>) {
+        let visible = self.shown && self.page == Page::Changes;
+        self.local
+            .update(cx, |local, cx| local.set_visible(visible, cx));
     }
 
     /// 打开一个文件的历史或 Blame。

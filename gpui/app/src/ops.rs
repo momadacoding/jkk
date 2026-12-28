@@ -78,7 +78,7 @@ pub struct StashRef {
 
 impl Op {
     /// 做的是什么，前面加「正在」「没有」都通。
-    fn what(&self) -> String {
+    pub fn what(&self) -> String {
         match self {
             Op::Checkout(target) => format!("切换到 {}", target.name()),
             Op::NewBranch { name, .. } => format!("新建分支 {name}"),
@@ -560,6 +560,7 @@ impl JkkWindow {
                             format!("没有{what}")
                         };
                         let why = e.message.trim_end();
+                        this.say_if_unseen(&format!("{how}：{why}"), cx);
                         this.notice = Some(Notice {
                             halfway: here && e.code == HALFWAY,
                             ..Notice::error(format!("{place}{how}：{why}"))

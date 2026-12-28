@@ -1,6 +1,6 @@
 //! jkk 的 GPUI 前端（迁移中：提交图、提交详情、暂存与取消暂存，仓库有变化时自动刷新）。
 //!
-//! 用法：`jkk-gpui [仓库路径]`。不给路径时弹出目录选择框；工具栏「打开…」随时换仓库。
+//! 用法：`jkk-gpui [仓库路径]`。不给路径时弹出目录选择框；标签页右边的「+」再开一个。
 //! 读图走 jkk-core 的 `graph::load`（libgit2，只读），布局走 jkk-view（与 Tauri 版同一套算法）。
 
 // 不弹控制台窗口：与 Tauri 版一致（src-tauri/src/main.rs）
@@ -59,6 +59,7 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
@@ -75,7 +76,7 @@ use jkk_view::refs::prs::PrIndex;
 use jkk_view::shell::palette::{scope_entries, Scope};
 use jkk_view::sidebar::rows::{Row, RowKind};
 use jkk_view::sidebar::stash_label::stash_commit;
-use local_changes::LocalChanges;
+use local_changes::{LocalChanges, WriteFailed};
 use ops::{Offer, Running};
 use pages::Page;
 use sidebar::{Sidebar, SidebarEvent};
@@ -188,6 +189,8 @@ pub enum RepoEvent {
     Open(String),
     /// 这个目录刚被删掉
     Deleted(String),
+    /// 切走之后才失败的事，要在别的标签页上也看得到
+    FailedUnseen(String),
 }
 
 impl EventEmitter<RepoEvent> for JkkWindow {}
@@ -195,6 +198,8 @@ impl EventEmitter<RepoEvent> for JkkWindow {}
 /// 一个标签页：一个仓库的全部界面。
 struct JkkWindow {
     repo: PathBuf,
+    /// 这个标签页正显示着。没显示的不能弹框：框会盖在别的仓库上，点下去动的却是这个
+    shown: bool,
     load: Load,
     scroll: UniformListScrollHandle,
     tz: TimeZone,
@@ -262,6 +267,7 @@ impl JkkWindow {
     fn new(
         repo: PathBuf,
         commands: Entity<commands::Commands>,
+        prefs: Entity<PrefsStore>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -269,11 +275,14 @@ impl JkkWindow {
         let search = search_bar::Search::new(window, cx);
         // 读不到系统时区时退回 UTC，不让窗口起不来
         let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
-        let prefs = cx.new(|_| PrefsStore::load());
         let detail = cx.new(|cx| DetailView::new(tz.clone(), prefs.clone(), cx));
         let local = cx.new(|cx| LocalChanges::new(prefs.clone(), window, cx));
         cx.subscribe(&local, |this: &mut Self, _, ask: &FileAsk, cx| {
             this.on_file(ask, cx)
+        })
+        .detach();
+        cx.subscribe(&local, |this: &mut Self, _, failed: &WriteFailed, cx| {
+            this.say_if_unseen(&failed.0, cx);
         })
         .detach();
         // 工作区那一行和工具栏写着改动数
@@ -303,6 +312,7 @@ impl JkkWindow {
             .detach();
         let mut this = JkkWindow {
             repo: repo.clone(),
+            shown: true,
             load: Load::Loading,
             scroll: UniformListScrollHandle::new(),
             tz,
@@ -505,6 +515,31 @@ impl JkkWindow {
             self.detail.update(cx, |detail, cx| detail.deselect(cx));
             self.sidebar.update(cx, |sidebar, cx| sidebar.unlight(cx));
             cx.notify();
+        }
+    }
+
+    /// 切到了这个标签页，或切走了。
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
+        self.sync_local(cx);
+    }
+
+    /// 等了一会儿之后，还能不能弹框。切走了就不弹，在这一页留句话；开着别的框时也不盖上去。
+    fn may_ask(&mut self, what: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.shown {
+            self.notice = Some(Notice::error(format!(
+                "没有{what}：确认之前切到了别的标签页，要的话再点一次"
+            )));
+            cx.notify();
+            return false;
+        }
+        !window.has_active_dialog(cx)
+    }
+
+    /// 切走之后才失败：这一页的提示没人看得到，交给外框说。
+    fn say_if_unseen(&self, text: &str, cx: &mut Context<Self>) {
+        if !self.shown {
+            cx.emit(RepoEvent::FailedUnseen(text.to_string()));
         }
     }
 
@@ -1213,7 +1248,9 @@ impl Render for JkkWindow {
 }
 
 fn main() {
+    // 相对路径存进会话的话，下次从别的目录启动，打开的就是另一个仓库
     let repo = std::env::args_os().nth(1).map(PathBuf::from);
+    let repo = repo.map(|p| std::path::absolute(&p).unwrap_or(p));
     application().with_assets(icons::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         // 只有深色一套（`theme.rs`），控件的主题也要跟着固定，不随系统变

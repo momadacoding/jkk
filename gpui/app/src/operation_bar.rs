@@ -2,7 +2,6 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use jkk_core::engine::operation::abort_plan;
 use jkk_view::changes::operation::{banner, describe_abort};
@@ -136,7 +135,7 @@ impl JkkWindow {
                 cx.notify();
                 match plan {
                     // 等的时候开了别的框：不盖上去
-                    Ok(_) if window.has_active_dialog(cx) => {}
+                    Ok(_) if !this.may_ask("放弃", window, cx) => {}
                     Ok(plan) => {
                         let open = this.local.read(cx).open_in_tools();
                         if let Some(confirm) = describe_abort(&plan, &open) {

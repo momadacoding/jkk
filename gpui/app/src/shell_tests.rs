@@ -11,6 +11,7 @@ use gpui_kit::{
 use jkk_core::engine::app_settings::{self, AppSettings};
 use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::session::{self, Session};
+use jkk_view::changes::commit::Draft;
 use jkk_view::history::{BlameRev, Tab};
 
 use super::Shell;
@@ -510,4 +511,148 @@ fn comparing_hands_both_versions_to_the_tool(cx: &mut TestAppContext) {
     }
     let said = said(cx).unwrap();
     assert!(said.contains("对比 new.txt：BAD 退出码 1"), "{said}");
+}
+
+/// 切走之后确认框才算好：不能盖在另一个仓库上，点下去丢的却是这个仓库的改动。
+#[gpui_kit::test]
+fn a_confirmation_never_pops_up_over_another_repo(cx: &mut TestAppContext) {
+    let (a, b) = (repo("ask-a"), repo("ask-b"));
+    for r in [&a, &b] {
+        r.write("a.txt", b"changed\n");
+    }
+    let _config = Config::opened("ask", &[&a, &b]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    view.update(cx, |v, cx| v.go_to(Page::Changes, cx));
+    cx.run_until_parked();
+    let local = view.read_with(cx, |v, _| v.local.clone());
+    let discard = |cx: &mut VisualTestContext| {
+        local.update_in(cx, |l, window, cx| l.discard_first(window, cx));
+    };
+
+    discard(cx);
+    shell.update_in(cx, |s, window, cx| s.activate(1, window, cx));
+    cx.run_until_parked();
+    assert!(!dialog_open(cx));
+    assert_eq!(std::fs::read(a.0.join("a.txt")).unwrap(), b"changed\n");
+
+    // 强制推送、放弃合并走的是另一条
+    view.update_in(cx, |v, window, cx| {
+        assert!(!v.may_ask("强制推送", window, cx));
+        assert!(v.notice.as_ref().unwrap().text.contains("没有强制推送"));
+    });
+
+    // 切回来再丢弃，照常会问
+    shell.update_in(cx, |s, window, cx| s.activate(0, window, cx));
+    cx.run_until_parked();
+    discard(cx);
+    cx.run_until_parked();
+    assert!(dialog_open(cx));
+
+    // 反过来：框先弹了，选好的文件夹才回来，也不能把标签页换掉
+    let c = repo("ask-c");
+    shell.update_in(cx, |s, window, cx| {
+        s.open_picked(c.path().to_string(), window, cx);
+        assert_eq!(s.tabs.active_index(), 0);
+        assert_eq!(s.tabs.list().len(), 2);
+        assert!(s.note.as_ref().unwrap().contains("没有打开"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_tab_stays_while_its_commit_is_running(cx: &mut TestAppContext) {
+    let (a, b) = (repo("commit-a"), repo("commit-b"));
+    a.write("a.txt", b"2\n");
+    a.git(&["add", "-A"]);
+    let hook = a.0.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho 钩子不让过 >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _config = Config::opened("commit-run", &[&a, &b]);
+    let (shell, cx) = window(cx);
+    let local = current(&shell, cx).read_with(cx, |v, _| v.local.clone());
+    let draft = Draft {
+        subject: "写好的说明".into(),
+        ..Default::default()
+    };
+    let sent = draft.clone();
+    local.update_in(cx, |l, window, cx| {
+        l.restore_draft(sent, window, cx);
+        l.commit_now(window, cx);
+        assert!(l.busy());
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.close(0, window, cx);
+        assert_eq!(s.tabs.list().len(), 2);
+        // 切走，失败时人在别的标签页上
+        s.activate(1, window, cx);
+    });
+    cx.run_until_parked();
+    let note = shell.read_with(cx, |s, _| s.note.clone()).unwrap();
+    assert!(
+        note.contains("没有提交") && note.contains("钩子不让过"),
+        "{note}"
+    );
+
+    // 这时能关了；说明留着，再打开还在
+    shell.update_in(cx, |s, window, cx| s.close(0, window, cx));
+    assert_eq!(names(&shell, cx), [b.path()]);
+    shell.update_in(cx, |s, window, cx| s.open(a.path().to_string(), window, cx));
+    cx.run_until_parked();
+    let local = current(&shell, cx).read_with(cx, |v, _| v.local.clone());
+    assert_eq!(local.read_with(cx, |l, cx| l.draft(cx)), draft);
+}
+
+#[gpui_kit::test]
+fn opening_a_repo_while_restoring_keeps_the_old_tabs(cx: &mut TestAppContext) {
+    let (a, b, c) = (repo("early-a"), repo("early-b"), repo("early-c"));
+    let _config = Config::opened("early", &[&a, &b]);
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let mut shell = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Shell::new(None, window, cx));
+        // 上次的还没读回来
+        view.update(cx, |s, cx| {
+            assert!(s.restoring);
+            s.open(c.path().to_string(), window, cx);
+        });
+        shell = Some(view.clone());
+        gpui_kit::component::Root::new(view, window, cx)
+    });
+    let shell = shell.unwrap();
+    cx.run_until_parked();
+    assert_eq!(names(&shell, cx), [c.path(), a.path(), b.path()]);
+    shell.read_with(cx, |s, _| assert_eq!(s.tabs.active_index(), 0));
+    let saved = session::load_from(&prefs_file::session().unwrap());
+    assert_eq!(saved.tabs.len(), 3);
+}
+
+/// 连同 worktree 删分支，开着它、而且正在监听它的标签页也要关。
+#[gpui_kit::test]
+fn deleting_a_branch_with_its_worktree_closes_that_tab(cx: &mut TestAppContext) {
+    let a = repo("del-main");
+    let tree = Repo(a.0.with_file_name(format!("jkk-gpui-{}-del-wt", std::process::id())));
+    a.git(&["worktree", "add", "-q", "-b", "side", tree.path()]);
+    let _config = Config::opened("del", &[&a, &tree]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    // 看过一次，它才有监听
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    // 同时删 worktree 是默认勾上的
+    view.update_in(cx, |v, window, cx| {
+        v.ask(&Ask::Delete("side".into()), window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.click("delete-ok", cx));
+    cx.run_until_parked();
+    assert!(!tree.0.exists());
+    assert_eq!(names(&shell, cx), [a.path()]);
 }

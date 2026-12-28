@@ -78,12 +78,12 @@ fn put(inbox: &Mutex<Inbox>, event: WatchEvent) {
                 // 出错时可能丢了事件，顺便补读一次
                 inbox.batch.changed = true;
                 inbox.batch.problem = Some(format!(
-                    "自动刷新可能不完整，看着不对时点「打开…」重新打开：{e}"
+                    "自动刷新可能不完整，看着不对时关掉这个标签页再打开：{e}"
                 ));
             }
             WatchEvent::Stopped(e) => {
                 inbox.batch.problem = Some(format!(
-                    "自动刷新没能启动，之后的变化要点「打开…」重新打开才看得到：{e}"
+                    "自动刷新没能启动，之后的变化要关掉这个标签页再打开才看得到：{e}"
                 ));
             }
         }

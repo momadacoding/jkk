@@ -5,7 +5,6 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use jkk_core::engine::graph::CommitNode;
 use jkk_core::engine::merge_drivers::check_merge_drivers;
@@ -195,7 +194,12 @@ impl JkkWindow {
                 let Some(caps) = self.sidebar.read(cx).capabilities() else {
                     return;
                 };
+                let this = cx.weak_entity();
+                let deleted = move |tree: String, cx: &mut App| {
+                    let _ = this.update(cx, |_, cx| cx.emit(RepoEvent::Deleted(tree)));
+                };
                 let setup = delete_branch::Setup {
+                    deleted: Rc::new(deleted),
                     path,
                     capabilities: caps,
                     prs: self.prs.clone(),
@@ -343,7 +347,7 @@ impl JkkWindow {
                 cx.notify();
                 match risk {
                     None => this.start(op, cx),
-                    Some(_) if window.has_active_dialog(cx) => {}
+                    Some(_) if !this.may_ask(&op.what(), window, cx) => {}
                     Some(risk) => this.ask_first(risk, op, window, cx),
                 }
             });
@@ -368,7 +372,7 @@ impl JkkWindow {
             let risk = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // 等的时候换了仓库，或开了别的框：不盖上去
-                if this.opened != opened || window.has_active_dialog(cx) {
+                if this.opened != opened || !this.may_ask(&op.what(), window, cx) {
                     return;
                 }
                 if let Some(risk) = risk {
