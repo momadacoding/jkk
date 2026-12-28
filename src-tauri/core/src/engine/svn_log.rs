@@ -26,7 +26,7 @@
 //! 与 `svn info` / `svn status`（**必须**加空 peg 后缀）正好相反。这是本仓库
 //! 第三处 peg 规则互相矛盾的地方，另两处见 `svn_wc::peg_safe` 的文档。
 
-use crate::engine::svn_cli::run_svn;
+use crate::engine::svn_cli::{run_svn, run_svn_bytes};
 use crate::engine::svn_xml::{parse_log, SvnLogEntry};
 use crate::error::{GitError, Result};
 
@@ -120,20 +120,24 @@ pub fn fetch_anchor(repo_root: &str, repos_root: &str, rev: u64) -> Result<Optio
     Ok(entries.into_iter().next())
 }
 
-/// `url` 在 `(from, to]` 里的每次提交是不是都由 `me` 以外的人做的。说不准一律 `false`：
+/// `url` 从 `from`（内容是 `at_from`）到 `to` 的每次提交是不是都由 `me` 以外的人做的。说不准一律
+/// `false`：
 ///
 /// - 一次提交都没有，或者有一次看不到作者（匿名，或没有权限）
-/// - 文件在 `from` 上不是同一条历史（中间删掉又加回来）：`svn log` 只给加回来以后的提交，不报错
-///   （2026-12-28 实测），而同样的情况 `svn info -r` 报 E195012
+/// - `url@to` 在 `from` 上的内容不是 `at_from`（行尾不算）：external 换了地址，现在这个 URL 更早的提交
+///   里可能有我的，区间里看不到
+/// - 中间删掉又加回来：`svn log` 只给加回来以后的提交，不报错（2026-12-28 实测），而读 `from` 上的
+///   内容会报 E195012
 ///
 /// 用户名不分大小写：认错的方向是把别人当成我。
 pub fn changed_only_by_others(
     repo_root: &str,
     url: &str,
-    from: u64,
+    (from, at_from): (u64, &[u8]),
     to: u64,
     me: &str,
 ) -> Result<bool> {
+    use crate::engine::svn_dirty_verify::to_lf;
     if from >= to {
         return Ok(false);
     }
@@ -162,22 +166,25 @@ pub fn changed_only_by_others(
         return Ok(false);
     }
     let at = from.to_string();
-    match run_svn(
+    let old = run_svn_bytes(
         repo_root,
         &[
-            "info",
-            "--xml",
+            "cat",
+            "--ignore-keywords",
             "--non-interactive",
             "-r",
             &at,
             "--",
             &target,
         ],
-    ) {
-        Ok(_) => Ok(true),
-        Err(e) if e.message.contains("E195012") => Ok(false),
-        Err(e) => Err(e),
+    )?;
+    if old.code == 0 {
+        return Ok(old.stdout == at_from || to_lf(&old.stdout) == to_lf(at_from));
     }
+    if old.stderr.contains("E195012") {
+        return Ok(false);
+    }
+    Err(GitError::new("svn_failed", old.stderr.trim()))
 }
 
 /// 首屏与每次「加载更多」拉多少条（spec §10.2：首屏最近 200 条，不做无限滚动）。

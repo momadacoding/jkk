@@ -1979,8 +1979,8 @@ impl Who {
             local_only_leaks(repo, branch, commits, paths, new_base)?,
             self.hook_verdicts(),
         );
-        let leaks = drop_cancelled(repo, scope, commits, leaks, &|path| {
-            self.only_others_changed(repo, path, scope, new_base)
+        let leaks = drop_cancelled(repo, scope, commits, leaks, new_base, &|path, at_fork| {
+            self.only_others_changed(repo, path, at_fork, scope, new_base)
         })?;
         Ok((leaks, known))
     }
@@ -1993,6 +1993,7 @@ impl Who {
         &self,
         repo: &str,
         path: &str,
+        at_fork: &[u8],
         scope: &str,
         new_base: &str,
     ) -> Result<bool> {
@@ -2007,14 +2008,15 @@ impl Who {
         if let Some(known) = self.others_only.borrow().get(&key) {
             return Ok(*known);
         }
-        let units = crate::engine::svn_wc::units_cached(repo)?;
+        // 不用 `units_cached`：它按 `svn/base` 缓存，而这时工作副本已经往前走了，external 可能换过地址
+        let units = enumerate_wcs(repo, &read_config(repo)?.whitelist)?;
         let Some(url) = crate::engine::svn_wc::server_url(&units, path) else {
             return Ok(false);
         };
         if self.log_failed.get() {
             return Ok(false);
         }
-        let only = changed_only_by_others(repo, &url, key.1, key.2, me)
+        let only = changed_only_by_others(repo, &url, (key.1, at_fork), key.2, me)
             .inspect_err(|_| self.log_failed.set(true))?;
         self.others_only.borrow_mut().insert(key, only);
         Ok(only)

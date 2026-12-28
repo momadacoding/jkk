@@ -2455,3 +2455,85 @@ fn a_patch_that_was_not_reverted_is_still_reported_when_a_colleague_committed_it
 
     auto_skipped(&fx);
 }
+
+#[test]
+fn a_revert_that_undoes_a_colleague_change_is_still_reported() {
+    // 同事的改动已经 svn update 到磁盘、还没跟进时，补丁把它一起收了进去，Revert 又一起撤掉。两个提交
+    // 仍然正好抵消，服务器上也只有同事的提交，但在新基线上重演会把同事那行改回去
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "alice");
+    fx.colleague_commits(A, LINES);
+    svn_update(&fx, A);
+    done(&fx);
+    commit_as(&fx, "bob", THEIRS);
+    svn_update(&fx, A);
+    write(&fx, A, &THEIRS.replace("log", "//log"));
+    commit_all(&fx, L_MSG);
+    write(&fx, A, LINES);
+    let r = commit_all(&fx, REVERT_MSG);
+    let _h = healthy();
+
+    auto_skipped(&fx);
+    assert!(done(&fx).leaks.iter().any(|l| l.commit == r));
+}
+
+#[test]
+fn a_cancelled_revert_is_still_reported_when_the_external_moved_to_another_url() {
+    // external 从 v1 换到 v2：v1 上只有同事的提交，v2 上更早有我的一次。不能拿缓存里 v1 的地址去问，
+    // 也不能只看 v2 在这个区间里的提交
+    const F: &str = "Code/Vendor/F.cs";
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "alice");
+    let repo = svn_fixtures::file_url(&fx.repo());
+    let wc2 = fx.wc2();
+    let ci = |who: &str| {
+        svn_cmd(
+            &wc2,
+            &["commit", "-m", "x", "--username", who, "--non-interactive"],
+        );
+        svn_cmd(&wc2, &["update", "--non-interactive"]);
+    };
+    let point_to = |v: &str| {
+        let prop = fx.path().join("ext.txt");
+        std::fs::write(&prop, format!("^/libs/{v} Vendor\n")).unwrap();
+        let prop = prop.to_string_lossy().to_string();
+        svn_cmd(&wc2, &["propset", "svn:externals", "-F", &prop, "Code"]);
+    };
+    svn_cmd(&wc2, &["update", "--non-interactive"]);
+    for v in ["v1", "v2"] {
+        std::fs::create_dir_all(wc2.join("libs").join(v)).unwrap();
+        std::fs::write(wc2.join("libs").join(v).join("F.cs"), LINES).unwrap();
+    }
+    svn_cmd(&wc2, &["add", "libs", "--non-interactive"]);
+    ci("bob");
+    std::fs::write(wc2.join("libs/v2/F.cs"), LINES.replace('1', "one")).unwrap();
+    ci("alice");
+    point_to("v1");
+    ci("bob");
+    svn_cmd(&fx.wc(), &["update", "--non-interactive"]);
+    done(&fx);
+    write(&fx, F, PATCHED);
+    commit_all(&fx, L_MSG);
+    write(&fx, F, LINES);
+    commit_all(&fx, REVERT_MSG);
+    // 打开过文件历史：缓存里是 v1 的地址
+    let units = app_lib::engine::svn_wc::units_cached(&fx.wc_str()).unwrap();
+    assert!(
+        units.iter().any(|u| u.url == format!("{repo}/libs/v1")),
+        "{units:?}"
+    );
+    for (v, first) in [("v1", "1"), ("v2", "one")] {
+        std::fs::write(
+            wc2.join("libs").join(v).join("F.cs"),
+            THEIRS.replace('1', first),
+        )
+        .unwrap();
+    }
+    point_to("v2");
+    ci("bob");
+    svn_cmd(&fx.wc(), &["update", "--non-interactive"]);
+    let _h = healthy();
+
+    let msg = auto_skipped(&fx);
+    assert!(msg.contains(F), "{msg}");
+}
