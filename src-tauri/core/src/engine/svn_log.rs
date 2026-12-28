@@ -120,6 +120,66 @@ pub fn fetch_anchor(repo_root: &str, repos_root: &str, rev: u64) -> Result<Optio
     Ok(entries.into_iter().next())
 }
 
+/// `url` 在 `(from, to]` 里的每次提交是不是都由 `me` 以外的人做的。说不准一律 `false`：
+///
+/// - 一次提交都没有，或者有一次看不到作者（匿名，或没有权限）
+/// - 文件在 `from` 上不是同一条历史（中间删掉又加回来）：`svn log` 只给加回来以后的提交，不报错
+///   （2026-12-28 实测），而同样的情况 `svn info -r` 报 E195012
+///
+/// 用户名不分大小写：认错的方向是把别人当成我。
+pub fn changed_only_by_others(
+    repo_root: &str,
+    url: &str,
+    from: u64,
+    to: u64,
+    me: &str,
+) -> Result<bool> {
+    if from >= to {
+        return Ok(false);
+    }
+    let target = format!("{url}@{to}");
+    let range = format!("{}:{to}", from + 1);
+    let log = run_svn(
+        repo_root,
+        &[
+            "log",
+            "--xml",
+            "-q",
+            "--non-interactive",
+            "-r",
+            &range,
+            "--",
+            &target,
+        ],
+    )?;
+    let entries = parse_log(&log)?;
+    let me = me.to_lowercase();
+    if entries.is_empty()
+        || entries
+            .iter()
+            .any(|e| e.author.trim().is_empty() || e.author.to_lowercase() == me)
+    {
+        return Ok(false);
+    }
+    let at = from.to_string();
+    match run_svn(
+        repo_root,
+        &[
+            "info",
+            "--xml",
+            "--non-interactive",
+            "-r",
+            &at,
+            "--",
+            &target,
+        ],
+    ) {
+        Ok(_) => Ok(true),
+        Err(e) if e.message.contains("E195012") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// 首屏与每次「加载更多」拉多少条（spec §10.2：首屏最近 200 条，不做无限滚动）。
 pub const PAGE_SIZE: u32 = 200;
 

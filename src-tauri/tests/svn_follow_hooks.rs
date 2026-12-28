@@ -2337,3 +2337,121 @@ fn a_conflict_box_on_another_branch_keeps_this_branch_record() {
 
     assert_eq!(manual_conflicts(&fx), vec![B.to_string()]);
 }
+
+// ---- 抵消掉的 Local-Only Revert：文件是同事改的，本机没有 Check-commit 事件 ----
+
+/// A 先跟进到同事提交的 `base` 版本，分支上再来一个 Local-Only 补丁和它的 Revert。返回 Revert 的 OID。
+fn patched_then_reverted(fx: &SvnFixture, base: &str, patched: &str) -> String {
+    fx.colleague_commits(A, base);
+    svn_update(fx, A);
+    done(fx);
+    write(fx, A, patched);
+    commit_all(fx, L_MSG);
+    write(fx, A, base);
+    commit_all(fx, REVERT_MSG)
+}
+
+/// 以 `author` 的名义在同事的工作副本里提交（file:// 认 `--username`）。
+fn commit_as(fx: &SvnFixture, author: &str, content: &str) {
+    svn_cmd(&fx.wc2(), &["update", "--non-interactive"]);
+    std::fs::write(fx.wc2().join(A), content).unwrap();
+    svn_cmd(
+        &fx.wc2(),
+        &[
+            "commit",
+            "-m",
+            "x",
+            "--username",
+            author,
+            "--non-interactive",
+        ],
+    );
+}
+
+const LINES: &str = "1\n2\n3\n4\nlog\n6\n7\n8\n9\n";
+const PATCHED: &str = "1\n2\n3\n4\n//log\n6\n7\n8\n9\n";
+const THEIRS: &str = "1\n2\n3\n4\nlog\n6\n7\n8\nnine\n";
+
+#[test]
+fn a_cancelled_revert_does_not_stop_auto_follow_when_only_colleagues_changed_the_file() {
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "alice");
+    patched_then_reverted(&fx, LINES, PATCHED);
+    commit_as(&fx, "bob", THEIRS);
+    svn_update(&fx, A);
+
+    // 钩子健不健康都一样：这条判定不靠本机事件
+    let _h = healthy();
+    let rep = auto_done(&fx);
+
+    assert!(rep.leaks.is_empty(), "{:?}", rep.leaks);
+    assert!(rep.held_back.is_empty(), "{:?}", rep.held_back);
+    assert_eq!(show(&fx, "HEAD:Code/A.cs"), THEIRS.trim());
+}
+
+#[test]
+fn a_cancelled_revert_is_still_reported_when_i_committed_the_file_in_between() {
+    // 我绕过钩子提交过，之后同事又改了一次：只看最后一个作者会漏掉我那次
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "Alice"); // 大小写不同也认作同一个人：认错的方向是多报
+    let r = patched_then_reverted(&fx, LINES, PATCHED);
+    commit_as(&fx, "alice", "one\n2\n3\n4\nlog\n6\n7\n8\n9\n");
+    commit_as(&fx, "bob", "one\n2\n3\n4\nlog\n6\n7\n8\nnine\n");
+    svn_update(&fx, A);
+    let _h = healthy();
+
+    auto_skipped(&fx);
+    assert!(done(&fx).leaks.iter().any(|l| l.commit == r));
+}
+
+#[test]
+fn a_cancelled_revert_is_still_reported_when_the_file_was_deleted_and_added_back() {
+    // 删掉再加回来之后，svn log 只给加回来以后的提交，我更早的那次看不见
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "alice");
+    patched_then_reverted(&fx, LINES, PATCHED);
+    commit_as(&fx, "alice", "one\n2\n3\n4\nlog\n6\n7\n8\n9\n");
+    svn_cmd(&fx.wc2(), &["update", "--non-interactive"]);
+    svn_cmd(&fx.wc2(), &["rm", "--non-interactive", "Code/A.cs"]);
+    svn_cmd(
+        &fx.wc2(),
+        &[
+            "commit",
+            "-m",
+            "rm",
+            "--username",
+            "bob",
+            "--non-interactive",
+        ],
+    );
+    std::fs::write(fx.wc2().join(A), THEIRS).unwrap();
+    svn_cmd(&fx.wc2(), &["add", "--non-interactive", "Code/A.cs"]);
+    svn_cmd(
+        &fx.wc2(),
+        &[
+            "commit",
+            "-m",
+            "add",
+            "--username",
+            "bob",
+            "--non-interactive",
+        ],
+    );
+    svn_update(&fx, A);
+    let _h = healthy();
+
+    auto_skipped(&fx);
+}
+
+#[test]
+fn a_patch_that_was_not_reverted_is_still_reported_when_a_colleague_committed_it() {
+    // 没有 Revert：同事把同样的内容提交上去，补丁确实在服务器上了，照报
+    let fx = hybrid_with_colleague();
+    set_me(&fx, "alice");
+    local_only_on_a(&fx);
+    commit_as(&fx, "bob", "a-log\n");
+    svn_update(&fx, A);
+    let _h = healthy();
+
+    auto_skipped(&fx);
+}
