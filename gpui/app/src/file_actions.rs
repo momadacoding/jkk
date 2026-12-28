@@ -8,15 +8,18 @@ use std::rc::Rc;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
+use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::ops::{discard_plan, DiscardPlan};
 use jkk_core::error::GitError;
 use jkk_core::vcs;
 use jkk_view::changes::confirm::{self, Confirm, Discard};
-use jkk_view::changes::selection::{self, row_path, Click, Section};
+use jkk_view::changes::selection::{self, is_dir_row, row_path, Click, Section};
+use jkk_view::history::{target_for_change, target_for_workdir, Target};
 
 use super::conflicts::{Asked, Pick, Resolution};
 use super::{index, write_index, LocalChanges};
 use crate::ask;
+use crate::file_menu::{FileAsk, FileMenu, Tools};
 
 const CHANGED: &str = "没有丢弃任何文件。这些文件刚刚又变了，请重新丢弃一次";
 
@@ -71,6 +74,8 @@ pub(super) fn discard_files(
     vcs::backend_for(repo)?.discard(paths, staged)
 }
 
+impl EventEmitter<FileAsk> for LocalChanges {}
+
 impl LocalChanges {
     /// 只丢有焦点的这个区里选中的。没有选中就什么都不做，不退回到右侧默认显示的那个文件。
     pub(super) fn discard_selected(
@@ -88,7 +93,7 @@ impl LocalChanges {
     }
 
     /// 先让引擎算出会发生什么，再弹确认框。
-    fn discard(
+    pub(super) fn discard(
         &mut self,
         section: Section,
         paths: &[String],
@@ -127,6 +132,11 @@ impl LocalChanges {
                 cx.notify();
                 if this.sync.session() != session || this.too_busy(section, cx) {
                     return;
+                }
+                // 切到了别的标签页或别的页：框会盖在不相干的内容上，点下去动的却是这里
+                if !this.visible {
+                    let why = "没有丢弃：确认之前切到了别处，要的话再丢弃一次";
+                    return this.refuse(why.to_string(), cx);
                 }
                 // 等的时候开了别的框：不盖上去，免得本来要点那个框的一下落在 Discard 上
                 if window.has_active_dialog(cx) {
@@ -208,10 +218,10 @@ impl LocalChanges {
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let this = cx.weak_entity();
-        move |menu, _, cx| {
+        move |menu, window, cx| {
             let targets = this.update(cx, |this, cx| this.pick_for_menu(section, &key, cx));
             match targets {
-                Ok(Some(picked)) => fill_menu(menu, this.clone(), section, picked),
+                Ok(Some(picked)) => fill_menu(menu, this.clone(), section, picked, window, cx),
                 // 行已经不在了：空菜单不会弹出来
                 _ => menu,
             }
@@ -244,12 +254,45 @@ impl LocalChanges {
             (Section::Unstaged, [file]) => self.conflict_picks(file),
             _ => Vec::new(),
         };
+        let shared = self.shared_menu(section, key);
         Some(Picked {
             files,
             copied,
             resolve,
+            shared,
             session: self.sync.session(),
         })
+    }
+
+    /// 各处都一样的那几项。只看右键点中的这一个，不跟随多选：一次弹出一堆窗口没有用。
+    fn shared_menu(&self, section: Section, key: &str) -> FileMenu {
+        let path = row_path(key).to_string();
+        if is_dir_row(key) {
+            return FileMenu {
+                path,
+                history: None,
+                tools: Tools::None,
+            };
+        }
+        let file = path.clone();
+        let tools = match section {
+            _ if self.is_conflicted(key) => Tools::EditOnly,
+            Section::Unstaged => Tools::Diff(DiffTarget::Unstaged { file }),
+            Section::Staged => Tools::Diff(DiffTarget::Staged { file }),
+        };
+        FileMenu {
+            history: Some(self.history_of(&path)),
+            path,
+            tools,
+        }
+    }
+
+    /// 从这里或命令窗口看一个文件的历史。状态还没读到时当它没有改动。
+    pub fn history_of(&self, path: &str) -> Result<Target, &'static str> {
+        match &self.loaded {
+            Some(l) => target_for_change(path, &l.status, l.conflicts.as_deref()),
+            None => Ok(target_for_workdir(path, true)),
+        }
     }
 }
 
@@ -261,6 +304,7 @@ struct Picked {
     copied: Vec<String>,
     /// 点中的是一个冲突文件时，解决它的办法
     resolve: Vec<(String, Pick)>,
+    shared: FileMenu,
     session: u64,
 }
 
@@ -269,11 +313,14 @@ fn fill_menu(
     this: WeakEntity<LocalChanges>,
     section: Section,
     picked: Picked,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let Picked {
         files,
         copied,
         resolve,
+        shared,
         session,
     } = picked;
     if let ([file], false) = (files.as_slice(), resolve.is_empty()) {
@@ -294,37 +341,46 @@ fn fill_menu(
         _ => String::new(),
     };
     let verb = match section {
-        Section::Unstaged => "Stage",
-        Section::Staged => "Unstage",
+        Section::Unstaged => "暂存",
+        Section::Staged => "取消暂存",
     };
     let copy = match copied.len() {
-        n if n > 1 => format!("Copy paths ({n})"),
-        _ => "Copy path".to_string(),
+        n if n > 1 => format!("复制路径 ({n})"),
+        _ => "复制路径".to_string(),
     };
     let files = Rc::new(files);
     let (this2, files2) = (this.clone(), files.clone());
-    menu.item(
-        PopupMenuItem::new(format!("{verb}{count}")).on_click(move |_, window, cx| {
-            let _ = this.update(cx, |this, cx| {
-                if this.sync.session() == session {
-                    this.act(section, files.to_vec(), window, cx);
-                }
-            });
-        }),
-    )
-    .item(
-        PopupMenuItem::new(format!("Discard changes{count}…（Del）"))
-            .danger()
-            .on_click(move |_, window, cx| {
-                let _ = this2.update(cx, |this, cx| {
+    let this3 = this.clone();
+    menu = menu
+        .item(
+            PopupMenuItem::new(format!("{verb}{count}")).on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
                     if this.sync.session() == session {
-                        this.discard(section, &files2, window, cx);
+                        this.act(section, files.to_vec(), window, cx);
                     }
                 });
             }),
-    )
-    .separator()
-    .item(PopupMenuItem::new(copy).on_click(move |_, _, cx| {
+        )
+        .item(
+            PopupMenuItem::new(format!("丢弃改动{count}…（Del）"))
+                .danger()
+                .on_click(move |_, window, cx| {
+                    let _ = this2.update(cx, |this, cx| {
+                        if this.sync.session() == session {
+                            this.discard(section, &files2, window, cx);
+                        }
+                    });
+                }),
+        )
+        .separator();
+    menu = shared.fill(menu, window, cx, move |ask, cx| {
+        let _ = this3.update(cx, |this, cx| {
+            if this.sync.session() == session {
+                cx.emit(ask);
+            }
+        });
+    });
+    menu.item(PopupMenuItem::new(copy).on_click(move |_, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(copied.join("\n")));
     }))
 }

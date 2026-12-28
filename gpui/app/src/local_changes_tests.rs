@@ -122,7 +122,7 @@ fn the_first_commit_then_a_follow_up_with_only_what_is_staged() {
     assert_eq!(commit_gate(l.facts(), false).blocked, None);
     assert!(
         commit_gate(l.facts(), true).blocked.is_some(),
-        "没有可 Amend 的"
+        "没有可修改的提交"
     );
     commit(repo.path(), "首次提交\n\n- 带正文 \"引号\"", false).unwrap();
     assert_eq!(

@@ -1,4 +1,4 @@
-//! 提交详情面板：信息条、Commit 页、Changes 页（文件树 + diff）。对应 Tauri 版 `CommitDetailView.tsx`。
+//! 提交详情面板：上面是说明，下面左边一列文件、右边 diff。对应 Tauri 版 `CommitDetailView.tsx`。
 //!
 //! 只读。每一类读取各占一个 `Task` 字段：换提交或换文件时旧任务被替换、随即取消，
 //! 所以晚到的旧结果写不回来。已经在跑的读取是同步调用，会在后台跑完，只是结果没人要了。
@@ -8,13 +8,16 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, ResizableState};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
 use jkk_core::engine::diff::{self, DiffData};
+use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::graph::{self, CommitNode};
 use jkk_view::commit::detail::{active_file, avatar_letter, diff_scope, rewritten_time};
 use jkk_view::commit::file_tree::{
@@ -23,18 +26,31 @@ use jkk_view::commit::file_tree::{
 
 use jkk_view::diff::eol::count_changes;
 use jkk_view::diff::prefs::DiffPrefs;
+use jkk_view::history::target_for_commit;
 
+use crate::browse::Browser;
 use crate::diff_pane::{self, DiffPane, PrefsStore, Shown};
+use crate::file_menu::{FileAsk, FileMenu, Tools};
+use crate::icons::icon;
+use crate::measure::width_probe;
 use crate::prepare::{prepare, prepare_on_demand, Prepared};
 use crate::{text, theme};
 
 /// 文件行高。虚拟列表要求每行一样高
 pub const FILE_ROW_HEIGHT: f32 = 20.;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Commit,
-    Changes,
+/// 文件列默认多宽。文件名用不了多少地方，宽度都留给 diff
+pub const FILES_WIDTH: f32 = 240.;
+/// 面板窄于这个宽度，文件和 diff 就上下叠：再左右排，diff 一行放不下几个字
+const STACK_BELOW: f32 = 480.;
+
+pub enum DetailEvent {
+    /// 点了父提交，要在图上选中它
+    Reveal(String),
+    /// 详情在右边和在下面之间换
+    Move,
+    /// 文件的右键菜单里选了一项
+    File(FileAsk),
 }
 
 /// 一个提交的改动，连同列表要用的增删行数（读完就在后台算好，渲染时不再数）。
@@ -42,6 +58,15 @@ struct Loaded {
     data: DiffData,
     /// 与 `data.files` 一一对应：[照实数, 忽略换行符]。两种都先算好，切开关时不用重数
     counts: Vec<[(usize, usize); 2]>,
+    /// 路径 → 在 `data.files` 里的下标。文件树按路径找行数
+    index: HashMap<String, usize>,
+}
+
+/// 说明下面看什么。换提交后留在原来那页
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Changes,
+    Files,
 }
 
 enum Changes {
@@ -57,11 +82,8 @@ pub struct DetailView {
     gone: bool,
     branch: Option<String>,
     tz: TimeZone,
-    tab: Tab,
-    /// 看的是 stash。它不在图上，点下去图不会动，所以直接翻到改动那一页，并标明是 stash
+    /// 看的是 stash。它不在图上，要标明
     stash: bool,
-    /// 看 stash 时在哪一页，和看提交时的分开记。每点一条都从改动那一页看起
-    stash_tab: Tab,
     /// 完整说明；没读回来时先显示标题
     message: Option<String>,
     changes: Changes,
@@ -75,12 +97,18 @@ pub struct DetailView {
     active: Option<String>,
     /// 分栏宽度自己拿着：交给控件的话，只要有一帧没画分栏（正在读取、切标签页）就会重置
     split: Entity<ResizableState>,
+    /// 上下叠时文件那一块的高度
+    stack: Entity<ResizableState>,
+    stacked: bool,
+    /// 这个面板在图的下面，不在右边。由主窗口定
+    pub below: bool,
     /// 当前的开关；`prefs_store` 变了才跟着变，好比出这次改的是哪一个
     prefs: DiffPrefs,
     prefs_store: Entity<PrefsStore>,
     pane: Entity<DiffPane>,
+    tab: Tab,
+    browser: Entity<Browser>,
     message_scroll: ScrollHandle,
-    list_scroll: UniformListScrollHandle,
     tree_scroll: UniformListScrollHandle,
     message_task: Option<Task<()>>,
     changes_task: Option<Task<()>>,
@@ -94,16 +122,31 @@ impl DetailView {
         })
         .detach();
         let pane = cx.new(|cx| DiffPane::new(prefs_store.clone(), cx));
-        let split = cx.new(|_| ResizableState::default());
-        Self::empty(tz, split, prefs_store.read(cx).get(), prefs_store, pane)
+        let browser = cx.new(Browser::new);
+        cx.subscribe(&browser, |_, _, ask: &FileAsk, cx| {
+            cx.emit(DetailEvent::File(ask.clone()));
+        })
+        .detach();
+        let [split, stack] = [(), ()].map(|()| cx.new(|_| ResizableState::default()));
+        Self::empty(
+            tz,
+            split,
+            stack,
+            prefs_store.read(cx).get(),
+            prefs_store,
+            pane,
+            browser,
+        )
     }
 
     fn empty(
         tz: TimeZone,
         split: Entity<ResizableState>,
+        stack: Entity<ResizableState>,
         prefs: DiffPrefs,
         prefs_store: Entity<PrefsStore>,
         pane: Entity<DiffPane>,
+        browser: Entity<Browser>,
     ) -> Self {
         DetailView {
             repo: String::new(),
@@ -111,9 +154,7 @@ impl DetailView {
             gone: false,
             branch: None,
             tz,
-            tab: Tab::Commit,
             stash: false,
-            stash_tab: Tab::Changes,
             message: None,
             changes: Changes::Loading,
             tree: Vec::new(),
@@ -122,11 +163,15 @@ impl DetailView {
             picked: None,
             active: None,
             split,
+            stack,
+            stacked: false,
+            below: false,
             prefs,
             prefs_store,
             pane,
+            tab: Tab::Changes,
+            browser,
             message_scroll: ScrollHandle::new(),
-            list_scroll: UniformListScrollHandle::new(),
             tree_scroll: UniformListScrollHandle::new(),
             message_task: None,
             changes_task: None,
@@ -139,9 +184,11 @@ impl DetailView {
         *self = Self::empty(
             self.tz.clone(),
             self.split.clone(),
+            self.stack.clone(),
             self.prefs,
             self.prefs_store.clone(),
             self.pane.clone(),
+            self.browser.clone(),
         );
         cx.notify();
     }
@@ -156,7 +203,6 @@ impl DetailView {
     ) {
         let id = commit.id.clone();
         self.stash = stash;
-        self.stash_tab = Tab::Changes;
         self.repo = repo.clone();
         self.commit = Some(commit);
         self.gone = false;
@@ -168,7 +214,6 @@ impl DetailView {
         self.rows = Rc::default();
         self.pane.update(cx, |pane, cx| pane.clear(cx));
         self.message_scroll = ScrollHandle::new();
-        self.list_scroll = UniformListScrollHandle::new();
         self.tree_scroll = UniformListScrollHandle::new();
         self.message_task = None;
         self.changes_task = None;
@@ -176,8 +221,15 @@ impl DetailView {
 
         if diff_scope(&id).is_none() {
             self.changes = Changes::Failed("这种节点的改动还不能显示".to_string());
+            self.tab = Tab::Changes;
             return;
         }
+        self.browser.update(cx, |browser, cx| {
+            browser.set_commit(repo.clone(), id.clone(), cx);
+            if self.tab == Tab::Files {
+                browser.show(None, cx);
+            }
+        });
 
         // 说明和改动分开读：大提交的 diff 要读几秒，说明不该跟着等
         let work = cx
@@ -195,29 +247,7 @@ impl DetailView {
         self.read_changes(cx);
     }
 
-    #[cfg(feature = "scroll-bench")]
-    pub fn show_changes_tab(&mut self, cx: &mut Context<Self>) {
-        self.tab = Tab::Changes;
-        cx.notify();
-    }
-
-    fn tab_mut(&mut self) -> &mut Tab {
-        if self.stash {
-            &mut self.stash_tab
-        } else {
-            &mut self.tab
-        }
-    }
-
-    fn shown_tab(&self) -> Tab {
-        if self.stash {
-            self.stash_tab
-        } else {
-            self.tab
-        }
-    }
-
-    /// 看的提交不在图上了。标签页、目录展开和看的文件留着，接着点改写后的提交时还用得上。
+    /// 看的提交不在图上了。目录展开和看的文件留着，接着点改写后的提交时还用得上。
     pub fn deselect(&mut self, cx: &mut Context<Self>) {
         self.commit = None;
         self.gone = true;
@@ -251,11 +281,18 @@ impl DetailView {
                 .iter()
                 .map(|f| [false, true].map(|eol| count_changes(&f.hunks, eol)))
                 .collect();
+            let paths = data.files.iter().enumerate();
+            let index = paths.map(|(ix, f)| (f.path.clone(), ix)).collect();
             let tree = build_file_tree(data.files.iter().map(|f| TreeEntry {
                 path: &f.path,
                 status: Some(&f.status),
             }));
-            Ok::<_, String>((Loaded { data, counts }, tree))
+            let loaded = Loaded {
+                data,
+                counts,
+                index,
+            };
+            Ok::<_, String>((loaded, tree))
         });
         self.changes_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -312,7 +349,6 @@ impl DetailView {
         if changed {
             self.open_file(cx);
         }
-        *self.tab_mut() = Tab::Changes;
         cx.notify();
     }
 
@@ -358,159 +394,9 @@ impl DetailView {
         self.pane.read(cx).top_line(cx)
     }
 
-    fn header(&self, commit: &CommitNode) -> impl IntoElement {
-        let subject: SharedString = text::summary_line(&commit.message).to_string().into();
+    /// 说明、谁写的、什么时候、父提交。说明再长也只占一截，自己滚。
+    fn header(&self, commit: &CommitNode, cx: &mut Context<Self>) -> Div {
         let rewritten = rewritten_time(commit).map(|t| text::time_text(t, &self.tz));
-        div()
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(8.))
-                    .py(px(5.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(18.))
-                            .rounded(px(3.))
-                            .bg(rgb(0x3a6ea5))
-                            .text_color(rgb(0xffffff))
-                            .text_size(px(11.))
-                            .line_height(px(18.))
-                            .text_center()
-                            .child(avatar_letter(&commit.author)),
-                    )
-                    .when(self.stash, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .px(px(6.))
-                                .rounded(px(3.))
-                                .bg(rgb(0x34383c))
-                                .text_color(rgb(theme::WORKDIR))
-                                .text_size(px(11.))
-                                .line_height(px(18.))
-                                .child("Stash"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(0xffffff))
-                            .child(commit.author.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_family(theme::MONO_FONT)
-                            .text_color(rgb(theme::META))
-                            .child(text::short_hash(&commit.id)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(theme::META))
-                            .child(text::commit_date_text(commit, &self.tz)),
-                    )
-                    .when_some(self.branch.clone(), |d, branch| {
-                        let tip: SharedString = format!("所在分支：{branch}").into();
-                        d.child(
-                            div()
-                                .id("commit-branch")
-                                .flex_shrink(1.)
-                                .min_w_0()
-                                .max_w(relative(0.4))
-                                .truncate()
-                                .text_color(rgb(0x8ab4d8))
-                                .child(format!("⑂ {branch}"))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(tip.clone()).build(window, cx)
-                                }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff))
-                            .child(subject),
-                    ),
-            )
-            // 说清另一个时间是什么，不然和 git log 对不上时不知道该信哪个
-            .when_some(rewritten, |d, t| {
-                d.child(
-                    div()
-                        .id("commit-rewritten")
-                        .pl(px(34.))
-                        .pb(px(5.))
-                        .text_size(px(11.))
-                        .text_color(rgb(theme::META))
-                        .child(format!("提交时间：{t}"))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("跟进、rebase、cherry-pick、amend 会把提交时间改成当时；上面显示的是写下提交的时间")
-                                .build(window, cx)
-                        }),
-                )
-            })
-    }
-
-    fn tab_button(&self, tab: Tab, label: String, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.shown_tab() == tab;
-        div()
-            .id(match tab {
-                Tab::Commit => "tab-commit",
-                Tab::Changes => "tab-changes",
-            })
-            .px(px(12.))
-            .py(px(6.))
-            .border_b_2()
-            .border_color(if active {
-                rgba(0x4fc3f7ff)
-            } else {
-                rgba(0x00000000)
-            })
-            .when(active, |d| d.text_color(rgb(0xffffff)))
-            .cursor_pointer()
-            .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                *this.tab_mut() = tab;
-                cx.notify();
-            }))
-    }
-
-    fn commit_page(&self, commit: &CommitNode, cx: &mut Context<Self>) -> AnyElement {
-        let parents = if commit.parents.is_empty() {
-            "(none)".to_string()
-        } else {
-            commit
-                .parents
-                .iter()
-                .map(|p| text::short_hash(p))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let info = |label: &'static str, value: String| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .py(px(2.))
-                .child(
-                    div()
-                        .w(px(70.))
-                        .flex_none()
-                        .text_size(px(10.))
-                        .text_color(rgb(theme::META))
-                        .child(label),
-                )
-                .child(div().font_family(theme::MONO_FONT).child(value))
-        };
         let message = self
             .message
             .clone()
@@ -519,134 +405,232 @@ impl DetailView {
         let (title, body) = match message.split_once('\n') {
             Some((title, body)) => (
                 title.trim_end().to_string(),
-                body.trim_start_matches(['\r', '\n']).to_string(),
+                body.trim_start_matches(['\r', '\n']).trim_end().to_string(),
             ),
             None => (message, String::new()),
         };
-        let files = match &self.changes {
-            Changes::Loading => note("正在读取这个提交的改动…"),
-            Changes::Failed(e) => note(format!("读取改动失败：{e}")),
-            Changes::Ready(l) if l.data.files.is_empty() => note(self.no_files_note()),
-            Changes::Ready(l) => div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    uniform_list(
-                        "commit-files",
-                        l.data.files.len(),
-                        cx.processor(|this, range: Range<usize>, _, cx| {
-                            range
-                                .filter_map(|ix| this.file_row(ix, cx))
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .track_scroll(&self.list_scroll)
-                    .size_full(),
-                )
-                .vertical_scrollbar(&self.list_scroll)
-                .into_any_element(),
-        };
-        let summary_note = match &self.changes {
-            Changes::Ready(l) if l.data.summary_only => Some(format!(
-                "这个提交改了 {} 个文件，太多了，没有一次读出改动，也没有统计增删行数；点开哪个文件就读哪个。",
-                l.data.files.len()
-            )),
-            _ => None,
-        };
         div()
-            .flex_1()
-            .min_h_0()
+            .relative()
+            .flex_none()
+            .max_h(relative(0.4))
             .flex()
             .flex_col()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
             .child(
-                // 说明再长也给文件列表留一半高度。滚动条挂在外层，挂在里层会跟着内容滚走
                 div()
-                    .relative()
-                    .flex_none()
-                    .max_h(relative(0.5))
-                    .flex()
-                    .flex_col()
+                    .id(SharedString::from(format!("message-{}", commit.id)))
+                    .min_h_0()
+                    .track_scroll(&self.message_scroll)
+                    .overflow_y_scroll()
+                    .px(px(14.))
+                    .py(px(10.))
                     .child(
                         div()
-                            .id(SharedString::from(format!("message-{}", commit.id)))
-                            .min_h_0()
-                            .track_scroll(&self.message_scroll)
-                            .overflow_y_scroll()
-                            .p(px(8.))
-                            .child(info("SHA", commit.id.clone()))
-                            .child(info("PARENTS", parents))
-                            .child(
-                                div()
-                                    .mt(px(8.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xffffff))
-                                    .child(title),
-                            )
-                            .when(!body.is_empty(), |d| d.child(div().mt(px(8.)).child(body))),
+                            // 右上角是换位置的按钮
+                            .pr(px(30.))
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
                     )
-                    .vertical_scrollbar(&self.message_scroll),
+                    .when(!body.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .mt(px(6.))
+                                .line_height(px(19.))
+                                .text_color(rgb(theme::MID))
+                                .child(body),
+                        )
+                    })
+                    .child(self.byline(commit, cx))
+                    // 说清另一个时间是什么，不然和 git log 对不上时不知道该信哪个
+                    .when_some(rewritten, |d, t| {
+                        d.child(
+                            div()
+                                .id("commit-rewritten")
+                                .mt(px(4.))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::META))
+                                .child(format!("提交时间：{t}"))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("跟进、rebase、cherry-pick、amend 会把提交时间改成当时；上面显示的是写下提交的时间")
+                                        .build(window, cx)
+                                }),
+                        )
+                    }),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .mx(px(8.))
-                    .pt(px(4.))
-                    .border_t_1()
-                    .border_color(rgb(theme::BORDER))
-                    .flex()
-                    .flex_col()
-                    .when_some(summary_note, |d, n| d.child(note(n)))
-                    .child(files),
-            )
-            .into_any_element()
+            .vertical_scrollbar(&self.message_scroll)
+            .child(self.move_button(cx))
     }
 
-    /// Commit 页平铺列表的一行；点它转到 Changes 页看这个文件。
-    fn file_row(&self, ix: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let Changes::Ready(loaded) = &self.changes else {
-            return None;
-        };
-        let file = loaded.data.files.get(ix)?;
-        let counts = loaded.counts.get(ix).copied().unwrap_or_default();
-        let (additions, deletions) = counts[usize::from(self.prefs.ignore_eol)];
-        let path = file.path.clone();
-        Some(
-            div()
-                .id(ix)
-                .h(px(FILE_ROW_HEIGHT))
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .pr(px(16.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x2a2a2a)))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(13.))
-                        .text_center()
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(status_style(&file.status).1))
-                        .child(status_style(&file.status).0),
-                )
-                .child(div().flex_1().min_w_0().truncate().child(file.path.clone()))
-                // 没读内容就没有行数，写 +0/-0 会让人以为文件没改
-                .when(!loaded.data.summary_only, |d| {
-                    d.child(
+    fn byline(&self, commit: &CommitNode, cx: &mut Context<Self>) -> Div {
+        let id = commit.id.clone();
+        let full: SharedString = format!("{id}\n点一下复制完整提交号").into();
+        div()
+            .mt(px(8.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(12.))
+            .gap_y(px(4.))
+            .text_color(rgb(theme::META))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(
                         div()
                             .flex_none()
+                            .size(px(18.))
+                            .rounded_full()
+                            .bg(rgb(theme::ACCENT))
+                            .text_color(rgb(theme::ON_ACCENT))
                             .text_size(px(10.))
-                            .text_color(rgb(theme::META))
-                            .child(format!("+{additions}/-{deletions}")),
+                            .line_height(px(18.))
+                            .text_center()
+                            .child(avatar_letter(&commit.author)),
                     )
+                    .child(
+                        div()
+                            .text_color(rgb(theme::FG))
+                            .child(commit.author.clone()),
+                    ),
+            )
+            .when(self.stash, |d| {
+                d.child(
+                    div()
+                        .px(px(6.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme::RAISED))
+                        .text_color(rgb(theme::WARN))
+                        .text_size(px(11.))
+                        .line_height(px(18.))
+                        .child("Stash"),
+                )
+            })
+            .child(text::commit_date_text(commit, &self.tz))
+            .child(
+                div()
+                    .id("commit-hash")
+                    .font_family(theme::MONO_FONT)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(theme::FG)))
+                    .child(text::short_hash(&commit.id))
+                    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                    }),
+            )
+            .when_some(self.branch.clone(), |d, branch| {
+                let tip: SharedString = format!("所在分支：{branch}").into();
+                d.child(
+                    div()
+                        .id("commit-branch")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .min_w_0()
+                        .max_w(relative(0.6))
+                        .text_color(rgb(theme::ACCENT))
+                        .child(icon(IconName::GitBranch, 12.))
+                        .child(div().min_w_0().truncate().child(branch))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                )
+            })
+            .when(!commit.parents.is_empty(), |d| {
+                d.child(div().flex().gap(px(6.)).child("父提交").children(
+                    commit.parents.iter().map(|p| {
+                        let id = p.clone();
+                        div()
+                            .id(SharedString::from(format!("parent-{p}")))
+                            .font_family(theme::MONO_FONT)
+                            .text_color(rgb(theme::ACCENT))
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            .child(text::short_hash(p))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(DetailEvent::Reveal(id.clone()));
+                            }))
+                    }),
+                ))
+            })
+    }
+
+    fn move_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (name, tip) = if self.below {
+            (IconName::PanelRight, "详情放到右边")
+        } else {
+            (IconName::PanelBottom, "详情放到下面")
+        };
+        div()
+            .id("move-detail")
+            .absolute()
+            .top(px(8.))
+            // 让开滚动条
+            .right(px(14.))
+            .p(px(5.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(rgb(theme::META))
+            .hover(|s| s.bg(rgb(theme::RAISED)).text_color(rgb(theme::FG)))
+            .child(icon(name, 15.))
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(DetailEvent::Move)))
+    }
+
+    #[cfg(test)]
+    pub fn browser(&self) -> Entity<Browser> {
+        self.browser.clone()
+    }
+
+    fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.tab, tab) != tab && tab == Tab::Files {
+            // 从改动里接着看同一个文件的全文
+            let file = self.active.clone();
+            self.browser.update(cx, |b, cx| b.show(file, cx));
+        }
+        cx.notify();
+    }
+
+    fn tabs(&self, cx: &mut Context<Self>) -> Div {
+        let changes = match &self.changes {
+            Changes::Ready(l) => format!("改动 {}", l.data.files.len()),
+            _ => "改动".to_string(),
+        };
+        let tab = |id: &'static str, label: String, tab: Tab, cx: &mut Context<Self>| {
+            let on = self.tab == tab;
+            div()
+                .id(id)
+                .px(px(10.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .map(|d| {
+                    if on {
+                        d.bg(rgb(theme::RAISED)).text_color(rgb(theme::FG))
+                    } else {
+                        d.text_color(rgb(theme::META))
+                            .hover(|s| s.text_color(rgb(theme::FG)))
+                    }
                 })
-                .on_click(cx.listener(move |this, _, _, cx| this.pick(path.clone(), cx)))
-                .into_any_element(),
-        )
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.show_tab(tab, cx)))
+                .test_support()
+        };
+        div()
+            .flex_none()
+            .flex()
+            .gap(px(4.))
+            .px(px(10.))
+            .py(px(5.))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(tab("tab-changes", changes, Tab::Changes, cx))
+            .child(tab("tab-files", "文件树".to_string(), Tab::Files, cx))
     }
 
     fn changes_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -675,39 +659,68 @@ impl DetailView {
             }
             Changes::Ready(_) => {}
         }
-        let tree = div()
-            .relative()
+        let summary_note = match &self.changes {
+            Changes::Ready(l) if l.data.summary_only => Some(format!(
+                "这个提交改了 {} 个文件，太多了，没有一次读出改动，也没有统计增删行数；点开哪个文件就读哪个。",
+                l.data.files.len()
+            )),
+            _ => None,
+        };
+        let list = uniform_list(
+            "file-tree",
+            self.rows.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let rows = this.rows.clone();
+                range
+                    .filter_map(|ix| Some(this.tree_row(ix, rows.get(ix)?, cx)))
+                    .collect::<Vec<_>>()
+            }),
+        );
+        let files = div()
             .size_full()
+            .flex()
+            .flex_col()
+            // 文件数写在标签上
+            .pt(px(4.))
             .child(
-                uniform_list(
-                    "file-tree",
-                    self.rows.len(),
-                    cx.processor(|this, range: Range<usize>, _, cx| {
-                        let rows = this.rows.clone();
-                        range
-                            .filter_map(|ix| Some(this.tree_row(ix, rows.get(ix)?, cx)))
-                            .collect::<Vec<_>>()
-                    }),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list.track_scroll(&self.tree_scroll).size_full())
+                    .vertical_scrollbar(&self.tree_scroll),
+            );
+        let diff = resizable_panel().child(self.pane.clone());
+        let split = if self.stacked {
+            v_resizable("commit-changes-stacked")
+                .with_state(&self.stack)
+                .child(
+                    resizable_panel()
+                        .size(px(140.))
+                        .size_range(px(60.)..px(600.))
+                        .fixed()
+                        .child(files),
                 )
-                .track_scroll(&self.tree_scroll)
-                .size_full(),
-            )
-            .vertical_scrollbar(&self.tree_scroll);
+                .child(diff)
+        } else {
+            h_resizable("commit-changes")
+                .with_state(&self.split)
+                .child(
+                    resizable_panel()
+                        .size(px(FILES_WIDTH))
+                        .size_range(px(160.)..px(900.))
+                        .fixed()
+                        .child(files),
+                )
+                .child(diff)
+        };
         div()
             .flex_1()
             .min_h_0()
-            .child(
-                h_resizable("commit-changes")
-                    .with_state(&self.split)
-                    .child(
-                        resizable_panel()
-                            .size(px(380.))
-                            .size_range(px(160.)..px(900.))
-                            .fixed()
-                            .child(tree),
-                    )
-                    .child(resizable_panel().child(self.pane.clone())),
-            )
+            .flex()
+            .flex_col()
+            .children(summary_note.map(note))
+            .child(div().flex_1().min_h_0().child(split))
             .into_any_element()
     }
 
@@ -719,106 +732,200 @@ impl DetailView {
         }
     }
 
+    /// 这个文件增删几行。大提交没读内容，也就没有：写 +0 会让人以为没改。
+    fn count(&self, path: &str) -> Option<(usize, usize)> {
+        let Changes::Ready(loaded) = &self.changes else {
+            return None;
+        };
+        if loaded.data.summary_only {
+            return None;
+        }
+        let ix = *loaded.index.get(path)?;
+        let counts = loaded.counts.get(ix)?;
+        Some(counts[usize::from(self.prefs.ignore_eol)])
+    }
+
     fn tree_row(&self, ix: usize, row: &TreeRow, cx: &mut Context<Self>) -> AnyElement {
         let path = row.path.clone();
-        let base = div()
-            .id(ix)
-            .h(px(FILE_ROW_HEIGHT))
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .pl(px(6. + row.depth as f32 * 14.))
-            .pr(px(6.))
-            .cursor_pointer();
-        let name = div().min_w_0().truncate().child(row.name.clone());
-        match &row.kind {
-            RowKind::Dir { open } => {
-                let open = *open;
-                base.hover(|s| s.bg(rgb(0x2a2a2a)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(10.))
-                            .text_size(px(9.))
-                            .text_color(rgb(theme::META))
-                            .child(if open { "▼" } else { "▶" }),
-                    )
-                    .child(name.text_color(rgb(0xd9b45b)))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.toggle_dir(path.clone(), open, cx)),
-                    )
-                    .into_any_element()
-            }
-            RowKind::File { status } => {
-                let selected = self.active.as_deref() == Some(row.path.as_str());
-                base.when(selected, |d| d.bg(rgb(0x37414d)))
-                    .when(!selected, |d| d.hover(|s| s.bg(rgb(0x2a2a2a))))
-                    // 折叠箭头的位置留空，同层的名字才对得齐
-                    .child(div().flex_none().w(px(10.)))
-                    .when_some(status.as_deref(), |d, status| {
-                        let (label, color) = status_style(status);
-                        d.child(
-                            div()
-                                .flex_none()
-                                .size(px(13.))
-                                .rounded(px(2.))
-                                .bg(rgb(color))
-                                .text_color(rgb(theme::BG))
-                                .text_size(px(10.))
-                                .line_height(px(13.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_center()
-                                .child(label),
-                        )
-                    })
-                    .child(name)
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick(path.clone(), cx)))
-                    .into_any_element()
-            }
+        let selected = self.active.as_deref() == Some(row.path.as_str());
+        let base = file_row(ix, row, selected);
+        match row.kind {
+            RowKind::Dir { open } => base
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.toggle_dir(path.clone(), open, cx)),
+                )
+                .into_any_element(),
+            RowKind::File { .. } => base
+                .children(
+                    self.count(&row.path)
+                        .map(|(added, deleted)| line_counts(added, deleted)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.pick(path.clone(), cx)))
+                .test_support()
+                .context_menu(self.file_menu(row.path.clone(), cx))
+                .into_any_element(),
         }
+    }
+
+    fn file_menu(
+        &self,
+        path: String,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let this = cx.weak_entity();
+        move |menu, window, cx| {
+            let found = this.update(cx, |this, cx| {
+                // 右键点的和右边显示的是同一个文件，免得对着甲的菜单看着乙的改动
+                this.pick(path.clone(), cx);
+                this.menu_for(&path)
+            });
+            let Ok(Some(shared)) = found else { return menu };
+            let (send, copied) = (this.clone(), path.clone());
+            let menu = shared.fill(menu, window, cx, move |ask, cx| {
+                let _ = send.update(cx, |_, cx| cx.emit(DetailEvent::File(ask)));
+            });
+            menu.item(PopupMenuItem::new("复制路径").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+            }))
+        }
+    }
+
+    fn menu_for(&self, path: &str) -> Option<FileMenu> {
+        let (Changes::Ready(loaded), Some(commit)) = (&self.changes, &self.commit) else {
+            return None;
+        };
+        let file = loaded.data.files.get(*loaded.index.get(path)?)?;
+        Some(FileMenu {
+            path: path.to_string(),
+            history: Some(Ok(target_for_commit(
+                path,
+                &commit.id,
+                file.status == "deleted",
+            ))),
+            tools: Tools::Diff(DiffTarget::Commit {
+                oid: commit.id.clone(),
+                file: path.to_string(),
+                old_file: file.old_path.clone(),
+            }),
+        })
     }
 }
 
+/// 文件树的一行：折叠箭头或状态角标，加名字。右边的行数和点击由各页自己加。
+pub fn file_row(ix: usize, row: &TreeRow, selected: bool) -> Stateful<Div> {
+    let base = div()
+        .id(ix)
+        .h(px(FILE_ROW_HEIGHT))
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .pl(px(8. + row.depth as f32 * 12.))
+        // 让开滚动条
+        .pr(px(14.))
+        .cursor_pointer();
+    let name = div().flex_1().min_w_0().truncate().child(row.name.clone());
+    match &row.kind {
+        RowKind::Dir { open } => {
+            let arrow = if *open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            base.hover(|s| s.bg(rgba(theme::HOVER_BG)))
+                .child(icon(arrow, 11.).text_color(rgb(theme::META)))
+                .child(name.text_color(rgb(theme::META)))
+        }
+        RowKind::File { status } => base
+            .when(selected, |d| d.bg(rgba(theme::SELECTED_BG)))
+            .when(!selected, |d| d.hover(|s| s.bg(rgba(theme::HOVER_BG))))
+            // 折叠箭头的位置留空，同层的名字才对得齐
+            .child(div().flex_none().w(px(10.)))
+            .when_some(status.as_deref(), |d, status| {
+                let (label, color) = status_style(status);
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(px(13.))
+                        .rounded(px(2.))
+                        .bg(rgb(color))
+                        .text_color(rgb(theme::BG))
+                        .text_size(px(10.))
+                        .line_height(px(13.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_center()
+                        .child(label),
+                )
+            })
+            .child(name),
+    }
+}
+
+impl EventEmitter<DetailEvent> for DetailView {}
+
 impl Render for DetailView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let probe = width_probe(cx.weak_entity(), |this: &mut Self, width| {
+            let stacked = width < STACK_BELOW;
+            std::mem::replace(&mut this.stacked, stacked) != stacked
+        });
         let root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(theme::BG));
+            .bg(rgb(theme::BG))
+            .child(probe);
         let Some(commit) = self.commit.clone() else {
-            return root.child(note(if self.gone {
+            let text = if self.gone {
                 "刚才看的提交已经不在图上了（可能被改写，或所在的分支已删除）。点一个提交继续看"
             } else {
                 "点一个提交，查看它的说明和改动"
-            }));
+            };
+            return root
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(px(40.))
+                        .text_color(rgb(theme::META))
+                        .child(text),
+                )
+                .child(self.move_button(cx));
         };
-        let changes_label = match &self.changes {
-            Changes::Ready(l) if !l.data.files.is_empty() => {
-                format!("Changes ({})", l.data.files.len())
-            }
-            _ => "Changes".to_string(),
-        };
-        let page = match self.shown_tab() {
-            Tab::Commit => self.commit_page(&commit, cx),
+        let root = root.child(self.header(&commit, cx));
+        // SVN 节点不是 git 提交，没有树可看
+        if diff_scope(&commit.id).is_none() {
+            return root.child(self.changes_page(cx));
+        }
+        let page = match self.tab {
             Tab::Changes => self.changes_page(cx),
+            Tab::Files => {
+                let stacked = self.stacked;
+                self.browser.update(cx, |b, _| b.stacked = stacked);
+                let page = div().flex_1().min_h_0();
+                page.child(self.browser.clone()).into_any_element()
+            }
         };
-        root.child(
-            div()
-                .flex_none()
-                .flex()
-                .gap(px(2.))
-                .px(px(8.))
-                .border_b_1()
-                .border_color(rgb(theme::BORDER))
-                .child(self.tab_button(Tab::Commit, "Commit".to_string(), cx))
-                .child(self.tab_button(Tab::Changes, changes_label, cx)),
-        )
-        .child(self.header(&commit))
-        .child(page)
+        root.child(self.tabs(cx)).child(page)
     }
+}
+
+/// 增删行数。没有的那边不写。
+pub fn line_counts(added: usize, deleted: usize) -> Div {
+    let part = |sign, n: usize, color| {
+        (n > 0).then(|| div().text_color(rgb(color)).child(format!("{sign}{n}")))
+    };
+    div()
+        .flex_none()
+        .flex()
+        .gap(px(5.))
+        .text_size(px(10.))
+        .children(part("+", added, theme::ADDED))
+        .children(part("−", deleted, theme::DELETED))
 }
 
 pub fn note(message: impl Into<SharedString>) -> AnyElement {
@@ -833,11 +940,11 @@ pub fn note(message: impl Into<SharedString>) -> AnyElement {
 /// 状态角标的字形与配色（`FileTree.tsx` 的 `STATUS_MARK`）。
 pub fn status_style(status: &str) -> (&'static str, u32) {
     match status {
-        "added" => ("+", 0x81c784),
-        "deleted" => ("−", 0xe57373),
-        "renamed" => ("R", 0x64b5f6),
-        "copied" => ("C", 0x64b5f6),
-        "conflicted" => ("!", 0xba68c8),
-        _ => ("M", 0xe5a341),
+        "added" => ("+", theme::ADDED),
+        "deleted" => ("−", theme::DELETED),
+        "renamed" => ("R", theme::MERGED),
+        "copied" => ("C", theme::MERGED),
+        "conflicted" => ("!", theme::ERROR),
+        _ => ("M", theme::WARN),
     }
 }

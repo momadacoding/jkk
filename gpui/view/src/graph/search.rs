@@ -1,0 +1,169 @@
+//! 在图上搜提交：命中的标亮、能跳过去，不拿掉别的行（拿掉就断了父子关系，线没法画）。
+//! 移植自 `src/engine/commitSearch.ts`（测试对应 `tests/vitest/commitSearch.test.ts`）。
+//!
+//! 只搜读进图里的提交，说明也只有标题。SVN 节点不画在这个窗口里，那部分没有移植。
+
+use std::collections::HashMap;
+
+use jkk_core::engine::graph::CommitNode;
+use jkk_core::engine::refs::RefPointer;
+
+use super::owners::WORKDIR_ID;
+
+/// 提交号至少打这么多位才拿去比：再短的话 `add` 会命中一堆提交号。
+const MIN_HASH: usize = 4;
+
+/// 一行能被搜到的内容，与图上的行一一对应。
+pub struct Entry {
+    /// 标题、作者、ref 名，小写，换行隔开：词里没有换行，不会跨着拼出命中
+    text: String,
+    hash: String,
+    /// 改过的文件，小写，换行隔开。还没读到时为空
+    paths: String,
+}
+
+/// 按空白拆词。没有词是「没在搜」，不是「全部命中」。
+pub fn terms(raw: &str) -> Vec<String> {
+    raw.to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// `paths`：提交 → 它改过的文件。
+pub fn index(
+    commits: &[CommitNode],
+    refs: &[RefPointer],
+    paths: &HashMap<String, Vec<String>>,
+) -> Vec<Entry> {
+    let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
+    for r in refs {
+        names.entry(&r.hash).or_default().push(&r.name);
+    }
+    let entry = |c: &CommitNode| {
+        // 工作区那一行不是提交
+        if c.id == WORKDIR_ID {
+            return Entry {
+                text: String::new(),
+                hash: String::new(),
+                paths: String::new(),
+            };
+        }
+        let mut parts = vec![c.message.as_str(), &c.author];
+        parts.extend(names.get(c.id.as_str()).into_iter().flatten());
+        let files = paths.get(&c.id).map(|p| p.join("\n"));
+        Entry {
+            text: parts.join("\n").to_lowercase(),
+            hash: c.id.to_lowercase(),
+            paths: files.unwrap_or_default().to_lowercase(),
+        }
+    };
+    commits.iter().map(entry).collect()
+}
+
+/// 每个词都命中的行，按先后。
+pub fn matches(index: &[Entry], terms: &[String]) -> Vec<usize> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let hit = |e: &Entry, t: &String| {
+        e.text.contains(t.as_str())
+            // 从资源管理器复制来的路径是反斜杠
+            || e.paths.contains(&t.replace('\\', "/"))
+            || (t.len() >= MIN_HASH && e.hash.starts_with(t.as_str()))
+    };
+    let rows = index.iter().enumerate();
+    rows.filter(|(_, e)| terms.iter().all(|t| hit(e, t)))
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
+/// 从 `current` 往下（往上）找下一条命中，到头绕回。
+/// `stay`：自己就是命中时不动。边打字边找时用它，不然每多打一个字就往下跳一条。
+pub fn step(matches: &[usize], current: Option<usize>, back: bool, stay: bool) -> Option<usize> {
+    let found = match current {
+        None => None,
+        Some(c) if stay && matches.contains(&c) => Some(c),
+        Some(c) if back => matches.iter().rev().copied().find(|m| *m < c),
+        Some(c) => matches.iter().copied().find(|m| *m > c),
+    };
+    let edge = if back {
+        matches.last()
+    } else {
+        matches.first()
+    };
+    found.or(edge.copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sidebar::link::tests::{commit, pointer};
+
+    const A: &str = "aaaa111111111111111111111111111111111111";
+    const B: &str = "bbbb222222222222222222222222222222222222";
+
+    fn found(query: &str) -> Vec<usize> {
+        let mut a = commit(A, 2);
+        (a.message, a.author) = ("Fix login redirect".into(), "Bob Smith".into());
+        let mut b = commit(B, 1);
+        (b.message, b.author) = ("加上搜索栏".into(), "Alice".into());
+        let refs = [
+            pointer("refs/heads/feat/search", B, "branch"),
+            pointer("refs/tags/v1.2", A, "tag"),
+        ];
+        let paths = HashMap::from([(
+            A.to_string(),
+            vec!["src/Login.ts".to_string(), "docs/a.md".to_string()],
+        )]);
+        matches(
+            &index(&[commit(WORKDIR_ID, 3), a, b], &refs, &paths),
+            &terms(query),
+        )
+    }
+
+    #[test]
+    fn title_author_refs_and_files_are_searched() {
+        for (query, want) in [
+            ("LOGIN", vec![1]),
+            ("bob", vec![1]),
+            ("feat/search", vec![2]),
+            ("v1.2", vec![1]),
+            ("搜索", vec![2]),
+            ("src\\login.ts", vec![1]),
+            ("redirect a.md", vec![1]),
+            ("a", vec![1, 2]),
+            ("bob 搜索", vec![]),
+            ("  ", vec![]),
+        ] {
+            assert_eq!(found(query), want, "{query}");
+        }
+    }
+
+    #[test]
+    fn nothing_matches_across_two_fields() {
+        assert_eq!(found("redirectbob"), Vec::<usize>::new());
+        assert_eq!(found("login.tsdocs"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_hash_needs_four_letters_from_its_start() {
+        assert_eq!(found("bbbb"), [2]);
+        assert_eq!(found("bbb"), Vec::<usize>::new());
+        assert_eq!(found("2222"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn steps_wrap_around_and_stay_while_typing() {
+        let m = [2, 5, 9];
+        assert_eq!(step(&m, Some(5), false, false), Some(9));
+        assert_eq!(step(&m, Some(9), false, false), Some(2));
+        assert_eq!(step(&m, Some(5), true, false), Some(2));
+        assert_eq!(step(&m, Some(1), true, false), Some(9));
+        assert_eq!(step(&m, Some(5), false, true), Some(5));
+        assert_eq!(step(&m, Some(6), false, true), Some(9));
+        assert_eq!(step(&m, None, false, false), Some(2));
+        assert_eq!(step(&m, None, true, false), Some(9));
+        assert_eq!(step(&[], Some(1), false, false), None);
+    }
+}

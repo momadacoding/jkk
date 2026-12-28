@@ -35,14 +35,14 @@ pub fn entries(commit: &CommitNode, is_head: bool, caps: &Capabilities) -> Vec<E
     use CommitAction::*;
     let id = short(&commit.id);
     [
-        (NewBranch, "New Branch Here…".to_string(), true),
-        (NewTag, "New Tag Here…".to_string(), caps.tags),
-        (Checkout, format!("Checkout {id}…"), true),
+        (NewBranch, "在这里新建分支…".to_string(), true),
+        (NewTag, "在这里新建标签…".to_string(), caps.tags),
+        (Checkout, format!("切换到 {id}…"), true),
         (CherryPick, format!("Cherry Pick {id}…"), caps.cherry_pick),
         (Revert, format!("Revert {id}…"), true),
-        (SavePatch, "Save as Patch…".to_string(), caps.patches),
-        (CopyHash, "Copy Commit Hash".to_string(), true),
-        (CopyInfo, "Copy Commit Info".to_string(), true),
+        (SavePatch, "存为补丁…".to_string(), caps.patches),
+        (CopyHash, "复制提交号".to_string(), true),
+        (CopyInfo, "复制提交信息".to_string(), true),
     ]
     .into_iter()
     .filter(|(_, _, there)| *there)
@@ -60,9 +60,9 @@ pub fn confirm(action: CommitAction, commit: &CommitNode) -> Option<Confirm> {
     let title = commit.message.lines().next().unwrap_or_default();
     let (what, message, ok) = match action {
         CommitAction::Checkout => (
-            "Checkout",
+            "切换到这个提交",
             format!("切换到 {id}？\n{title}\n\nHEAD 会变成游离状态（detached）：之后的新提交不属于任何分支，切走就不容易找回来。"),
-            "Checkout",
+            "切换到这个提交",
         ),
         CommitAction::CherryPick => (
             "Cherry Pick",

@@ -12,6 +12,7 @@ mod file_actions;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -24,6 +25,7 @@ use jkk_core::engine::repo;
 use jkk_core::engine::repo_watch::OwnIndexWrite;
 use jkk_core::error::GitError;
 use jkk_core::vcs::{self, RepoKind};
+use jkk_view::changes::commit::Draft;
 use jkk_view::changes::commit::Facts;
 use jkk_view::changes::confirm::stage_conflicts;
 use jkk_view::changes::selection::{
@@ -34,8 +36,9 @@ use jkk_view::changes::sync::{Landed, Sync, Write};
 use jkk_view::commit::file_tree::{visible_rows, RowKind, TreeRow};
 use jkk_view::diff::prefs::DiffPrefs;
 
-use crate::detail::{note, status_style, FILE_ROW_HEIGHT};
+use crate::detail::{line_counts, note, status_style, FILE_ROW_HEIGHT};
 use crate::diff_pane::{DiffPane, PrefsStore, Shown};
+use crate::icons::icon;
 use crate::prepare::{prepare, Prepared};
 use crate::theme;
 use commit_box::CommitBox;
@@ -82,6 +85,11 @@ struct SectionView {
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
 }
+
+/// 暂存、提交之类没做成。外框要在看不见这一页时替它说。
+pub struct WriteFailed(pub String);
+
+impl EventEmitter<WriteFailed> for LocalChanges {}
 
 pub struct LocalChanges {
     /// 当前仓库，以及读写的先后
@@ -136,7 +144,7 @@ fn read(path: &str) -> Result<Loaded, String> {
     });
     let conflicted = status.unstaged.iter().any(|f| f.status == "conflicted");
     Ok(Loaded {
-        tools: conflicted.then(conflicts::read_tools),
+        tools: conflicted.then(crate::external::read_tools),
         changes: Changes::build(&status),
         // 读不出来就当没读到，暂存前会因此多问一次
         conflicts: read_conflicts(path).ok(),
@@ -227,6 +235,30 @@ impl LocalChanges {
         self.rebuild_rows();
         self.pane.update(cx, |pane, cx| pane.clear(cx));
         self.refresh(cx);
+    }
+
+    /// 对未暂存的第一个文件按 Delete，给测试用。
+    #[cfg(test)]
+    pub fn discard_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let loaded = self.loaded.as_ref();
+        let first = loaded.and_then(|l| l.status.unstaged.first().map(|f| f.path.clone()));
+        let first: Vec<_> = first.into_iter().collect();
+        self.discard(Section::Unstaged, &first, window, cx);
+    }
+
+    #[cfg(test)]
+    pub fn commit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit(window, cx);
+    }
+
+    /// 提交框里还没提交的说明。
+    pub fn draft(&self, cx: &App) -> Draft {
+        self.commit_box.draft(cx)
+    }
+
+    pub fn restore_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_box.fill(draft, window, cx);
+        cx.notify();
     }
 
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -498,6 +530,9 @@ impl LocalChanges {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 // 失败也要重读：git 可能写了一部分
+                if let Err(e) = &result {
+                    cx.emit(WriteFailed(e.message.clone()));
+                }
                 if this.sync.end_write(ticket, result.is_ok()) {
                     this.write_error = result.err().map(|e| e.message);
                     this.refresh(cx);
@@ -584,11 +619,21 @@ impl LocalChanges {
         cx.notify();
     }
 
+    /// 选中的换到另一边：未暂存的暂存，已暂存的取消暂存。没选中时什么都不做。
+    fn move_selected(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(loaded) = &self.loaded else { return };
+        if self.selection.section != Some(section) || self.selection.rows.is_empty() {
+            return;
+        }
+        let paths = loaded.changes.selected_files(&self.selection);
+        self.act(section, paths, window, cx);
+    }
+
     fn section_list(&self, section: Section, cx: &mut Context<Self>) -> AnyElement {
         let view = &self.sections[index(section)];
         let (title, action, name) = match section {
-            Section::Unstaged => ("Unstaged", "Stage", "unstaged"),
-            Section::Staged => ("Staged", "Unstage", "staged"),
+            Section::Unstaged => ("未暂存", "暂存", "unstaged"),
+            Section::Staged => ("已暂存", "取消暂存", "staged"),
         };
         let total = self.loaded.as_ref().map(|l| match section {
             Section::Unstaged => l.status.unstaged.len(),
@@ -599,22 +644,26 @@ impl LocalChanges {
         } else {
             0
         };
-        let scope = if selected > 0 { "Selected" } else { "All" };
+        let label = if selected > 0 {
+            format!("{action}所选")
+        } else {
+            format!("全部{action}")
+        };
         let writing = self.sync.busy();
         let button = div()
             .id(name)
             .flex_none()
-            .px(px(8.))
-            .py(px(1.))
-            .rounded(px(3.))
-            .bg(rgb(0x3a3d41))
-            .child(format!("{action} {scope}"))
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .bg(rgb(theme::RAISED))
+            .child(label)
             .map(|d| {
                 if writing {
                     d.text_color(rgb(theme::META))
                 } else {
                     d.cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x45494e)))
+                        .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let Some(loaded) = &this.loaded else { return };
                             let here = this.selection.section == Some(section)
@@ -630,20 +679,18 @@ impl LocalChanges {
             });
         let header = div()
             .flex_none()
-            .h(px(26.))
+            .h(px(36.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .px(px(8.))
-            .bg(rgb(theme::TOOLBAR_BG))
-            .child(match total {
-                Some(n) => format!("{title} ({n})"),
-                None => title.to_string(),
-            })
+            .pl(px(12.))
+            .pr(px(8.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .children(total.map(|n| div().text_color(rgb(theme::META)).child(n.to_string())))
             .when(self.too_soon == Some(section), |d| {
                 d.child(
                     div()
-                        .text_color(rgb(theme::WORKDIR))
+                        .text_color(rgb(theme::WARN))
                         .child("上一次还没完成，稍后再试"),
                 )
             })
@@ -664,7 +711,10 @@ impl LocalChanges {
             .track_focus(&view.focus)
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let k = &event.keystroke;
-                if k.key == "delete" && !k.modifiers.modified() && !event.is_held {
+                if k.key == "space" && !k.modifiers.modified() && !event.is_held {
+                    cx.stop_propagation();
+                    this.move_selected(section, window, cx);
+                } else if k.key == "delete" && !k.modifiers.modified() && !event.is_held {
                     cx.stop_propagation();
                     this.discard_selected(section, window, cx);
                 } else if k.key == "a"
@@ -697,7 +747,14 @@ impl LocalChanges {
             .flex_col()
             .child(header)
             .child(if total == Some(0) {
-                note("没有文件")
+                div()
+                    .px(px(12.))
+                    .text_color(rgb(theme::META))
+                    .child(match section {
+                        Section::Unstaged => "没有未暂存的改动",
+                        Section::Staged => "把要提交的文件放到这里：双击，或选中后按空格",
+                    })
+                    .into_any_element()
             } else {
                 list.into_any_element()
             })
@@ -717,21 +774,21 @@ impl LocalChanges {
             .flex()
             .items_center()
             .gap(px(4.))
-            .pl(px(6. + row.depth as f32 * 14.))
+            .pl(px(8. + row.depth as f32 * 12.))
             .pr(px(16.))
             .cursor_pointer()
             .map(|d| match mark {
-                Mark::Selected => d.bg(rgb(0x37414d)),
+                Mark::Selected => d.bg(rgba(theme::SELECTED_BG)),
                 // 上层文件夹被选中：动作会连它一起动
-                Mark::Covered => d.bg(rgb(0x2b3138)),
+                Mark::Covered => d.bg(rgba(theme::COVERED_BG)),
                 // 竖条而不是整行底色：它没有被选中，按钮和 Delete 都不会动它
                 Mark::Shown => d
                     .border_l_2()
-                    .border_color(rgb(0x5a9bd5))
-                    .pl(px(4. + row.depth as f32 * 14.))
-                    .bg(rgb(0x2b3138))
-                    .hover(|s| s.bg(rgb(0x2a2a2a))),
-                Mark::None => d.hover(|s| s.bg(rgb(0x2a2a2a))),
+                    .border_color(rgb(theme::ACCENT))
+                    .pl(px(6. + row.depth as f32 * 12.))
+                    .bg(rgba(theme::COVERED_BG))
+                    .hover(|s| s.bg(rgba(theme::HOVER_BG))),
+                Mark::None => d.hover(|s| s.bg(rgba(theme::HOVER_BG))),
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -759,9 +816,15 @@ impl LocalChanges {
                         .id("toggle")
                         .flex_none()
                         .w(px(14.))
-                        .text_size(px(9.))
                         .text_color(rgb(theme::META))
-                        .child(if *open { "▼" } else { "▶" })
+                        .child(icon(
+                            if *open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            },
+                            11.,
+                        ))
                         // 点行是选中，点箭头才是展开收起；连点两下箭头不能变成「双击暂存」
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -769,7 +832,7 @@ impl LocalChanges {
                             this.toggle_dir(section, dir.clone(), cx);
                         })),
                 )
-                .child(name.text_color(rgb(0xd9b45b)))
+                .child(name.text_color(rgb(theme::META)))
             }
             RowKind::File { status } => {
                 let counts = self
@@ -799,9 +862,7 @@ impl LocalChanges {
                             div()
                                 .ml_auto()
                                 .flex_none()
-                                .text_size(px(10.))
-                                .text_color(rgb(theme::META))
-                                .child(format!("+{additions}/-{deletions}")),
+                                .child(line_counts(additions, deletions)),
                         )
                     })
             }
@@ -866,7 +927,7 @@ impl Render for LocalChanges {
                             .px(px(4.))
                             .cursor_pointer()
                             .text_color(rgb(theme::META))
-                            .hover(|s| s.text_color(rgb(0xffffff)))
+                            .hover(|s| s.text_color(rgb(theme::FG)))
                             .child("关闭")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.write_error = None;
@@ -891,10 +952,17 @@ impl Render for LocalChanges {
                     .with_state(&self.split)
                     .child(
                         resizable_panel()
-                            .size(px(380.))
-                            .size_range(px(200.)..px(900.))
+                            .size(px(340.))
+                            .size_range(px(240.)..px(900.))
                             .fixed()
-                            .child(lists),
+                            .child(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().flex_1().min_h_0().child(lists))
+                                    .child(commit),
+                            ),
                     )
                     .child(
                         resizable_panel().child(
@@ -911,7 +979,6 @@ impl Render for LocalChanges {
                     ),
             ),
         )
-        .child(commit)
     }
 }
 

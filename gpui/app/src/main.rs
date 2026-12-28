@@ -1,34 +1,49 @@
 //! jkk 的 GPUI 前端（迁移中：提交图、提交详情、暂存与取消暂存，仓库有变化时自动刷新）。
 //!
-//! 用法：`jkk-gpui [仓库路径]`。不给路径时弹出目录选择框；工具栏「打开…」随时换仓库。
+//! 用法：`jkk-gpui [仓库路径]`。不给路径时弹出目录选择框；标签页右边的「+」再开一个。
 //! 读图走 jkk-core 的 `graph::load`（libgit2，只读），布局走 jkk-view（与 Tauri 版同一套算法）。
 
 // 不弹控制台窗口：与 Tauri 版一致（src-tauri/src/main.rs）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod activity;
 mod ask;
 #[cfg(feature = "scroll-bench")]
 mod bench;
+mod blame;
+mod browse;
 mod changes;
 mod checkout;
+mod commands;
 mod commit_actions;
 mod delete_branch;
 mod delete_worktree;
 mod detail;
 mod diff_pane;
+mod external;
 mod fatal;
+mod file_history;
+mod file_menu;
 mod holders;
+mod icons;
 mod local_changes;
+mod measure;
 mod operation_bar;
 mod ops;
 mod pages;
 mod paint;
+mod palette;
 mod prefs_file;
 mod prepare;
+mod search_bar;
+mod session_file;
+mod settings;
+mod shell;
 mod sidebar;
 #[cfg(test)]
 mod test_repo;
 mod text;
+mod theme;
 mod toolbar;
 
 use std::path::PathBuf;
@@ -36,12 +51,15 @@ use std::rc::Rc;
 
 use ask::OpenMenu;
 use changes::{Changes, Nudge};
-use detail::DetailView;
+use detail::{DetailEvent, DetailView};
 use diff_pane::PrefsStore;
+use file_history::FileHistory;
+use file_menu::FileAsk;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
@@ -55,32 +73,13 @@ use jkk_view::graph::paths::{lane_color, lane_tint};
 use jkk_view::graph::ref_pills::{build_ref_pills, gone_upstream_tooltip};
 use jkk_view::graph::workdir::{is_unborn_head, unborn_graph_hint, GraphState};
 use jkk_view::refs::prs::PrIndex;
+use jkk_view::shell::palette::{scope_entries, Scope};
 use jkk_view::sidebar::rows::{Row, RowKind};
 use jkk_view::sidebar::stash_label::stash_commit;
-use local_changes::LocalChanges;
+use local_changes::{LocalChanges, WriteFailed};
 use ops::{Offer, Running};
 use pages::Page;
 use sidebar::{Sidebar, SidebarEvent};
-
-/// 配色与字体，取自 Tauri 版 `src/styles.css`（深色主题）。
-mod theme {
-    pub const BG: u32 = 0x1e1e1e;
-    pub const FG: u32 = 0xd4d4d4;
-    pub const TOOLBAR_BG: u32 = 0x252526;
-    pub const BORDER: u32 = 0x333333;
-    /// `--selected-bg: rgba(255, 255, 255, 0.1)`
-    pub const HOVER_BG: u32 = 0xffffff1a;
-    /// 选中的提交行，同 `.commit-row.selected` 的 rgba(58, 110, 165, 0.55)
-    pub const SELECTED_ROW_BG: u32 = 0x3a6ea58c;
-    /// 选中的提交行上，作者、hash、日期的字色：原来的灰字在蓝底上看不清
-    pub const SELECTED_ROW_META: u32 = 0xc8d6e8;
-    pub const META: u32 = 0x888888;
-    pub const HASH: u32 = 0x9a9a9a;
-    pub const WORKDIR: u32 = 0xffb74d;
-    pub const ERROR: u32 = 0xf48771;
-    pub const UI_FONT: &str = "Microsoft YaHei UI";
-    pub const MONO_FONT: &str = "Cascadia Mono";
-}
 
 /// 提交行随选中与否变化的颜色。
 struct RowColors {
@@ -96,17 +95,17 @@ struct RowColors {
 fn row_colors(selected: bool) -> RowColors {
     if selected {
         RowColors {
-            bg: Some(theme::SELECTED_ROW_BG),
-            hover_bg: theme::SELECTED_ROW_BG,
-            meta: theme::SELECTED_ROW_META,
-            hash: theme::SELECTED_ROW_META,
+            bg: Some(theme::SELECTED_BG),
+            hover_bg: theme::SELECTED_BG,
+            meta: theme::MID,
+            hash: theme::MID,
         }
     } else {
         RowColors {
             bg: None,
             hover_bg: theme::HOVER_BG,
             meta: theme::META,
-            hash: theme::HASH,
+            hash: theme::META,
         }
     }
 }
@@ -114,9 +113,31 @@ fn row_colors(selected: bool) -> RowColors {
 /// 图那一列最多画这么多条车道，再多的被裁掉（Tauri 版是横向滚动，1b 先不做）。
 const MAX_VISIBLE_LANES: usize = 24;
 
+/// 窗口窄于这个宽度，详情默认放在图的下面。
+const SIDE_BY_SIDE_FROM: f32 = 1100.;
+
+/// 说明右边还画哪几列。列表窄了先省提交号，再省作者：点开就看得到。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Columns {
+    All,
+    AuthorAndDate,
+    Date,
+    /// 只到哪一天
+    Day,
+}
+
+impl Columns {
+    fn fit(width: f32) -> Self {
+        match width {
+            w if w >= 860. => Columns::All,
+            w if w >= 640. => Columns::AuthorAndDate,
+            w if w >= 460. => Columns::Date,
+            _ => Columns::Day,
+        }
+    }
+}
+
 enum Load {
-    /// 还没选仓库
-    Idle,
     Loading,
     Loaded(Rc<GraphModel>),
     Failed(String),
@@ -162,12 +183,34 @@ impl Notice {
     }
 }
 
+/// 要外框来做的事。
+pub enum RepoEvent {
+    /// 在标签页里打开这个目录
+    Open(String),
+    /// 这个目录刚被删掉
+    Deleted(String),
+    /// 切走之后才失败的事，要在别的标签页上也看得到
+    FailedUnseen(String),
+}
+
+impl EventEmitter<RepoEvent> for JkkWindow {}
+
+/// 一个标签页：一个仓库的全部界面。
 struct JkkWindow {
-    repo: Option<PathBuf>,
+    repo: PathBuf,
+    /// 这个标签页正显示着。没显示的不能弹框：框会盖在别的仓库上，点下去动的却是这个
+    shown: bool,
     load: Load,
     scroll: UniformListScrollHandle,
     tz: TimeZone,
     page: Page,
+    /// 正在看哪个文件的历史，只在 `Page::File` 时有
+    history: Option<Entity<FileHistory>>,
+    /// 从哪一页进的文件历史，返回时回到那里
+    history_from: Page,
+    history_split: Entity<ResizableState>,
+    /// diff 的开关，全窗口一份
+    prefs: Entity<PrefsStore>,
     /// 选中的提交。去看工作区的改动时也留着，回到提交图还在
     selected: Option<String>,
     detail: Entity<DetailView>,
@@ -183,6 +226,9 @@ struct JkkWindow {
     /// 还能撤销、还能再试的，各占一行，别的提示冲不掉
     offers: Vec<Offer>,
     op_seq: u64,
+    activity: activity::Activity,
+    commands: Entity<commands::Commands>,
+    search: search_bar::Search,
     /// 点了还没真正开始：在查合并风险，或在算强推会丢什么
     checking: bool,
     auto_fetch: Option<AutoFetchStatus>,
@@ -201,6 +247,12 @@ struct JkkWindow {
     nudge: Option<Nudge>,
     /// 上下分栏的高度；换仓库时也保留
     split: Entity<ResizableState>,
+    /// 左右分栏的宽度
+    side_by_side: Entity<ResizableState>,
+    /// 用户把详情放到了下面还是右边；没选过时跟着窗口宽度走
+    detail_below: Option<bool>,
+    /// 提交列表放得下几列
+    columns: Columns,
     /// 最近一次刷新没成功的原因；图还是之前的
     refresh_error: Option<String>,
     /// 监听出了问题：可能要重新打开才看得到新变化
@@ -212,19 +264,45 @@ struct JkkWindow {
 }
 
 impl JkkWindow {
-    fn new(repo: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        repo: PathBuf,
+        commands: Entity<commands::Commands>,
+        prefs: Entity<PrefsStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&commands, |_, _, cx| cx.notify()).detach();
+        let search = search_bar::Search::new(window, cx);
         // 读不到系统时区时退回 UTC，不让窗口起不来
         let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
-        let prefs = cx.new(|_| PrefsStore::load());
         let detail = cx.new(|cx| DetailView::new(tz.clone(), prefs.clone(), cx));
-        let local = cx.new(|cx| LocalChanges::new(prefs, window, cx));
+        let local = cx.new(|cx| LocalChanges::new(prefs.clone(), window, cx));
+        cx.subscribe(&local, |this: &mut Self, _, ask: &FileAsk, cx| {
+            this.on_file(ask, cx)
+        })
+        .detach();
+        cx.subscribe(&local, |this: &mut Self, _, failed: &WriteFailed, cx| {
+            this.say_if_unseen(&failed.0, cx);
+        })
+        .detach();
         // 工作区那一行和工具栏写着改动数
         cx.observe(&local, |this, _, cx| {
             this.drop_halfway_notice(cx);
             cx.notify();
         })
         .detach();
-        let sidebar = cx.new(|_| Sidebar::new());
+        cx.subscribe_in(&detail, window, |this, _, event, window, cx| match event {
+            DetailEvent::Reveal(id) => this.reveal_or_say(id, "父提交", cx),
+            DetailEvent::File(ask) => this.on_file(ask, cx),
+            DetailEvent::Move => {
+                let below = !this.below(window);
+                this.detail_below = Some(below);
+                prefs_file::save_detail_below(below);
+                cx.notify();
+            }
+        })
+        .detach();
+        let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| {
             this.on_sidebar(event, window, cx);
         })
@@ -233,11 +311,16 @@ impl JkkWindow {
         cx.observe(&sidebar, |this, _, cx| this.drop_stale_selection(cx))
             .detach();
         let mut this = JkkWindow {
-            repo: None,
-            load: Load::Idle,
+            repo: repo.clone(),
+            shown: true,
+            load: Load::Loading,
             scroll: UniformListScrollHandle::new(),
             tz,
             page: Page::Commits,
+            history: None,
+            history_from: Page::Commits,
+            history_split: cx.new(|_| ResizableState::default()),
+            prefs,
             selected: None,
             detail,
             local,
@@ -248,6 +331,9 @@ impl JkkWindow {
             running: Vec::new(),
             offers: Vec::new(),
             op_seq: 0,
+            activity: activity::Activity::default(),
+            commands,
+            search,
             checking: false,
             auto_fetch: None,
             _auto_fetch: None,
@@ -258,41 +344,21 @@ impl JkkWindow {
             follow: None,
             nudge: None,
             split: cx.new(|_| ResizableState::default()),
+            side_by_side: cx.new(|_| ResizableState::default()),
+            detail_below: prefs_file::detail_below(),
+            columns: Columns::All,
             refresh_error: None,
             watch_problem: None,
             #[cfg(feature = "scroll-bench")]
             bench: bench::Bench::from_env(),
             _task: None,
         };
-        match repo {
-            Some(path) => this.start_load(path, window, cx),
-            None => this.prompt_open(window, cx),
-        }
+        this.start_load(repo, window, cx);
         this
     }
 
-    fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("打开仓库".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            // 取消、或平台对话框出错：什么都不做，留在当前仓库
-            let Ok(Ok(Some(mut paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.pop() else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.start_load(path, window, cx);
-            });
-        })
-        .detach();
-    }
-
     fn start_load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.repo = Some(path.clone());
+        self.repo.clone_from(&path);
         self.scroll = UniformListScrollHandle::new();
         self.show_page(Page::Commits, cx);
         self.selected = None;
@@ -315,7 +381,7 @@ impl JkkWindow {
             self.local
                 .update(cx, |local, cx| local.set_repo(None, window, cx));
             self.sidebar
-                .update(cx, |sidebar, cx| sidebar.set_repo(None, cx));
+                .update(cx, |sidebar, cx| sidebar.set_repo(None, window, cx));
             self.load = Load::Failed("仓库路径不是有效的 UTF-8".to_string());
             cx.notify();
             return;
@@ -324,8 +390,9 @@ impl JkkWindow {
         self.local.update(cx, |local, cx| {
             local.set_repo(Some(path.clone()), window, cx);
         });
-        self.sidebar
-            .update(cx, |sidebar, cx| sidebar.set_repo(Some(path.clone()), cx));
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_repo(Some(path.clone()), window, cx);
+        });
         self.load_prs(path.clone(), cx);
         self.watch_remote(path.clone(), cx);
         // 先开监听再读：读的过程中有变化多半会再读一遍。监听要一小会儿才挂好，
@@ -366,6 +433,9 @@ impl JkkWindow {
                         let asked = this.update(cx, |this, cx| {
                             this.local.update(cx, |local, cx| local.refresh(cx));
                             this.sidebar.update(cx, |sidebar, cx| sidebar.refresh(cx));
+                            if let Some(history) = &this.history {
+                                history.update(cx, |history, cx| history.changed(false, cx));
+                            }
                         });
                         if asked.is_err() {
                             return;
@@ -395,6 +465,9 @@ impl JkkWindow {
         };
         self.refresh_error = None;
         if let Load::Loaded(old) = &self.load {
+            if let Some(history) = self.history.as_ref().filter(|_| old.head != model.head) {
+                history.update(cx, |history, cx| history.changed(true, cx));
+            }
             let list = &self.scroll.0.borrow().base_handle;
             let mut offset = list.offset();
             let top = kept_scroll(
@@ -419,6 +492,8 @@ impl JkkWindow {
         self.load = Load::Loaded(model.clone());
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_graph(model, cx));
+        self.refresh_search();
+        self.read_paths(cx);
         self.drop_stale_selection(cx);
         if let Some(head) = self.follow.take() {
             // 还没有：这一份是检出之前开始读的，等下一份
@@ -440,6 +515,31 @@ impl JkkWindow {
             self.detail.update(cx, |detail, cx| detail.deselect(cx));
             self.sidebar.update(cx, |sidebar, cx| sidebar.unlight(cx));
             cx.notify();
+        }
+    }
+
+    /// 切到了这个标签页，或切走了。
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
+        self.sync_local(cx);
+    }
+
+    /// 等了一会儿之后，还能不能弹框。切走了就不弹，在这一页留句话；开着别的框时也不盖上去。
+    fn may_ask(&mut self, what: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.shown {
+            self.notice = Some(Notice::error(format!(
+                "没有{what}：确认之前切到了别的标签页，要的话再点一次"
+            )));
+            cx.notify();
+            return false;
+        }
+        !window.has_active_dialog(cx)
+    }
+
+    /// 切走之后才失败：这一页的提示没人看得到，交给外框说。
+    fn say_if_unseen(&self, text: &str, cx: &mut Context<Self>) {
+        if !self.shown {
+            cx.emit(RepoEvent::FailedUnseen(text.to_string()));
         }
     }
 
@@ -469,7 +569,7 @@ impl JkkWindow {
                 let dir = PathBuf::from(path);
                 // 目录可能已经被手工删掉，登记还在。换过去只会得到一个打不开的窗口
                 if dir.is_dir() {
-                    self.start_load(dir, window, cx);
+                    cx.emit(RepoEvent::Open(path.clone()));
                 } else {
                     self.notice = Some(Notice::error(format!("目录不存在，打不开：{path}")));
                     cx.notify();
@@ -484,7 +584,7 @@ impl JkkWindow {
         self.follow = None;
         if !matches!(
             row.kind,
-            RowKind::Head { .. } | RowKind::Empty | RowKind::Error
+            RowKind::Head { .. } | RowKind::Group | RowKind::Empty | RowKind::Error
         ) {
             self.show_page(Page::Commits, cx);
         }
@@ -494,7 +594,7 @@ impl JkkWindow {
             RowKind::Worktree { head, .. } if is_unborn_head(head) => return,
             RowKind::Worktree { head, .. } => head,
             RowKind::Stash { hash, .. } => return self.show_stash(hash, cx),
-            RowKind::Head { .. } | RowKind::Empty | RowKind::Error => return,
+            RowKind::Head { .. } | RowKind::Group | RowKind::Empty | RowKind::Error => return,
         };
         if !self.reveal(hash, cx) {
             self.notice = Some(Notice::passing(format!(
@@ -546,7 +646,7 @@ impl JkkWindow {
         };
         let (Some(commit), Some(repo)) = (
             model.commits.iter().find(|c| c.id == id),
-            self.repo.as_ref().and_then(|p| p.to_str()),
+            self.repo.to_str(),
         ) else {
             return;
         };
@@ -571,6 +671,48 @@ impl JkkWindow {
             detail.show(repo, commit, branch, stash, cx)
         });
         cx.notify();
+    }
+
+    /// 仓库停在合并、rebase 的半路。
+    fn halfway(&self, cx: &App) -> bool {
+        let state = self.local.read(cx).operation();
+        state.is_some_and(|(state, _)| state != "normal")
+    }
+
+    /// 命令窗口里和这个仓库有关的条目。
+    fn palette_entries(&self, cx: &App) -> Vec<jkk_view::shell::palette::Entry> {
+        let sidebar = self.sidebar.read(cx);
+        let (Load::Loaded(model), Some(caps)) = (&self.load, sidebar.capabilities()) else {
+            return Vec::new();
+        };
+        let head = sidebar.head();
+        scope_entries(&Scope {
+            refs: sidebar.refs(),
+            head: head.as_deref(),
+            worktrees: sidebar.worktrees(),
+            path: self.repo.to_str().unwrap_or_default(),
+            caps,
+            busy: self.checking || self.syncing().is_some(),
+            unborn: model.head.is_none(),
+            commands: &self.commands.read(cx).list,
+        })
+    }
+
+    fn below(&self, window: &Window) -> bool {
+        self.detail_below
+            .unwrap_or_else(|| f32::from(window.viewport_size().width) < SIDE_BY_SIDE_FROM)
+    }
+
+    /// 在图上定位；不在图上就留在原地，说明原因。
+    fn reveal_or_say(&mut self, id: &str, what: &str, cx: &mut Context<Self>) {
+        self.drop_passing_notice(cx);
+        if !self.reveal(id, cx) {
+            self.notice = Some(Notice::passing(format!(
+                "{what} {} 不在图上：图只读最近的一批提交",
+                text::short_hash(id)
+            )));
+            cx.notify();
+        }
     }
 
     /// 能撤销、能再试的，一条一行。
@@ -603,9 +745,9 @@ impl JkkWindow {
                             .flex_none()
                             .px(px(8.))
                             .rounded_sm()
-                            .bg(rgb(0x3a3d41))
+                            .bg(rgb(theme::RAISED))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x45494e)))
+                            .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
                             .child(offer.label())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.start(redo.clone(), cx);
@@ -618,7 +760,7 @@ impl JkkWindow {
                             .px(px(4.))
                             .cursor_pointer()
                             .text_color(rgb(theme::META))
-                            .hover(|s| s.text_color(rgb(0xffffff)))
+                            .hover(|s| s.text_color(rgb(theme::FG)))
                             .child("关闭")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.offers.retain(|o| o.op != gone);
@@ -659,7 +801,7 @@ impl JkkWindow {
                         .px(px(4.))
                         .cursor_pointer()
                         .text_color(rgb(theme::META))
-                        .hover(|s| s.text_color(rgb(0xffffff)))
+                        .hover(|s| s.text_color(rgb(theme::FG)))
                         .child("关闭")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notice = None;
@@ -696,6 +838,7 @@ impl JkkWindow {
             .items_center()
             .gap(px(8.))
             .pl(px(graph_w + 8.))
+            .when(self.search.misses(ix) && !selected, |d| d.opacity(0.35))
             .when_some(colors.bg, |d, bg| d.bg(rgba(bg)))
             .hover(|s| s.bg(rgba(colors.hover_bg)));
         let Some(c) = model.commits.get(ix) else {
@@ -707,7 +850,10 @@ impl JkkWindow {
                 .on_click(cx.listener(|this, _, _, cx| this.go_to(Page::Changes, cx)))
                 .child(
                     div()
-                        .text_color(rgb(theme::WORKDIR))
+                        .text_color(rgb(match self.local.read(cx).count() {
+                            Some(0) => theme::META,
+                            _ => theme::WARN,
+                        }))
                         .child(workdir_label(self.local.read(cx).count())),
                 )
                 .into_any_element();
@@ -732,27 +878,36 @@ impl JkkWindow {
         if model.is_detached_head(ix) {
             pills = pills.child(
                 pill("HEAD".into())
-                    .bg(rgb(0xffffff))
+                    .bg(rgb(theme::FG))
                     .text_color(rgb(theme::BG))
                     .font_weight(FontWeight::BOLD),
             );
         }
+        let head = self.sidebar.read(cx).head();
         for p in build_ref_pills(model.pill_refs(ix)) {
+            let solid = p.kind == "branch" && head.as_deref() == Some(p.label);
             let label = p.label.to_string();
             let el = match p.kind {
-                "branch" => pill(label.into())
-                    .bg(rgba(lane_tint(lane_rgb, 0.22)))
+                // 当前分支的标签是实心的，一眼就找得到
+                "branch" if solid => pill(label.into())
+                    .bg(rgb(lane_rgb))
                     .border_l_4()
                     .border_color(rgb(lane_rgb))
-                    .text_color(rgb(0xf0f4f8)),
+                    .text_color(rgb(theme::BG))
+                    .font_weight(FontWeight::BOLD),
+                "branch" => pill(label.into())
+                    .bg(rgba(lane_tint(lane_rgb, theme::PILL_TINT)))
+                    .border_l_4()
+                    .border_color(rgb(lane_rgb))
+                    .text_color(rgb(theme::FG)),
                 "tag" => pill(label.into())
-                    .bg(rgba(0xc9a22726))
+                    .bg(rgba(theme::TAG_BG))
                     .border_1()
-                    .border_color(rgb(0xc9a227))
-                    .text_color(rgb(0xe3c85a)),
+                    .border_color(rgb(theme::TAG_BORDER))
+                    .text_color(rgb(theme::TAG)),
                 _ => pill(label.into())
-                    .bg(rgb(0x34383c))
-                    .text_color(rgb(0xa8b0b8))
+                    .bg(rgb(theme::RAISED))
+                    .text_color(rgb(theme::MID))
                     .font_weight(FontWeight::NORMAL),
             };
             // \u{FE0E}：按文本字形画，别画成彩色 emoji
@@ -770,7 +925,7 @@ impl JkkWindow {
                 div()
                     .ml(px(5.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(sidebar::pr_color(b.variant)))
+                    .when(!solid, |d| d.text_color(rgb(sidebar::pr_color(b.variant))))
                     .child(b.label.clone())
             }));
             let el = el.when(p.gone_upstream.is_some(), |d| {
@@ -778,18 +933,17 @@ impl JkkWindow {
                     div()
                         .ml(px(5.))
                         .opacity(0.75)
-                        .italic()
                         .text_size(px(10.))
                         .font_weight(FontWeight::NORMAL)
-                        .child("gone"),
+                        .child("上游已删"),
                 )
             });
-            let tips = pr.map(|b| b.tooltip);
-            let tips: Vec<String> = tips
-                .into_iter()
+            // 名字可能缩短了，悬停看全名
+            let tips: Vec<String> = std::iter::once(p.label.to_string())
+                .chain(pr.map(|b| b.tooltip))
                 .chain(p.gone_upstream.map(gone_upstream_tooltip))
                 .collect();
-            let el = if tips.is_empty() || self.menu.is_open() {
+            let el = if self.menu.is_open() {
                 el.into_any_element()
             } else {
                 let tip = SharedString::from(tips.join("\n\n"));
@@ -802,15 +956,35 @@ impl JkkWindow {
             pills = pills.child(el);
         }
 
-        base.when(c.local_only, |d| {
+        let mut date = text::commit_date_text(c, &self.tz);
+        if self.columns == Columns::Day {
+            date = date.split(' ').next().unwrap_or_default().to_string();
+        }
+        let pending = self.sidebar.read(cx).is_pending(&c.id);
+        base.when(pending, |d| {
+            d.child(
+                div()
+                    .id(SharedString::from(format!("pending-{ix}")))
+                    .flex_none()
+                    .mr(px(-3.))
+                    .text_color(rgb(theme::ACCENT))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("↑")
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("还没推送到上游")
+                            .build(window, cx)
+                    }),
+            )
+        })
+        .when(c.local_only, |d| {
             d.child(
                 div()
                     .id(SharedString::from(format!("local-only-{ix}")))
                     .flex_none()
                     .px(px(5.))
                     .rounded(px(3.))
-                    .bg(rgb(0x4a3d16))
-                    .text_color(rgb(0xf0e2b8))
+                    .bg(rgb(theme::WARN_BG))
+                    .text_color(rgb(theme::FG))
                     .text_size(px(10.))
                     .line_height(px(16.))
                     .child("仅本地")
@@ -824,11 +998,12 @@ impl JkkWindow {
         })
         .child(
             div()
-                .flex_shrink(1.)
-                .min_w_0()
+                // 挤的时候说明先让：完整的说明右边就有，分支名只在这儿
+                .flex_shrink(4.)
+                .min_w(px(72.))
                 .truncate()
                 .when(is_head, |d| {
-                    d.font_weight(FontWeight::BOLD).text_color(rgb(0xffffff))
+                    d.font_weight(FontWeight::BOLD).text_color(rgb(theme::FG))
                 })
                 .child(summary),
         )
@@ -842,23 +1017,34 @@ impl JkkWindow {
                 .pr(px(8.))
                 .text_size(px(11.))
                 .text_color(rgb(colors.meta))
-                .child(
-                    div()
-                        .w(px(120.))
-                        .truncate()
-                        .child(SharedString::from(c.author.clone())),
+                .when(
+                    matches!(self.columns, Columns::All | Columns::AuthorAndDate),
+                    |d| {
+                        d.child(
+                            div()
+                                .w(px(120.))
+                                .truncate()
+                                .child(SharedString::from(c.author.clone())),
+                        )
+                    },
                 )
+                .when(self.columns == Columns::All, |d| {
+                    d.child(
+                        div()
+                            .w(px(60.))
+                            .font_family(theme::MONO_FONT)
+                            .text_color(rgb(colors.hash))
+                            .child(SharedString::from(text::short_hash(&c.id))),
+                    )
+                })
                 .child(
                     div()
-                        .w(px(60.))
-                        .font_family(theme::MONO_FONT)
-                        .text_color(rgb(colors.hash))
-                        .child(SharedString::from(text::short_hash(&c.id))),
-                )
-                .child(
-                    div()
-                        .w(px(140.))
-                        .child(SharedString::from(text::commit_date_text(c, &self.tz))),
+                        .w(px(if self.columns == Columns::Day {
+                            72.
+                        } else {
+                            140.
+                        }))
+                        .child(SharedString::from(date)),
                 ),
         )
         .context_menu(self.commit_menu(c.id.clone(), cx))
@@ -888,6 +1074,13 @@ impl JkkWindow {
                 .track_scroll(&self.scroll)
                 .size_full(),
             )
+            .child(measure::width_probe(
+                cx.weak_entity(),
+                |this: &mut Self, width| {
+                    let columns = Columns::fit(width);
+                    std::mem::replace(&mut this.columns, columns) != columns
+                },
+            ))
             .child(
                 canvas(
                     |_, _, _| {},
@@ -909,7 +1102,9 @@ impl JkkWindow {
 
 fn pill(label: SharedString) -> Div {
     div()
-        .flex_none()
+        // 放不下时先缩名字，缩到认不出再让外层切掉
+        .flex_shrink(1.)
+        .min_w(px(44.))
         .flex()
         .items_center()
         .gap_1()
@@ -920,7 +1115,7 @@ fn pill(label: SharedString) -> Div {
         .line_height(px(16.))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
 }
 
 fn centered(message: impl Into<SharedString>, color: u32) -> AnyElement {
@@ -939,53 +1134,58 @@ impl Render for JkkWindow {
         #[cfg(feature = "scroll-bench")]
         self.bench_tick(window, cx);
 
-        let title = match &self.repo {
-            Some(p) => format!(
-                "jkk（GPUI 预览） — {}",
-                p.file_name()
-                    .map(|n| n.to_string_lossy())
-                    .unwrap_or_default()
-            ),
-            None => "jkk（GPUI 预览）".to_string(),
-        };
-        window.set_window_title(&title);
-
         let mut notice = self.notice_bar(cx);
         let body = match &self.load {
-            Load::Idle => centered("点「打开…」选择一个 git 仓库", theme::META),
             Load::Loading => centered("正在读取提交历史…", theme::META),
             Load::Failed(msg) => centered(format!("打不开这个仓库：{msg}"), theme::ERROR),
             Load::Loaded(model) => {
                 let state = GraphState {
-                    path: self.repo.as_ref().and_then(|p| p.to_str()),
+                    path: self.repo.to_str(),
                     loading: false,
                     head_hash: model.head.as_deref().unwrap_or(""),
                     commit_count: model.commits.len(),
                 };
                 let model = model.clone();
                 // v_resizable 的面板是横向 flex，图要自己撑满宽高
-                let graph =
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .child(match unborn_graph_hint(state) {
-                            Some(hint) => centered(hint, theme::META),
-                            None => self.graph(&model, cx),
-                        });
+                let graph = div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.search_bar(cx))
+                    .child(match unborn_graph_hint(state) {
+                        Some(hint) => centered(hint, theme::META),
+                        None => self.graph(&model, cx),
+                    });
                 let main = match self.page {
                     Page::Changes => self.local.clone().into_any_element(),
-                    Page::Commits => v_resizable("main")
-                        .with_state(&self.split)
-                        .child(resizable_panel().child(graph))
-                        .child(
-                            resizable_panel()
-                                .size(px(380.))
-                                .size_range(px(120.)..px(1600.))
-                                .fixed()
-                                .child(self.detail.clone()),
-                        )
+                    Page::File => div()
+                        .size_full()
+                        .children(self.history.clone())
                         .into_any_element(),
+                    Page::Commits => {
+                        let below = self.below(window);
+                        self.detail.update(cx, |detail, _| detail.below = below);
+                        let graph = resizable_panel()
+                            .size_range(px(320.)..Pixels::MAX)
+                            .child(graph);
+                        let detail = resizable_panel().child(self.detail.clone());
+                        if below {
+                            let detail = detail.size(px(420.)).size_range(px(160.)..px(1600.));
+                            v_resizable("main")
+                                .with_state(&self.split)
+                                .child(graph.size_range(px(80.)..Pixels::MAX))
+                                .child(detail.fixed())
+                                .into_any_element()
+                        } else {
+                            // 一半给图，一半给改动。侧边栏先减掉
+                            let half = (f32::from(window.viewport_size().width) - 260.) * 0.54;
+                            h_resizable("main-side")
+                                .with_state(&self.side_by_side)
+                                .child(graph)
+                                .child(detail.size(px(half)).size_range(px(360.)..Pixels::MAX))
+                                .into_any_element()
+                        }
+                    }
                 };
                 div()
                     .flex_1()
@@ -1031,6 +1231,7 @@ impl Render for JkkWindow {
         };
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1041,18 +1242,35 @@ impl Render for JkkWindow {
             .child(self.toolbar(cx))
             .children(notice)
             .child(body)
+            .child(self.status_bar(cx))
+            .children(self.activity_panel(cx))
     }
 }
 
 fn main() {
+    // 相对路径存进会话的话，下次从别的目录启动，打开的就是另一个仓库
     let repo = std::env::args_os().nth(1).map(PathBuf::from);
-    application().with_assets(assets::Assets).run(move |cx| {
+    let repo = repo.map(|p| std::path::absolute(&p).unwrap_or(p));
+    application().with_assets(icons::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
-        // 配色写死深色（与 Tauri 版一致），控件的主题也要跟着固定，不随系统变
+        // 只有深色一套（`theme.rs`），控件的主题也要跟着固定，不随系统变
         Theme::change(ThemeMode::Dark, None, cx);
         Theme::update(cx, |t| {
             t.colors.background = rgb(theme::BG).into();
             t.colors.foreground = rgb(theme::FG).into();
+            t.colors.input = rgb(theme::BORDER).into();
+            t.colors.ring = rgb(theme::ACCENT).into();
+            t.colors.border = rgb(theme::BORDER).into();
+            t.colors.popover = rgb(theme::RAISED).into();
+            t.colors.popover_foreground = rgb(theme::FG).into();
+            t.colors.accent = rgb(theme::RAISED_HOVER).into();
+            t.colors.accent_foreground = rgb(theme::FG).into();
+            t.colors.primary = rgb(theme::ACCENT).into();
+            t.colors.primary_foreground = rgb(theme::ON_ACCENT).into();
+            t.colors.button_primary = rgb(theme::ACCENT).into();
+            t.colors.button_primary_hover = rgb(theme::ACCENT_HOVER).into();
+            t.colors.button_primary_active = rgb(theme::ACCENT).into();
+            t.colors.button_primary_foreground = rgb(theme::ON_ACCENT).into();
             t.mono_font_family = theme::MONO_FONT.into();
             t.mono_font_size = px(12.);
             // 常显：滚动时才出现的话，被截断的长说明看不出下面还有内容
@@ -1070,7 +1288,7 @@ fn main() {
             ..Default::default()
         };
         let opening = open_window(options, cx, move |window, cx| {
-            cx.new(|cx| JkkWindow::new(repo, window, cx))
+            cx.new(|cx| shell::Shell::new(repo, window, cx))
         });
         cx.spawn(async move |_| {
             if let Err(e) = opening.await {

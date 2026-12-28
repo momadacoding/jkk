@@ -19,7 +19,7 @@ use jkk_view::changes::commit::{
     commit_gate, enter_action, refuse_kind, Draft, Drafts, EnterAction, Field, Gate,
 };
 
-use super::{Loaded, LocalChanges};
+use super::{Loaded, LocalChanges, WriteFailed};
 use crate::theme;
 
 pub(super) struct CommitBox {
@@ -36,11 +36,11 @@ pub(super) struct CommitBox {
 
 impl CommitBox {
     pub(super) fn new(window: &mut Window, cx: &mut Context<LocalChanges>) -> Self {
-        let subject = cx.new(|cx| InputState::new(window, cx).placeholder("Commit subject"));
+        let subject = cx.new(|cx| InputState::new(window, cx).placeholder("提交说明"));
         let description = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(2)
-                .placeholder("Description")
+                .placeholder("补充说明（可不填）")
         });
         cx.subscribe_in(&subject, window, |this, _, event, window, cx| {
             this.commit_input(Field::Subject, event, window, cx);
@@ -60,7 +60,7 @@ impl CommitBox {
         }
     }
 
-    fn draft(&self, cx: &App) -> Draft {
+    pub(super) fn draft(&self, cx: &App) -> Draft {
         Draft {
             subject: self.subject.read(cx).value().to_string(),
             description: self.description.read(cx).value().to_string(),
@@ -68,7 +68,12 @@ impl CommitBox {
         }
     }
 
-    fn fill(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<LocalChanges>) {
+    pub(super) fn fill(
+        &mut self,
+        draft: Draft,
+        window: &mut Window,
+        cx: &mut Context<LocalChanges>,
+    ) {
         self.amend = draft.amend;
         self.subject
             .update(cx, |s, cx| s.set_value(draft.subject, window, cx));
@@ -161,7 +166,7 @@ impl LocalChanges {
         }
     }
 
-    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_commit(cx) {
             return;
         }
@@ -186,6 +191,9 @@ impl LocalChanges {
                 let boxed = &mut this.commit_box;
                 if let Some(i) = boxed.committing.iter().position(|r| *r == repo) {
                     boxed.committing.remove(i);
+                }
+                if let Err(e) = &result {
+                    cx.emit(WriteFailed(format!("没有提交：{}", e.message)));
                 }
                 let here = this.sync.end_write(ticket, result.is_ok());
                 // 没提交上的，写好的说明留着
@@ -237,68 +245,48 @@ impl LocalChanges {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .p(px(6.))
+            .gap(px(8.))
+            .p(px(10.))
             .border_t_1()
             .border_color(rgb(theme::BORDER))
             .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                Input::new(&self.commit_box.subject)
-                                    .small()
-                                    .text_size(px(12.)),
-                            )
-                            .child(
-                                Textarea::new(&self.commit_box.description)
-                                    .small()
-                                    .text_size(px(12.)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(130.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(
-                                Button::new("commit")
-                                    .label(label)
-                                    .primary()
-                                    .small()
-                                    .disabled(!self.can_commit(cx))
-                                    .tooltip("Ctrl+Enter")
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.commit(window, cx)),
-                                    ),
-                            )
-                            .child(
-                                Checkbox::new("amend")
-                                    .label("Amend")
-                                    .small()
-                                    .text_size(px(12.))
-                                    .checked(amend)
-                                    // 已经勾着的仍可取消：勾完才切到没有提交的分支
-                                    .disabled(!has_head && !amend)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.commit_box.amend = *checked;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                Input::new(&self.commit_box.subject)
+                    .small()
+                    .text_size(px(12.)),
+            )
+            .child(
+                Textarea::new(&self.commit_box.description)
+                    .small()
+                    .text_size(px(12.)),
+            )
+            .child(
+                Checkbox::new("amend")
+                    .label("修改上一个提交")
+                    .small()
+                    .text_size(px(12.))
+                    .checked(amend)
+                    // 已经勾着的仍可取消：勾完才切到没有提交的分支
+                    .disabled(!has_head && !amend)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.commit_box.amend = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("commit")
+                    .label(label)
+                    .primary()
+                    .w_full()
+                    .disabled(!self.can_commit(cx))
+                    .tooltip("Ctrl+Enter")
+                    .on_click(cx.listener(|this, _, window, cx| this.commit(window, cx))),
             )
             .child(
                 div()
-                    .min_h(px(16.))
+                    // 栏窄时会折成两行。一直占着两行，按钮才不会上下跳
+                    .min_h(px(32.))
+                    .text_size(px(11.))
+                    .line_height(px(16.))
                     .text_color(rgb(theme::META))
                     .child(hint),
             )

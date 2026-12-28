@@ -54,7 +54,7 @@ fn finished_by_commit(state: &str) -> Option<(&'static str, &'static str)> {
 
 pub fn commit_gate(facts: Facts, amend: bool) -> Gate {
     let finishing = finished_by_commit(facts.state);
-    let label = finishing.map_or("Commit", |(_, label)| label).to_string();
+    let label = finishing.map_or("提交", |(_, label)| label).to_string();
     let no_amend = match facts.state {
         "cherry-pick-sequence" => Some("cherry-pick"),
         "revert-sequence" => Some("revert"),
@@ -68,21 +68,21 @@ pub fn commit_gate(facts: Facts, amend: bool) -> Gate {
             facts.conflicts
         ))
     } else if amend && !facts.has_head {
-        Some("还没有提交，没有可以 Amend 的提交，取消勾选后再提交".to_string())
+        Some("还没有提交，没有可以修改的提交，取消勾选后再提交".to_string())
     } else {
         no_amend
             .filter(|_| amend)
-            .map(|name| format!("{name} 进行中不能 Amend，取消勾选后再提交"))
+            .map(|name| format!("{name} 进行中不能修改上一个提交，取消勾选后再提交"))
     };
     let note = match finishing {
         Some((name, _)) if facts.staged == 0 && blocked.is_none() => Some(if name == "merge" {
-            "Staged 为空也可以提交：合并提交记下的是「这两条历史已经合到一起」。".to_string()
+            "已暂存为空也可以提交：合并提交记下的是「这两条历史已经合到一起」。".to_string()
         } else {
             format!("结果与当前 HEAD 相同，提交会记一个没有改动的 {name} 提交。")
         }),
         // 只提示不拦：列表不显示类型变化，`rebase -r` 的合并也允许为空，数出 0 不等于没东西可提交
         None if facts.staged == 0 && !amend && blocked.is_none() => {
-            Some("Staged 里没有文件，先暂存要提交的改动".to_string())
+            Some("已暂存里没有文件，先暂存要提交的改动".to_string())
         }
         _ => None,
     };
@@ -223,7 +223,7 @@ mod tests {
             commit_gate(facts("merge", 0, 0), false),
             open(
                 "提交合并",
-                Some("Staged 为空也可以提交：合并提交记下的是「这两条历史已经合到一起」。")
+                Some("已暂存为空也可以提交：合并提交记下的是「这两条历史已经合到一起」。")
             )
         );
         assert_eq!(
@@ -241,7 +241,7 @@ mod tests {
         for state in ["rebase", "cherry-pick-sequence", "revert-sequence"] {
             assert_eq!(
                 commit_gate(facts(state, 0, 1), false),
-                open("Commit", None),
+                open("提交", None),
                 "{state}"
             );
         }
@@ -252,15 +252,12 @@ mod tests {
         for state in ["normal", "rebase", "am", "cherry-pick-sequence"] {
             assert_eq!(
                 commit_gate(facts(state, 0, 0), false),
-                open("Commit", Some("Staged 里没有文件，先暂存要提交的改动")),
+                open("提交", Some("已暂存里没有文件，先暂存要提交的改动")),
                 "{state}"
             );
         }
         // 只改上一个提交的说明
-        assert_eq!(
-            commit_gate(facts("normal", 0, 0), true),
-            open("Commit", None)
-        );
+        assert_eq!(commit_gate(facts("normal", 0, 0), true), open("提交", None));
     }
 
     #[test]
@@ -273,7 +270,7 @@ mod tests {
         ] {
             assert_eq!(
                 blocked(facts(state, 0, 1), true),
-                Some(format!("{name} 进行中不能 Amend，取消勾选后再提交"))
+                Some(format!("{name} 进行中不能修改上一个提交，取消勾选后再提交"))
             );
         }
         // 停在 edit 上改提交正是 rebase 的用法
@@ -284,7 +281,7 @@ mod tests {
         };
         assert_eq!(
             blocked(unborn, true).as_deref(),
-            Some("还没有提交，没有可以 Amend 的提交，取消勾选后再提交")
+            Some("还没有提交，没有可以修改的提交，取消勾选后再提交")
         );
         assert_eq!(blocked(unborn, false), None, "首次提交照常");
     }

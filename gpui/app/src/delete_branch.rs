@@ -101,6 +101,7 @@ pub struct DeleteBranch {
     prs: Rc<PrIndex>,
     local: Entity<LocalChanges>,
     nudge: Option<Nudge>,
+    deleted: OnDeleted,
     shown: Option<Shown>,
     error: Option<String>,
     done: Vec<Step>,
@@ -117,6 +118,9 @@ pub struct DeleteBranch {
     dialog: Option<DialogId>,
 }
 
+/// 删掉了哪个 worktree 目录。
+type OnDeleted = Rc<dyn Fn(String, &mut App)>;
+
 /// 框要用到的、窗口手里的东西。
 pub struct Setup {
     pub path: String,
@@ -124,6 +128,8 @@ pub struct Setup {
     pub prs: Rc<PrIndex>,
     pub local: Entity<LocalChanges>,
     pub nudge: Option<Nudge>,
+    /// 连带删掉了这个 worktree，开着它的标签页要关
+    pub deleted: OnDeleted,
 }
 
 /// 打开删除 `name` 的框。
@@ -135,6 +141,7 @@ pub fn open(name: String, setup: Setup, window: &mut Window, cx: &mut App) {
         prs: setup.prs,
         local: setup.local,
         nudge: setup.nudge,
+        deleted: setup.deleted,
         shown: None,
         error: None,
         done: Vec::new(),
@@ -152,7 +159,7 @@ pub fn open(name: String, setup: Setup, window: &mut Window, cx: &mut App) {
         let busy = view.clone();
         dialog
             .width(px(560.))
-            .title("Delete Branch")
+            .title("删除分支")
             .overlay_closable(false)
             .close_button(false)
             // Enter 不执行：要删必须去按那个按钮
@@ -304,6 +311,12 @@ impl DeleteBranch {
                 if let Some(nudge) = &this.nudge {
                     nudge.changed();
                 }
+                // 后面删远程分支还可能失败，worktree 删掉了就先说
+                let tree = targets.worktree.clone();
+                if let Some(tree) = tree.filter(|_| done.contains(&Step::Worktree)) {
+                    let deleted = this.deleted.clone();
+                    cx.defer(move |cx| deleted(tree, cx));
+                }
                 this.done.extend(done);
                 match result {
                     Ok(()) => {
@@ -432,7 +445,7 @@ impl Render for DeleteBranch {
         let label = if targets.force_worktree {
             "仍要删除"
         } else {
-            "Delete"
+            "删除"
         };
         div()
             .flex()

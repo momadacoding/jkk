@@ -2,16 +2,14 @@
 //!
 //! 工具退出后不替用户暂存：回来看过结果再 Stage。退出码只用来报故障。
 
-use std::future::poll_fn;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Poll, Waker};
+use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jkk_core::engine::conflicts::{
     read_conflicts, resolve_delete_modify, resolve_take_side, ConflictInfo, Side,
 };
-use jkk_core::engine::external_launch::{exit_event, ExternalToolExited};
+use jkk_core::engine::external_launch::exit_event;
 use jkk_core::engine::external_merge::open_external_merge;
 use jkk_core::engine::external_tools_config::{self, ExternalToolsConfig};
 use jkk_core::engine::repo;
@@ -20,13 +18,14 @@ use jkk_view::changes::conflict::{
     can_merge, confirm_delete, confirm_take, conflict_view, side_label, ConflictAction,
     ConflictView,
 };
-use jkk_view::changes::merge_tool::{exit_problem, merge_tools};
+use jkk_view::changes::merge_tool::{exit_problem, tools_for, Job};
 use jkk_view::changes::selection::{self, is_dir_row, row_path, Click, Section};
 use jkk_view::changes::sync::same_repo;
 
 use super::file_actions::Action;
 use super::{index, LocalChanges};
-use crate::{prefs_file, theme};
+use crate::external::{config_path, Exit};
+use crate::theme;
 
 /// 整个文件的解决办法，做完立即暂存。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,45 +97,8 @@ pub(super) enum Pick {
     MergeWith(String),
 }
 
-/// 读合并工具的配置。没有这个文件时引擎会写一份默认的，同正式版。
-pub(super) fn read_tools() -> Result<ExternalToolsConfig, String> {
-    let path = prefs_file::external_tools().ok_or("找不到配置目录")?;
-    external_tools_config::load_from(&path).map_err(|e| e.message)
-}
-
-/// 工具退出时，它的线程把结果放进来，叫醒界面。
-#[derive(Default)]
-struct Exit(Mutex<(Option<ExternalToolExited>, Option<Waker>)>);
-
-impl Exit {
-    fn put(&self, exit: ExternalToolExited) {
-        let waker = {
-            let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            slot.0 = Some(exit);
-            slot.1.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    async fn wait(&self) -> ExternalToolExited {
-        poll_fn(|cx| {
-            let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            match slot.0.take() {
-                Some(exit) => Poll::Ready(exit),
-                None => {
-                    slot.1 = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            }
-        })
-        .await
-    }
-}
-
 impl LocalChanges {
-    fn is_conflicted(&self, file: &str) -> bool {
+    pub(super) fn is_conflicted(&self, file: &str) -> bool {
         self.loaded.as_ref().is_some_and(|l| {
             l.status
                 .unstaged
@@ -156,7 +118,7 @@ impl LocalChanges {
 
     /// 这个文件按规则该用的合并工具：（id，名字）。
     fn merge_tool(&self, file: &str) -> Option<(String, String)> {
-        let tool = merge_tools(self.tools()?, file).0?;
+        let tool = tools_for(self.tools()?, file, Job::Merge).0?;
         Some((tool.id.clone(), tool.label.clone()))
     }
 
@@ -328,7 +290,7 @@ impl LocalChanges {
         };
         let mut picks = Vec::new();
         if let Some(tools) = self.tools().filter(|_| can_merge(info)) {
-            let (first, others) = merge_tools(tools, file);
+            let (first, others) = tools_for(tools, file, Job::Merge);
             // 无冲突标记的文件按钮里没有合并，菜单里仍然给：想重来一遍时用
             for tool in first.into_iter().chain(others) {
                 let text = format!("在 {} 中解决", tool.label);
@@ -386,11 +348,11 @@ impl LocalChanges {
                     .child(text)
                     .map(|d| {
                         if off {
-                            return d.bg(rgb(0x2d2f31)).text_color(rgb(theme::META));
+                            return d.bg(rgb(theme::RAISED_OFF)).text_color(rgb(theme::META));
                         }
-                        d.bg(rgb(0x3a3d41))
+                        d.bg(rgb(theme::RAISED))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x45494e)))
+                            .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
                             .when(action == ConflictAction::Delete, |d| {
                                 d.text_color(rgb(theme::ERROR))
                             })
@@ -432,7 +394,7 @@ impl LocalChanges {
                                 .truncate()
                                 .font_weight(FontWeight::BOLD),
                         )
-                        .child(line(view.heading, theme::WORKDIR))
+                        .child(line(view.heading, theme::WARN))
                         .when(!view.body.is_empty(), |d| {
                             d.child(line(view.body, theme::FG))
                         })
@@ -451,8 +413,7 @@ impl LocalChanges {
 
 /// 在后台线程调用。每次都重读配置：改完不用重开窗口。
 fn launch(repo: &str, tool_id: &str, file: &str, exit: Arc<Exit>) -> Result<(), GitError> {
-    let path = prefs_file::external_tools()
-        .ok_or_else(|| GitError::new("external_tools_config", "找不到配置目录"))?;
+    let path = config_path()?;
     let cfg = external_tools_config::load_from(&path)?;
     let tool = external_tools_config::find_tool(&cfg, tool_id)?.clone();
     let (worktree, name) = (repo.to_string(), file.to_string());

@@ -11,7 +11,7 @@ pub fn is_unborn_head(oid: &str) -> bool {
 
 /// 空仓库的提示。第一句先说现状，第二句说怎么做。
 pub const UNBORN_GRAPH_HINT: &str =
-    "还没有提交。到左侧 Local Changes 暂存文件并提交，图上就会出现第一个提交。";
+    "还没有提交。到左侧「本地改动」暂存文件并提交，图上就会出现第一个提交。";
 
 /// `unborn_graph_hint` 的输入：当前打开的仓库状态。
 #[derive(Debug, Clone, Copy)]

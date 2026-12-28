@@ -5,7 +5,6 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use jkk_core::engine::graph::CommitNode;
 use jkk_core::engine::merge_drivers::check_merge_drivers;
@@ -25,11 +24,11 @@ use crate::delete_worktree;
 use crate::ops::Op;
 use crate::sidebar::Ask;
 use crate::text::{commit_info, short_hash};
-use crate::{JkkWindow, Load, Notice};
+use crate::{JkkWindow, Load, Notice, RepoEvent};
 
 impl JkkWindow {
     pub fn repo_path(&self) -> Option<String> {
-        self.repo.as_ref()?.to_str().map(str::to_string)
+        self.repo.to_str().map(str::to_string)
     }
 
     /// 徽章用的 PR。要连一次网，读不到就不画，不打扰。
@@ -99,10 +98,10 @@ impl JkkWindow {
                     .as_ref()
                     .map_or("当前位置".to_string(), |b| format!(" {b} "));
                 let prompt = Prompt {
-                    title: "New branch".to_string(),
+                    title: "新建分支".to_string(),
                     message: format!("从{place}新建分支，不切换过去："),
                     value: String::new(),
-                    ok: "Create",
+                    ok: "新建",
                     check: None,
                 };
                 // 写全名：有同名 tag 时，短名可能从 tag 开
@@ -115,10 +114,10 @@ impl JkkWindow {
             }
             Ask::Rename(old) => {
                 let prompt = Prompt {
-                    title: "Rename branch".to_string(),
+                    title: "分支改名".to_string(),
                     message: format!("把分支 {old} 改名为："),
                     value: old.clone(),
-                    ok: "Rename",
+                    ok: "改名",
                     check: None,
                 };
                 let op = move |new: String| {
@@ -134,12 +133,12 @@ impl JkkWindow {
                     .spawn(async move { branch::prefetch_remote_default_for_ref(&path, &asked) })
                     .detach();
                 let confirm = Confirm {
-                    title: "Delete remote branch".to_string(),
+                    title: "删除远程分支".to_string(),
                     message: format!("从远程仓库删除分支 {name}？"),
                     warning: Some(
                         "远程分支是共享的，别人下次 fetch --prune 之后也会少这一条。".to_string(),
                     ),
-                    ok: "Delete",
+                    ok: "删除",
                 };
                 self.ask_first(confirm, Op::DeleteRemote(name), window, cx);
             }
@@ -153,16 +152,17 @@ impl JkkWindow {
                 };
                 let now = SystemTime::now().duration_since(UNIX_EPOCH);
                 let prompt = Prompt {
-                    title: "New worktree".to_string(),
+                    title: "新建工作区".to_string(),
                     message: format!("在主仓库的 .worktrees 下新建，同时{from}："),
                     value: name::default_name(now.map_or(0, |d| d.as_millis())),
-                    ok: "Create",
+                    ok: "新建",
                     check: Some(Rc::new(move |n| name::problem(n, &taken, &branches))),
                 };
                 self.ask_name(prompt, |name| Some(Op::NewWorktree(name)), window, cx);
             }
             Ask::DeleteWorktree { name, worktree } => {
                 let (this, opened) = (cx.weak_entity(), self.opened);
+                let gone = worktree.clone();
                 let done = move |deleted: DeletedWorktree, cx: &mut App| {
                     let _ = this.update(cx, |this, cx| {
                         if this.opened == opened {
@@ -176,6 +176,8 @@ impl JkkWindow {
                             this.notice = Some(Notice::done(text));
                             cx.notify();
                         }
+                        // 开着它的标签页没有目录可看了
+                        cx.emit(RepoEvent::Deleted(gone.clone()));
                     });
                 };
                 let setup = delete_worktree::Setup {
@@ -192,7 +194,12 @@ impl JkkWindow {
                 let Some(caps) = self.sidebar.read(cx).capabilities() else {
                     return;
                 };
+                let this = cx.weak_entity();
+                let deleted = move |tree: String, cx: &mut App| {
+                    let _ = this.update(cx, |_, cx| cx.emit(RepoEvent::Deleted(tree)));
+                };
                 let setup = delete_branch::Setup {
+                    deleted: Rc::new(deleted),
                     path,
                     capabilities: caps,
                     prs: self.prs.clone(),
@@ -270,10 +277,10 @@ impl JkkWindow {
             }
             CommitAction::NewBranch => {
                 let prompt = Prompt {
-                    title: "New branch".to_string(),
+                    title: "新建分支".to_string(),
                     message: format!("在 {short} 上新建分支，不切换过去："),
                     value: String::new(),
-                    ok: "Create",
+                    ok: "新建",
                     check: None,
                 };
                 let op = move |name| {
@@ -284,10 +291,10 @@ impl JkkWindow {
             }
             CommitAction::NewTag => {
                 let prompt = Prompt {
-                    title: "New tag".to_string(),
-                    message: format!("在 {short} 上新建 tag："),
+                    title: "新建标签".to_string(),
+                    message: format!("在 {short} 上新建标签："),
                     value: String::new(),
-                    ok: "Create",
+                    ok: "新建",
                     check: None,
                 };
                 let op = move |name| {
@@ -340,7 +347,7 @@ impl JkkWindow {
                 cx.notify();
                 match risk {
                     None => this.start(op, cx),
-                    Some(_) if window.has_active_dialog(cx) => {}
+                    Some(_) if !this.may_ask(&op.what(), window, cx) => {}
                     Some(risk) => this.ask_first(risk, op, window, cx),
                 }
             });
@@ -365,7 +372,7 @@ impl JkkWindow {
             let risk = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // 等的时候换了仓库，或开了别的框：不盖上去
-                if this.opened != opened || window.has_active_dialog(cx) {
+                if this.opened != opened || !this.may_ask(&op.what(), window, cx) {
                     return;
                 }
                 if let Some(risk) = risk {

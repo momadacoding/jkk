@@ -363,15 +363,15 @@ fn tool_button(tool: Tool, store: &Entity<PrefsStore>) -> AnyElement {
         .py(px(1.))
         .rounded(px(3.))
         .map(|d| match (tool.next.is_some(), tool.on) {
-            (false, _) => d.text_color(rgb(0x5a5a5a)),
-            (_, true) => d.bg(rgb(0x37414d)).text_color(rgb(0xffffff)),
-            (_, false) => d.text_color(rgb(0xaaaaaa)),
+            (false, _) => d.text_color(rgb(theme::DISABLED)),
+            (_, true) => d.bg(rgba(theme::SELECTED_BG)).text_color(rgb(theme::FG)),
+            (_, false) => d.text_color(rgb(theme::MID)),
         })
         .child(tool.label)
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .when_some(tool.next, |d, next| {
             d.cursor_pointer()
-                .when(!tool.on, |d| d.hover(|s| s.bg(rgb(0x2a2a2a))))
+                .when(!tool.on, |d| d.hover(|s| s.bg(rgba(theme::HOVER_BG))))
                 .on_click(move |_, _, cx| store.update(cx, |store, cx| store.set(next, cx)))
         })
         .into_any_element()

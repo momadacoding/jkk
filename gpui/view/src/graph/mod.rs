@@ -7,7 +7,9 @@ pub mod layout;
 pub mod model;
 pub mod owners;
 pub mod paths;
+pub mod pending;
 pub mod ref_pills;
+pub mod search;
 pub mod workdir;
 
 use jkk_core::engine::graph::CommitNode;

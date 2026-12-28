@@ -2,29 +2,37 @@
 //!
 //! refs 用读图时那一份，其余的自己读。这里只管显示和点了什么，动作交给主窗口。
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use jkk_core::engine::refs::RefPointer;
 use jkk_core::engine::stash::{self, StashEntry};
-use jkk_core::engine::{repo, svn_follow, worktree};
+use jkk_core::engine::{repo, svn_follow, upstream, worktree};
 use jkk_core::vcs::{self, Capabilities, RepoKind};
 use jkk_view::changes::sync::{Landed, Sync};
 use jkk_view::graph::model::GraphModel;
-use jkk_view::graph::ref_pills::gone_upstream_tooltip;
+use jkk_view::graph::paths::lane_color;
+use jkk_view::graph::pending::not_in;
+use jkk_view::graph::ref_pills::{gone_upstream_tooltip, short_ref_name};
 use jkk_view::refs::prs::{Badge, PrIndex, Variant};
 use jkk_view::sidebar::rows::{self, is_open, lit_keys, Fold, Folds, Info, Row, RowKind};
 
 use crate::ask::OpenMenu;
 use crate::checkout::Target;
+use crate::icons::icon;
 use crate::ops::{Op, StashRef};
 use crate::theme;
 
-const LINE: f32 = 24.;
+const LINE: f32 = 26.;
 
 pub enum SidebarEvent {
     /// 单击：在图上定位，或看 stash 的内容。不动仓库
@@ -35,7 +43,7 @@ pub enum SidebarEvent {
     Merge(Op),
     /// 要先填名字，或先确认
     Ask(Ask),
-    /// 在这个窗口打开那个 worktree
+    /// 在标签页里打开那个 worktree
     OpenWorktree(String),
 }
 
@@ -61,6 +69,12 @@ pub struct Sidebar {
     graph: Option<Rc<GraphModel>>,
     /// 用户点过的收起与展开。换仓库也留着
     folds: Folds,
+    /// 筛选框。换仓库时清空：留着的话，新仓库像是少了分支
+    filter: Entity<InputState>,
+    /// 分支最新那个提交所在车道的颜色：侧边栏和图上的线认得出是同一条
+    colors: HashMap<String, u32>,
+    /// 当前分支还没推到上游的提交
+    pending: HashSet<String>,
     rows: Vec<Rc<Row>>,
     /// 亮着的行
     lit: Vec<String>,
@@ -94,18 +108,32 @@ pub(crate) fn read(path: &str) -> Result<Info, String> {
         } else {
             Vec::new()
         },
+        // 只用来标出还没推的提交，读不出来就不标
+        upstream: upstream::read(path).ok().and_then(|u| u.upstream),
         capabilities,
     })
 }
 
 impl Sidebar {
-    pub fn new() -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选分支、标签"));
+        cx.subscribe(&filter, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.last_click = None;
+                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                this.rebuild(cx);
+            }
+        })
+        .detach();
         Sidebar {
             sync: Sync::default(),
             info: None,
             read_error: None,
             graph: None,
             folds: Folds::new(),
+            filter,
+            colors: HashMap::new(),
+            pending: HashSet::new(),
             rows: Vec::new(),
             lit: Vec::new(),
             last_click: None,
@@ -115,11 +143,15 @@ impl Sidebar {
         }
     }
 
-    pub fn set_repo(&mut self, repo: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_repo(&mut self, repo: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter
+            .update(cx, |filter, cx| filter.set_value("", window, cx));
         self.sync.open(repo);
         self.info = None;
         self.read_error = None;
         self.graph = None;
+        self.colors.clear();
+        self.pending.clear();
         self.lit.clear();
         self.last_click = None;
         self.prs = Rc::default();
@@ -130,6 +162,12 @@ impl Sidebar {
 
     /// 图读回来了：分支和 tag 用它的。
     pub fn set_graph(&mut self, graph: Rc<GraphModel>, cx: &mut Context<Self>) {
+        let tips: HashSet<&str> = graph.refs.iter().map(|r| r.hash.as_str()).collect();
+        let lanes = graph.commits.iter().zip(&graph.rows);
+        self.colors = lanes
+            .filter(|(c, _)| tips.contains(c.id.as_str()))
+            .map(|(c, row)| (c.id.clone(), lane_color(row.lane)))
+            .collect();
         self.graph = Some(graph);
         self.rebuild(cx);
     }
@@ -183,12 +221,26 @@ impl Sidebar {
         self.info.as_ref()?.head.clone()
     }
 
+    /// 当前分支的 ref；游离 HEAD、还没读到时为 None。
+    pub fn current(&self) -> Option<&RefPointer> {
+        let found = self.info.as_ref().zip(self.graph.as_ref());
+        found.and_then(|(info, g)| rows::current_branch(info, &g.refs))
+    }
+
     /// 当前分支领先、落后上游几个。
     pub fn ahead_behind(&self) -> (usize, usize) {
-        let found = self.info.as_ref().zip(self.graph.as_ref());
-        found
-            .and_then(|(info, g)| rows::current_branch(info, &g.refs))
+        self.current()
             .map_or((0, 0), |r| (r.ahead.unwrap_or(0), r.behind.unwrap_or(0)))
+    }
+
+    /// 在当前分支上、还没推到上游。
+    pub fn is_pending(&self, id: &str) -> bool {
+        self.pending.contains(id)
+    }
+
+    /// 这个提交在图上的颜色。只有分支、标签指着的提交查得到。
+    pub fn color_at(&self, hash: &str) -> Option<u32> {
+        self.colors.get(hash).copied()
     }
 
     /// 已有的 worktree 目录名、本地分支名：新建 worktree 时不能重。
@@ -202,6 +254,15 @@ impl Sidebar {
                 .map(str::to_string)
                 .collect(),
         )
+    }
+
+    pub fn refs(&self) -> &[RefPointer] {
+        self.graph.as_ref().map_or(&[], |g| &g.refs)
+    }
+
+    pub fn worktrees(&self) -> &[worktree::Worktree] {
+        let trees = self.info.as_ref().and_then(|i| i.worktrees.as_ref().ok());
+        trees.map_or(&[], Vec::as_slice)
     }
 
     pub fn stash(&self, hash: &str) -> Option<&StashEntry> {
@@ -231,9 +292,26 @@ impl Sidebar {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         cx.notify();
+        self.pending = match (&self.info, &self.graph) {
+            (Some(info), Some(g)) => {
+                let ours = rows::current_branch(info, &g.refs);
+                // 上游在图上才算得出：太旧的上游没有读进来
+                let theirs = info.upstream.as_ref();
+                let theirs = theirs.and_then(|up| {
+                    let same =
+                        |r: &&RefPointer| r.kind == "remote" && short_ref_name(&r.name) == up;
+                    g.refs.iter().find(same)
+                });
+                ours.zip(theirs)
+                    .map(|(ours, theirs)| not_in(&g.commits, &ours.hash, &theirs.hash))
+                    .unwrap_or_default()
+            }
+            _ => HashSet::new(),
+        };
+        let filter = self.filter.read(cx).value();
         self.rows = match (&self.info, &self.graph, self.sync.repo()) {
             (Some(info), Some(g), Some(repo)) => {
-                rows::build(info, &g.refs, &g.commits, repo, &self.folds)
+                rows::build(info, &g.refs, &g.commits, repo, &self.folds, &filter)
                     .into_iter()
                     .map(Rc::new)
                     .collect()
@@ -256,6 +334,10 @@ impl Sidebar {
     fn row_clicked(&mut self, row: &Rc<Row>, event: &ClickEvent, cx: &mut Context<Self>) {
         if let RowKind::Head { fold, .. } = row.kind {
             self.last_click = None;
+            // 筛选时分区总是展开的，点了也看不出变化
+            if !self.filter.read(cx).value().trim().is_empty() {
+                return;
+            }
             return self.toggle(fold, cx);
         }
         let twice = event.click_count() == 2 && self.last_click.as_ref() == Some(&row.key);
@@ -283,61 +365,72 @@ impl Sidebar {
         let base = div()
             // 用 key 认行：按下到松开之间刷新了，也不会点到新来的那一行
             .id(SharedString::from(row.key.clone()))
-            .h(px(LINE))
-            .w_full()
+            .size_full()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .pr(px(16.));
+            .gap(px(8.))
+            .pr(px(10.))
+            .rounded(px(6.))
+            .text_color(rgb(theme::MID));
+        // 高亮不顶到两边。右边多让一点，滚动条不压着数字
+        let line = |el: AnyElement| {
+            let line = div().h(px(LINE)).w_full().pl(px(8.)).pr(px(14.));
+            line.child(el).into_any_element()
+        };
         let base = match &row.kind {
             RowKind::Empty => {
                 let text = div().text_color(rgb(theme::META)).child(row.label.clone());
-                return Some(base.pl(px(26.)).child(text).into_any_element());
+                return Some(line(base.pl(px(24.)).child(text).into_any_element()));
+            }
+            RowKind::Group => {
+                let el = base
+                    .pl(px(10.))
+                    .text_color(rgb(theme::META))
+                    .child(icon(IconName::Folder, 13.))
+                    .child(div().min_w_0().truncate().child(row.label.clone()));
+                return Some(line(el.into_any_element()));
             }
             RowKind::Error => {
                 let text = row.label.clone();
                 let el = base
-                    .pl(px(26.))
+                    .pl(px(24.))
                     .text_color(rgb(theme::ERROR))
                     .child(div().min_w_0().truncate().child(text.clone()))
                     .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx));
-                return Some(el.into_any_element());
+                return Some(line(el.into_any_element()));
             }
             _ => base.cursor_pointer().on_click(cx.listener({
                 let row = row.clone();
                 move |this, event, _, cx| this.row_clicked(&row, event, cx)
             })),
         };
-        let name = div().min_w_0().truncate().child(row.label.clone());
+        let name = div().min_w_0().truncate().child(row.shown().to_string());
         if let RowKind::Head { fold, count, open } = row.kind {
-            let group = matches!(fold, Fold::Local | Fold::Remote);
             let count = count.map(|n| n.to_string());
-            return Some(
-                base.pl(px(if group { 14. } else { 6. }))
-                    .when(!group, |d| {
-                        d.bg(rgb(theme::TOOLBAR_BG))
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .hover(|s| s.bg(rgb(0x2a2d2e)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(12.))
-                            .text_size(px(9.))
-                            .text_color(rgb(theme::META))
-                            .child(if open { "▼" } else { "▶" }),
-                    )
+            let arrow = if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            return Some(line(
+                base.pl(px(4.))
+                    .gap(px(6.))
+                    .text_color(rgb(theme::META))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(|s| s.text_color(rgb(theme::FG)))
+                    .child(icon(arrow, 12.))
                     .child(name)
-                    .children(count.map(small))
+                    .children(count.map(|n| small(n, false).font_weight(FontWeight::NORMAL)))
                     .when_some(create(fold), |d, (id, tip, ask)| {
                         d.child(
                             div()
                                 .id(id)
                                 .ml_auto()
-                                .px(px(6.))
-                                .text_color(rgb(theme::META))
-                                .hover(|s| s.text_color(rgb(0xffffff)))
-                                .child("+")
+                                .p(px(4.))
+                                .mr(px(-6.))
+                                .rounded(px(5.))
+                                .hover(|s| s.bg(rgba(theme::HOVER_BG)))
+                                .child(icon(IconName::Plus, 13.))
                                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     // 不拦的话，这一下还会把分区收起来
@@ -348,14 +441,33 @@ impl Sidebar {
                         )
                     })
                     .into_any_element(),
-            );
+            ));
         }
         let lit = self.lit.contains(&row.key);
         let current = matches!(
             row.kind,
             RowKind::Branch { current: true, .. } | RowKind::Worktree { current: true, .. }
         );
-        let grouped = matches!(row.kind, RowKind::Branch { .. } | RowKind::Remote { .. });
+        let dot = |hash: &str| {
+            let color = rgb(self.color_at(hash).unwrap_or(theme::DISABLED));
+            // 当前分支是空心的大圈，和图上的 HEAD 一样
+            let d = div()
+                .size(px(if current { 12. } else { 8. }))
+                .rounded_full();
+            let d = if current {
+                d.border_3().border_color(color)
+            } else {
+                d.bg(color)
+            };
+            d.into_any_element()
+        };
+        let mark = match &row.kind {
+            RowKind::Branch { hash, .. } => dot(hash),
+            RowKind::Tag { .. } => icon(IconName::Tag, 13.).into_any_element(),
+            RowKind::Worktree { .. } => icon(IconName::FolderTree, 13.).into_any_element(),
+            RowKind::Stash { .. } => icon(IconName::Archive, 13.).into_any_element(),
+            _ => icon(IconName::GitBranch, 13.).into_any_element(),
+        };
         let pr = match &row.kind {
             RowKind::Branch { hash, .. } => self.prs.badge(&row.key, hash),
             _ => None,
@@ -367,37 +479,39 @@ impl Sidebar {
         }
         let tip = SharedString::from(tip);
         let el = base
-            .pl(px(if grouped { 22. } else { 14. }))
+            .pl(px(if row.folded > 0 { 24. } else { 8. }))
             .map(|d| {
                 if lit {
-                    d.bg(rgb(0x37414d))
+                    d.bg(rgba(theme::SELECTED_BG)).text_color(rgb(theme::FG))
                 } else {
-                    d.hover(|s| s.bg(rgb(0x2a2a2a)))
+                    d.hover(|s| s.bg(rgba(theme::HOVER_BG)))
                 }
             })
             .child(
                 div()
                     .flex_none()
-                    .w(px(8.))
-                    .text_size(px(8.))
-                    .text_color(rgb(0x81c784))
-                    .when(current, |d| d.child("●")),
+                    .w(px(14.))
+                    .flex()
+                    .justify_center()
+                    .text_color(rgb(if lit { theme::MID } else { theme::META }))
+                    .child(mark),
             )
-            .when_some(stash_index(&row), |d, ix| d.child(small(ix)))
+            .when_some(stash_index(&row), |d, ix| d.child(small(ix, lit)))
             .child(name.when(current, |d| {
-                d.font_weight(FontWeight::BOLD).text_color(rgb(0xffffff))
+                d.font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::FG))
             }))
-            .children(pr.as_ref().map(pr_badge))
-            .children(badges(&row))
+            .children(pr.as_ref().map(|pr| pr_badge(pr, lit)))
+            .children(badges(&row, lit))
             .when(!self.menu.is_open(), |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             });
         let items = menu_items(&row);
         if items.is_empty() {
-            return Some(el.into_any_element());
+            return Some(line(el.into_any_element()));
         }
         let menu = self.menu(items, cx);
-        Some(el.context_menu(menu).into_any_element())
+        Some(line(el.context_menu(menu).into_any_element()))
     }
 
     fn menu_opened(&mut self, menu: &Entity<PopupMenu>, cx: &mut Context<Self>) {
@@ -493,45 +607,41 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
             current, baseline, ..
         } => vec![
             item(
-                &format!("Checkout {name}"),
+                &format!("切换到 {name}"),
                 *current,
                 checkout(Target::Branch(name.clone())),
             ),
             // 基线改了名或没了，SVN 那边的对照全部失效
-            item("Rename…", *baseline, Action::Ask(Ask::Rename(name.clone()))),
+            item("改名…", *baseline, Action::Ask(Ask::Rename(name.clone()))),
             item(
-                "New branch from here…",
+                "从这里新建分支…",
                 false,
                 Action::Ask(Ask::NewBranch(Some(name.clone()))),
             ),
             item(
-                "Delete…",
+                "删除…",
                 *current || *baseline,
                 Action::Ask(Ask::Delete(name.clone())),
             ),
-            item("Copy branch name", false, Action::Copy(name)),
+            item("复制分支名", false, Action::Copy(name)),
         ],
         RowKind::Remote { .. } => vec![
             item(
-                "Checkout as local branch",
+                "检出为本地分支",
                 false,
                 checkout(Target::Remote(name.clone())),
             ),
-            item("Copy branch name", false, Action::Copy(name.clone())),
-            item(
-                "Delete remote branch…",
-                false,
-                Action::Ask(Ask::DeleteRemote(name)),
-            ),
+            item("复制分支名", false, Action::Copy(name.clone())),
+            item("删除远程分支…", false, Action::Ask(Ask::DeleteRemote(name))),
         ],
         RowKind::Tag { .. } => vec![
             item(
-                &format!("Checkout {name}"),
+                &format!("切换到 {name}"),
                 false,
                 checkout(Target::Tag(name.clone())),
             ),
-            item("Push Tag", false, Action::Do(Op::PushTag(name.clone()))),
-            item("Copy tag name", false, Action::Copy(name)),
+            item("推送标签", false, Action::Do(Op::PushTag(name.clone()))),
+            item("复制标签名", false, Action::Copy(name)),
         ],
         RowKind::Worktree {
             path,
@@ -539,11 +649,11 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
             main,
             ..
         } => vec![
-            item("Open in this window", *current, Action::Open(path.clone())),
-            item("Copy path", false, Action::Copy(path.clone())),
+            item("在标签页打开", *current, Action::Open(path.clone())),
+            item("复制路径", false, Action::Copy(path.clone())),
             // 正开着的目录搬不走
             item(
-                "Delete…",
+                "删除…",
                 *current || *main,
                 Action::Ask(Ask::DeleteWorktree {
                     name,
@@ -558,10 +668,18 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
                 message: message.clone(),
             };
             vec![
-                item("Apply", false, Action::Merge(Op::StashApply(stash.clone()))),
-                item("Pop", false, Action::Merge(Op::StashPop(stash.clone()))),
+                item(
+                    "取回，保留这条",
+                    false,
+                    Action::Merge(Op::StashApply(stash.clone())),
+                ),
+                item(
+                    "取回并删除这条",
+                    false,
+                    Action::Merge(Op::StashPop(stash.clone())),
+                ),
                 // 不确认：删完的提示条上能撤销
-                item("Drop", false, Action::Do(Op::StashDrop(stash))),
+                item("删除（可撤销）", false, Action::Do(Op::StashDrop(stash))),
             ]
         }
         _ => Vec::new(),
@@ -617,40 +735,45 @@ fn tooltip(row: &Row) -> String {
         RowKind::Remote { .. } => format!("{name}\n单击定位 · 右键检出为本地分支"),
         RowKind::Tag { .. } => format!("{name}\n单击定位 · 双击检出（游离 HEAD）· 右键更多操作"),
         RowKind::Worktree { path, .. } => {
-            format!("{path}\n单击定位到它的 HEAD · 双击在这个窗口打开 · 右键更多操作")
+            format!("{path}\n单击定位到它的 HEAD · 双击在标签页打开 · 右键更多操作")
         }
         RowKind::Stash { message, .. } => {
             format!("{message}\n单击查看内容 · 右键更多操作")
         }
-        RowKind::Head { .. } | RowKind::Empty | RowKind::Error => name.clone(),
+        RowKind::Head { .. } | RowKind::Group | RowKind::Empty | RowKind::Error => name.clone(),
     }
 }
 
-fn small(text: impl Into<SharedString>) -> Div {
+/// 辅助的小字。`lit`：这一行选中着，字要亮一档才清楚。
+fn small(text: impl Into<SharedString>, lit: bool) -> Div {
     div()
         .flex_none()
-        .text_size(px(10.))
-        .text_color(rgb(theme::META))
+        .text_size(px(11.))
+        .text_color(rgb(if lit { theme::MID } else { theme::META }))
         .child(text.into())
 }
 
-/// PR 编号的字色，取自 Tauri 版 `.ref-pill-pr`：在 12 种车道色上都够清楚。
+/// PR 编号的字色。它也画在带车道色的分支标签上，`theme.rs` 的测试逐色核对过对比度。
 pub fn pr_color(variant: Variant) -> u32 {
     match variant {
-        Variant::Open => 0x9ae8a4,
-        Variant::Draft => 0xd0d8e0,
-        _ => 0xe2d0fc,
+        Variant::Open => theme::ADDED,
+        Variant::Draft => theme::FG,
+        _ => theme::MERGED,
     }
 }
 
-fn pr_badge(badge: &Badge) -> Div {
-    small(badge.label.clone())
+fn pr_badge(badge: &Badge, lit: bool) -> Div {
+    small(badge.label.clone(), lit)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(pr_color(badge.variant)))
 }
 
 /// 名字右边的小标记。
-fn badges(row: &Row) -> Vec<Div> {
+fn badges(row: &Row, lit: bool) -> Vec<Div> {
+    let count = |text: String| {
+        let text = small(text, lit).text_color(rgb(theme::ACCENT));
+        text.font_weight(FontWeight::SEMIBOLD)
+    };
     let mut out = Vec::new();
     match &row.kind {
         RowKind::Branch {
@@ -662,25 +785,25 @@ fn badges(row: &Row) -> Vec<Div> {
             ..
         } => {
             if *baseline {
-                out.push(small("基线"));
+                out.push(small("基线", lit));
             }
             if *stale {
-                out.push(small("落后基线").text_color(rgb(theme::WORKDIR)));
+                out.push(small("落后基线", lit).text_color(rgb(theme::WARN)));
             }
             if *behind > 0 {
-                out.push(small(format!("↓ {behind}")));
+                out.push(count(format!("↓{behind}")));
             }
             if *ahead > 0 {
-                out.push(small(format!("↑ {ahead}")));
+                out.push(count(format!("↑{ahead}")));
             }
             if gone.is_some() {
-                out.push(small("gone").italic());
+                out.push(small("上游已删", lit));
             }
         }
         RowKind::Worktree { branch, .. } if !branch.is_empty() => {
             // 分支名可能很长，和目录名一起让出空间
             out.push(
-                small(branch.clone())
+                small(branch.clone(), lit)
                     .flex_shrink(1.)
                     .min_w(px(40.))
                     .truncate(),
@@ -709,7 +832,16 @@ impl Render for Sidebar {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(theme::BG))
+            .bg(rgb(theme::RAIL))
+            .child(
+                div().flex_none().px(px(8.)).pt(px(6.)).pb(px(4.)).child(
+                    Input::new(&self.filter)
+                        .small()
+                        .text_size(px(12.))
+                        .cleanable(true)
+                        .prefix(icon(IconName::Search, 13.).text_color(rgb(theme::META))),
+                ),
+            )
             .children(error)
             .child(
                 div()
