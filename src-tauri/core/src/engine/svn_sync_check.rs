@@ -8,7 +8,7 @@
 //! 本地的、便宜的检查在前，走网络的 `svn status -u` 放在最后：断网时用户先看到
 //! 的应当是「你在 detached HEAD 上」这种能自己修的问题，而不是一条网络错误。
 
-use crate::engine::git_cli::run_git_code;
+use crate::engine::git_cli::{run_git, run_git_code};
 use crate::engine::svn_baseline::git_dir;
 use crate::engine::svn_cli::{run_svn, with_scan_cache};
 use crate::engine::svn_config::{read_config, BASELINE_BRANCH};
@@ -678,4 +678,55 @@ pub(crate) fn list_paths(paths: &[String]) -> String {
         s.push(format!("  …还有 {} 条", paths.len() - 20));
     }
     s.join("\n")
+}
+
+pub(crate) struct LocalBranch {
+    pub name: String,
+    pub oid: String,
+    pub upstream: bool,
+}
+
+pub(crate) fn local_branches(repo: &str) -> Result<Vec<LocalBranch>> {
+    crate::engine::git_read::or_cli(
+        "列本地分支",
+        || {
+            Ok(crate::engine::git_read::local_branches(repo)?
+                .into_iter()
+                .map(|(name, oid, upstream)| LocalBranch {
+                    name,
+                    oid,
+                    upstream,
+                })
+                .collect())
+        },
+        || local_branches_by_cli(repo),
+    )
+}
+
+fn local_branches_by_cli(repo: &str) -> Result<Vec<LocalBranch>> {
+    let out = run_git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(upstream)",
+            "refs/heads/",
+        ],
+    )?;
+    let mut list = Vec::new();
+    for line in out.lines() {
+        // ref 名不能含空格；没有 upstream 时第三列是空串
+        let mut f = line.split(' ');
+        let (Some(name), Some(oid)) = (f.next(), f.next()) else {
+            continue;
+        };
+        let Some(name) = name.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        list.push(LocalBranch {
+            name: name.to_string(),
+            oid: oid.to_string(),
+            upstream: f.next().is_some_and(|u| !u.is_empty()),
+        });
+    }
+    Ok(list)
 }

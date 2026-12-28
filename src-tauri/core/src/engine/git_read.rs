@@ -58,7 +58,7 @@ pub fn resolve(repo: &str, spec: &str) -> Result<Option<String>> {
 /// reflog 只记到秒：记在第 S 秒的移动发生在 `[S, S+1)` 里，只有 `(S+1) * 1000 <= t_ms` 才确定早于这一刻，
 /// 同一秒的不算。往旧了取只会少认几个提交，方向是保守的。
 ///
-/// 用途见 `svn_follow::reflog_sources`：返回的 commit 在这一刻之前就存在，它的祖先也都是。
+/// 用途见 `svn_attribution::reflog_sources`：返回的 commit 在这一刻之前就存在，它的祖先也都是。
 ///
 /// reflog 记的是提交者时间，`GIT_COMMITTER_DATE`、`rebase --committer-date-is-author-date` 能把它改成
 /// 过去的时刻：这一刻之后的移动可能带着更早的时刻，按时刻取就把它当成了「之前」（独立 review）。所以选中的

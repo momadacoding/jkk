@@ -37,6 +37,7 @@ pub mod reveal;
 pub mod session;
 pub mod stash;
 pub mod svn_attributes;
+mod svn_attribution;
 pub mod svn_base_blobs;
 pub mod svn_baseline;
 pub mod svn_basemap;
