@@ -289,3 +289,32 @@ fn log_targets_dedupes_working_copies_that_share_a_url() {
     sorted.dedup();
     assert_eq!(sorted.len(), targets.len(), "有重复 target：{targets:?}");
 }
+
+#[test]
+fn asking_who_changed_a_file_gives_up_on_a_silent_server() {
+    // 服务器接了连接却不应答：跟进要在时限内放弃，不能一直卡着
+    let fx = svn_repo_three_revisions();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("svn://{}/Code/A.cs", l.local_addr().unwrap());
+    let started = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wc = fx.wc_str();
+    std::thread::spawn(move || {
+        let _ = tx.send(svn_log::changed_only_by_others(
+            &wc,
+            &url,
+            (1, b""),
+            2,
+            "me",
+        ));
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(40))
+        .expect("应当在时限内放弃");
+    assert_eq!(
+        got.unwrap_err().code,
+        "svn_timeout",
+        "{:?}",
+        started.elapsed()
+    );
+}

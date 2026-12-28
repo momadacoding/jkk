@@ -14,16 +14,17 @@
 
 use crate::engine::svn_baseline::TempFile;
 use crate::engine::svn_cli::{run_svn, run_svn_code};
+use crate::engine::svn_wc::WcIdentity;
 use crate::engine::svn_xml::parse_info;
 use crate::error::{GitError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 服务器 HEAD revision。`<root>@HEAD` 的 peg 写法顺带避开 URL 里含 `@` 的歧义。
+/// 服务器 HEAD revision。
 ///
 /// 连不上服务器报 `svn_server_unreachable`。交付侧要的是另一个错误码和文案，
 /// 走 [`server_head_rev_with`]。
-pub fn server_head_rev(repo: &str, repos_root: &str) -> Result<u64> {
-    server_head_rev_with(repo, repos_root, |raw| {
+pub fn server_head_rev(repo: &str, units: &[WcIdentity]) -> Result<u64> {
+    server_head_rev_with(repo, units, |raw| {
         GitError::new(
             "svn_server_unreachable",
             format!("问服务器当前 revision 失败了。svn 原话：{raw}"),
@@ -32,16 +33,48 @@ pub fn server_head_rev(repo: &str, repos_root: &str) -> Result<u64> {
 }
 
 /// 同 [`server_head_rev`]，`svn info` 跑不成时用 `on_fail(svn 原话)` 造错误。
+///
+/// 逐个单元用它自己的 URL 问，都不行再问 Repository Root：账号常常只有自己那几个目录的读权限，
+/// 问根会被拒（E175013），而 HEAD 是整个仓库的，问哪个 URL 都一样。调用方保证单元同属一个仓库。
+/// 报的是第一个单元的错：最后那次问根被拒，说不清真正的原因。
 pub(crate) fn server_head_rev_with(
     repo: &str,
-    repos_root: &str,
+    units: &[WcIdentity],
     on_fail: impl FnOnce(&str) -> GitError,
 ) -> Result<u64> {
     fault::hit(fault::Point::ServerHead)?;
-    let target = format!("{repos_root}@HEAD");
-    let xml = run_svn(repo, &["info", "--xml", "--non-interactive", &target])
-        .map_err(|e| on_fail(e.message.trim()))?;
-    let e = parse_info(&xml)?
+    let mut urls: Vec<&str> = Vec::new();
+    for u in units
+        .iter()
+        .map(|u| &u.url)
+        .chain(units.first().map(|u| &u.repos_root))
+    {
+        let u = u.trim_end_matches('/');
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    let mut first_err: Option<String> = None;
+    for url in urls {
+        // peg 写法顺带避开 URL 里含 `@` 的歧义
+        let target = format!("{url}@HEAD");
+        match run_svn(repo, &["info", "--xml", "--non-interactive", &target]) {
+            Ok(xml) => return head_of(&xml),
+            Err(e) => {
+                let next = only_this_url(&e.message);
+                first_err.get_or_insert(e.message);
+                if !next {
+                    break;
+                }
+            }
+        }
+    }
+    let raw = first_err.unwrap_or_else(|| "没有可以问的工作副本".to_string());
+    Err(on_fail(raw.trim()))
+}
+
+fn head_of(xml: &str) -> Result<u64> {
+    let e = parse_info(xml)?
         .into_iter()
         .next()
         .ok_or_else(|| GitError::new("svn_xml", "svn info 没有返回任何 entry"))?;
@@ -51,6 +84,17 @@ pub(crate) fn server_head_rev_with(
             format!("svn info 给了一个负的 revision：{}", e.revision),
         )
     })
+}
+
+/// 错误是不是只关这一个 URL：没有权限（E175013、E170001、E220004），或者它在 HEAD 上已经没有了。
+/// 别的错误（多半是连不上）换 URL 也一样，不再试：每次都要等到超时。
+fn only_this_url(stderr: &str) -> bool {
+    const CODES: [&str; 7] = [
+        "E175013", "E170001", "E220004", "E170000", "E160013", "W170000", "W160013",
+    ];
+    error_codes(stderr)
+        .iter()
+        .any(|c| CODES.contains(&c.as_str()))
 }
 
 /// 逐个确认 `url@rev` 在服务器上存不存在。返回 `rel → 存在`。

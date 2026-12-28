@@ -19,6 +19,7 @@ use crate::engine::svn_sync_check::{
 use crate::engine::svn_tombstone::server_head_rev_with;
 use crate::engine::svn_util::short;
 use crate::engine::svn_wc::peg_safe;
+use crate::engine::svn_wc::units_cached;
 use crate::engine::svn_xml::{ancestor_dirs, parse_update_status};
 use crate::error::{GitError, Result};
 use crate::vcs::{detect_repo_kind, RepoKind};
@@ -139,8 +140,8 @@ fn check_sync_out_uncached(repo: &str) -> Result<SyncOutPreview> {
 
     let outside_changes = outside_changes(repo, &cfg)?; // 第 2 条后半
 
-    // 第 5 条：走网络，放最后。Repository Root 就是记账里的那个（spec §6.4.1）
-    let remote_rev = remote_head_rev(repo, &base.repos_root)?;
+    // 第 5 条：走网络，放最后
+    let remote_rev = remote_head_rev(repo)?;
     if remote_rev != status.baseline_rev {
         return Err(GitError::new(
             "sync_out_server_ahead",
@@ -442,8 +443,8 @@ fn refuse_mixed_baseline(base: &BaseMap) -> Result<()> {
 }
 
 /// 服务器 HEAD revision。与墓碑核对共用 [`server_head_rev_with`]，只是错误码与文案是交付侧的。
-pub(crate) fn remote_head_rev(repo: &str, repos_root: &str) -> Result<u64> {
-    server_head_rev_with(repo, repos_root, |raw| {
+fn remote_head_rev(repo: &str) -> Result<u64> {
+    server_head_rev_with(repo, &units_cached(repo)?, |raw| {
         GitError::new(
             "sync_out_server_unreachable",
             format!("问服务器当前 revision 失败了，什么都没有改动。svn 原话：{raw}"),
