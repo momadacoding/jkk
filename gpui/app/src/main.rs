@@ -28,11 +28,13 @@ mod holders;
 mod icons;
 mod local_changes;
 mod measure;
+mod navigate;
 mod operation_bar;
 mod ops;
 mod pages;
 mod paint;
 mod palette;
+mod panes;
 mod prefs_file;
 mod prepare;
 mod search_bar;
@@ -56,7 +58,7 @@ use diff_pane::PrefsStore;
 use file_history::FileHistory;
 use file_menu::FileAsk;
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::WindowExt as _;
@@ -79,6 +81,7 @@ use jkk_view::sidebar::stash_label::stash_commit;
 use local_changes::{LocalChanges, WriteFailed};
 use ops::{Offer, Running};
 use pages::Page;
+use panes::{Fixed, Pane, Shared};
 use sidebar::{Sidebar, SidebarEvent};
 
 /// 提交行随选中与否变化的颜色。
@@ -208,16 +211,19 @@ struct JkkWindow {
     history: Option<Entity<FileHistory>>,
     /// 从哪一页进的文件历史，返回时回到那里
     history_from: Page,
-    history_split: Entity<ResizableState>,
+    history_split: Pane<Fixed>,
     /// diff 的开关，全窗口一份
     prefs: Entity<PrefsStore>,
     /// 选中的提交。去看工作区的改动时也留着，回到提交图还在
     selected: Option<String>,
+    /// 焦点给了提交图。点一下图就给它，方向键才从输入框、diff 回到图上
+    graph_focus: FocusHandle,
+    merge: navigate::Merge,
     detail: Entity<DetailView>,
     local: Entity<LocalChanges>,
     sidebar: Entity<Sidebar>,
     /// 侧边栏的宽度
-    side_split: Entity<ResizableState>,
+    side_split: Pane<Fixed>,
     notice: Option<Notice>,
     /// 上一次看时仓库停在半路
     was_halfway: bool,
@@ -246,9 +252,9 @@ struct JkkWindow {
     /// 催当前仓库重读
     nudge: Option<Nudge>,
     /// 上下分栏的高度；换仓库时也保留
-    split: Entity<ResizableState>,
+    split: Pane<Fixed>,
     /// 左右分栏的宽度
-    side_by_side: Entity<ResizableState>,
+    side_by_side: Pane<Shared>,
     /// 用户把详情放到了下面还是右边；没选过时跟着窗口宽度走
     detail_below: Option<bool>,
     /// 提交列表放得下几列
@@ -297,7 +303,7 @@ impl JkkWindow {
             DetailEvent::Move => {
                 let below = !this.below(window);
                 this.detail_below = Some(below);
-                prefs_file::save_detail_below(below);
+                prefs_file::update_layout(|l| l.set_detail_below(below));
                 cx.notify();
             }
         })
@@ -319,13 +325,15 @@ impl JkkWindow {
             page: Page::Commits,
             history: None,
             history_from: Page::Commits,
-            history_split: cx.new(|_| ResizableState::default()),
+            history_split: Pane::<Fixed>::new(&panes::HISTORY, cx),
             prefs,
             selected: None,
+            graph_focus: cx.focus_handle(),
+            merge: navigate::Merge::default(),
             detail,
             local,
             sidebar,
-            side_split: cx.new(|_| ResizableState::default()),
+            side_split: Pane::<Fixed>::new(&panes::SIDE, cx),
             notice: None,
             was_halfway: false,
             running: Vec::new(),
@@ -343,9 +351,9 @@ impl JkkWindow {
             menu: OpenMenu::default(),
             follow: None,
             nudge: None,
-            split: cx.new(|_| ResizableState::default()),
-            side_by_side: cx.new(|_| ResizableState::default()),
-            detail_below: prefs_file::detail_below(),
+            split: Pane::<Fixed>::new(&panes::DETAIL_BELOW, cx),
+            side_by_side: Pane::<Shared>::new(&panes::DETAIL_BESIDE, cx),
+            detail_below: prefs_file::layout().detail_below(),
             columns: Columns::All,
             refresh_error: None,
             watch_problem: None,
@@ -488,13 +496,25 @@ impl JkkWindow {
                     .update(cx, |detail, cx| detail.set_branch(branch, cx));
             }
         }
+        let first = !matches!(self.load, Load::Loaded(_));
         let model = Rc::new(model);
         self.load = Load::Loaded(model.clone());
         self.sidebar
-            .update(cx, |sidebar, cx| sidebar.set_graph(model, cx));
+            .update(cx, |sidebar, cx| sidebar.set_graph(model.clone(), cx));
         self.refresh_search();
         self.read_paths(cx);
         self.drop_stale_selection(cx);
+        // 刚打开：停在当前提交上，方向键从这里开始走
+        let head = model
+            .head
+            .as_ref()
+            .filter(|_| first && self.follow.is_none());
+        if let Some(head) = head {
+            self.select(head, cx);
+            if let Some(ix) = model.commits.iter().position(|c| &c.id == head) {
+                self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+            }
+        }
         if let Some(head) = self.follow.take() {
             // 还没有：这一份是检出之前开始读的，等下一份
             if !self.reveal(&head, cx) {
@@ -561,7 +581,10 @@ impl JkkWindow {
 
     fn on_sidebar(&mut self, event: &SidebarEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            SidebarEvent::Select(row) => self.show_row(row, cx),
+            SidebarEvent::Select(row) => {
+                window.focus(&self.graph_focus, cx);
+                self.show_row(row, cx);
+            }
             SidebarEvent::Do(op) => self.start(op.clone(), cx),
             SidebarEvent::Merge(op) => self.start_merge(op.clone(), window, cx),
             SidebarEvent::Ask(ask) => self.ask(ask, window, cx),
@@ -1007,6 +1030,7 @@ impl JkkWindow {
                 })
                 .child(summary),
         )
+        .children(self.merge_badge(ix))
         .child(pills)
         .child(
             div()
@@ -1047,6 +1071,7 @@ impl JkkWindow {
                         .child(SharedString::from(date)),
                 ),
         )
+        .test_support()
         .context_menu(self.commit_menu(c.id.clone(), cx))
         .into_any_element()
     }
@@ -1056,6 +1081,8 @@ impl JkkWindow {
         let paint_model = model.clone();
         let scroll = self.scroll.clone();
         div()
+            .id("graph-area")
+            .track_focus(&self.graph_focus)
             .relative()
             .flex_1()
             .min_h_0()
@@ -1078,7 +1105,9 @@ impl JkkWindow {
                 cx.weak_entity(),
                 |this: &mut Self, width| {
                     let columns = Columns::fit(width);
-                    std::mem::replace(&mut this.columns, columns) != columns
+                    let columns = std::mem::replace(&mut this.columns, columns) != columns;
+                    // 列表在它前面，这时已经滚到位了
+                    this.look_for_merge() || columns
                 },
             ))
             .child(
@@ -1096,6 +1125,7 @@ impl JkkWindow {
                 .w(px(graph_w))
                 .h_full(),
             )
+            .children(self.merge_jump(cx))
             .into_any_element()
     }
 }
@@ -1134,6 +1164,7 @@ impl Render for JkkWindow {
         #[cfg(feature = "scroll-bench")]
         self.bench_tick(window, cx);
 
+        self.find_merge();
         let mut notice = self.notice_bar(cx);
         let body = match &self.load {
             Load::Loading => centered("正在读取提交历史…", theme::META),
@@ -1165,24 +1196,22 @@ impl Render for JkkWindow {
                     Page::Commits => {
                         let below = self.below(window);
                         self.detail.update(cx, |detail, _| detail.below = below);
-                        let graph = resizable_panel()
-                            .size_range(px(320.)..Pixels::MAX)
-                            .child(graph);
-                        let detail = resizable_panel().child(self.detail.clone());
+                        let detail = self.detail.clone();
                         if below {
-                            let detail = detail.size(px(420.)).size_range(px(160.)..px(1600.));
+                            let graph = resizable_panel()
+                                .size_range(px(80.)..Pixels::MAX)
+                                .child(graph);
                             v_resizable("main")
-                                .with_state(&self.split)
-                                .child(graph.size_range(px(80.)..Pixels::MAX))
-                                .child(detail.fixed())
+                                .with_state(&self.split.state)
+                                .child(graph)
+                                .child(self.split.panel(cx).child(detail))
                                 .into_any_element()
                         } else {
-                            // 一半给图，一半给改动。侧边栏先减掉
-                            let half = (f32::from(window.viewport_size().width) - 260.) * 0.54;
+                            let [left, right] = self.side_by_side.panels();
                             h_resizable("main-side")
-                                .with_state(&self.side_by_side)
-                                .child(graph)
-                                .child(detail.size(px(half)).size_range(px(360.)..Pixels::MAX))
+                                .with_state(&self.side_by_side.state)
+                                .child(left.child(graph))
+                                .child(right.child(detail))
                                 .into_any_element()
                         }
                     }
@@ -1192,25 +1221,18 @@ impl Render for JkkWindow {
                     .min_h_0()
                     .child(
                         h_resizable("window")
-                            .with_state(&self.side_split)
+                            .with_state(&self.side_split.state)
                             .child(
-                                resizable_panel()
-                                    .size(px(260.))
-                                    .size_range(px(160.)..px(600.))
-                                    .fixed()
-                                    .child(
-                                        div()
-                                            .size_full()
-                                            .flex()
-                                            .flex_col()
-                                            .child(self.nav(cx))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_h_0()
-                                                    .child(self.sidebar.clone()),
-                                            ),
-                                    ),
+                                self.side_split.panel(cx).child(
+                                    div()
+                                        .size_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(self.nav(cx))
+                                        .child(
+                                            div().flex_1().min_h_0().child(self.sidebar.clone()),
+                                        ),
+                                ),
                             )
                             // 提示条只占右边：侧边栏跟着上下移的话，双击的第二下会落到别的行
                             .child(

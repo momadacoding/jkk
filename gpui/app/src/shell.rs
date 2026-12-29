@@ -348,6 +348,7 @@ impl Shell {
                         view.search_step(m.shift, cx);
                         true
                     }
+                    "up" | "down" if plain => view.arrow(name == "up", window, cx),
                     "escape" if plain => view.leave_search(window, cx),
                     _ => false,
                 });

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
@@ -18,8 +18,9 @@ use jkk_view::commit::file_tree::{
 };
 use jkk_view::history::target_for_commit;
 
-use crate::detail::{file_row, note, FILES_WIDTH};
+use crate::detail::{file_row, note};
 use crate::file_menu::{FileAsk, FileMenu, Tools};
+use crate::panes::{self, Fixed, Pane};
 use crate::theme;
 
 enum Files {
@@ -55,8 +56,8 @@ pub struct Browser {
     picked: Option<String>,
     shown: Shown,
     pub stacked: bool,
-    split: Entity<ResizableState>,
-    stack: Entity<ResizableState>,
+    split: Pane<Fixed>,
+    stack: Pane<Fixed>,
     scroll: UniformListScrollHandle,
     list_task: Option<Task<()>>,
     blob_task: Option<Task<()>>,
@@ -64,7 +65,6 @@ pub struct Browser {
 
 impl Browser {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let [split, stack] = [(), ()].map(|()| cx.new(|_| ResizableState::default()));
         Browser {
             repo: String::new(),
             rev: String::new(),
@@ -75,8 +75,8 @@ impl Browser {
             picked: None,
             shown: Shown::Note("选择一个文件".into()),
             stacked: false,
-            split,
-            stack,
+            split: Pane::<Fixed>::new(&panes::TREE, cx),
+            stack: Pane::<Fixed>::new(&panes::TREE_STACKED, cx),
             scroll: UniformListScrollHandle::new(),
             list_task: None,
             blob_task: None,
@@ -356,14 +356,13 @@ impl Render for Browser {
                     .vertical_scrollbar(&self.scroll),
             );
         let content = resizable_panel().child(self.content(window, cx));
-        let (split, size, range) = if self.stacked {
-            let split = v_resizable("all-files-stacked").with_state(&self.stack);
-            (split, 180., px(60.)..px(600.))
+        let (split, pane) = if self.stacked {
+            (v_resizable("all-files-stacked"), &self.stack)
         } else {
-            let split = h_resizable("all-files-split").with_state(&self.split);
-            (split, FILES_WIDTH, px(160.)..px(900.))
+            (h_resizable("all-files-split"), &self.split)
         };
-        let panel = resizable_panel().size(px(size)).size_range(range).fixed();
+        let split = split.with_state(&pane.state);
+        let panel = pane.panel(cx);
         div()
             .size_full()
             .child(split.child(panel.child(files)).child(content))

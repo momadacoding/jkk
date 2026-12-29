@@ -104,10 +104,12 @@ impl JkkWindow {
         let Load::Loaded(model) = &self.load else {
             return;
         };
-        let Some(id) = row.and_then(|ix| model.commits.get(ix)).map(|c| &c.id) else {
+        let Some((row, id)) = row.and_then(|ix| Some((ix, &model.commits.get(ix)?.id))) else {
             return;
         };
         if self.selected.as_ref() == Some(id) {
+            // 可能已经滚走了；还看得见时不动
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
             return;
         }
         let id = id.clone();

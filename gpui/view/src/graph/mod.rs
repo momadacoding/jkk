@@ -1,9 +1,10 @@
 //! 提交图：车道归属、装箱、连线、分支归属与 ref 标签。
 //!
-//! 对应 Tauri 版 `src/engine/{owners,layout,paths,workdir,laneBranch,refPills}.ts`；`keep_scroll` 是这边自己的。
+//! 对应 Tauri 版 `src/engine/{owners,layout,paths,workdir,laneBranch,refPills,mergeTarget}.ts`；`keep_scroll` 是这边自己的。
 pub mod keep_scroll;
 pub mod lane_branch;
 pub mod layout;
+pub mod merge_target;
 pub mod model;
 pub mod owners;
 pub mod paths;

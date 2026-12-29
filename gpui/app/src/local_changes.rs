@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -39,6 +39,7 @@ use jkk_view::diff::prefs::DiffPrefs;
 use crate::detail::{line_counts, note, status_style, FILE_ROW_HEIGHT};
 use crate::diff_pane::{DiffPane, PrefsStore, Shown};
 use crate::icons::icon;
+use crate::panes::{self, Fixed, Pane, Shared};
 use crate::prepare::{prepare, Prepared};
 use crate::theme;
 use commit_box::CommitBox;
@@ -114,8 +115,8 @@ pub struct LocalChanges {
     commit_box: CommitBox,
     prefs: DiffPrefs,
     pane: Entity<DiffPane>,
-    split: Entity<ResizableState>,
-    lists_split: Entity<ResizableState>,
+    split: Pane<Fixed>,
+    lists_split: Pane<Shared>,
 }
 
 fn index(section: Section) -> usize {
@@ -210,8 +211,8 @@ impl LocalChanges {
             commit_box: CommitBox::new(window, cx),
             prefs: prefs_store.read(cx).get(),
             pane: cx.new(|cx| DiffPane::new(prefs_store, cx)),
-            split: cx.new(|_| ResizableState::default()),
-            lists_split: cx.new(|_| ResizableState::default()),
+            split: Pane::<Fixed>::new(&panes::CHANGES, cx),
+            lists_split: Pane::<Shared>::new(&panes::CHANGES_LISTS, cx),
         }
     }
 
@@ -942,27 +943,24 @@ impl Render for LocalChanges {
             });
         };
         let commit = self.commit_panel(loaded, cx);
+        let [unstaged, staged] = self.lists_split.panels();
         let lists = v_resizable("changes-lists")
-            .with_state(&self.lists_split)
-            .child(resizable_panel().child(self.section_list(Section::Unstaged, cx)))
-            .child(resizable_panel().child(self.section_list(Section::Staged, cx)));
+            .with_state(&self.lists_split.state)
+            .child(unstaged.child(self.section_list(Section::Unstaged, cx)))
+            .child(staged.child(self.section_list(Section::Staged, cx)));
         root.child(
             div().flex_1().min_h_0().child(
                 h_resizable("changes-main")
-                    .with_state(&self.split)
+                    .with_state(&self.split.state)
                     .child(
-                        resizable_panel()
-                            .size(px(340.))
-                            .size_range(px(240.)..px(900.))
-                            .fixed()
-                            .child(
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().flex_1().min_h_0().child(lists))
-                                    .child(commit),
-                            ),
+                        self.split.panel(cx).child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .child(div().flex_1().min_h_0().child(lists))
+                                .child(commit),
+                        ),
                     )
                     .child(
                         resizable_panel().child(
