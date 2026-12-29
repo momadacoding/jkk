@@ -43,6 +43,7 @@ mod settings;
 mod shell;
 mod sidebar;
 mod svn_history;
+mod svn_state;
 #[cfg(test)]
 mod test_repo;
 mod text;
@@ -236,6 +237,7 @@ struct JkkWindow {
     commands: Entity<commands::Commands>,
     search: search_bar::Search,
     svn: svn_history::SvnHistory,
+    svn_state: svn_state::SvnState,
     /// 点了还没真正开始：在查合并风险，或在算强推会丢什么
     checking: bool,
     auto_fetch: Option<AutoFetchStatus>,
@@ -330,6 +332,10 @@ impl JkkWindow {
         // 正在看的 stash 可能刚被删掉
         cx.observe(&sidebar, |this, _, cx| this.drop_stale_selection(cx))
             .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.on_window_active(window.is_window_active(), cx);
+        })
+        .detach();
         let mut this = JkkWindow {
             repo: repo.clone(),
             shown: true,
@@ -357,6 +363,7 @@ impl JkkWindow {
             commands,
             search,
             svn: svn_history::SvnHistory::default(),
+            svn_state: svn_state::SvnState::default(),
             checking: false,
             auto_fetch: None,
             _auto_fetch: None,
@@ -394,6 +401,7 @@ impl JkkWindow {
         self.auto_fetch = None;
         self._auto_fetch = None;
         self.svn = svn_history::SvnHistory::default();
+        self.svn_state = svn_state::SvnState::default();
         self.opened += 1;
         self.prs = Rc::default();
         self.menu.closed();
@@ -567,8 +575,13 @@ impl JkkWindow {
 
     /// 切到了这个标签页，或切走了。
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
-        self.shown = shown;
+        let left = std::mem::replace(&mut self.shown, shown) && !shown;
         self.sync_local(cx);
+        if shown {
+            self.check_svn(false, cx);
+        } else if left {
+            self.mark_svn(cx);
+        }
     }
 
     /// 等了一会儿之后，还能不能弹框。切走了就不弹，在这一页留句话；开着别的框时也不盖上去。
@@ -1285,6 +1298,7 @@ impl Render for JkkWindow {
                                         .size_full()
                                         .flex()
                                         .flex_col()
+                                        .children(self.svn_bar(cx))
                                         .children(self.operation_bar(cx))
                                         .children(notice.take())
                                         .children(self.offer_rows(cx))

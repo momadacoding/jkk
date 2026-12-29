@@ -127,6 +127,11 @@ impl SvnRepo {
         run(&mate, "svn", &["add", "-q", "--force", "Code/B.cs"]);
         run(&mate, "svn", &["commit", "-q", "-m", message]);
     }
+
+    /// 在这个窗口外面更新工作副本，像用 TortoiseSVN 那样。
+    pub fn update(&self) {
+        run(&self.wc.0, "svn", &["update", "-q"]);
+    }
 }
 
 fn run(dir: &std::path::Path, program: &str, args: &[&str]) {
