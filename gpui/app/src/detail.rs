@@ -26,7 +26,8 @@ use jkk_view::commit::file_tree::{
 
 use jkk_view::diff::eol::count_changes;
 use jkk_view::diff::prefs::DiffPrefs;
-use jkk_view::history::target_for_commit;
+use jkk_view::graph::svn::{Gap, SvnNode};
+use jkk_view::history::{target_for_commit, target_for_svn};
 
 use crate::browse::Browser;
 use crate::diff_pane::{self, DiffPane, PrefsStore, Shown};
@@ -50,6 +51,30 @@ pub enum DetailEvent {
     Move,
     /// 文件的右键菜单里选了一项
     File(FileAsk),
+}
+
+/// 要看的东西。
+pub struct Subject {
+    pub commit: CommitNode,
+    pub branch: Option<String>,
+    /// 看的是 stash。它不在图上，要标明
+    pub stash: bool,
+    /// 看的是 SVN 的一个 revision
+    pub svn: Option<SvnNode>,
+    /// 看的是收进这个 SVN 节点的本地提交，要能回去
+    pub owner: Option<String>,
+}
+
+impl Subject {
+    pub fn new(commit: CommitNode) -> Self {
+        Subject {
+            commit,
+            branch: None,
+            stash: false,
+            svn: None,
+            owner: None,
+        }
+    }
 }
 
 /// 一个提交的改动，连同列表要用的增删行数（读完就在后台算好，渲染时不再数）。
@@ -81,8 +106,9 @@ pub struct DetailView {
     gone: bool,
     branch: Option<String>,
     tz: TimeZone,
-    /// 看的是 stash。它不在图上，要标明
     stash: bool,
+    svn: Option<SvnNode>,
+    owner: Option<String>,
     /// 完整说明；没读回来时先显示标题
     message: Option<String>,
     changes: Changes,
@@ -155,6 +181,8 @@ impl DetailView {
             branch: None,
             tz,
             stash: false,
+            svn: None,
+            owner: None,
             message: None,
             changes: Changes::Loading,
             tree: Vec::new(),
@@ -193,20 +221,15 @@ impl DetailView {
         cx.notify();
     }
 
-    pub fn show(
-        &mut self,
-        repo: String,
-        commit: CommitNode,
-        branch: Option<String>,
-        stash: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let id = commit.id.clone();
-        self.stash = stash;
+    pub fn show(&mut self, repo: String, subject: Subject, cx: &mut Context<Self>) {
+        let id = subject.commit.id.clone();
+        self.stash = subject.stash;
+        self.svn = subject.svn;
+        self.owner = subject.owner;
         self.repo = repo.clone();
-        self.commit = Some(commit);
+        self.commit = Some(subject.commit);
         self.gone = false;
-        self.branch = branch;
+        self.branch = subject.branch;
         self.message = None;
         self.changes = Changes::Loading;
         self.active = None;
@@ -219,9 +242,9 @@ impl DetailView {
         self.changes_task = None;
         cx.notify();
 
-        if diff_scope(&id).is_none() {
-            self.changes = Changes::Failed("这种节点的改动还不能显示".to_string());
-            self.tab = Tab::Changes;
+        if self.svn.is_some() {
+            // 说明已经是完整的；改动在本机记过前后两版时才读得到
+            self.read_changes(cx);
             return;
         }
         self.browser.update(cx, |browser, cx| {
@@ -256,6 +279,40 @@ impl DetailView {
         cx.notify();
     }
 
+    /// 这个 revision 或它前一个的内容，后来在本机记下了：改动从算不出变成能看。
+    pub fn set_svn(&mut self, svn: Option<SvnNode>, cx: &mut Context<Self>) {
+        let before = self.scope();
+        self.svn = svn;
+        if self.scope() != before {
+            self.changes = Changes::Loading;
+            self.active = None;
+            self.pane.update(cx, |pane, cx| pane.clear(cx));
+            self.read_changes(cx);
+        }
+        cx.notify();
+    }
+
+    /// 改动用哪个 scope 读；算不出时为 None。
+    fn scope(&self) -> Option<String> {
+        match &self.svn {
+            Some(svn) => svn.diff_scope(),
+            None => self.commit.as_ref().and_then(|c| diff_scope(&c.id)),
+        }
+    }
+
+    /// 父提交是 SVN 基线时，那个 revision 拉到之后要改指它。
+    pub fn set_parents(&mut self, parents: &[String], cx: &mut Context<Self>) {
+        if let Some(commit) = self.commit.as_mut().filter(|c| c.parents != parents) {
+            commit.parents = parents.to_vec();
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn parents(&self) -> Vec<String> {
+        self.commit.iter().flat_map(|c| c.parents.clone()).collect()
+    }
+
     /// 刷新后这个提交可能换了分支。
     pub fn set_branch(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
         if self.branch != branch {
@@ -266,7 +323,8 @@ impl DetailView {
 
     /// 按当前的开关读这个提交的改动。读完之前，已经显示的内容留在原处。
     fn read_changes(&mut self, cx: &mut Context<Self>) {
-        let Some(scope) = self.commit.as_ref().and_then(|c| diff_scope(&c.id)) else {
+        let Some(scope) = self.scope() else {
+            self.changes_task = None;
             return;
         };
         if matches!(self.changes, Changes::Failed(_)) {
@@ -373,7 +431,7 @@ impl DetailView {
         };
         let loaded = loaded.clone();
         let repo = self.repo.clone();
-        let scope = self.commit.as_ref().and_then(|c| diff_scope(&c.id));
+        let scope = self.scope();
         let key = active.clone();
         let read = move |prefs: &DiffPrefs| {
             let Some(file) = active_file(&loaded.data.files, Some(&active)) else {
@@ -401,6 +459,16 @@ impl DetailView {
             .message
             .clone()
             .unwrap_or_else(|| commit.message.clone());
+        let hidden = self.svn.as_ref().is_some_and(|s| s.time_unknown)
+            && commit.author.is_empty()
+            && message.is_empty();
+        // 三样全空是 SVN 把它藏起来了，不说清楚会以为数据坏了
+        let message = if hidden {
+            "SVN 只返回了 revision 号\n没有作者、时间和说明。常见原因是它改的路径你没有读权限。"
+                .to_string()
+        } else {
+            message
+        };
         // 只有标题加粗，正文按普通字重，长说明才好读
         let (title, body) = match message.split_once('\n') {
             Some((title, body)) => (
@@ -444,6 +512,7 @@ impl DetailView {
                         )
                     })
                     .child(self.byline(commit, cx))
+                    .children(self.delivery(commit, cx))
                     // 说清另一个时间是什么，不然和 git log 对不上时不知道该信哪个
                     .when_some(rewritten, |d, t| {
                         d.child(
@@ -464,9 +533,89 @@ impl DetailView {
             .child(self.move_button(cx))
     }
 
+    /// 和 SVN 交付有关的一栏：收进这个 revision 的本地提交，或回到收着它的 revision。
+    fn delivery(&self, commit: &CommitNode, cx: &mut Context<Self>) -> Option<Div> {
+        let link = |id: &str, text: String, cx: &mut Context<Self>| {
+            let id = id.to_string();
+            div()
+                .id(SharedString::from(format!("delivered-{id}")))
+                .truncate()
+                .text_color(rgb(theme::ACCENT))
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .child(text)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(DetailEvent::Reveal(id.clone()));
+                }))
+                .test_support()
+        };
+        let column = div().mt(px(8.)).flex().flex_col().gap(px(3.));
+        if let Some(owner) = &self.owner {
+            let text = format!("← 已经交付，收在 {} 里", text::short_hash(owner));
+            return Some(column.child(link(owner, text, cx)));
+        }
+        let list = self.svn.as_ref()?.delivered_note(&commit.message);
+        if list.is_empty() {
+            return None;
+        }
+        let title = match list.len() {
+            1 => "来自本地提交：".to_string(),
+            n => format!("包含 {n} 个本地提交："),
+        };
+        let rows: Vec<_> = list
+            .iter()
+            .map(|c| {
+                let text = format!("{}  {}", text::short_hash(&c.id), c.message);
+                link(&c.id, text, cx)
+            })
+            .collect();
+        let title = div().text_color(rgb(theme::META)).child(title);
+        Some(column.child(title).children(rows))
+    }
+
+    /// 本机算不出这个 revision 的改动时，说缺的是哪一头。
+    fn gap_note(&self, commit: &CommitNode) -> Option<String> {
+        let svn = self.svn.as_ref()?;
+        let missing = match svn.gap()? {
+            Gap::Own => svn.rev.to_string(),
+            Gap::Previous => match commit.parents.first() {
+                Some(p) => text::short_hash(p).trim_start_matches('r').to_string(),
+                None => {
+                    return Some("更早的 SVN 历史还没有加载，算不出这一版改了什么。".to_string())
+                }
+            },
+        };
+        let more = if svn.delivered_note(&commit.message).is_empty() {
+            ""
+        } else {
+            "\n上面的本地提交可以点开，看各自的改动。"
+        };
+        Some(format!(
+            "本机没有记下 r{missing} 的内容，算不出 r{} 改了什么。{more}",
+            svn.rev
+        ))
+    }
+
     fn byline(&self, commit: &CommitNode, cx: &mut Context<Self>) -> Div {
-        let id = commit.id.clone();
-        let full: SharedString = format!("{id}\n点一下复制完整提交号").into();
+        let (id, full) = match &self.svn {
+            Some(svn) => (
+                format!("r{}", svn.rev),
+                "点一下复制 revision 号".to_string(),
+            ),
+            None => {
+                let id = commit.id.clone();
+                (id.clone(), format!("{id}\n点一下复制完整提交号"))
+            }
+        };
+        let full = SharedString::from(full);
+        let date = match &self.svn {
+            Some(svn) => text::svn_date_text(commit, svn, &self.tz),
+            None => text::commit_date_text(commit, &self.tz),
+        };
+        let parent_label = match self.svn {
+            Some(_) => "上一个",
+            None => "父提交",
+        };
         div()
             .mt(px(8.))
             .flex()
@@ -495,7 +644,7 @@ impl DetailView {
                     .child(
                         div()
                             .text_color(rgb(theme::FG))
-                            .child(commit.author.clone()),
+                            .child(text::author_text(commit)),
                     ),
             )
             .when(self.stash, |d| {
@@ -510,7 +659,7 @@ impl DetailView {
                         .child("Stash"),
                 )
             })
-            .child(text::commit_date_text(commit, &self.tz))
+            .child(date)
             .child(
                 div()
                     .id("commit-hash")
@@ -540,7 +689,7 @@ impl DetailView {
                 )
             })
             .when(!commit.parents.is_empty(), |d| {
-                d.child(div().flex().gap(px(6.)).child("父提交").children(
+                d.child(div().flex().gap(px(6.)).child(parent_label).children(
                     commit.parents.iter().map(|p| {
                         let id = p.clone();
                         div()
@@ -578,6 +727,15 @@ impl DetailView {
             .child(icon(name, 15.))
             .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(DetailEvent::Move)))
+    }
+
+    /// 列出来的文件；还没读到、算不出时为 None。
+    #[cfg(test)]
+    pub fn files(&self) -> Option<Vec<String>> {
+        match &self.changes {
+            Changes::Ready(l) => Some(l.data.files.iter().map(|f| f.path.clone()).collect()),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -781,18 +939,31 @@ impl DetailView {
             return None;
         };
         let file = loaded.data.files.get(*loaded.index.get(path)?)?;
+        let deleted = file.status == "deleted";
+        let (file, old_file) = (path.to_string(), file.old_path.clone());
+        let (history, target) = match &self.svn {
+            Some(svn) => {
+                let target = DiffTarget::Range {
+                    from: svn.diff_base.clone()?,
+                    to: svn.baseline.clone()?,
+                    file,
+                    old_file,
+                };
+                (target_for_svn(path, svn, deleted), target)
+            }
+            None => {
+                let target = DiffTarget::Commit {
+                    oid: commit.id.clone(),
+                    file,
+                    old_file,
+                };
+                (target_for_commit(path, &commit.id, deleted), target)
+            }
+        };
         Some(FileMenu {
             path: path.to_string(),
-            history: Some(Ok(target_for_commit(
-                path,
-                &commit.id,
-                file.status == "deleted",
-            ))),
-            tools: Tools::Diff(DiffTarget::Commit {
-                oid: commit.id.clone(),
-                file: path.to_string(),
-                old_file: file.old_path.clone(),
-            }),
+            history: Some(Ok(history)),
+            tools: Tools::Diff(target),
         })
     }
 }
@@ -883,9 +1054,14 @@ impl Render for DetailView {
                 .child(self.move_button(cx));
         };
         let root = root.child(self.header(&commit, cx));
-        // SVN 节点不是 git 提交，没有树可看
-        if diff_scope(&commit.id).is_none() {
-            return root.child(self.changes_page(cx));
+        // SVN 的 revision 不是 git 提交，没有树可看
+        if self.svn.is_some() {
+            if let Some(why) = self.gap_note(&commit) {
+                return root.child(note(why));
+            }
+            let base = commit.parents.first().map(|p| text::short_hash(p));
+            let base = base.map(|p| note(format!("相对 {p} 的变化，只含 git 管理的文件。")));
+            return root.children(base).child(self.changes_page(cx));
         }
         let page = match self.tab {
             Tab::Changes => self.changes_page(cx),

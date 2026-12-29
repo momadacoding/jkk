@@ -1,6 +1,6 @@
 //! 提交图：车道归属、装箱、连线、分支归属与 ref 标签。
 //!
-//! 对应 Tauri 版 `src/engine/{owners,layout,paths,workdir,laneBranch,refPills,mergeTarget}.ts`；`keep_scroll` 是这边自己的。
+//! 对应 Tauri 版 `src/engine/{owners,layout,paths,workdir,laneBranch,refPills,mergeTarget,svnGraph}.ts`；`keep_scroll` 是这边自己的。
 pub mod keep_scroll;
 pub mod lane_branch;
 pub mod layout;
@@ -11,6 +11,7 @@ pub mod paths;
 pub mod pending;
 pub mod ref_pills;
 pub mod search;
+pub mod svn;
 pub mod workdir;
 
 use jkk_core::engine::graph::CommitNode;

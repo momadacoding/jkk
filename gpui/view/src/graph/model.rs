@@ -7,9 +7,11 @@ use super::lane_branch::{compute_lane_branches, LaneBranch};
 use super::layout::{compute_layout, LayoutNode};
 use super::owners::WORKDIR_ID;
 use super::paths::{compute_paths, LanePath};
+use super::svn::{mixed_baseline_label, splice, SvnNode};
 use super::workdir::with_workdir_row;
 use jkk_core::engine::graph::{CommitNode, GraphData};
 use jkk_core::engine::refs::RefPointer;
+use jkk_core::engine::svn_log_cache::CachedRev;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -38,8 +40,15 @@ pub struct GraphModel {
     pub rows: Vec<LayoutNode>,
     pub paths: Vec<LanePath>,
     pub refs: Vec<RefPointer>,
-    /// HEAD 指向的提交；空仓库或读不到时为 None
+    /// HEAD 在图上的那一行；空仓库或读不到时为 None。检出在 SVN 基线上时是 `svn:N`，
+    /// 要真正的提交号用 `head_commit`
     pub head: Option<String>,
+    pub head_commit: Option<String>,
+    /// SVN 混合仓库里才有：节点 id → 它的 revision、基线、收进去的本地提交
+    pub svn: HashMap<String, SvnNode>,
+    hybrid: bool,
+    /// 见 `Spliced::missing`
+    pub svn_missing: Option<u64>,
     /// 用到的车道数（最大车道号 + 1，没有行时为 0）
     pub lane_count: usize,
     /// 提交 → 它所在车道的分支。对全图算一次，点提交时只查表
@@ -50,13 +59,30 @@ pub struct GraphModel {
 
 impl GraphModel {
     pub fn build(data: GraphData) -> Self {
+        let head = head_of(&data.refs);
+        Self::lay_out(data, head, None)
+    }
+
+    /// SVN 混合仓库：先把 SVN 历史接进来。
+    pub fn build_hybrid(data: GraphData, revs: &[CachedRev]) -> Self {
+        let head_commit = head_of(&data.refs);
+        let spliced = splice(revs, data);
+        let data = GraphData {
+            commits: spliced.commits,
+            refs: spliced.refs,
+        };
+        let mut model = Self::lay_out(data, head_commit, Some(spliced.nodes));
+        model.svn_missing = spliced.missing;
+        model
+    }
+
+    fn lay_out(
+        data: GraphData,
+        head_commit: Option<String>,
+        svn: Option<HashMap<String, SvnNode>>,
+    ) -> Self {
+        let head = head_of(&data.refs);
         let GraphData { commits, refs } = data;
-        // 后端给 HEAD 一条 kind = "head" 的记录；游离 HEAD 时也有
-        let head = refs
-            .iter()
-            .find(|r| r.kind == "head")
-            .map(|r| r.hash.clone())
-            .filter(|h| !h.is_empty());
         let commits = with_workdir_row(commits, head.as_deref());
         let rows = compute_layout(&commits, &refs);
         let paths = compute_paths(&rows, ROW_HEIGHT, LANE_WIDTH);
@@ -72,10 +98,43 @@ impl GraphModel {
             paths,
             refs,
             head,
+            head_commit,
+            hybrid: svn.is_some(),
+            svn_missing: None,
+            svn: svn.unwrap_or_default(),
             lane_count,
             lane_branches,
             refs_at,
         }
+    }
+
+    /// 这一行是混合基线时的标注。普通仓库里带这种标记的提交不是这个仓库的基线。
+    pub fn mixed_label(&self, row: usize) -> Option<String> {
+        let commit = self.commits.get(row).filter(|_| self.hybrid)?;
+        mixed_baseline_label(commit)
+    }
+
+    /// SVN 混合仓库：历史接过 SVN 的，底下可以往前翻页。
+    pub fn is_hybrid(&self) -> bool {
+        self.hybrid
+    }
+
+    /// 这个提交在第几行。基线提交自己不在图上，算它对应的 SVN 节点。
+    pub fn row_of(&self, id: &str) -> Option<usize> {
+        let find = |id: &str| self.commits.iter().position(|c| c.id == id);
+        find(id).or_else(|| {
+            let mut nodes = self.svn.iter();
+            let (svn, _) = nodes.find(|(_, n)| n.baseline.as_deref() == Some(id))?;
+            find(svn)
+        })
+    }
+
+    /// 收进某个 SVN 节点、不在图上的本地提交，和收着它的那个节点的 id。
+    pub fn delivered(&self, id: &str) -> Option<(&CommitNode, &str)> {
+        self.svn.iter().find_map(|(owner, node)| {
+            let commit = node.delivered.iter().find(|c| c.id == id)?;
+            Some((commit, owner.as_str()))
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -137,6 +196,12 @@ impl GraphModel {
     pub fn visible_rows(&self, scroll_top: f32, viewport_height: f32) -> Range<usize> {
         visible_rows(self.len(), scroll_top, viewport_height)
     }
+}
+
+/// 后端给 HEAD 一条 kind = "head" 的记录；游离 HEAD 时也有。
+fn head_of(refs: &[RefPointer]) -> Option<String> {
+    let head = refs.iter().find(|r| r.kind == "head")?;
+    Some(head.hash.clone()).filter(|h| !h.is_empty())
 }
 
 /// 视口内（含 overscan）的行，与 Tauri 版 `GraphView.tsx` 的 `startIndex` / `endIndex` 同一算法。
@@ -201,6 +266,62 @@ mod tests {
         ));
         assert_eq!(m.len(), 1);
         assert_eq!(m.head, None);
+    }
+
+    /// w → B2(r2) → mine → B1(r1)，HEAD 检出在基线 B2 上。
+    fn hybrid_data() -> GraphData {
+        let mut d = data(
+            &[
+                ("w", &["B2"]),
+                ("B2", &["mine"]),
+                ("mine", &["B1"]),
+                ("B1", &[]),
+            ],
+            vec![
+                r("HEAD", "B2", "head"),
+                r("refs/heads/svn/base", "B2", "branch"),
+                r("refs/heads/w", "w", "branch"),
+            ],
+        );
+        d.commits[1].baseline_rev = Some(2);
+        d.commits[3].baseline_rev = Some(1);
+        d
+    }
+
+    fn rev(rev: u64) -> CachedRev {
+        CachedRev {
+            rev,
+            author: String::new(),
+            date: String::new(),
+            message: String::new(),
+        }
+    }
+
+    #[test]
+    fn head_on_an_svn_baseline_shows_on_the_revision_but_keeps_its_commit() {
+        let m = GraphModel::build_hybrid(hybrid_data(), &[rev(2), rev(1)]);
+        assert_eq!(m.head.as_deref(), Some("svn:2"));
+        assert_eq!(m.head_commit.as_deref(), Some("B2"));
+        let row = m.commits.iter().position(|c| c.id == "svn:2").unwrap();
+        assert!(m.is_head(row) && !m.is_detached_head(row));
+        assert_eq!(m.node_shape(row), NodeShape::Svn { head: true });
+        assert_eq!(m.pill_refs(row).count(), 1);
+        let (mine, owner) = m.delivered("mine").unwrap();
+        assert_eq!((mine.id.as_str(), owner), ("mine", "svn:2"));
+        assert!(m.delivered("w").is_none());
+        assert_eq!(m.row_of("B2"), Some(row));
+        assert_eq!(m.row_of("mine"), None);
+    }
+
+    /// 从 git-svn 迁来的普通仓库满是基线标记，不能动它的历史。
+    #[test]
+    fn a_plain_repo_with_svn_trailers_is_left_alone() {
+        let mut d = hybrid_data();
+        d.commits[0].baseline_floor = Some(1);
+        let m = GraphModel::build(d);
+        assert_eq!(m.len(), 5);
+        assert!(m.svn.is_empty());
+        assert_eq!(m.mixed_label(1), None);
     }
 
     #[test]

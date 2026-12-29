@@ -4,6 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::graph::svn::SvnNode;
+
 use jkk_core::engine::conflicts::ConflictInfo;
 use jkk_core::engine::diff::StatusData;
 use jkk_core::engine::file_history::{BlameCommit, BlameLine, DeliveredState, FileHistoryEntry};
@@ -67,6 +69,21 @@ pub fn target_for_commit(path: &str, commit: &str, deleted: bool) -> Target {
         target.revs.push(commit.to_string());
         target.focus = Some(commit.to_string());
         target.blame.rev = Some(format!("{commit}{}", if deleted { "^" } else { "" }));
+    }
+    target
+}
+
+/// 从一个 SVN revision 打开：按本机记下的基线算。删掉的文件，Blame 看前一个 revision 的。
+pub fn target_for_svn(path: &str, node: &SvnNode, deleted: bool) -> Target {
+    let own = node.baseline.as_deref().unwrap_or_default();
+    let mut target = target_for_commit(path, own, deleted);
+    // `基线^` 不一定是前一个 revision：交付录的基线以交付的提交为父
+    if let Some(before) = node
+        .diff_base
+        .as_ref()
+        .filter(|b| deleted && is_full_oid(b))
+    {
+        target.blame.rev = Some(before.clone());
     }
     target
 }
@@ -213,6 +230,23 @@ mod tests {
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const NONE: &str = "0000000000000000000000000000000000000000";
+
+    #[test]
+    fn a_revision_opens_at_its_baseline() {
+        let node = |base: Option<&str>| SvnNode {
+            baseline: Some(A.into()),
+            diff_base: base.map(str::to_string),
+            ..SvnNode::default()
+        };
+        let there = target_for_svn("a.txt", &node(Some(B)), false);
+        assert_eq!(there.focus.as_deref(), Some(A));
+        assert_eq!(there.blame.rev.as_deref(), Some(A));
+        // 交付录的基线，`^` 是交付的提交，里面同样没有这个文件了
+        let gone = target_for_svn("a.txt", &node(Some(B)), true);
+        assert_eq!(gone.blame.rev.as_deref(), Some(B));
+        let unknown = target_for_svn("a.txt", &SvnNode::default(), false);
+        assert_eq!(unknown.revs, ["HEAD"]);
+    }
 
     fn entry(id: &str, status: &str, parents: &[&str]) -> FileHistoryEntry {
         FileHistoryEntry {

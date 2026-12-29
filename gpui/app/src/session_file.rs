@@ -11,7 +11,21 @@ use jkk_core::engine::session::{self, RecentRepo, Session, SessionView};
 
 use crate::prefs_file;
 
-static LATEST: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(test))]
+fn latest() -> &'static AtomicU64 {
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    &LATEST
+}
+
+/// 窗口测试各在各的线程里同时跑，共用一个号会把别人那次作废。
+#[cfg(test)]
+fn latest() -> &'static AtomicU64 {
+    thread_local! {
+        static LATEST: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+    }
+    LATEST.with(|l| *l)
+}
+
 static WRITING: Mutex<()> = Mutex::new(());
 
 /// 在后台线程调用：要逐个试着打开，断线的网络盘会卡很久。
@@ -23,7 +37,7 @@ pub fn load() -> SessionView {
 
 /// 排个号。存是在后台线程做的，先叫的可能后跑到，靠它认出过时的那次。
 pub fn ticket() -> u64 {
-    LATEST.fetch_add(1, Ordering::SeqCst) + 1
+    latest().fetch_add(1, Ordering::SeqCst) + 1
 }
 
 /// 返回更新后的最近列表；已经有更新的一次时不写，返回 None。
@@ -38,7 +52,7 @@ fn save_to(
     active: Option<String>,
 ) -> Option<Vec<RecentRepo>> {
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    if LATEST.load(Ordering::SeqCst) != ticket {
+    if latest().load(Ordering::SeqCst) != ticket {
         return None;
     }
     let old = if path.exists() {

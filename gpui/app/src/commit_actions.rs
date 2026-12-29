@@ -12,6 +12,7 @@ use jkk_core::engine::worktree_ops::DeletedWorktree;
 use jkk_core::engine::{branch, github};
 use jkk_core::vcs;
 use jkk_view::changes::confirm::Confirm;
+use jkk_view::graph::svn::SvnNode;
 use jkk_view::refs::commit_menu::{self, CommitAction};
 use jkk_view::refs::merge_risk::merge_risk;
 use jkk_view::refs::prs::PrIndex;
@@ -23,7 +24,7 @@ use crate::delete_branch;
 use crate::delete_worktree;
 use crate::ops::Op;
 use crate::sidebar::Ask;
-use crate::text::{commit_info, short_hash};
+use crate::text::{commit_info, revision_info, short_hash};
 use crate::{JkkWindow, Load, Notice, RepoEvent};
 
 impl JkkWindow {
@@ -234,14 +235,15 @@ impl JkkWindow {
                 });
                 this.menu.opened(&opened, closed);
                 cx.notify();
-                Some((entries, commit.clone(), this.opened))
+                let svn = model.svn.get(&id).cloned();
+                Some((entries, commit.clone(), svn, this.opened))
             });
             // 提交已经不在图上了：空菜单不会弹出来
-            let Ok(Some((entries, commit, opened))) = entries else {
+            let Ok(Some((entries, commit, svn, opened))) = entries else {
                 return menu;
             };
             entries.into_iter().fold(menu, |menu, entry| {
-                let (this, commit) = (this.clone(), commit.clone());
+                let (this, commit, svn) = (this.clone(), commit.clone(), svn.clone());
                 let menu = match entry.action {
                     CommitAction::Checkout | CommitAction::SavePatch => menu.separator(),
                     _ => menu,
@@ -251,14 +253,33 @@ impl JkkWindow {
                         .disabled(entry.disabled)
                         .on_click(move |_, window, cx| {
                             let _ = this.update(cx, |this, cx| {
-                                if this.opened == opened {
-                                    this.on_commit(entry.action, &commit, window, cx);
+                                if this.opened != opened {
+                                    return;
+                                }
+                                match &svn {
+                                    Some(svn) => this.copy_revision(entry.action, &commit, svn, cx),
+                                    None => this.on_commit(entry.action, &commit, window, cx),
                                 }
                             });
                         }),
                 )
             })
         }
+    }
+
+    /// SVN 的 revision 只能复制，见 `commit_menu::entries`。
+    fn copy_revision(
+        &self,
+        action: CommitAction,
+        commit: &CommitNode,
+        svn: &SvnNode,
+        cx: &mut Context<Self>,
+    ) {
+        let text = match action {
+            CommitAction::CopyHash => short_hash(&commit.id),
+            _ => revision_info(commit, svn, &self.tz),
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     fn on_commit(

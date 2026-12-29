@@ -24,7 +24,7 @@ use crate::file_menu::FileAsk;
 use crate::ops::Op;
 use crate::pages::Page;
 use crate::sidebar::Ask;
-use crate::test_repo::Repo;
+use crate::test_repo::{Repo, SvnRepo};
 use crate::{prefs_file, JkkWindow};
 
 /// 这个测试自己的配置目录。
@@ -895,4 +895,80 @@ fn arrows_start_from_head_when_nothing_is_selected(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down");
     let picked = view.read_with(cx, |v, _| v.selected.clone());
     assert_eq!(picked, Some(a.read_git(&["rev-parse", "HEAD"])));
+}
+
+fn graph_ids(view: &Entity<JkkWindow>, cx: &VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |v, _| match &v.load {
+        crate::Load::Loaded(m) => m.commits.iter().map(|c| c.id.clone()).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// 真的 SVN：初始化、交付两个本地提交成 r2、同事又提交 r3。
+#[gpui_kit::test]
+fn an_svn_repo_shows_both_histories_in_one_graph(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("one-graph");
+    let first = svn.work("a2\n", "first");
+    let second = svn.work("a3\n", "second");
+    svn.deliver("both at once");
+    svn.mate_commits("from a colleague");
+    let local = svn.work("a4\n", "still local");
+    let _config = Config::opened("one-graph", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+
+    // 联网那次已经回来：r3 只有服务器上有
+    let ids = graph_ids(&view, cx);
+    for id in [&local, "svn:3", "svn:2", "svn:1"] {
+        assert!(ids.iter().any(|i| i == id), "{id} 不在 {ids:?}");
+    }
+    assert!(!ids.contains(&first) && !ids.contains(&second), "{ids:?}");
+    let selected = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.selected.clone());
+    assert_eq!(selected(cx), Some(local));
+
+    let detail = view.read_with(cx, |v, _| v.detail.clone());
+    // 打开时还没有 SVN 历史，父提交先是基线，拉到之后要跟着换
+    let parents = detail.read_with(cx, |d, _| d.parents());
+    assert_eq!(parents, ["svn:2"]);
+    let files = |cx: &VisualTestContext| detail.read_with(cx, |d, _| d.files());
+    // r2 是我交付的：两版都在本机，改动直接看得到
+    cx.update(|window, cx| window.click("svn:2", cx));
+    cx.run_until_parked();
+    assert_eq!(files(cx), Some(vec!["Code/A.cs".to_string()]));
+    // r3 还没更新到本机：不拿别的冒充
+    cx.update(|window, cx| window.click("svn:3", cx));
+    cx.run_until_parked();
+    assert_eq!(files(cx), None);
+
+    // 收进 r2 的提交点得开，也回得去
+    cx.update(|window, cx| window.click("svn:2", cx));
+    cx.run_until_parked();
+    let row = gpui_kit::SharedString::from(format!("delivered-{first}"));
+    cx.update(|window, cx| window.click(row, cx));
+    cx.run_until_parked();
+    assert_eq!(selected(cx), Some(first));
+    assert_eq!(files(cx), Some(vec!["Code/A.cs".to_string()]));
+    cx.update(|window, cx| window.click("delivered-svn:2", cx));
+    cx.run_until_parked();
+    assert_eq!(selected(cx).as_deref(), Some("svn:2"));
+}
+
+/// 检出在基线分支上：HEAD 落在 SVN 节点上，照样能定位、能用真正的提交号。
+#[gpui_kit::test]
+fn head_on_the_svn_baseline_is_still_found(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("head-on-base");
+    svn.wc.git(&["checkout", "-q", "svn/base"]);
+    let tip = svn.wc.read_git(&["rev-parse", "HEAD"]);
+    let _config = Config::opened("head-on-base", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    view.update(cx, |v, cx| {
+        assert_eq!(v.selected.as_deref(), Some("svn:1"));
+        let crate::Load::Loaded(model) = &v.load else {
+            panic!("没有图");
+        };
+        assert_eq!(model.head_commit.as_deref(), Some(tip.as_str()));
+        assert!(v.reveal(&tip, cx));
+        assert_eq!(v.selected.as_deref(), Some("svn:1"));
+    });
 }

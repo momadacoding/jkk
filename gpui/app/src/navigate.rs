@@ -75,10 +75,12 @@ impl JkkWindow {
         let ids: Vec<&str> = model.commits.iter().map(|c| c.id.as_str()).collect();
         let row = match &self.selected {
             // 正在看的是 stash 时不在图上
-            Some(id) => ids
-                .iter()
-                .position(|c| c == id)
-                .and_then(|at| step(&ids, at, up)),
+            // 收进 SVN 节点的本地提交也不在，从收着它的那个节点走
+            Some(id) => {
+                let id = model.delivered(id).map_or(id.as_str(), |(_, owner)| owner);
+                let at = ids.iter().position(|c| *c == id);
+                at.and_then(|at| step(&ids, at, up))
+            }
             // 选着的提交被改写掉了，或者仓库刚有第一个提交：从当前提交开始
             None => (0..ids.len()).find(|ix| model.is_head(*ix)),
         };

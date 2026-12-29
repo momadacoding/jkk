@@ -470,7 +470,7 @@ impl JkkWindow {
         self.follow = None;
         // 现在就记下：命令返回之前，监听可能已经让图重读过了
         let before = match &self.load {
-            Load::Loaded(model) => model.head.clone(),
+            Load::Loaded(model) => model.head_commit.clone(),
             _ => None,
         };
         self.op_seq += 1;

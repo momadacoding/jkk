@@ -61,3 +61,86 @@ impl Drop for Repo {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// 真的 SVN 服务器加两份工作副本：`wc` 是「你」，已经初始化成混合仓库；`mate` 是同事。
+/// 需要 PATH 里有 `svn` 和 `svnadmin`，引擎自己的测试也一样。
+pub struct SvnRepo {
+    root: std::path::PathBuf,
+    pub wc: Repo,
+}
+
+impl SvnRepo {
+    pub fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("jkk-gpui-svn-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        run(&root, "svnadmin", &["create", "repo"]);
+        let path = root.join("repo").to_str().unwrap().replace('\\', "/");
+        let url = format!("file:///{}", path.trim_start_matches('/'));
+        run(&root, "svn", &["checkout", "-q", &url, "wc"]);
+        let wc = root.join("wc");
+        std::fs::create_dir(wc.join("Code")).unwrap();
+        std::fs::write(wc.join("Code/A.cs"), "a1\n").unwrap();
+        run(&wc, "svn", &["add", "-q", "Code"]);
+        run(&wc, "svn", &["commit", "-q", "-m", "r1"]);
+        run(&wc, "svn", &["update", "-q"]);
+        run(&root, "svn", &["checkout", "-q", &url, "mate"]);
+        let wc = Repo(wc);
+        jkk_core::engine::svn_init::init_hybrid(&jkk_core::engine::svn_init::InitRequest {
+            repo_root: wc.path().to_string(),
+            whitelist: vec!["Code/".into()],
+            extensions: vec![".cs".into()],
+        })
+        .unwrap();
+        wc.git(&["config", "user.name", "Test"]);
+        wc.git(&["config", "user.email", "test@test.com"]);
+        SvnRepo { root, wc }
+    }
+
+    /// 改 `Code/A.cs` 并提交到本地。返回提交号。
+    pub fn work(&self, content: &str, message: &str) -> String {
+        self.wc.write("Code/A.cs", content.as_bytes());
+        self.wc.git(&["commit", "-q", "-a", "-m", message]);
+        self.wc.read_git(&["rev-parse", "HEAD"])
+    }
+
+    /// 把本地提交交付成一个 revision。
+    pub fn deliver(&self, message: &str) {
+        use jkk_core::engine::{svn_sync_out, svn_sync_out_check};
+        let p = svn_sync_out_check::preview_sync_out(self.wc.path()).unwrap();
+        let expect = svn_sync_out::SyncOutExpect {
+            orig_branch: p.orig_branch,
+            orig_head: p.orig_head,
+            baseline_oid: p.baseline_oid,
+            deliver_tree: p.deliver_tree,
+            changes: p.changes,
+            confirmed_outside: p.outside_changes,
+            message: message.to_string(),
+        };
+        svn_sync_out::run_sync_out(self.wc.path(), &expect).unwrap();
+    }
+
+    /// 同事提交一个 revision，这边还没更新。
+    pub fn mate_commits(&self, message: &str) {
+        let mate = self.root.join("mate");
+        run(&mate, "svn", &["update", "-q"]);
+        std::fs::write(mate.join("Code/B.cs"), message).unwrap();
+        run(&mate, "svn", &["add", "-q", "--force", "Code/B.cs"]);
+        run(&mate, "svn", &["commit", "-q", "-m", message]);
+    }
+}
+
+fn run(dir: &std::path::Path, program: &str, args: &[&str]) {
+    let out = std::process::Command::new(program)
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{program} {args:?}：{err}");
+}
+
+impl Drop for SvnRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}

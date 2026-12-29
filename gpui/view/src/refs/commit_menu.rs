@@ -30,9 +30,20 @@ fn short(id: &str) -> String {
     id.chars().take(7).collect()
 }
 
-/// 后端没有的功能整条去掉；现在做不了的灰掉。
+/// 后端没有的功能整条去掉；现在做不了的灰掉。SVN 的 revision 不是 git 提交，只能复制。
 pub fn entries(commit: &CommitNode, is_head: bool, caps: &Capabilities) -> Vec<Entry> {
     use CommitAction::*;
+    if commit.id.starts_with("svn:") {
+        let copy = |action, label: &str| Entry {
+            action,
+            label: label.to_string(),
+            disabled: false,
+        };
+        return vec![
+            copy(CopyHash, "复制 revision 号"),
+            copy(CopyInfo, "复制提交信息"),
+        ];
+    }
     let id = short(&commit.id);
     [
         (NewBranch, "在这里新建分支…".to_string(), true),
@@ -106,6 +117,13 @@ mod tests {
         ];
         assert_eq!(actions(false, &Capabilities::all()), all);
         assert_eq!(actions(true, &Capabilities::all()), all);
+    }
+
+    #[test]
+    fn an_svn_revision_can_only_be_copied() {
+        let entries = entries(&commit("svn:12", 0), true, &Capabilities::all());
+        let actions: Vec<_> = entries.iter().map(|e| e.action).collect();
+        assert_eq!(actions, [CopyHash, CopyInfo]);
     }
 
     #[test]

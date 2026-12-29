@@ -97,7 +97,8 @@ impl JkkWindow {
             return None;
         };
         let id = self.selected.as_ref()?;
-        model.commits.iter().position(|c| &c.id == id)
+        let at = |id: &str| model.commits.iter().position(|c| c.id == id);
+        at(id).or_else(|| at(model.delivered(id)?.1))
     }
 
     fn jump(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
@@ -148,7 +149,7 @@ impl JkkWindow {
         };
         if self.search.active() {
             let s = &mut self.search;
-            s.index = search::index(&model.commits, &model.refs, &s.paths);
+            s.index = search::index(&model.commits, &model.refs, &model.svn, &s.paths);
             s.hits = search::matches(&s.index, &s.terms);
         } else {
             // 不搜时不占着：几千个提交的文件名有好几兆
@@ -168,6 +169,7 @@ impl JkkWindow {
         let missing: Vec<String> = model
             .commits
             .iter()
+            .chain(model.svn.values().flat_map(|n| &n.delivered))
             .map(|c| c.id.as_str())
             // SVN 节点的 id 不是提交号
             .filter(|id| *id != WORKDIR_ID && !id.starts_with("svn:"))
