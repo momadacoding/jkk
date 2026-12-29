@@ -8,7 +8,10 @@ use jkk_core::engine::svn_sync::SyncVerdict;
 use jkk_view::svn::Sync;
 
 // gpui 也有一个叫 test 的宏，不能整个引进来
-use super::{check, mark, read_sync, Checked};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::{check, mark, read_sync, Checked, Known, Writing};
 use crate::test_repo::SvnRepo;
 
 fn verdict(c: &Checked) -> &SyncVerdict {
@@ -98,4 +101,64 @@ fn leaving_the_window_marks_only_what_was_checked() {
         &check(clean.wc.path(), None).known.unwrap(),
     );
     assert!(mark_path(clean.wc.path()).exists());
+}
+
+#[test]
+fn a_working_copy_being_written_is_left_alone_until_it_settles() {
+    let svn = SvnRepo::new("state-writing");
+    let repo = svn.wc.path();
+    let known = check(repo, None).known.unwrap();
+    let mut locked = Known::clone(&known);
+    locked.status.verdict = SyncVerdict::WcLocked {
+        dirs: vec!["Code".into()],
+    };
+    svn.mate_commits("theirs");
+    svn.update();
+
+    let waiting = check(repo, Some(Arc::new(locked)));
+    assert!(!waiting.fresh);
+    assert!(matches!(verdict(&waiting), SyncVerdict::WcLocked { .. }));
+    // 又写了一次：重新开始等
+    let mut known = Known::clone(waiting.known.as_ref().unwrap());
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(9)).unwrap();
+    known.writing.as_mut().unwrap().since = long_ago;
+    svn.mate_commits("more");
+    svn.update();
+    assert!(!check(repo, Some(Arc::new(known.clone()))).fresh);
+    // 停稳了：重新核对
+    let still = check(repo, Some(Arc::new(known))).known.unwrap();
+    let dbs = still.writing.as_ref().unwrap().dbs.clone();
+    let settled = Known {
+        writing: Some(Writing {
+            dbs,
+            since: long_ago,
+        }),
+        ..Known::clone(&still)
+    };
+    let done = check(repo, Some(Arc::new(settled)));
+    assert!(done.fresh);
+    assert!(matches!(
+        verdict(&done),
+        SyncVerdict::ExternallyAdvanced { .. }
+    ));
+}
+
+#[test]
+fn no_mark_is_written_while_someone_is_syncing() {
+    let svn = SvnRepo::new("state-mark-sync");
+    let repo = svn.wc.path();
+    let known = check(repo, None).known.unwrap();
+    let _ = std::fs::remove_file(mark_path(repo));
+    let lock = svn_lock::acquire(repo, "op").unwrap();
+    mark(repo, &known);
+    assert!(!mark_path(repo).exists());
+    drop(lock);
+    let journal = Journal {
+        opid: "op".into(),
+        started_at: 1,
+        ..Journal::default()
+    };
+    svn_journal::write(repo, &journal).unwrap();
+    mark(repo, &known);
+    assert!(!mark_path(repo).exists());
 }

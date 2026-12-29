@@ -13,11 +13,15 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::*;
+use jkk_core::engine::git_read;
 use jkk_core::engine::path::normalize;
+use jkk_core::engine::svn_config::BASELINE_BRANCH;
+use jkk_core::engine::svn_local_only_edit::with_trailer;
 use jkk_core::error::GitError;
 use jkk_core::vcs::{self, RepoKind};
 use jkk_view::changes::commit::{
     commit_gate, enter_action, refuse_kind, Draft, Drafts, EnterAction, Field, Gate,
+    NO_AMEND_BASELINE,
 };
 
 use jkk_view::changes::confirm::Confirm;
@@ -32,6 +36,8 @@ pub(super) struct CommitBox {
     subject: Entity<InputState>,
     description: Entity<TextareaState>,
     amend: bool,
+    /// 见 [`Draft::local_only`]
+    local_only: Option<bool>,
     /// 换走的仓库里还没提交的说明
     drafts: Drafts,
     /// 换走之后才失败的提交，切回来时说
@@ -60,6 +66,7 @@ impl CommitBox {
             subject,
             description,
             amend: false,
+            local_only: None,
             drafts: Drafts::default(),
             failures: HashMap::new(),
             committing: Vec::new(),
@@ -71,6 +78,7 @@ impl CommitBox {
             subject: self.subject.read(cx).value().to_string(),
             description: self.description.read(cx).value().to_string(),
             amend: self.amend,
+            local_only: self.local_only,
         }
     }
 
@@ -81,6 +89,7 @@ impl CommitBox {
         cx: &mut Context<LocalChanges>,
     ) {
         self.amend = draft.amend;
+        self.local_only = draft.local_only;
         self.subject
             .update(cx, |s, cx| s.set_value(draft.subject, window, cx));
         self.description
@@ -113,11 +122,62 @@ impl CommitBox {
     }
 }
 
+/// 混合仓库里 HEAD 那个提交的来历。普通 git 仓库两样都是 false。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct SvnHead {
+    pub on_baseline: bool,
+    /// 带着「仅本地，不交付」的标记
+    pub local_only: bool,
+}
+
+pub(super) fn svn_head(repo: &str) -> SvnHead {
+    if vcs::detect_repo_kind(repo) != RepoKind::SvnHybrid {
+        return SvnHead::default();
+    }
+    let base = format!("refs/heads/{BASELINE_BRANCH}");
+    SvnHead {
+        // 基线丢了时读不出来：那时也没有基线可改
+        on_baseline: git_read::is_ancestor(repo, "HEAD", &base).unwrap_or(false),
+        local_only: git_read::commit_message(repo, "HEAD")
+            .is_ok_and(|m| is_local_only(&String::from_utf8_lossy(&m))),
+    }
+}
+
+/// 哪一行算标记由引擎说了算，交付时用的是同一条规则。
+fn is_local_only(message: &str) -> bool {
+    let mark = |line: &str| !line.trim().is_empty() && with_trailer(line, false).is_empty();
+    message.lines().any(mark)
+}
+
+/// 按「仅本地」的勾加上标记。没动过这个勾时，修改带标记的提交要把标记留下：
+/// 丢了的话，下次交付就会把本地补丁发到 SVN 上。在后台线程调用。
+pub(super) fn mark_local(repo: &str, message: String, draft: &Draft) -> String {
+    let head = svn_head_if(repo, draft.amend);
+    if vcs::detect_repo_kind(repo) == RepoKind::SvnHybrid
+        && draft.local_only.unwrap_or(head.local_only)
+    {
+        with_trailer(&message, true)
+    } else {
+        message
+    }
+}
+
+fn svn_head_if(repo: &str, wanted: bool) -> SvnHead {
+    if wanted {
+        svn_head(repo)
+    } else {
+        SvnHead::default()
+    }
+}
+
 /// 在后台线程调用。
 pub(super) fn commit(repo: &str, message: &str, amend: bool) -> Result<(), GitError> {
     // 界面上的仓库类型可能是旧的，动手前再认一次
     if let Some(why) = refuse_kind(vcs::detect_repo_kind(repo)) {
         return Err(GitError::new("commit_unsupported", why));
+    }
+    if svn_head_if(repo, amend).on_baseline {
+        return Err(GitError::new("svn_amend_baseline", NO_AMEND_BASELINE));
     }
     let result = vcs::backend_for(repo)?.commit(message, amend);
     result.map_err(explain_svn).map_err(|e| {
@@ -137,16 +197,33 @@ pub(super) fn commit(repo: &str, message: &str, amend: bool) -> Result<(), GitEr
 ///
 /// 现查一遍，不用横幅上的结论：刚在别处更新完就切回来提交，横幅可能还没跟上。
 /// 查不成不拦提交，这只是提醒。在后台线程调用。
-fn question(repo: &str, staged: &[String], known: Option<Arc<Known>>) -> Option<Confirm> {
-    if staged.is_empty() || vcs::detect_repo_kind(repo) != RepoKind::SvnHybrid {
+///
+/// `asked`：已经问过、用户说仍然提交的文件。之后又多出别的，就再问一次。
+pub(super) fn ask_first(
+    repo: &str,
+    staged: &[String],
+    asked: &[String],
+    known: Option<Arc<Known>>,
+) -> Option<Confirm> {
+    let new: Vec<String> = staged
+        .iter()
+        .filter(|p| !asked.contains(p))
+        .cloned()
+        .collect();
+    if new.is_empty() || vcs::detect_repo_kind(repo) != RepoKind::SvnHybrid {
         return None;
     }
-    before_commit(staged, &check(repo, known).facts.status?)
+    // 被占着时的结论可能已经过时，后台要等它停稳才更新，这里不等
+    let known = known.filter(|k| !k.locked());
+    let status = check(repo, known).facts.status?;
+    before_commit(&new, &status)?;
+    before_commit(staged, &status)
 }
 
 /// 提交这件事走到了哪一步。
 enum Outcome {
-    Ask(Confirm),
+    /// 问什么，问的时候暂存着哪些文件
+    Ask(Confirm, Vec<String>),
     Done(Result<(), GitError>),
 }
 
@@ -178,7 +255,7 @@ impl LocalChanges {
             InputEvent::PressEnter { .. } if self.commit_box.composing(field, cx) => {}
             InputEvent::PressEnter { secondary, shift } => {
                 match enter_action(field, *secondary, *shift, self.can_commit(cx)) {
-                    EnterAction::Commit => self.commit(false, window, cx),
+                    EnterAction::Commit => self.commit(Vec::new(), window, cx),
                     EnterAction::FocusDescription => self
                         .commit_box
                         .description
@@ -190,8 +267,13 @@ impl LocalChanges {
         }
     }
 
-    /// `asked`：已经问过，用户说仍然提交。
-    pub(super) fn commit(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// `asked`：见 [`ask_first`]。
+    pub(super) fn commit(
+        &mut self,
+        asked: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_commit(cx) {
             return;
         }
@@ -206,16 +288,18 @@ impl LocalChanges {
         self.write_error = None;
         self.commit_box.committing.push(repo.clone());
         let work = cx.background_executor().spawn({
-            let (repo, amend) = (repo.clone(), sent.amend);
+            let (repo, sent) = (repo.clone(), sent.clone());
             let known = self.svn.clone();
             let staged = self.loaded.as_ref().map(|l| &l.status.staged);
             let staged = staged.into_iter().flatten().map(|f| f.path.clone());
             let staged: Vec<String> = staged.collect();
             async move {
-                let ask = (!asked).then(|| question(&repo, &staged, known)).flatten();
-                match ask {
-                    Some(confirm) => Outcome::Ask(confirm),
-                    None => Outcome::Done(commit(&repo, &message, amend)),
+                match ask_first(&repo, &staged, &asked, known) {
+                    Some(confirm) => Outcome::Ask(confirm, staged),
+                    None => {
+                        let message = mark_local(&repo, message, &sent);
+                        Outcome::Done(commit(&repo, &message, sent.amend))
+                    }
                 }
             }
         });
@@ -229,9 +313,9 @@ impl LocalChanges {
                 }
                 let result = match outcome {
                     Outcome::Done(result) => result,
-                    Outcome::Ask(confirm) => {
+                    Outcome::Ask(confirm, staged) => {
                         this.sync.cancel_write(ticket);
-                        return this.ask_commit(&repo, confirm, window, cx);
+                        return this.ask_commit(&repo, confirm, staged, window, cx);
                     }
                 };
                 if let Err(e) = &result {
@@ -269,6 +353,7 @@ impl LocalChanges {
         &mut self,
         repo: &str,
         confirm: Confirm,
+        staged: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -297,7 +382,7 @@ impl LocalChanges {
                         Some("没有提交：确认的时候情况变了，请再提交一次".to_string());
                     return cx.notify();
                 }
-                this.commit(true, window, cx);
+                this.commit(staged.clone(), window, cx);
             });
         });
     }
@@ -348,9 +433,28 @@ impl LocalChanges {
                     .disabled(!has_head && !amend)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.commit_box.amend = *checked;
+                        // 之前取消过勾也不算数：换了要改的提交，重新看它带不带标记
+                        if this.commit_box.local_only == Some(false) {
+                            this.commit_box.local_only = None;
+                        }
                         cx.notify();
                     })),
             )
+            .children((loaded.kind == RepoKind::SvnHybrid).then(|| {
+                let checked = self
+                    .commit_box
+                    .local_only
+                    .unwrap_or(amend && loaded.head.local_only);
+                Checkbox::new("local-only")
+                    .label("仅本地，不交付到 SVN")
+                    .small()
+                    .text_size(px(12.))
+                    .checked(checked)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.commit_box.local_only = Some(*checked);
+                        cx.notify();
+                    }))
+            }))
             .child(
                 Button::new("commit")
                     .label(label)
@@ -358,7 +462,9 @@ impl LocalChanges {
                     .w_full()
                     .disabled(!self.can_commit(cx))
                     .tooltip("Ctrl+Enter")
-                    .on_click(cx.listener(|this, _, window, cx| this.commit(false, window, cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.commit(Vec::new(), window, cx)),
+                    ),
             )
             .child(
                 div()

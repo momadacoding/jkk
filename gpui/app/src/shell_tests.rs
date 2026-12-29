@@ -12,7 +12,7 @@ use jkk_core::engine::app_settings::{self, AppSettings};
 #[cfg(unix)]
 use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::session::{self, Session};
-use jkk_core::engine::svn_lock;
+use jkk_core::engine::{svn_follow_mark, svn_lock};
 use jkk_view::changes::commit::Draft;
 use jkk_view::history::{BlameRev, Tab};
 
@@ -1122,4 +1122,18 @@ fn a_banner_about_a_running_sync_goes_away_by_itself(cx: &mut TestAppContext) {
         .advance_clock(std::time::Duration::from_secs(3));
     cx.run_until_parked();
     assert_eq!(banner(cx), None);
+}
+
+/// 切到别的标签页也算离开：之后窗口再失去焦点，已经轮不到这个仓库了。
+#[gpui_kit::test]
+fn switching_tabs_records_the_mark_for_the_repo_left_behind(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("tab-mark");
+    let other = repo("tab-mark-other");
+    let _config = Config::opened("tab-mark", &[&svn.wc, &other]);
+    let (shell, cx) = window(cx);
+    let mark = svn_follow_mark::mark_path(svn.wc.path());
+    let _ = std::fs::remove_file(&mark);
+    shell.update_in(cx, |s, window, cx| s.activate(1, window, cx));
+    cx.run_until_parked();
+    assert!(mark.exists());
 }

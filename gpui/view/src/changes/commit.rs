@@ -19,7 +19,12 @@ pub struct Facts<'a> {
     pub staged: usize,
     /// HEAD 是否已有提交。空仓库、orphan 分支上为 false
     pub has_head: bool,
+    /// HEAD 就是 SVN 基线里的提交，不是用户自己的
+    pub on_baseline: bool,
 }
+
+/// 修改基线提交，SVN 的内容就被记成用户自己的，分支也和基线脱节。
+pub const NO_AMEND_BASELINE: &str = "上一个提交是 SVN 基线，不能修改，取消勾选后再提交";
 
 /// 提交按钮的状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +75,8 @@ pub fn commit_gate(facts: Facts, amend: bool) -> Gate {
         ))
     } else if amend && !facts.has_head {
         Some("还没有提交，没有可以修改的提交，取消勾选后再提交".to_string())
+    } else if amend && facts.on_baseline {
+        Some(NO_AMEND_BASELINE.to_string())
     } else {
         no_amend
             .filter(|_| amend)
@@ -124,6 +131,8 @@ pub struct Draft {
     pub subject: String,
     pub description: String,
     pub amend: bool,
+    /// 仅本地，不交付。没动过这个勾时为 None：修改已经带标记的提交，标记跟着留下
+    pub local_only: Option<bool>,
 }
 
 impl Draft {
@@ -142,11 +151,12 @@ impl Draft {
     }
 
     /// 提交成功之后留下什么。等结果时又改过的说明是新写的，不清。
-    /// Amend 不重置，与正式版一致。
+    /// 两个勾不重置，与正式版一致：连着提交几个本地补丁是常事。
     pub fn after_commit(self, sent: &Draft) -> Draft {
         if (&self.subject, &self.description) == (&sent.subject, &sent.description) {
             Draft {
                 amend: self.amend,
+                local_only: self.local_only,
                 ..Draft::default()
             }
         } else {
@@ -186,6 +196,7 @@ mod tests {
             conflicts,
             staged,
             has_head: true,
+            on_baseline: false,
         }
     }
 
@@ -288,6 +299,17 @@ mod tests {
     }
 
     #[test]
+    fn a_baseline_commit_cannot_be_amended() {
+        let fresh = Facts {
+            kind: RepoKind::SvnHybrid,
+            on_baseline: true,
+            ..facts("normal", 0, 1)
+        };
+        assert_eq!(blocked(fresh, true).as_deref(), Some(NO_AMEND_BASELINE));
+        assert_eq!(blocked(fresh, false), None, "在基线上接着提交是正常用法");
+    }
+
+    #[test]
     fn an_svn_working_copy_must_be_set_up_before_committing() {
         let hybrid = Facts {
             kind: RepoKind::SvnHybrid,
@@ -323,6 +345,7 @@ mod tests {
             subject: subject.to_string(),
             description: description.to_string(),
             amend: false,
+            local_only: None,
         }
     }
 

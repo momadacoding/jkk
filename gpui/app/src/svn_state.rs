@@ -3,8 +3,9 @@
 //! 完整核对要跑 `svn status`，大工作副本上要几秒。所以先看它的输入变了没有，
 //! 没变就沿用上次的结论：存盘、切窗口都很频繁。
 
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::*;
@@ -25,7 +26,7 @@ const RECHECK: Duration = Duration::from_secs(2);
 const LISTED: usize = 200;
 
 /// 核对结果由这些决定。
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Inputs {
     wc_dbs: Vec<WcDbStamp>,
     branch: Option<String>,
@@ -47,11 +48,51 @@ fn inputs(repo: &str) -> Option<Inputs> {
     })
 }
 
+type Stat = Option<(SystemTime, u64)>;
+
+/// 别的 SVN 客户端占着工作副本时，看它还在不在写。
+#[derive(Debug, Clone)]
+struct Writing {
+    dbs: Vec<Stat>,
+    /// 从什么时候起没再变过
+    since: Instant,
+}
+
 /// 一次成功的核对。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Known {
     inputs: Option<Inputs>,
     pub status: SyncStatus,
+    writing: Option<Writing>,
+}
+
+impl Known {
+    pub fn locked(&self) -> bool {
+        matches!(self.status.verdict, SyncVerdict::WcLocked { .. })
+    }
+
+    /// 工作副本被占着，而且还在写：先别核对，只看文件时间，不跑 svn 命令。
+    /// 长时间的更新途中反复扫 wc.db，又慢，还可能让那次更新等锁超时而中断。
+    fn still_writing(&self, now: Instant) -> Option<Known> {
+        let (SyncVerdict::WcLocked { .. }, Some(inputs)) = (&self.status.verdict, &self.inputs)
+        else {
+            return None;
+        };
+        let stat = |root: &str| -> Stat {
+            let meta = std::fs::metadata(Path::new(root).join(".svn/wc.db")).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        };
+        let dbs: Vec<Stat> = inputs.wc_dbs.iter().map(|w| stat(&w.wc_root)).collect();
+        let since = match &self.writing {
+            Some(w) if w.dbs == dbs => w.since,
+            _ => now,
+        };
+        // 文件变化一个接一个地来，要隔够时间才算停了
+        (now.duration_since(since) < RECHECK).then(|| Known {
+            writing: Some(Writing { dbs, since }),
+            ..self.clone()
+        })
+    }
 }
 
 pub struct Checked {
@@ -63,7 +104,7 @@ pub struct Checked {
 
 /// 读一遍状态。`known`：上次的结论，输入没变就沿用。只在混合仓库上、后台线程里调用。
 pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
-    let sync = read_sync(repo);
+    let mut sync = read_sync(repo);
     let mut out = Checked {
         facts: Facts {
             old_eol: svn_init::eol_status(repo).is_ok_and(|e| e.needs_migration),
@@ -73,16 +114,31 @@ pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
         fresh: false,
     };
     // 同步途中的样子不能算数，等它结束再核对
-    if !matches!(sync, Sync::Running(_)) {
+    let waiting = out
+        .known
+        .as_ref()
+        .and_then(|k| k.still_writing(Instant::now()));
+    if let Some(waiting) = waiting {
+        out.known = Some(Arc::new(waiting));
+    } else if !matches!(sync, Sync::Running(_)) {
         // 先读输入再核对：核对途中又变了的，下次会发现对不上
         let now = inputs(repo);
         let same = now.is_some() && out.known.as_ref().is_some_and(|k| k.inputs == now);
         if !same {
-            match check_sync(repo) {
+            // 登记着读：同一个程序里这时开始的同步会等它读完
+            let result = svn_lock::background_read(repo).and_then(|_read| check_sync(repo));
+            // 别的程序不会等。核对途中开始过同步的，结果是半成品，不要
+            let after = read_sync(repo);
+            let disturbed = after != sync;
+            sync = after;
+            match result {
+                // 算作有变化：过一会儿要重新核对
+                _ if disturbed => out.fresh = true,
                 Ok(status) => {
                     out.known = Some(Arc::new(Known {
                         inputs: now,
                         status,
+                        writing: None,
                     }));
                     out.fresh = true;
                 }
@@ -115,11 +171,16 @@ fn read_sync(repo: &str) -> Sync {
 /// 离开窗口时记一份快照，跟进靠它分清谁先谁后。
 /// 只在工作副本还是核对过的样子时记：晚于外部提交的快照会让跟进判断错。
 fn mark(repo: &str, known: &Known) {
+    // 同步途中 HEAD 停在基线上、改动压在 stash 里，记下的不是用户的样子。
+    // 登记着读，从这里到写完之间开始的同步会等
+    let Ok(_read) = svn_lock::background_read(repo) else {
+        return;
+    };
     let unchanged = match (&known.inputs, wc_db_stamps(repo)) {
         (Some(inputs), Ok(now)) => inputs.wc_dbs == now,
         _ => false,
     };
-    if unchanged && known.status.verdict == SyncVerdict::InSync {
+    if unchanged && known.status.verdict == SyncVerdict::InSync && read_sync(repo) == Sync::Idle {
         // 没记成时跟进会用更早的那份，更保守，不用打扰用户
         let _ = write_mark(repo);
     }
@@ -199,12 +260,17 @@ impl JkkWindow {
     /// 切回或离开了这个窗口。
     pub fn on_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if active {
-            return self.check_svn(false, cx);
+            self.check_svn(false, cx);
+        } else if self.shown {
+            self.mark_svn(cx);
         }
+    }
+
+    /// 离开这个仓库：窗口失去焦点，或切到了别的标签页。
+    pub fn mark_svn(&mut self, cx: &mut Context<Self>) {
         let state = &self.svn_state;
         // 正在核对时结论可能马上就变
-        let settled = self.shown
-            && state.checking.is_none()
+        let settled = state.checking.is_none()
             && state.facts.problem.is_none()
             && state.facts.sync == Sync::Idle;
         if let (true, Some(known), Some(repo)) = (settled, state.known.clone(), self.repo_path()) {

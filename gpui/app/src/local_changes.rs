@@ -44,7 +44,7 @@ use crate::panes::{self, Fixed, Pane, Shared};
 use crate::prepare::{prepare, Prepared};
 use crate::svn_state::Known;
 use crate::theme;
-use commit_box::CommitBox;
+use commit_box::{svn_head, CommitBox, SvnHead};
 use conflicts::OpenTool;
 use file_actions::Action;
 
@@ -62,6 +62,7 @@ struct Loaded {
     /// 停在哪个操作中间，见 `repo::state`
     state: &'static str,
     has_head: bool,
+    head: SvnHead,
 }
 
 impl Loaded {
@@ -73,6 +74,7 @@ impl Loaded {
             conflicts: self.status.unstaged.iter().filter(conflicted).count(),
             staged: self.status.staged.len(),
             has_head: self.has_head,
+            on_baseline: self.head.on_baseline,
         }
     }
 }
@@ -155,6 +157,7 @@ fn read(path: &str) -> Result<Loaded, String> {
         conflicts: read_conflicts(path).ok(),
         counts,
         kind: vcs::detect_repo_kind(path),
+        head: svn_head(path),
         state: repo::state(path).map_err(|e| e.message)?,
         has_head: !repo::open(path)
             .map_err(|e| e.message)?
@@ -255,7 +258,7 @@ impl LocalChanges {
 
     #[cfg(test)]
     pub fn commit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit(false, window, cx);
+        self.commit(Vec::new(), window, cx);
     }
 
     /// 提交框里还没提交的说明。

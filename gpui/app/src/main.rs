@@ -575,10 +575,12 @@ impl JkkWindow {
 
     /// 切到了这个标签页，或切走了。
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
-        self.shown = shown;
+        let left = std::mem::replace(&mut self.shown, shown) && !shown;
         self.sync_local(cx);
         if shown {
             self.check_svn(false, cx);
+        } else if left {
+            self.mark_svn(cx);
         }
     }
 
