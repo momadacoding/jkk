@@ -395,6 +395,47 @@ fn a_later_partial_commit_of_the_group_left_behind_is_still_flagged() {
     assert_eq!(not_rewritten(&out), vec!["[featureB] u".to_string()]);
 }
 
+#[test]
+fn a_selected_commit_that_stays_on_the_branch_is_still_flagged() {
+    // S1 带着一行 debug，S2 又删掉它：交上去的版本里没有这一行，S1 核对不通过、照常重放。选中的提交
+    // 留在了分支上，要用户确认；没选的 U1 不列
+    let (fx, base) = seeded();
+    let mut v1 = edit(&base, &[(1, "S1")]);
+    v1.insert(2, "debug".to_string());
+    write(&fx, F, &text(&v1));
+    let c1 = commit_all(&fx, "[featureA] s1");
+    let v2 = edit(&v1, &[(15, "U1")]);
+    write(&fx, F, &text(&v2));
+    commit_all(&fx, "[featureB] u1");
+    let mut v3 = edit(&v2, &[(28, "S2")]);
+    v3.remove(2);
+    write(&fx, F, &text(&v3));
+    let c2 = commit_all(&fx, "[featureA] s2");
+    commit_group(&fx, &[&c1, &c2]);
+    let _h = unhooked();
+    let out = run_follow(&fx);
+    assert_eq!(
+        not_rewritten(&out),
+        vec!["[featureA] s1".to_string(), "[featureA] s2".to_string()]
+    );
+}
+
+#[test]
+fn nothing_is_flagged_once_the_rest_is_committed_too() {
+    // 按组交了 S，再用 TortoiseSVN 把剩下的 U1 整个交掉：分支上什么都不剩，没有要确认的
+    let (fx, c1, c2, _) = s1_u1_s2(15, 28);
+    commit_group(&fx, &[&c1, &c2]);
+    svn_cmd(
+        &fx.wc(),
+        &["commit", "-m", "rest", "--non-interactive", "--", F],
+    );
+    i_am_the_committer(&fx);
+    let _h = unhooked();
+    let out = run_follow(&fx);
+    assert_eq!(branch_subjects(&fx), Vec::<String>::new());
+    assert_eq!(not_rewritten(&out), Vec::<String>::new());
+}
+
 // —— 记录与分支对不上 ——
 
 #[test]

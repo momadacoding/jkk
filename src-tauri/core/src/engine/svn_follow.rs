@@ -230,8 +230,8 @@ pub struct FollowReport {
     pub snapshot: Vec<(String, Vec<String>)>,
     /// (原 commit, 路径)：F2 ① 本来要换成 SVN 版本，但 commit 里有改动不在 SVN 版本里（比如
     /// TortoiseSVN 只提交了一部分），或者更早的 commit 在这条路径上已经照常重放，或者核对出错，照常
-    /// 重放了（计划 2026-11-27 Task 2）。只列当前分支的；6.10 快照规则换掉的不在内，按组提交时用户自己
-    /// 没选的那些提交也不在内。
+    /// 重放了（计划 2026-11-27 Task 2）。只列当前分支的；6.10 快照规则换掉的、重放后丢弃的、按组
+    /// 提交时用户自己没选的都不在内。
     #[serde(default)]
     pub not_rewritten: Vec<(String, Vec<String>)>,
     /// 重放后与磁盘对不上的文件：磁盘是 SVN 的版本（= 新基线），分支 tip 却是别的内容，或者把 SVN
@@ -3230,12 +3230,15 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
             rewritten,
             resolved,
         } => {
-            // 按组提交就是这个文件最近一次 SVN 提交时，交了哪些、留下哪些都是用户自己选的：没交的那一组
-            // 照常重放正是要的结果；交了的、重放后变空的，内容都在 SVN 上。都没有要用户确认的
+            // 丢弃的提交在分支上什么都没留下，没有要用户确认的
+            report
+                .not_rewritten
+                .retain(|(oid, _)| !dropped.contains(oid));
+            // 按组提交就是这个文件最近一次 SVN 提交时，留下哪些是用户自己选的，照常重放正是要的结果。
+            // 选中了却留在分支上的照旧列
             for (oid, kept) in report.not_rewritten.iter_mut() {
-                let gone = dropped.contains(oid);
                 kept.retain(|p| {
-                    !settled.contains(p) || (!gone && only.get(p).is_some_and(|s| s.contains(oid)))
+                    !settled.contains(p) || only.get(p).is_some_and(|s| s.contains(oid))
                 });
             }
             report.not_rewritten.retain(|(_, kept)| !kept.is_empty());
