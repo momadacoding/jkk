@@ -93,7 +93,7 @@ impl JkkWindow {
             return;
         };
         let head = match &self.load {
-            Load::Loaded(model) => model.head.clone().unwrap_or_default(),
+            Load::Loaded(model) => model.head_commit.clone().unwrap_or_default(),
             _ => String::new(),
         };
         let branch = self.sidebar.read(cx).head();

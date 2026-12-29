@@ -42,6 +42,7 @@ mod session_file;
 mod settings;
 mod shell;
 mod sidebar;
+mod svn_history;
 #[cfg(test)]
 mod test_repo;
 mod text;
@@ -53,7 +54,7 @@ use std::rc::Rc;
 
 use ask::OpenMenu;
 use changes::{Changes, Nudge};
-use detail::{DetailEvent, DetailView};
+use detail::{DetailEvent, DetailView, Subject};
 use diff_pane::PrefsStore;
 use file_history::FileHistory;
 use file_menu::FileAsk;
@@ -66,7 +67,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
 use jkk_core::engine::auto_fetch::AutoFetchStatus;
-use jkk_core::engine::graph;
 use jkk_view::commit::detail::workdir_label;
 use jkk_view::graph::keep_scroll::kept_scroll;
 use jkk_view::graph::lane_branch::format_lane_branch;
@@ -235,6 +235,7 @@ struct JkkWindow {
     activity: activity::Activity,
     commands: Entity<commands::Commands>,
     search: search_bar::Search,
+    svn: svn_history::SvnHistory,
     /// 点了还没真正开始：在查合并风险，或在算强推会丢什么
     checking: bool,
     auto_fetch: Option<AutoFetchStatus>,
@@ -267,6 +268,19 @@ struct JkkWindow {
     bench: Option<bench::Bench>,
     /// 读取与监听当前仓库
     _task: Option<Task<()>>,
+}
+
+/// 图上的一行，或收进某个 SVN 节点的本地提交，连同它在图上的处境。
+fn subject(model: &GraphModel, id: &str) -> Option<Subject> {
+    let on_graph = model.commits.iter().find(|c| c.id == id);
+    let folded = model.delivered(id);
+    let commit = on_graph.or(folded.map(|(commit, _)| commit))?;
+    Some(Subject {
+        branch: model.lane_branches.get(id).map(format_lane_branch),
+        svn: model.svn.get(id).cloned(),
+        owner: folded.map(|(_, owner)| owner.to_string()),
+        ..Subject::new(commit.clone())
+    })
 }
 
 impl JkkWindow {
@@ -342,6 +356,7 @@ impl JkkWindow {
             activity: activity::Activity::default(),
             commands,
             search,
+            svn: svn_history::SvnHistory::default(),
             checking: false,
             auto_fetch: None,
             _auto_fetch: None,
@@ -378,6 +393,7 @@ impl JkkWindow {
         self.checking = false;
         self.auto_fetch = None;
         self._auto_fetch = None;
+        self.svn = svn_history::SvnHistory::default();
         self.opened += 1;
         self.prs = Rc::default();
         self.menu.closed();
@@ -411,17 +427,16 @@ impl JkkWindow {
         self._task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let graph_path = path.clone();
+                let Ok(page) = this.update(cx, |this, _| this.svn.page.clone()) else {
+                    return;
+                };
                 // 读图与布局都在后台线程：5000 个提交的布局也要几十毫秒，不卡界面
-                let graph = cx.background_executor().spawn(async move {
-                    graph::load(&graph_path)
-                        .map(GraphModel::build)
-                        .map_err(|e| e.message)
-                });
-                let graph = graph.await;
-                if this
-                    .update(cx, |this, cx| this.show_graph(graph, cx))
-                    .is_err()
-                {
+                let read = cx
+                    .background_executor()
+                    .spawn(async move { svn_history::read(&graph_path, page) })
+                    .await;
+                let shown = this.update(cx, |this, cx| this.took_reading(read, cx));
+                if shown.is_err() {
                     return;
                 }
                 // 读的时候来的变化攒成一次，不会越积越多
@@ -473,7 +488,11 @@ impl JkkWindow {
         };
         self.refresh_error = None;
         if let Load::Loaded(old) = &self.load {
-            if let Some(history) = self.history.as_ref().filter(|_| old.head != model.head) {
+            if let Some(history) = self
+                .history
+                .as_ref()
+                .filter(|_| old.head_commit != model.head_commit)
+            {
                 history.update(cx, |history, cx| history.changed(true, cx));
             }
             let list = &self.scroll.0.borrow().base_handle;
@@ -488,12 +507,11 @@ impl JkkWindow {
             list.set_offset(offset);
         }
         if let Some(id) = &self.selected {
-            // 提交本身不会变，不重读；变的是它在哪条分支上。
+            // 提交本身不会变，不重读；变的是它在哪条分支上、收没收进 SVN 节点。
             // 不在图上了（被改写、分支删了、挤出条数上限）就收起详情
-            if model.commits.iter().any(|c| &c.id == id) {
-                let branch = model.lane_branches.get(id).map(format_lane_branch);
+            if let Some(subject) = subject(&model, id) {
                 self.detail
-                    .update(cx, |detail, cx| detail.set_branch(branch, cx));
+                    .update(cx, |detail, cx| detail.renew(subject, cx));
             }
         }
         let first = !matches!(self.load, Load::Loaded(_));
@@ -501,6 +519,14 @@ impl JkkWindow {
         self.load = Load::Loaded(model.clone());
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_graph(model.clone(), cx));
+        // 选着的基线刚换成了 SVN 节点：选中跟过去，不当成「不在了」
+        let moved = self.selected.as_ref().and_then(|id| {
+            let row = model.row_of(id)?;
+            Some(model.commits.get(row)?.id.clone())
+        });
+        if let Some(id) = moved {
+            self.select(&id, cx);
+        }
         self.refresh_search();
         self.read_paths(cx);
         self.drop_stale_selection(cx);
@@ -528,8 +554,9 @@ impl JkkWindow {
         let (Some(id), Load::Loaded(model)) = (&self.selected, &self.load) else {
             return;
         };
-        let there =
-            model.commits.iter().any(|c| &c.id == id) || self.sidebar.read(cx).may_have_stash(id);
+        let there = model.commits.iter().any(|c| &c.id == id)
+            || model.delivered(id).is_some()
+            || self.sidebar.read(cx).may_have_stash(id);
         if !there {
             self.selected = None;
             self.detail.update(cx, |detail, cx| detail.deselect(cx));
@@ -634,12 +661,18 @@ impl JkkWindow {
         let Load::Loaded(model) = &self.load else {
             return false;
         };
-        let Some(ix) = model.commits.iter().position(|c| c.id == id) else {
+        // 收进 SVN 节点的本地提交不在图上：滚到收着它的节点，详情照样看它自己
+        let owner = model.delivered(id).map_or(id, |(_, owner)| owner);
+        let Some(ix) = model.row_of(owner) else {
             return false;
+        };
+        let id = match model.commits.get(ix) {
+            Some(c) if owner == id => c.id.clone(),
+            _ => id.to_string(),
         };
         self.show_page(Page::Commits, cx);
         self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
-        self.select(id, cx);
+        self.select(&id, cx);
         cx.notify();
         true
     }
@@ -650,7 +683,11 @@ impl JkkWindow {
             return;
         };
         if self.selected.as_deref() != Some(hash) {
-            self.show_commit(repo, commit, None, true, cx);
+            let subject = Subject {
+                stash: true,
+                ..Subject::new(commit)
+            };
+            self.show_commit(repo, subject, cx);
         }
     }
 
@@ -667,32 +704,20 @@ impl JkkWindow {
         let Load::Loaded(model) = &self.load else {
             return;
         };
-        let (Some(commit), Some(repo)) = (
-            model.commits.iter().find(|c| c.id == id),
-            self.repo.to_str(),
-        ) else {
-            return;
-        };
-        if self.selected.as_deref() == Some(commit.id.as_str()) {
+        if self.selected.as_deref() == Some(id) {
             return;
         }
-        let (commit, repo) = (commit.clone(), repo.to_string());
-        let branch = model.lane_branches.get(&commit.id).map(format_lane_branch);
-        self.show_commit(repo, commit, branch, false, cx);
+        let (Some(subject), Some(repo)) = (subject(model, id), self.repo.to_str()) else {
+            return;
+        };
+        let repo = repo.to_string();
+        self.show_commit(repo, subject, cx);
     }
 
-    fn show_commit(
-        &mut self,
-        repo: String,
-        commit: graph::CommitNode,
-        branch: Option<String>,
-        stash: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.selected = Some(commit.id.clone());
-        self.detail.update(cx, |detail, cx| {
-            detail.show(repo, commit, branch, stash, cx)
-        });
+    fn show_commit(&mut self, repo: String, subject: Subject, cx: &mut Context<Self>) {
+        self.selected = Some(subject.commit.id.clone());
+        self.detail
+            .update(cx, |detail, cx| detail.show(repo, subject, cx));
         cx.notify();
     }
 
@@ -979,7 +1004,10 @@ impl JkkWindow {
             pills = pills.child(el);
         }
 
-        let mut date = text::commit_date_text(c, &self.tz);
+        let mut date = match model.svn.get(&c.id) {
+            Some(svn) => text::svn_date_text(c, svn, &self.tz),
+            None => text::commit_date_text(c, &self.tz),
+        };
         if self.columns == Columns::Day {
             date = date.split(' ').next().unwrap_or_default().to_string();
         }
@@ -1031,6 +1059,15 @@ impl JkkWindow {
                 .child(summary),
         )
         .children(self.merge_badge(ix))
+        .children(model.mixed_label(ix).map(|label| {
+            div()
+                .flex_shrink(2.)
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(rgb(colors.meta))
+                .child(label)
+        }))
         .child(pills)
         .child(
             div()
@@ -1048,7 +1085,7 @@ impl JkkWindow {
                             div()
                                 .w(px(120.))
                                 .truncate()
-                                .child(SharedString::from(c.author.clone())),
+                                .child(SharedString::from(text::author_text(c))),
                         )
                     },
                 )
@@ -1089,13 +1126,20 @@ impl JkkWindow {
             .child(
                 uniform_list(
                     "graph",
-                    model.len(),
+                    // 混合仓库底下多一行：往前翻 SVN 历史
+                    model.len() + usize::from(model.is_hybrid()),
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         let Load::Loaded(model) = &this.load else {
                             return Vec::new();
                         };
                         let model = model.clone();
-                        range.map(|ix| this.row(&model, ix, cx)).collect::<Vec<_>>()
+                        let row = |ix| match ix {
+                            ix if ix == model.len() => {
+                                this.svn_footer(Self::graph_width(&model) + 8., cx)
+                            }
+                            ix => this.row(&model, ix, cx),
+                        };
+                        range.map(row).collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.scroll)

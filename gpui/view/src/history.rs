@@ -4,6 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::graph::svn::SvnNode;
+
 use jkk_core::engine::conflicts::ConflictInfo;
 use jkk_core::engine::diff::StatusData;
 use jkk_core::engine::file_history::{BlameCommit, BlameLine, DeliveredState, FileHistoryEntry};
@@ -30,8 +32,8 @@ pub struct Target {
     pub path: String,
     /// `git log` 的起点，取并集
     pub revs: Vec<String>,
-    /// 打开时选中的提交；None 是第一条
-    pub focus: Option<String>,
+    /// 打开时选中的提交，前面的不在历史里就看后面的；空的是第一条
+    pub focus: Vec<String>,
     pub blame: BlameRev,
     pub tab: Tab,
 }
@@ -65,8 +67,26 @@ pub fn target_for_commit(path: &str, commit: &str, deleted: bool) -> Target {
     let mut target = target_for_workdir(path, false);
     if is_full_oid(commit) {
         target.revs.push(commit.to_string());
-        target.focus = Some(commit.to_string());
+        target.focus = vec![commit.to_string()];
         target.blame.rev = Some(format!("{commit}{}", if deleted { "^" } else { "" }));
+    }
+    target
+}
+
+/// 从一个 SVN revision 打开：按本机记下的基线算。删掉的文件，Blame 看前一个 revision 的。
+pub fn target_for_svn(path: &str, node: &SvnNode, deleted: bool) -> Target {
+    let own = node.baseline.as_deref().unwrap_or_default();
+    let mut target = target_for_commit(path, own, deleted);
+    if !target.focus.is_empty() {
+        target.focus.clone_from(&node.contents);
+    }
+    // `基线^` 不一定是前一个 revision：交付录的基线以交付的提交为父
+    if let Some(before) = node
+        .diff_base
+        .as_ref()
+        .filter(|b| deleted && is_full_oid(b))
+    {
+        target.blame.rev = Some(before.clone());
     }
     target
 }
@@ -76,7 +96,7 @@ pub fn target_for_workdir(path: &str, in_worktree: bool) -> Target {
     Target {
         path: path.to_string(),
         revs: vec!["HEAD".to_string()],
-        focus: None,
+        focus: Vec::new(),
         blame: BlameRev {
             rev: (!in_worktree).then(|| "HEAD".to_string()),
             path: path.to_string(),
@@ -115,13 +135,15 @@ pub fn target_for_change(
     Ok(target_for_workdir(path, there))
 }
 
-/// 一开始选中哪条：要看的那个提交在列表里就选它，否则第一条。
+/// 一开始选中哪条：要看的提交里头一个在列表里的，都不在就第一条。
 pub fn initial_entry<'a>(
     entries: &'a [FileHistoryEntry],
-    focus: Option<&str>,
+    focus: &[String],
 ) -> Option<&'a FileHistoryEntry> {
-    let hit = entries.iter().find(|e| Some(e.id.as_str()) == focus);
-    hit.or(entries.first())
+    let mut hits = focus
+        .iter()
+        .filter_map(|id| entries.iter().find(|e| &e.id == id));
+    hits.next().or(entries.first())
 }
 
 /// 历史里某一条该 Blame 哪一版。删除的那一条里没有这个文件，看父提交里的。
@@ -214,6 +236,25 @@ mod tests {
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const NONE: &str = "0000000000000000000000000000000000000000";
 
+    #[test]
+    fn a_revision_opens_at_its_baseline() {
+        let node = |base: Option<&str>| SvnNode {
+            baseline: Some(A.into()),
+            contents: vec![A.into(), NONE.into()],
+            diff_base: base.map(str::to_string),
+            ..SvnNode::default()
+        };
+        let there = target_for_svn("a.txt", &node(Some(B)), false);
+        // 基线自己可能什么都没改，不在文件历史里：接着找它带进来的提交
+        assert_eq!(there.focus, [A, NONE]);
+        assert_eq!(there.blame.rev.as_deref(), Some(A));
+        // 交付录的基线，`^` 是交付的提交，里面同样没有这个文件了
+        let gone = target_for_svn("a.txt", &node(Some(B)), true);
+        assert_eq!(gone.blame.rev.as_deref(), Some(B));
+        let unknown = target_for_svn("a.txt", &SvnNode::default(), false);
+        assert_eq!(unknown.revs, ["HEAD"]);
+    }
+
     fn entry(id: &str, status: &str, parents: &[&str]) -> FileHistoryEntry {
         FileHistoryEntry {
             id: id.into(),
@@ -259,14 +300,14 @@ mod tests {
     fn from_a_commit_both_it_and_head_are_starting_points() {
         let t = target_for_commit("a.txt", A, false);
         assert_eq!(t.revs, ["HEAD", A]);
-        assert_eq!(t.focus.as_deref(), Some(A));
+        assert_eq!(t.focus, [A]);
         assert_eq!(t.blame.rev.as_deref(), Some(A));
         // 这个提交里已经没有它了
         let gone = target_for_commit("a.txt", A, true);
         assert_eq!(gone.blame.rev, Some(format!("{A}^")));
         // 不是 git 提交：只能从 HEAD 看
         let svn = target_for_commit("a.txt", "svn:12", false);
-        assert_eq!((svn.revs.len(), svn.focus), (1, None));
+        assert_eq!((svn.revs.len(), svn.focus.len()), (1, 0));
         assert_eq!(svn.blame.rev.as_deref(), Some("HEAD"));
     }
 
@@ -300,11 +341,15 @@ mod tests {
     #[test]
     fn the_wanted_commit_is_selected_when_it_is_listed() {
         let list = [entry(A, "modified", &[]), entry(B, "added", &[])];
-        let id = |focus| initial_entry(&list, focus).map(|e| e.id.as_str());
-        assert_eq!(id(Some(B)), Some(B));
-        assert_eq!(id(Some("gone")), Some(A));
-        assert_eq!(id(None), Some(A));
-        assert!(initial_entry(&[], None).is_none());
+        let id = |focus: &[&str]| {
+            let focus: Vec<String> = focus.iter().map(|f| f.to_string()).collect();
+            initial_entry(&list, &focus).map(|e| e.id.clone())
+        };
+        assert_eq!(id(&[B]).as_deref(), Some(B));
+        assert_eq!(id(&["gone", B]).as_deref(), Some(B));
+        assert_eq!(id(&["gone"]).as_deref(), Some(A));
+        assert_eq!(id(&[]).as_deref(), Some(A));
+        assert!(initial_entry(&[], &[]).is_none());
     }
 
     #[test]
