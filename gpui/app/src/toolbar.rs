@@ -14,6 +14,7 @@ use jkk_view::remote::toolbar::{self, ToolbarAction};
 
 use crate::icons::icon;
 use crate::ops::Op;
+use crate::text::short_hash;
 use crate::{prefs_file, theme, JkkWindow, Load, Notice};
 
 /// 多久问一次要不要自动 Fetch。到没到期由引擎判断。
@@ -114,9 +115,10 @@ impl JkkWindow {
         let (color, name, note) = match (&self.load, caps) {
             (Load::Loaded(model), Some(caps)) => {
                 let head = model.head.as_deref().unwrap_or_default();
+                let commit = model.head_commit.as_deref().unwrap_or_default();
                 let name = sidebar
                     .head()
-                    .unwrap_or_else(|| format!("游离 HEAD {}", head.get(..7).unwrap_or_default()));
+                    .unwrap_or_else(|| format!("游离 HEAD {}", short_hash(commit)));
                 // 还没有提交的分支没有 ref，不能说成「不在分支上」
                 let note = if head.is_empty() {
                     "还没有提交".to_string()

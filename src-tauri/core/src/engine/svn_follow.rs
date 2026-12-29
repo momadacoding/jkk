@@ -88,8 +88,9 @@ use crate::engine::svn_health::Health;
 use crate::engine::svn_include_check::normalize_roots;
 use crate::engine::svn_init::{confirm_tombstones, record_mixed_for_follow, Recorded};
 use crate::engine::svn_journal::{self, BranchMove, Flow, FollowStep, FollowSteps, Journal, Phase};
-use crate::engine::svn_leak::{local_only_leaks, HunkLeak, Leak};
+use crate::engine::svn_leak::{drop_cancelled, local_only_leaks, HunkLeak, Leak};
 use crate::engine::svn_lock;
+use crate::engine::svn_log::changed_only_by_others;
 use crate::engine::svn_nodes::{compute_map, read_node_status, NodeStatus};
 use crate::engine::svn_preflight::run_preflight_with;
 use crate::engine::svn_replay::{
@@ -121,7 +122,7 @@ use crate::engine::tsvn_inbox::{
 use crate::error::{GitError, Result};
 use crate::vcs::{detect_repo_kind, RepoKind};
 use git2::{BranchType, Repository};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1916,6 +1917,11 @@ struct Who {
     events: Option<HookEvidence>,
     /// 读收件箱的时刻，见 [`FollowReport::evidence_cutoff_ms`]。
     events_read_at_ms: Option<i64>,
+    /// [`Who::only_others_changed`] 问过的：`(路径, 旧 revision, 新 revision)` → 结论。几条分支带着同一对
+    /// 提交时只问一次。
+    others_only: RefCell<BTreeMap<(String, u64, u64), bool>>,
+    /// 问提交记录失败过。
+    log_failed: Cell<bool>,
 }
 
 impl Who {
@@ -1945,6 +1951,8 @@ impl Who {
             after_mark: None,
             events,
             events_read_at_ms,
+            others_only: RefCell::default(),
+            log_failed: Cell::new(false),
         })
     }
 
@@ -1956,6 +1964,63 @@ impl Who {
             acknowledged: e.map_or(&NONE, |e| &e.acknowledged),
             cleared: e.map_or(&NONE, |e| &e.cleared),
         }
+    }
+
+    /// 一条分支上的泄漏，拆成（不知情的，看过警告的）。`scope` 是它的基线，`commits` 是 `scope..head`。
+    fn branch_leaks(
+        &self,
+        repo: &str,
+        branch: &str,
+        scope: &str,
+        commits: &[ReplayCommit],
+        paths: &BTreeSet<String>,
+        new_base: &str,
+    ) -> Result<(Vec<Leak>, Vec<Leak>)> {
+        let (leaks, known) = split_acknowledged(
+            local_only_leaks(repo, branch, commits, paths, new_base)?,
+            self.hook_verdicts(),
+        );
+        let leaks = drop_cancelled(repo, scope, commits, leaks, new_base, &|path, at_fork| {
+            self.only_others_changed(repo, path, at_fork, scope, new_base)
+        })?;
+        Ok((leaks, known))
+    }
+
+    /// 从基线 `scope` 到 `new_base`，服务器上 `path` 的每次提交是不是都由别人做的。说不准是 `false`。
+    ///
+    /// 要问服务器，所以先用手头的「最后一次提交的作者」挡一道；问不通一次就不再问，免得每个文件都等到
+    /// 超时。
+    fn only_others_changed(
+        &self,
+        repo: &str,
+        path: &str,
+        at_fork: &[u8],
+        scope: &str,
+        new_base: &str,
+    ) -> Result<bool> {
+        let (Some(me), Some(false)) = (self.me.as_deref(), self.is_me(path)) else {
+            return Ok(false);
+        };
+        let (old, new) = (read_base_map(repo, scope)?, read_base_map(repo, new_base)?);
+        if old.gone.contains_key(path) || new.gone.contains_key(path) {
+            return Ok(false);
+        }
+        let key = (path.to_string(), old.rev_of(path), new.rev_of(path));
+        if let Some(known) = self.others_only.borrow().get(&key) {
+            return Ok(*known);
+        }
+        // 不用 `units_cached`：它按 `svn/base` 缓存，而这时工作副本已经往前走了，external 可能换过地址
+        let units = enumerate_wcs(repo, &read_config(repo)?.whitelist)?;
+        let Some(url) = crate::engine::svn_wc::server_url(&units, path) else {
+            return Ok(false);
+        };
+        if self.log_failed.get() {
+            return Ok(false);
+        }
+        let only = changed_only_by_others(repo, &url, (key.1, at_fork), key.2, me)
+            .inspect_err(|_| self.log_failed.set(true))?;
+        self.others_only.borrow_mut().insert(key, only);
+        Ok(only)
     }
 
     /// 本机提交事件里、提交开始时刻晚于失焦快照的路径（分析 §6.13.3 表第 1、3 行的前提）。
@@ -3166,10 +3231,8 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
             at, files, tree, ..
         } => {
             // F3 也要算：分支没重放，但补丁可能已经上了服务器，用户要在手动跟进之前知道
-            let (leaks, acknowledged_leaks) = split_acknowledged(
-                local_only_leaks(repo, &branch, &commits, &paths, &new_base)?,
-                who.hook_verdicts(),
-            );
+            let (leaks, acknowledged_leaks) =
+                who.branch_leaks(repo, &branch, &scope, &commits, &paths, &new_base)?;
             let (files, details, disk_ready) = match probe {
                 Some(p) => {
                     let ready = p.ready.is_some();
@@ -3201,10 +3264,8 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         }
         // 重放得上，但只移 HEAD 会在「本地改动」里造出反向修改：交给会写磁盘的手动跟进
         Replayed::Moved { .. } if !stale.is_empty() => {
-            let (leaks, acknowledged_leaks) = split_acknowledged(
-                local_only_leaks(repo, &branch, &commits, &paths, &new_base)?,
-                who.hook_verdicts(),
-            );
+            let (leaks, acknowledged_leaks) =
+                who.branch_leaks(repo, &branch, &scope, &commits, &paths, &new_base)?;
             let snapshot = manual_snapshot(&commits, &snapshot, &scope);
             let commit_subjects = manual_subjects(&commits, &old_head, &[], &snapshot);
             (
@@ -3284,10 +3345,8 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
             }
             // F3：按原始 commit 算，不受 F2 ① 换路径影响。手动跟进不拦，只告警（§6.12 条件 8 管自动）
             // 用户在提交框里看过警告的 hunk 拆出去：只留档，不拦自动跟进（设计 2026-11-16-tsvn-acknowledged-leaks）
-            (report.leaks, report.acknowledged_leaks) = split_acknowledged(
-                local_only_leaks(repo, &branch, &commits, &paths, &new_base)?,
-                who.hook_verdicts(),
-            );
+            (report.leaks, report.acknowledged_leaks) =
+                who.branch_leaks(repo, &branch, &scope, &commits, &paths, &new_base)?;
             let others = plan_others(
                 repo,
                 &OthersCtx {
@@ -3297,7 +3356,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                     paths: &paths,
                     superseded: &superseded,
                     snapshot: &snapshot,
-                    hooks: who.hook_verdicts(),
+                    who: &who,
                 },
                 &mut memo,
                 &mut report,
@@ -4359,8 +4418,7 @@ struct OthersCtx<'a> {
     /// F2 ①。6.10 的快照规则按各分支自己的基线算，见 `snapshot`。
     superseded: &'a dyn Fn(&ReplayCommit) -> BTreeSet<String>,
     snapshot: &'a SnapshotRule<'a>,
-    /// 见 [`Who::hook_verdicts`]。
-    hooks: HookVerdicts<'a>,
+    who: &'a Who,
 }
 
 /// 其他分支（分析 §6.11.3）。范围是包含旧基线的本地分支；跳过当前分支、任何 worktree 里是
@@ -4413,10 +4471,9 @@ fn plan_other(
 ) -> Result<std::result::Result<String, String>> {
     let own = branch_baseline(repo, &b.oid, ctx.new_base)?;
     let commits = commits_between(repo, &own, &b.oid, &FOLLOW_CODES)?;
-    let (leaks, acknowledged) = split_acknowledged(
-        local_only_leaks(repo, &b.name, &commits, ctx.paths, ctx.new_base)?,
-        ctx.hooks,
-    );
+    let (leaks, acknowledged) =
+        ctx.who
+            .branch_leaks(repo, &b.name, &own, &commits, ctx.paths, ctx.new_base)?;
     // 看过警告的也照旧不移动：本期不处理其他分支的落后基线（设计 §2.2）。拆开只是为了它不挡住当前
     // 分支的自动跟进——同一个 commit（OID 相同）在当前分支上已经算确认了
     if !leaks.is_empty() || !acknowledged.is_empty() {

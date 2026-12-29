@@ -9,8 +9,10 @@ use gpui_kit::{
     AppContext as _, ClipboardItem, Entity, Focusable as _, TestAppContext, VisualTestContext,
 };
 use jkk_core::engine::app_settings::{self, AppSettings};
+#[cfg(unix)]
 use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::session::{self, Session};
+use jkk_core::engine::{svn_follow_mark, svn_lock};
 use jkk_view::changes::commit::Draft;
 use jkk_view::history::{BlameRev, Tab};
 
@@ -18,11 +20,12 @@ use super::Shell;
 use crate::blame::BlameEvent;
 use crate::checkout::Target;
 use crate::file_history::HistoryEvent;
+#[cfg(unix)]
 use crate::file_menu::FileAsk;
 use crate::ops::Op;
 use crate::pages::Page;
 use crate::sidebar::Ask;
-use crate::test_repo::Repo;
+use crate::test_repo::{Repo, SvnRepo};
 use crate::{prefs_file, JkkWindow};
 
 /// 这个测试自己的配置目录。
@@ -254,7 +257,7 @@ fn searching_steps_through_hits_and_escape_clears(cx: &mut TestAppContext) {
     cx.write_to_clipboard(ClipboardItem::new_string("map-".into()));
     cx.simulate_keystrokes("ctrl-v");
     cx.run_until_parked();
-    cx.simulate_keystrokes("enter");
+    // 打开就选着当前提交，它正好命中
     assert_eq!(picked(cx), Some(nth("0")));
     cx.simulate_keystrokes("enter");
     assert_eq!(picked(cx), Some(nth("2")));
@@ -655,4 +658,482 @@ fn deleting_a_branch_with_its_worktree_closes_that_tab(cx: &mut TestAppContext) 
     cx.run_until_parked();
     assert!(!tree.0.exists());
     assert_eq!(names(&shell, cx), [a.path()]);
+}
+
+/// `n` 个提交，说明都一样。
+fn long(name: &str, n: usize) -> Repo {
+    let a = repo(name);
+    for _ in 1..n {
+        a.git(&["commit", "-q", "--allow-empty", "-m", "c"]);
+    }
+    a
+}
+
+#[gpui_kit::test]
+fn arrows_walk_the_graph_unless_something_else_has_them(cx: &mut TestAppContext) {
+    let a = long("arrows", 3);
+    let _config = Config::opened("arrows", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let picked = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.selected.clone());
+    let nth = |n: &str| Some(a.read_git(&["rev-parse", &format!("HEAD~{n}")]));
+
+    // 打开就停在当前提交上
+    assert_eq!(picked(cx), nth("0"));
+    // 上面是工作区那一行，不是提交
+    cx.simulate_keystrokes("up");
+    assert_eq!(picked(cx), nth("0"));
+    cx.simulate_keystrokes("down down down");
+    assert_eq!(picked(cx), nth("2"));
+    cx.simulate_keystrokes("up");
+    assert_eq!(picked(cx), nth("1"));
+
+    // 在输入框里是挪光标；点一下图就还给图
+    cx.simulate_keystrokes("ctrl-f down");
+    assert_eq!(picked(cx), nth("1"));
+    let row = gpui_kit::SharedString::from(nth("2").unwrap());
+    cx.update(|window, cx| window.click(row, cx));
+    cx.run_until_parked();
+    assert_eq!(picked(cx), nth("2"));
+    cx.simulate_keystrokes("up");
+    assert_eq!(picked(cx), nth("1"));
+
+    // 右键菜单说的是右键的那一条，选中不能跟着跑
+    let row = gpui_kit::SharedString::from(nth("1").unwrap());
+    cx.update(|window, cx| window.right_click(row, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    assert_eq!(picked(cx), nth("1"));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // 图不在眼前
+    cx.simulate_keystrokes("ctrl-2 down");
+    cx.run_until_parked();
+    assert_eq!(picked(cx), nth("1"));
+    cx.simulate_keystrokes("ctrl-1 down");
+    assert_eq!(picked(cx), nth("2"));
+}
+
+#[gpui_kit::test]
+fn arrows_scroll_only_as_far_as_needed(cx: &mut TestAppContext) {
+    let a = long("arrows-long", 80);
+    let _config = Config::opened("arrows-long", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let top = |cx: &VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            -f32::from(v.scroll.0.borrow().base_handle.offset().y)
+        })
+    };
+    cx.simulate_keystrokes("down down");
+    cx.run_until_parked();
+    assert_eq!(top(cx), 0.);
+    for _ in 0..70 {
+        cx.simulate_keystrokes("down");
+    }
+    cx.run_until_parked();
+    let bottom = top(cx);
+    assert!(bottom > 0.);
+    // 往回走一步，那一行本来就看得见
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(top(cx), bottom);
+}
+
+#[gpui_kit::test]
+fn a_merged_branch_leads_to_where_it_went_in(cx: &mut TestAppContext) {
+    let a = repo("merge-to");
+    a.git(&["branch", "-M", "master"]);
+    a.git(&["checkout", "-q", "-b", "side"]);
+    a.git(&["commit", "-q", "--allow-empty", "-m", "s"]);
+    let tip = a.read_git(&["rev-parse", "HEAD"]);
+    a.git(&["checkout", "-q", "master"]);
+    a.git(&["merge", "-q", "--no-ff", "-m", "m", "side"]);
+    let merge = a.read_git(&["rev-parse", "HEAD"]);
+    for _ in 0..80 {
+        a.git(&["commit", "-q", "--allow-empty", "-m", "c"]);
+    }
+    let _config = Config::opened("merge-to", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let target = |cx: &VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            let crate::Load::Loaded(model) = &v.load else {
+                return None;
+            };
+            let row = v.merge.target.as_ref()?.row;
+            Some(model.commits[row].id.clone())
+        })
+    };
+    // 停在主干上，没有可指的
+    assert_eq!(target(cx), None);
+
+    view.update(cx, |v, cx| {
+        v.pick(&tip, cx);
+        // 停在最上面：合并点在下面看不见的地方
+        v.scroll.scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+    });
+    cx.run_until_parked();
+    assert_eq!(target(cx), Some(merge));
+    let side = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.merge_side());
+    assert_eq!(side(cx), Some(crate::navigate::Side::Below));
+    cx.update(|window, cx| window.click("merge-jump", cx));
+    cx.run_until_parked();
+    // 看得见了，按钮收起；选中的没变
+    assert_eq!(side(cx), None);
+    assert_eq!(view.read_with(cx, |v, _| v.selected.clone()), Some(tip));
+
+    // 换成别的提交，标记跟着没
+    let head = a.read_git(&["rev-parse", "HEAD"]);
+    view.update(cx, |v, cx| v.pick(&head, cx));
+    cx.run_until_parked();
+    assert_eq!(target(cx), None);
+}
+
+#[gpui_kit::test]
+fn the_layout_is_the_same_next_time(cx: &mut TestAppContext) {
+    let (a, b) = (repo("layout-a"), repo("layout-b"));
+    let _config = Config::opened("layout", &[&a, &b]);
+    let (shell, cx) = window(cx);
+    let widths = |view: &Entity<JkkWindow>, cx: &VisualTestContext| {
+        view.read_with(cx, |v, cx| {
+            let of = |s: &Entity<gpui_kit::component::resizable::ResizableState>| {
+                let sizes = s.read(cx).sizes();
+                sizes.iter().map(|p| f32::from(*p)).collect::<Vec<_>>()
+            };
+            (of(&v.side_split.state), of(&v.side_by_side.state))
+        })
+    };
+    let first = current(&shell, cx);
+    let (side, halves) = widths(&first, cx);
+    assert_eq!(side[0], 260.);
+    let share = |s: &[f32]| s[1] / (s[0] + s[1]);
+    assert!((share(&halves) - 0.54).abs() < 0.01, "{halves:?}");
+    // 只有用户拖的才记
+    assert!(prefs_file::layout().pane("side").is_none());
+
+    first.update_in(cx, |v, window, cx| {
+        let (side, halves) = (v.side_split.state.clone(), v.side_by_side.state.clone());
+        side.update(cx, |s, cx| {
+            s.resize_panel(0, gpui_kit::px(330.), window, cx)
+        });
+        halves.update(cx, |s, cx| {
+            s.resize_panel(0, gpui_kit::px(600.), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    let (_, halves) = widths(&first, cx);
+    cx.update(|window, cx| window.click("head 远程分支", cx));
+    cx.update(|window, cx| window.click("head 标签", cx));
+    cx.run_until_parked();
+
+    // 第二个标签页这时才读
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    let second = current(&shell, cx);
+    let (side, again) = widths(&second, cx);
+    assert_eq!(side[0], 330.);
+    assert!(
+        (share(&again) - share(&halves)).abs() < 0.01,
+        "{halves:?} {again:?}"
+    );
+    let folds = prefs_file::layout().folds();
+    assert_eq!(
+        folds.into_iter().collect::<Vec<_>>(),
+        [(jkk_view::sidebar::rows::Fold::Remote, true)]
+    );
+}
+
+/// 搜到的正好是已经选着的那条，滚走之后也要滚回来。
+#[gpui_kit::test]
+fn a_hit_that_is_already_selected_is_scrolled_back_to(cx: &mut TestAppContext) {
+    let a = long("hit-again", 80);
+    a.git(&["commit", "-q", "--allow-empty", "-m", "needle"]);
+    let _config = Config::opened("hit-again", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let top = |cx: &VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            -f32::from(v.scroll.0.borrow().base_handle.offset().y)
+        })
+    };
+    // 第 0 行是工作区，当前提交在第 1 行
+    let head = jkk_view::graph::model::ROW_HEIGHT;
+    let away = |cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| {
+            v.scroll.scroll_to_item(80, gpui_kit::ScrollStrategy::Top);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(top(cx) > head);
+    };
+    away(cx);
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    assert!(top(cx) <= head);
+    away(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(top(cx) <= head);
+}
+
+/// 选中的提交被改写掉之后，方向键从当前提交重新开始。
+#[gpui_kit::test]
+fn arrows_start_from_head_when_nothing_is_selected(cx: &mut TestAppContext) {
+    let a = long("arrows-amend", 3);
+    let _config = Config::opened("arrows-amend", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    a.git(&["commit", "-q", "--amend", "--allow-empty", "-m", "new"]);
+    let graph = jkk_core::engine::graph::load(a.path()).unwrap();
+    view.update(cx, |v, cx| {
+        v.show_graph(Ok(crate::GraphModel::build(graph)), cx);
+        assert_eq!(v.selected, None);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    let picked = view.read_with(cx, |v, _| v.selected.clone());
+    assert_eq!(picked, Some(a.read_git(&["rev-parse", "HEAD"])));
+}
+
+fn graph_ids(view: &Entity<JkkWindow>, cx: &VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |v, _| match &v.load {
+        crate::Load::Loaded(m) => m.commits.iter().map(|c| c.id.clone()).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// 真的 SVN：初始化、交付两个本地提交成 r2、同事又提交 r3。
+#[gpui_kit::test]
+fn an_svn_repo_shows_both_histories_in_one_graph(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("one-graph");
+    let first = svn.work("a2\n", "first");
+    let second = svn.work("a3\n", "second");
+    svn.deliver("both at once");
+    svn.mate_commits("from a colleague");
+    let local = svn.work("a4\n", "still local");
+    let _config = Config::opened("one-graph", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+
+    // 联网那次已经回来：r3 只有服务器上有
+    let ids = graph_ids(&view, cx);
+    for id in [&local, "svn:3", "svn:2", "svn:1"] {
+        assert!(ids.iter().any(|i| i == id), "{id} 不在 {ids:?}");
+    }
+    assert!(!ids.contains(&first) && !ids.contains(&second), "{ids:?}");
+    let selected = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.selected.clone());
+    assert_eq!(selected(cx), Some(local));
+
+    let detail = view.read_with(cx, |v, _| v.detail.clone());
+    // 打开时还没有 SVN 历史，父提交先是基线，拉到之后要跟着换
+    let parents = detail.read_with(cx, |d, _| d.parents());
+    assert_eq!(parents, ["svn:2"]);
+    let files = |cx: &VisualTestContext| detail.read_with(cx, |d, _| d.files());
+    // r2 是我交付的：两版都在本机，改动直接看得到
+    cx.update(|window, cx| window.click("svn:2", cx));
+    cx.run_until_parked();
+    assert_eq!(files(cx), Some(vec!["Code/A.cs".to_string()]));
+    // r3 还没更新到本机：不拿别的冒充
+    cx.update(|window, cx| window.click("svn:3", cx));
+    cx.run_until_parked();
+    assert_eq!(files(cx), None);
+
+    // 收进 r2 的提交点得开，也回得去
+    cx.update(|window, cx| window.click("svn:2", cx));
+    cx.run_until_parked();
+    let row = gpui_kit::SharedString::from(format!("delivered-{first}"));
+    cx.update(|window, cx| window.click(row, cx));
+    cx.run_until_parked();
+    assert_eq!(selected(cx), Some(first));
+    assert_eq!(files(cx), Some(vec!["Code/A.cs".to_string()]));
+    cx.update(|window, cx| window.click("delivered-svn:2", cx));
+    cx.run_until_parked();
+    assert_eq!(selected(cx).as_deref(), Some("svn:2"));
+
+    // 从 r2 打开文件历史：停在它带进来的提交上，不是后来那条还没交付的
+    view.update(cx, |v, cx| {
+        let crate::Load::Loaded(model) = &v.load else {
+            panic!("没有图");
+        };
+        let target = jkk_view::history::target_for_svn("Code/A.cs", &model.svn["svn:2"], false);
+        v.open_history(target, cx);
+    });
+    cx.run_until_parked();
+    let opened = view.read_with(cx, |v, cx| {
+        let history = v.history.as_ref().unwrap().read(cx);
+        history.selected().map(|e| e.id.clone())
+    });
+    assert_eq!(opened, Some(second));
+}
+
+/// 检出在基线分支上：HEAD 落在 SVN 节点上，照样能定位、能用真正的提交号。
+#[gpui_kit::test]
+fn head_on_the_svn_baseline_is_still_found(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("head-on-base");
+    svn.wc.git(&["checkout", "-q", "svn/base"]);
+    let tip = svn.wc.read_git(&["rev-parse", "HEAD"]);
+    let _config = Config::opened("head-on-base", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    view.update(cx, |v, cx| {
+        assert_eq!(v.selected.as_deref(), Some("svn:1"));
+        let crate::Load::Loaded(model) = &v.load else {
+            panic!("没有图");
+        };
+        assert_eq!(model.head_commit.as_deref(), Some(tip.as_str()));
+        assert!(v.reveal(&tip, cx));
+        assert_eq!(v.selected.as_deref(), Some("svn:1"));
+    });
+}
+
+/// 同一个 revision 重建过基线：旧基线上还停着分支，要能定位；HEAD 在两条之间换，文件历史要重读。
+#[gpui_kit::test]
+fn an_older_baseline_of_a_revision_is_still_that_revision(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("two-baselines");
+    let old = svn.wc.read_git(&["rev-parse", "svn/base"]);
+    svn.wc.git(&["checkout", "-q", "svn/base"]);
+    let again = ["commit", "-q", "--amend", "--no-edit", "--date=@1700000000"];
+    svn.wc.git(&again);
+    let new = svn.wc.read_git(&["rev-parse", "HEAD"]);
+    assert_ne!(old, new);
+    let _config = Config::opened("two-baselines", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    view.update(cx, |v, cx| {
+        // 同一秒提交的两条谁算「新」不一定，两条都要能定位
+        for baseline in [&old, &new] {
+            v.selected = None;
+            assert!(v.reveal(baseline, cx));
+            assert_eq!(v.selected.as_deref(), Some("svn:1"));
+        }
+        let target = jkk_view::history::target_for_workdir("Code/A.cs", true);
+        v.open_history(target, cx);
+    });
+    cx.run_until_parked();
+    let listed = |cx: &VisualTestContext| {
+        view.read_with(cx, |v, cx| {
+            let history = v.history.as_ref().unwrap().read(cx);
+            history.selected().map(|e| e.id.clone())
+        })
+    };
+    assert_eq!(listed(cx), Some(new));
+    svn.wc.git(&["checkout", "-q", "work"]);
+    view.update(cx, |v, cx| v.reread(cx));
+    cx.run_until_parked();
+    assert_eq!(listed(cx), Some(old));
+}
+
+/// 正看着的本地提交被别处交付了：详情要指出它收进了哪个 revision。
+#[gpui_kit::test]
+fn a_selected_commit_that_gets_delivered_points_to_its_revision(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("delivered-while-open");
+    let mine = svn.work("a2\n", "mine");
+    let _config = Config::opened("delivered-while-open", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let selected = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.selected.clone());
+    assert_eq!(selected(cx).as_ref(), Some(&mine));
+    svn.deliver("mine, delivered");
+    view.update(cx, |v, cx| v.reread(cx));
+    cx.run_until_parked();
+    assert!(!graph_ids(&view, cx).contains(&mine));
+    assert_eq!(selected(cx).as_ref(), Some(&mine));
+    cx.update(|window, cx| window.click("delivered-svn:2", cx));
+    cx.run_until_parked();
+    assert_eq!(selected(cx).as_deref(), Some("svn:2"));
+}
+
+/// 在外面更新过、还没跟进：横幅说清楚，把那些文件提交成自己的之前要问。
+#[gpui_kit::test]
+fn content_from_svn_is_not_committed_as_mine_without_asking(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("guard");
+    let _config = Config::opened("guard", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    view.update(cx, |v, cx| v.go_to(Page::Changes, cx));
+    cx.run_until_parked();
+    let banner = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.svn_banner());
+    assert_eq!(banner(cx), None);
+
+    let local = view.read_with(cx, |v, _| v.local.clone());
+    let head = || svn.wc.read_git(&["log", "-1", "--format=%s"]);
+    let commit = |message: &str, cx: &mut VisualTestContext| {
+        local.update(cx, |l, cx| l.refresh(cx));
+        cx.run_until_parked();
+        local.update_in(cx, |l, window, cx| {
+            let draft = Draft {
+                subject: message.into(),
+                ..Draft::default()
+            };
+            l.restore_draft(draft, window, cx);
+            l.commit_now(window, cx);
+        });
+        cx.run_until_parked();
+    };
+
+    // 刚更新完就提交，横幅还没跟上，也要问
+    svn.mate_commits("theirs");
+    svn.update();
+    svn.wc.git(&["add", "Code/B.cs"]);
+    commit("not mine", cx);
+    assert!(dialog_open(cx));
+    assert_ne!(head(), "not mine");
+    cx.update(|window, cx| window.click("confirm-cancel", cx));
+    cx.run_until_parked();
+    assert!(!dialog_open(cx) && head() != "not mine");
+
+    view.update(cx, |v, cx| v.check_svn(false, cx));
+    cx.run_until_parked();
+    assert!(banner(cx).unwrap().title.contains("1 个文件有新内容"));
+    cx.update(|window, cx| window.click("svn-more", cx));
+    cx.run_until_parked();
+
+    // 只提交自己的：不问
+    svn.wc.git(&["reset", "-q"]);
+    svn.wc.write("Code/A.cs", b"mine\n");
+    svn.wc.git(&["add", "Code/A.cs"]);
+    commit("mine", cx);
+    assert!(!dialog_open(cx));
+    assert_eq!(head(), "mine");
+
+    // 知道后果，仍然提交
+    svn.wc.git(&["add", "Code/B.cs"]);
+    commit("on purpose", cx);
+    cx.update(|window, cx| window.click("confirm-ok", cx));
+    cx.run_until_parked();
+    assert_eq!(head(), "on purpose");
+}
+
+/// 别处同步完了没有文件事件，也会自己发现。
+#[gpui_kit::test]
+fn a_banner_about_a_running_sync_goes_away_by_itself(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("lock-poll");
+    let lock = svn_lock::acquire(svn.wc.path(), "op").unwrap();
+    let _config = Config::opened("lock-poll", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let banner = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.svn_banner());
+    assert!(banner(cx).unwrap().title.contains("正在进行"));
+    drop(lock);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(banner(cx), None);
+}
+
+/// 切到别的标签页也算离开：之后窗口再失去焦点，已经轮不到这个仓库了。
+#[gpui_kit::test]
+fn switching_tabs_records_the_mark_for_the_repo_left_behind(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("tab-mark");
+    let other = repo("tab-mark-other");
+    let _config = Config::opened("tab-mark", &[&svn.wc, &other]);
+    let (shell, cx) = window(cx);
+    let mark = svn_follow_mark::mark_path(svn.wc.path());
+    let _ = std::fs::remove_file(&mark);
+    shell.update_in(cx, |s, window, cx| s.activate(1, window, cx));
+    cx.run_until_parked();
+    assert!(mark.exists());
 }

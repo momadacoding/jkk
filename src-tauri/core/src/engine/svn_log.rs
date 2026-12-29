@@ -26,7 +26,9 @@
 //! 与 `svn info` / `svn status`（**必须**加空 peg 后缀）正好相反。这是本仓库
 //! 第三处 peg 规则互相矛盾的地方，另两处见 `svn_wc::peg_safe` 的文档。
 
-use crate::engine::svn_cli::run_svn;
+use crate::engine::svn_cli::{
+    run_svn, run_svn_deadline, run_svn_deadline_bytes, SVN_QUERY_TIMEOUT,
+};
 use crate::engine::svn_xml::{parse_log, SvnLogEntry};
 use crate::error::{GitError, Result};
 
@@ -118,6 +120,56 @@ pub fn fetch_range(
 pub fn fetch_anchor(repo_root: &str, repos_root: &str, rev: u64) -> Result<Option<SvnLogEntry>> {
     let entries = fetch_range(repo_root, repos_root, rev, rev, 1)?;
     Ok(entries.into_iter().next())
+}
+
+/// `url` 从 `from`（内容是 `at_from`）到 `to` 的每次提交是不是都由 `me` 以外的人做的。说不准一律
+/// `false`：
+///
+/// - 一次提交都没有，或者有一次看不到作者（匿名，或没有权限）
+/// - `url@to` 在 `from` 上的内容不是 `at_from`（行尾不算）：external 换了地址，现在这个 URL 更早的提交
+///   里可能有我的，区间里看不到
+/// - 中间删掉又加回来：`svn log` 只给加回来以后的提交，不报错（2026-12-28 实测），而读 `from` 上的
+///   内容会报 E195012
+///
+/// 用户名不分大小写：认错的方向是把别人当成我。
+pub fn changed_only_by_others(
+    repo_root: &str,
+    url: &str,
+    (from, at_from): (u64, &[u8]),
+    to: u64,
+    me: &str,
+) -> Result<bool> {
+    use crate::engine::svn_dirty_verify::to_lf;
+    if from >= to {
+        return Ok(false);
+    }
+    let target = format!("{url}@{to}");
+    let range = format!("{}:{to}", from + 1);
+    // 有时限：在跟进的准备阶段里跑，服务器接了连接却不应答时不能一直卡着
+    let log = run_svn_deadline(
+        repo_root,
+        &["log", "--xml", "-q", "-r", &range, "--", &target],
+        SVN_QUERY_TIMEOUT,
+    )?;
+    let entries = parse_log(&log)?;
+    let me = me.to_lowercase();
+    if entries.is_empty()
+        || entries
+            .iter()
+            .any(|e| e.author.trim().is_empty() || e.author.to_lowercase() == me)
+    {
+        return Ok(false);
+    }
+    let at = from.to_string();
+    match run_svn_deadline_bytes(
+        repo_root,
+        &["cat", "--ignore-keywords", "-r", &at, "--", &target],
+        SVN_QUERY_TIMEOUT,
+    ) {
+        Ok(old) => Ok(old == at_from || to_lf(&old) == to_lf(at_from)),
+        Err(e) if e.message.contains("E195012") => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// 首屏与每次「加载更多」拉多少条（spec §10.2：首屏最近 200 条，不做无限滚动）。

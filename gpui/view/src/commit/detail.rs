@@ -17,7 +17,7 @@ pub fn rewritten_time(c: &CommitNode) -> Option<i64> {
     c.author_time.filter(|&t| t != c.time).map(|_| c.time)
 }
 
-/// 这个提交的改动用哪个 scope 读。工作区伪行不是提交；`svn:` 节点要按基线算，阶段 4 再接。
+/// 这个提交的改动用哪个 scope 读。工作区伪行不是提交；`svn:` 节点按基线算，见 `SvnNode::diff_scope`。
 pub fn diff_scope(id: &str) -> Option<String> {
     if id.is_empty() || id == WORKDIR_ID || id.starts_with("svn:") {
         return None;

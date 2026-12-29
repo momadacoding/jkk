@@ -960,7 +960,88 @@ fn confirm_absent_matches_by_url_and_tolerates_missing_targets() {
         ])
     );
     assert!(confirm_absent(&fx.wc_str(), &[]).unwrap().is_empty());
-    assert_eq!(server_head_rev(&fx.wc_str(), &root).unwrap(), 4);
+    assert_eq!(server_head_rev(&fx.wc_str(), &units(&fx)).unwrap(), 4);
+}
+
+#[test]
+fn head_revision_does_not_need_the_repository_root() {
+    // SVN 账号常常只有自己那几个目录的读权限。根读不了时 HEAD 照样问得出来；
+    // 第一个单元在 HEAD 上已经没有了（分支被删），换下一个问
+    let fx = svn_repo_three_revisions();
+    let mut us = units(&fx);
+    us[0].repos_root = svn_fixtures::file_url(&fx.path().join("no-such-repo"));
+    assert_eq!(server_head_rev(&fx.wc_str(), &us).unwrap(), 3);
+
+    let mut gone = us[0].clone();
+    gone.url = format!("{}/Removed", gone.url);
+    us.insert(0, gone);
+    assert_eq!(server_head_rev(&fx.wc_str(), &us).unwrap(), 3);
+
+    let err = server_head_rev(&fx.wc_str(), &us[..1]).unwrap_err();
+    assert_eq!(err.code, "svn_server_unreachable", "{err:?}");
+}
+
+/// 测试结束（包括 panic）时停掉自己起的 svnserve。
+struct Serve(std::process::Child);
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_deletion_is_confirmed_when_only_the_repository_root_is_forbidden() {
+    // 真的权限设置：svnserve + authz，根目录不可读、`/Code` 可读。SlikSvn 不带 svnserve，
+    // 没有时跳过；上一个用例不依赖它
+    let fx = commit_rm_b();
+    let conf = fx.repo().join("conf");
+    std::fs::write(
+        conf.join("svnserve.conf"),
+        "[general]\nanon-access = read\nauthz-db = authz\n",
+    )
+    .unwrap();
+    std::fs::write(conf.join("authz"), "[/]\n* =\n[/Code]\n* = r\n").unwrap();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let child = std::process::Command::new("svnserve")
+        .args(["-d", "--foreground", "--listen-host", "127.0.0.1"])
+        .args(["--listen-port", &port.to_string(), "-r"])
+        .arg(fx.repo())
+        .spawn();
+    let Ok(child) = child else {
+        eprintln!("PATH 上没有 svnserve，跳过");
+        return;
+    };
+    let _serve = Serve(child);
+    let up = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    assert!(up, "svnserve 没起来");
+
+    let mut us = units(&fx);
+    let root = format!("svn://127.0.0.1:{port}");
+    us[0].url = format!("{root}/Code");
+    us[0].repos_root = root.clone();
+    let denied = app_lib::engine::svn_cli::run_svn(
+        &fx.wc_str(),
+        &["info", "--non-interactive", &format!("{root}@HEAD")],
+    );
+    assert!(denied.is_err(), "前提：根目录读不了");
+
+    let head = server_head_rev(&fx.wc_str(), &us).unwrap();
+    assert_eq!(head, 4);
+    let at = |p: &str| (p.to_string(), format!("{root}/{p}@{head}"));
+    assert_eq!(
+        confirm_absent(&fx.wc_str(), &[at("Code/A.cs"), at("Code/B.cs")]).unwrap(),
+        BTreeMap::from([
+            ("Code/A.cs".to_string(), true),
+            ("Code/B.cs".to_string(), false),
+        ])
+    );
 }
 
 #[test]

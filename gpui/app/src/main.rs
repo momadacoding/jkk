@@ -28,11 +28,13 @@ mod holders;
 mod icons;
 mod local_changes;
 mod measure;
+mod navigate;
 mod operation_bar;
 mod ops;
 mod pages;
 mod paint;
 mod palette;
+mod panes;
 mod prefs_file;
 mod prepare;
 mod search_bar;
@@ -40,6 +42,8 @@ mod session_file;
 mod settings;
 mod shell;
 mod sidebar;
+mod svn_history;
+mod svn_state;
 #[cfg(test)]
 mod test_repo;
 mod text;
@@ -51,12 +55,12 @@ use std::rc::Rc;
 
 use ask::OpenMenu;
 use changes::{Changes, Nudge};
-use detail::{DetailEvent, DetailView};
+use detail::{DetailEvent, DetailView, Subject};
 use diff_pane::PrefsStore;
 use file_history::FileHistory;
 use file_menu::FileAsk;
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::WindowExt as _;
@@ -64,7 +68,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
 use jkk_core::engine::auto_fetch::AutoFetchStatus;
-use jkk_core::engine::graph;
 use jkk_view::commit::detail::workdir_label;
 use jkk_view::graph::keep_scroll::kept_scroll;
 use jkk_view::graph::lane_branch::format_lane_branch;
@@ -79,6 +82,7 @@ use jkk_view::sidebar::stash_label::stash_commit;
 use local_changes::{LocalChanges, WriteFailed};
 use ops::{Offer, Running};
 use pages::Page;
+use panes::{Fixed, Pane, Shared};
 use sidebar::{Sidebar, SidebarEvent};
 
 /// 提交行随选中与否变化的颜色。
@@ -208,16 +212,19 @@ struct JkkWindow {
     history: Option<Entity<FileHistory>>,
     /// 从哪一页进的文件历史，返回时回到那里
     history_from: Page,
-    history_split: Entity<ResizableState>,
+    history_split: Pane<Fixed>,
     /// diff 的开关，全窗口一份
     prefs: Entity<PrefsStore>,
     /// 选中的提交。去看工作区的改动时也留着，回到提交图还在
     selected: Option<String>,
+    /// 焦点给了提交图。点一下图就给它，方向键才从输入框、diff 回到图上
+    graph_focus: FocusHandle,
+    merge: navigate::Merge,
     detail: Entity<DetailView>,
     local: Entity<LocalChanges>,
     sidebar: Entity<Sidebar>,
     /// 侧边栏的宽度
-    side_split: Entity<ResizableState>,
+    side_split: Pane<Fixed>,
     notice: Option<Notice>,
     /// 上一次看时仓库停在半路
     was_halfway: bool,
@@ -229,6 +236,8 @@ struct JkkWindow {
     activity: activity::Activity,
     commands: Entity<commands::Commands>,
     search: search_bar::Search,
+    svn: svn_history::SvnHistory,
+    svn_state: svn_state::SvnState,
     /// 点了还没真正开始：在查合并风险，或在算强推会丢什么
     checking: bool,
     auto_fetch: Option<AutoFetchStatus>,
@@ -246,9 +255,9 @@ struct JkkWindow {
     /// 催当前仓库重读
     nudge: Option<Nudge>,
     /// 上下分栏的高度；换仓库时也保留
-    split: Entity<ResizableState>,
+    split: Pane<Fixed>,
     /// 左右分栏的宽度
-    side_by_side: Entity<ResizableState>,
+    side_by_side: Pane<Shared>,
     /// 用户把详情放到了下面还是右边；没选过时跟着窗口宽度走
     detail_below: Option<bool>,
     /// 提交列表放得下几列
@@ -261,6 +270,19 @@ struct JkkWindow {
     bench: Option<bench::Bench>,
     /// 读取与监听当前仓库
     _task: Option<Task<()>>,
+}
+
+/// 图上的一行，或收进某个 SVN 节点的本地提交，连同它在图上的处境。
+fn subject(model: &GraphModel, id: &str) -> Option<Subject> {
+    let on_graph = model.commits.iter().find(|c| c.id == id);
+    let folded = model.delivered(id);
+    let commit = on_graph.or(folded.map(|(commit, _)| commit))?;
+    Some(Subject {
+        branch: model.lane_branches.get(id).map(format_lane_branch),
+        svn: model.svn.get(id).cloned(),
+        owner: folded.map(|(_, owner)| owner.to_string()),
+        ..Subject::new(commit.clone())
+    })
 }
 
 impl JkkWindow {
@@ -297,7 +319,7 @@ impl JkkWindow {
             DetailEvent::Move => {
                 let below = !this.below(window);
                 this.detail_below = Some(below);
-                prefs_file::save_detail_below(below);
+                prefs_file::update_layout(|l| l.set_detail_below(below));
                 cx.notify();
             }
         })
@@ -310,6 +332,10 @@ impl JkkWindow {
         // 正在看的 stash 可能刚被删掉
         cx.observe(&sidebar, |this, _, cx| this.drop_stale_selection(cx))
             .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.on_window_active(window.is_window_active(), cx);
+        })
+        .detach();
         let mut this = JkkWindow {
             repo: repo.clone(),
             shown: true,
@@ -319,13 +345,15 @@ impl JkkWindow {
             page: Page::Commits,
             history: None,
             history_from: Page::Commits,
-            history_split: cx.new(|_| ResizableState::default()),
+            history_split: Pane::<Fixed>::new(&panes::HISTORY, cx),
             prefs,
             selected: None,
+            graph_focus: cx.focus_handle(),
+            merge: navigate::Merge::default(),
             detail,
             local,
             sidebar,
-            side_split: cx.new(|_| ResizableState::default()),
+            side_split: Pane::<Fixed>::new(&panes::SIDE, cx),
             notice: None,
             was_halfway: false,
             running: Vec::new(),
@@ -334,6 +362,8 @@ impl JkkWindow {
             activity: activity::Activity::default(),
             commands,
             search,
+            svn: svn_history::SvnHistory::default(),
+            svn_state: svn_state::SvnState::default(),
             checking: false,
             auto_fetch: None,
             _auto_fetch: None,
@@ -343,9 +373,9 @@ impl JkkWindow {
             menu: OpenMenu::default(),
             follow: None,
             nudge: None,
-            split: cx.new(|_| ResizableState::default()),
-            side_by_side: cx.new(|_| ResizableState::default()),
-            detail_below: prefs_file::detail_below(),
+            split: Pane::<Fixed>::new(&panes::DETAIL_BELOW, cx),
+            side_by_side: Pane::<Shared>::new(&panes::DETAIL_BESIDE, cx),
+            detail_below: prefs_file::layout().detail_below(),
             columns: Columns::All,
             refresh_error: None,
             watch_problem: None,
@@ -370,6 +400,8 @@ impl JkkWindow {
         self.checking = false;
         self.auto_fetch = None;
         self._auto_fetch = None;
+        self.svn = svn_history::SvnHistory::default();
+        self.svn_state = svn_state::SvnState::default();
         self.opened += 1;
         self.prs = Rc::default();
         self.menu.closed();
@@ -403,17 +435,16 @@ impl JkkWindow {
         self._task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let graph_path = path.clone();
+                let Ok(page) = this.update(cx, |this, _| this.svn.page.clone()) else {
+                    return;
+                };
                 // 读图与布局都在后台线程：5000 个提交的布局也要几十毫秒，不卡界面
-                let graph = cx.background_executor().spawn(async move {
-                    graph::load(&graph_path)
-                        .map(GraphModel::build)
-                        .map_err(|e| e.message)
-                });
-                let graph = graph.await;
-                if this
-                    .update(cx, |this, cx| this.show_graph(graph, cx))
-                    .is_err()
-                {
+                let read = cx
+                    .background_executor()
+                    .spawn(async move { svn_history::read(&graph_path, page) })
+                    .await;
+                let shown = this.update(cx, |this, cx| this.took_reading(read, cx));
+                if shown.is_err() {
                     return;
                 }
                 // 读的时候来的变化攒成一次，不会越积越多
@@ -465,7 +496,11 @@ impl JkkWindow {
         };
         self.refresh_error = None;
         if let Load::Loaded(old) = &self.load {
-            if let Some(history) = self.history.as_ref().filter(|_| old.head != model.head) {
+            if let Some(history) = self
+                .history
+                .as_ref()
+                .filter(|_| old.head_commit != model.head_commit)
+            {
                 history.update(cx, |history, cx| history.changed(true, cx));
             }
             let list = &self.scroll.0.borrow().base_handle;
@@ -480,21 +515,40 @@ impl JkkWindow {
             list.set_offset(offset);
         }
         if let Some(id) = &self.selected {
-            // 提交本身不会变，不重读；变的是它在哪条分支上。
+            // 提交本身不会变，不重读；变的是它在哪条分支上、收没收进 SVN 节点。
             // 不在图上了（被改写、分支删了、挤出条数上限）就收起详情
-            if model.commits.iter().any(|c| &c.id == id) {
-                let branch = model.lane_branches.get(id).map(format_lane_branch);
+            if let Some(subject) = subject(&model, id) {
                 self.detail
-                    .update(cx, |detail, cx| detail.set_branch(branch, cx));
+                    .update(cx, |detail, cx| detail.renew(subject, cx));
             }
         }
+        let first = !matches!(self.load, Load::Loaded(_));
         let model = Rc::new(model);
         self.load = Load::Loaded(model.clone());
         self.sidebar
-            .update(cx, |sidebar, cx| sidebar.set_graph(model, cx));
+            .update(cx, |sidebar, cx| sidebar.set_graph(model.clone(), cx));
+        // 选着的基线刚换成了 SVN 节点：选中跟过去，不当成「不在了」
+        let moved = self.selected.as_ref().and_then(|id| {
+            let row = model.row_of(id)?;
+            Some(model.commits.get(row)?.id.clone())
+        });
+        if let Some(id) = moved {
+            self.select(&id, cx);
+        }
         self.refresh_search();
         self.read_paths(cx);
         self.drop_stale_selection(cx);
+        // 刚打开：停在当前提交上，方向键从这里开始走
+        let head = model
+            .head
+            .as_ref()
+            .filter(|_| first && self.follow.is_none());
+        if let Some(head) = head {
+            self.select(head, cx);
+            if let Some(ix) = model.commits.iter().position(|c| &c.id == head) {
+                self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+            }
+        }
         if let Some(head) = self.follow.take() {
             // 还没有：这一份是检出之前开始读的，等下一份
             if !self.reveal(&head, cx) {
@@ -508,8 +562,9 @@ impl JkkWindow {
         let (Some(id), Load::Loaded(model)) = (&self.selected, &self.load) else {
             return;
         };
-        let there =
-            model.commits.iter().any(|c| &c.id == id) || self.sidebar.read(cx).may_have_stash(id);
+        let there = model.commits.iter().any(|c| &c.id == id)
+            || model.delivered(id).is_some()
+            || self.sidebar.read(cx).may_have_stash(id);
         if !there {
             self.selected = None;
             self.detail.update(cx, |detail, cx| detail.deselect(cx));
@@ -520,8 +575,13 @@ impl JkkWindow {
 
     /// 切到了这个标签页，或切走了。
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
-        self.shown = shown;
+        let left = std::mem::replace(&mut self.shown, shown) && !shown;
         self.sync_local(cx);
+        if shown {
+            self.check_svn(false, cx);
+        } else if left {
+            self.mark_svn(cx);
+        }
     }
 
     /// 等了一会儿之后，还能不能弹框。切走了就不弹，在这一页留句话；开着别的框时也不盖上去。
@@ -561,7 +621,10 @@ impl JkkWindow {
 
     fn on_sidebar(&mut self, event: &SidebarEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            SidebarEvent::Select(row) => self.show_row(row, cx),
+            SidebarEvent::Select(row) => {
+                window.focus(&self.graph_focus, cx);
+                self.show_row(row, cx);
+            }
             SidebarEvent::Do(op) => self.start(op.clone(), cx),
             SidebarEvent::Merge(op) => self.start_merge(op.clone(), window, cx),
             SidebarEvent::Ask(ask) => self.ask(ask, window, cx),
@@ -611,12 +674,18 @@ impl JkkWindow {
         let Load::Loaded(model) = &self.load else {
             return false;
         };
-        let Some(ix) = model.commits.iter().position(|c| c.id == id) else {
+        // 收进 SVN 节点的本地提交不在图上：滚到收着它的节点，详情照样看它自己
+        let owner = model.delivered(id).map_or(id, |(_, owner)| owner);
+        let Some(ix) = model.row_of(owner) else {
             return false;
+        };
+        let id = match model.commits.get(ix) {
+            Some(c) if owner == id => c.id.clone(),
+            _ => id.to_string(),
         };
         self.show_page(Page::Commits, cx);
         self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
-        self.select(id, cx);
+        self.select(&id, cx);
         cx.notify();
         true
     }
@@ -627,7 +696,11 @@ impl JkkWindow {
             return;
         };
         if self.selected.as_deref() != Some(hash) {
-            self.show_commit(repo, commit, None, true, cx);
+            let subject = Subject {
+                stash: true,
+                ..Subject::new(commit)
+            };
+            self.show_commit(repo, subject, cx);
         }
     }
 
@@ -644,32 +717,20 @@ impl JkkWindow {
         let Load::Loaded(model) = &self.load else {
             return;
         };
-        let (Some(commit), Some(repo)) = (
-            model.commits.iter().find(|c| c.id == id),
-            self.repo.to_str(),
-        ) else {
-            return;
-        };
-        if self.selected.as_deref() == Some(commit.id.as_str()) {
+        if self.selected.as_deref() == Some(id) {
             return;
         }
-        let (commit, repo) = (commit.clone(), repo.to_string());
-        let branch = model.lane_branches.get(&commit.id).map(format_lane_branch);
-        self.show_commit(repo, commit, branch, false, cx);
+        let (Some(subject), Some(repo)) = (subject(model, id), self.repo.to_str()) else {
+            return;
+        };
+        let repo = repo.to_string();
+        self.show_commit(repo, subject, cx);
     }
 
-    fn show_commit(
-        &mut self,
-        repo: String,
-        commit: graph::CommitNode,
-        branch: Option<String>,
-        stash: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.selected = Some(commit.id.clone());
-        self.detail.update(cx, |detail, cx| {
-            detail.show(repo, commit, branch, stash, cx)
-        });
+    fn show_commit(&mut self, repo: String, subject: Subject, cx: &mut Context<Self>) {
+        self.selected = Some(subject.commit.id.clone());
+        self.detail
+            .update(cx, |detail, cx| detail.show(repo, subject, cx));
         cx.notify();
     }
 
@@ -956,7 +1017,10 @@ impl JkkWindow {
             pills = pills.child(el);
         }
 
-        let mut date = text::commit_date_text(c, &self.tz);
+        let mut date = match model.svn.get(&c.id) {
+            Some(svn) => text::svn_date_text(c, svn, &self.tz),
+            None => text::commit_date_text(c, &self.tz),
+        };
         if self.columns == Columns::Day {
             date = date.split(' ').next().unwrap_or_default().to_string();
         }
@@ -1007,6 +1071,16 @@ impl JkkWindow {
                 })
                 .child(summary),
         )
+        .children(self.merge_badge(ix))
+        .children(model.mixed_label(ix).map(|label| {
+            div()
+                .flex_shrink(2.)
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(rgb(colors.meta))
+                .child(label)
+        }))
         .child(pills)
         .child(
             div()
@@ -1024,7 +1098,7 @@ impl JkkWindow {
                             div()
                                 .w(px(120.))
                                 .truncate()
-                                .child(SharedString::from(c.author.clone())),
+                                .child(SharedString::from(text::author_text(c))),
                         )
                     },
                 )
@@ -1047,6 +1121,7 @@ impl JkkWindow {
                         .child(SharedString::from(date)),
                 ),
         )
+        .test_support()
         .context_menu(self.commit_menu(c.id.clone(), cx))
         .into_any_element()
     }
@@ -1056,19 +1131,28 @@ impl JkkWindow {
         let paint_model = model.clone();
         let scroll = self.scroll.clone();
         div()
+            .id("graph-area")
+            .track_focus(&self.graph_focus)
             .relative()
             .flex_1()
             .min_h_0()
             .child(
                 uniform_list(
                     "graph",
-                    model.len(),
+                    // 混合仓库底下多一行：往前翻 SVN 历史
+                    model.len() + usize::from(model.is_hybrid()),
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         let Load::Loaded(model) = &this.load else {
                             return Vec::new();
                         };
                         let model = model.clone();
-                        range.map(|ix| this.row(&model, ix, cx)).collect::<Vec<_>>()
+                        let row = |ix| match ix {
+                            ix if ix == model.len() => {
+                                this.svn_footer(Self::graph_width(&model) + 8., cx)
+                            }
+                            ix => this.row(&model, ix, cx),
+                        };
+                        range.map(row).collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.scroll)
@@ -1078,7 +1162,9 @@ impl JkkWindow {
                 cx.weak_entity(),
                 |this: &mut Self, width| {
                     let columns = Columns::fit(width);
-                    std::mem::replace(&mut this.columns, columns) != columns
+                    let columns = std::mem::replace(&mut this.columns, columns) != columns;
+                    // 列表在它前面，这时已经滚到位了
+                    this.look_for_merge() || columns
                 },
             ))
             .child(
@@ -1096,6 +1182,7 @@ impl JkkWindow {
                 .w(px(graph_w))
                 .h_full(),
             )
+            .children(self.merge_jump(cx))
             .into_any_element()
     }
 }
@@ -1134,6 +1221,7 @@ impl Render for JkkWindow {
         #[cfg(feature = "scroll-bench")]
         self.bench_tick(window, cx);
 
+        self.find_merge();
         let mut notice = self.notice_bar(cx);
         let body = match &self.load {
             Load::Loading => centered("正在读取提交历史…", theme::META),
@@ -1165,24 +1253,22 @@ impl Render for JkkWindow {
                     Page::Commits => {
                         let below = self.below(window);
                         self.detail.update(cx, |detail, _| detail.below = below);
-                        let graph = resizable_panel()
-                            .size_range(px(320.)..Pixels::MAX)
-                            .child(graph);
-                        let detail = resizable_panel().child(self.detail.clone());
+                        let detail = self.detail.clone();
                         if below {
-                            let detail = detail.size(px(420.)).size_range(px(160.)..px(1600.));
+                            let graph = resizable_panel()
+                                .size_range(px(80.)..Pixels::MAX)
+                                .child(graph);
                             v_resizable("main")
-                                .with_state(&self.split)
-                                .child(graph.size_range(px(80.)..Pixels::MAX))
-                                .child(detail.fixed())
+                                .with_state(&self.split.state)
+                                .child(graph)
+                                .child(self.split.panel(cx).child(detail))
                                 .into_any_element()
                         } else {
-                            // 一半给图，一半给改动。侧边栏先减掉
-                            let half = (f32::from(window.viewport_size().width) - 260.) * 0.54;
+                            let [left, right] = self.side_by_side.panels();
                             h_resizable("main-side")
-                                .with_state(&self.side_by_side)
-                                .child(graph)
-                                .child(detail.size(px(half)).size_range(px(360.)..Pixels::MAX))
+                                .with_state(&self.side_by_side.state)
+                                .child(left.child(graph))
+                                .child(right.child(detail))
                                 .into_any_element()
                         }
                     }
@@ -1192,25 +1278,18 @@ impl Render for JkkWindow {
                     .min_h_0()
                     .child(
                         h_resizable("window")
-                            .with_state(&self.side_split)
+                            .with_state(&self.side_split.state)
                             .child(
-                                resizable_panel()
-                                    .size(px(260.))
-                                    .size_range(px(160.)..px(600.))
-                                    .fixed()
-                                    .child(
-                                        div()
-                                            .size_full()
-                                            .flex()
-                                            .flex_col()
-                                            .child(self.nav(cx))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_h_0()
-                                                    .child(self.sidebar.clone()),
-                                            ),
-                                    ),
+                                self.side_split.panel(cx).child(
+                                    div()
+                                        .size_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(self.nav(cx))
+                                        .child(
+                                            div().flex_1().min_h_0().child(self.sidebar.clone()),
+                                        ),
+                                ),
                             )
                             // 提示条只占右边：侧边栏跟着上下移的话，双击的第二下会落到别的行
                             .child(
@@ -1219,6 +1298,7 @@ impl Render for JkkWindow {
                                         .size_full()
                                         .flex()
                                         .flex_col()
+                                        .children(self.svn_bar(cx))
                                         .children(self.operation_bar(cx))
                                         .children(notice.take())
                                         .children(self.offer_rows(cx))
