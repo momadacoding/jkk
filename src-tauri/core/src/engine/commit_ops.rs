@@ -33,6 +33,9 @@ pub fn revert(path: &str, rev: &str) -> Result<()> {
     // HEAD 停在基线上时 revert 会移动 `svn/base`（第 70 条）。只在混合仓库里查：
     // 普通 git 仓库里叫这个名字的分支就是一条普通分支
     if crate::vcs::detect_repo_kind(path) == crate::vcs::RepoKind::SvnHybrid {
+        // 按组提交停在半路、磁盘上还是只含一组改动的版本时，先恢复再动 HEAD。撤销的提交没碰那些
+        // 文件时 git 不会拦
+        crate::engine::svn_group_commit::refuse_while_files_at_target(path)?;
         crate::vcs::svn::refuse_while_on_baseline(path)?;
     }
     // --no-edit：GUI 里没有终端，不加这个 git 会拉起编辑器等一个永远不会来的输入
