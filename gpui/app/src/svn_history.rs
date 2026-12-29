@@ -73,6 +73,7 @@ impl JkkWindow {
         } else {
             self.fetch_missing(cx);
         }
+        self.svn_changed(read.hybrid, cx);
     }
 
     /// 基线走到了还没拉过的 revision（在别处更新或交付过）：拉一次。

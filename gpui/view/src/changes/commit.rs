@@ -35,9 +35,10 @@ pub struct Gate {
 /// 这个窗口里能不能提交这类仓库。真正提交之前还要再查一次：界面上的可能是旧的。
 pub fn refuse_kind(kind: RepoKind) -> Option<&'static str> {
     match kind {
-        RepoKind::Git => None,
-        // 正式版提交前会检查「SVN 新内容还没跟进」，这里还没有这套检查
-        _ => Some("SVN 混合仓库还不能在这个窗口里提交，请用正式版提交。暂存和取消暂存照常可用"),
+        RepoKind::Git | RepoKind::SvnHybrid => None,
+        RepoKind::SvnUninitialized | RepoKind::SvnSuspicious => {
+            Some("这个 SVN 工作副本还没有初始化好，不能提交。请到正式版里打开它完成初始化")
+        }
     }
 }
 
@@ -287,12 +288,13 @@ mod tests {
     }
 
     #[test]
-    fn only_plain_git_repos_can_commit_here() {
-        for kind in [
-            RepoKind::SvnHybrid,
-            RepoKind::SvnSuspicious,
-            RepoKind::SvnUninitialized,
-        ] {
+    fn an_svn_working_copy_must_be_set_up_before_committing() {
+        let hybrid = Facts {
+            kind: RepoKind::SvnHybrid,
+            ..facts("normal", 0, 1)
+        };
+        assert_eq!(blocked(hybrid, false), None);
+        for kind in [RepoKind::SvnSuspicious, RepoKind::SvnUninitialized] {
             let svn = Facts {
                 kind,
                 ..facts("normal", 0, 1)

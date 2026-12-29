@@ -11,6 +11,7 @@ mod file_actions;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -41,6 +42,7 @@ use crate::diff_pane::{DiffPane, PrefsStore, Shown};
 use crate::icons::icon;
 use crate::panes::{self, Fixed, Pane, Shared};
 use crate::prepare::{prepare, Prepared};
+use crate::svn_state::Known;
 use crate::theme;
 use commit_box::CommitBox;
 use conflicts::OpenTool;
@@ -95,6 +97,8 @@ impl EventEmitter<WriteFailed> for LocalChanges {}
 pub struct LocalChanges {
     /// 当前仓库，以及读写的先后
     sync: Sync,
+    /// 上次核对的 SVN 状态，提交前用
+    svn: Option<Arc<Known>>,
     loaded: Option<Loaded>,
     read_error: Option<String>,
     write_error: Option<String>,
@@ -197,6 +201,7 @@ impl LocalChanges {
         };
         LocalChanges {
             sync: Sync::default(),
+            svn: None,
             loaded: None,
             read_error: None,
             write_error: None,
@@ -222,6 +227,7 @@ impl LocalChanges {
             .commit_box
             .switch(self.sync.repo(), repo.as_deref(), window, cx);
         self.sync.open(repo);
+        self.svn = None;
         self.too_soon = None;
         self.loaded = None;
         self.read_error = None;
@@ -249,7 +255,7 @@ impl LocalChanges {
 
     #[cfg(test)]
     pub fn commit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit(window, cx);
+        self.commit(false, window, cx);
     }
 
     /// 提交框里还没提交的说明。
@@ -267,6 +273,10 @@ impl LocalChanges {
             self.visible = visible;
             self.show_diff(cx);
         }
+    }
+
+    pub fn set_svn(&mut self, known: Option<Arc<Known>>) {
+        self.svn = known;
     }
 
     /// 改动的文件数；没读回来或读失败时为 None，不谎称没有改动。

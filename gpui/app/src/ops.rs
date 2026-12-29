@@ -340,7 +340,7 @@ pub fn run(path: &str, op: &Op) -> Result<Done, GitError> {
     })
 }
 
-/// SVN 的更新或交付没收尾时，引擎叫人去点 SVN 横幅，这个窗口还没有。
+/// SVN 的更新或交付没收尾时，引擎叫人去点横幅上的按钮，这个窗口的横幅还没有按钮。
 pub fn explain_svn(e: GitError) -> GitError {
     if e.code != "svn_sync_unfinished" {
         return e;

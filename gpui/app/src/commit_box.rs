@@ -6,21 +6,27 @@
 //! 不登记成自己的 index 写入：提交图要靠监听看到新提交。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::*;
 use jkk_core::engine::path::normalize;
 use jkk_core::error::GitError;
-use jkk_core::vcs;
+use jkk_core::vcs::{self, RepoKind};
 use jkk_view::changes::commit::{
     commit_gate, enter_action, refuse_kind, Draft, Drafts, EnterAction, Field, Gate,
 };
 
+use jkk_view::changes::confirm::Confirm;
+use jkk_view::svn::before_commit;
+
 use super::{Loaded, LocalChanges, WriteFailed};
-use crate::theme;
+use crate::ops::explain_svn;
+use crate::svn_state::{check, Known};
+use crate::{ask, theme};
 
 pub(super) struct CommitBox {
     subject: Entity<InputState>,
@@ -113,7 +119,8 @@ pub(super) fn commit(repo: &str, message: &str, amend: bool) -> Result<(), GitEr
     if let Some(why) = refuse_kind(vcs::detect_repo_kind(repo)) {
         return Err(GitError::new("commit_unsupported", why));
     }
-    vcs::backend_for(repo)?.commit(message, amend).map_err(|e| {
+    let result = vcs::backend_for(repo)?.commit(message, amend);
+    result.map_err(explain_svn).map_err(|e| {
         if e.message.trim().is_empty() {
             // git 有时只在 stdout 说原因，引擎拿到的是空的
             GitError::new(
@@ -124,6 +131,23 @@ pub(super) fn commit(repo: &str, message: &str, amend: bool) -> Result<(), GitEr
             e
         }
     })
+}
+
+/// 暂存的文件里有 SVN 带进来、还没跟进的内容时，要先问。
+///
+/// 现查一遍，不用横幅上的结论：刚在别处更新完就切回来提交，横幅可能还没跟上。
+/// 查不成不拦提交，这只是提醒。在后台线程调用。
+fn question(repo: &str, staged: &[String], known: Option<Arc<Known>>) -> Option<Confirm> {
+    if staged.is_empty() || vcs::detect_repo_kind(repo) != RepoKind::SvnHybrid {
+        return None;
+    }
+    before_commit(staged, &check(repo, known).facts.status?)
+}
+
+/// 提交这件事走到了哪一步。
+enum Outcome {
+    Ask(Confirm),
+    Done(Result<(), GitError>),
 }
 
 impl LocalChanges {
@@ -154,7 +178,7 @@ impl LocalChanges {
             InputEvent::PressEnter { .. } if self.commit_box.composing(field, cx) => {}
             InputEvent::PressEnter { secondary, shift } => {
                 match enter_action(field, *secondary, *shift, self.can_commit(cx)) {
-                    EnterAction::Commit => self.commit(window, cx),
+                    EnterAction::Commit => self.commit(false, window, cx),
                     EnterAction::FocusDescription => self
                         .commit_box
                         .description
@@ -166,7 +190,8 @@ impl LocalChanges {
         }
     }
 
-    pub(super) fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `asked`：已经问过，用户说仍然提交。
+    pub(super) fn commit(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_commit(cx) {
             return;
         }
@@ -182,16 +207,33 @@ impl LocalChanges {
         self.commit_box.committing.push(repo.clone());
         let work = cx.background_executor().spawn({
             let (repo, amend) = (repo.clone(), sent.amend);
-            async move { commit(&repo, &message, amend) }
+            let known = self.svn.clone();
+            let staged = self.loaded.as_ref().map(|l| &l.status.staged);
+            let staged = staged.into_iter().flatten().map(|f| f.path.clone());
+            let staged: Vec<String> = staged.collect();
+            async move {
+                let ask = (!asked).then(|| question(&repo, &staged, known)).flatten();
+                match ask {
+                    Some(confirm) => Outcome::Ask(confirm),
+                    None => Outcome::Done(commit(&repo, &message, amend)),
+                }
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
-            let result = work.await;
+            let outcome = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 cx.notify();
                 let boxed = &mut this.commit_box;
                 if let Some(i) = boxed.committing.iter().position(|r| *r == repo) {
                     boxed.committing.remove(i);
                 }
+                let result = match outcome {
+                    Outcome::Done(result) => result,
+                    Outcome::Ask(confirm) => {
+                        this.sync.cancel_write(ticket);
+                        return this.ask_commit(&repo, confirm, window, cx);
+                    }
+                };
                 if let Err(e) = &result {
                     cx.emit(WriteFailed(format!("没有提交：{}", e.message)));
                 }
@@ -221,6 +263,43 @@ impl LocalChanges {
         })
         .detach();
         cx.notify();
+    }
+
+    fn ask_commit(
+        &mut self,
+        repo: &str,
+        confirm: Confirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let here = self.sync.repo().is_some_and(|r| r == repo);
+        // 切走了，或等的时候开了别的框：不盖上去
+        if !here || !self.visible || window.has_active_dialog(cx) {
+            let why = "暂存的文件里有还没跟进的 SVN 新内容，要先确认，但等的时候切到了别处。要的话再提交一次";
+            cx.emit(WriteFailed(format!("没有提交：{why}")));
+            if here {
+                self.write_error = Some(why.to_string());
+            } else {
+                let failures = &mut self.commit_box.failures;
+                failures.insert(normalize(repo), format!("上次提交：{why}"));
+            }
+            return;
+        }
+        let this = cx.weak_entity();
+        let session = self.sync.session();
+        ask::confirm(confirm, true, window, cx, move |window, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if this.sync.session() != session {
+                    return;
+                }
+                if !this.can_commit(cx) {
+                    this.write_error =
+                        Some("没有提交：确认的时候情况变了，请再提交一次".to_string());
+                    return cx.notify();
+                }
+                this.commit(true, window, cx);
+            });
+        });
     }
 
     pub(super) fn commit_panel(&self, loaded: &Loaded, cx: &mut Context<Self>) -> Div {
@@ -279,7 +358,7 @@ impl LocalChanges {
                     .w_full()
                     .disabled(!self.can_commit(cx))
                     .tooltip("Ctrl+Enter")
-                    .on_click(cx.listener(|this, _, window, cx| this.commit(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.commit(false, window, cx))),
             )
             .child(
                 div()

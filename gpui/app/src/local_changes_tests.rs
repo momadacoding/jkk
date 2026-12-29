@@ -10,7 +10,6 @@ use crate::test_repo::Repo;
 use jkk_core::engine::conflicts::ConflictCase;
 use jkk_core::engine::ops::discard_plan;
 use jkk_core::error::GitError;
-use jkk_core::vcs::{self, RepoKind};
 use jkk_view::changes::commit::commit_gate;
 use jkk_view::changes::confirm::{describe_discard, discard_targets, stage_conflicts, Discard};
 
@@ -208,7 +207,7 @@ fn a_merge_is_finished_by_committing_once_its_conflict_is_staged() {
 }
 
 #[test]
-fn an_svn_working_copy_is_never_committed_from_here() {
+fn an_svn_working_copy_that_is_not_set_up_is_never_committed() {
     let repo = Repo::new("commit-svn");
     repo.write("a.txt", b"1\n");
     repo.commit();
@@ -216,11 +215,6 @@ fn an_svn_working_copy_is_never_committed_from_here() {
     repo.git(&["add", "a.txt"]);
     // 界面读完状态之后才变成 SVN 工作副本，也要拦住
     std::fs::create_dir(repo.0.join(".svn")).unwrap();
-    let e = commit(repo.path(), "x", false).unwrap_err();
-    assert!(e.message.contains("正式版"), "{}", e.message);
-    // 初始化过的混合仓库：引擎自己肯提交，只有这里拦
-    repo.write(".git/mygitclient.json", b"{}");
-    assert_eq!(vcs::detect_repo_kind(repo.path()), RepoKind::SvnHybrid);
     let e = commit(repo.path(), "x", false).unwrap_err();
     assert!(e.message.contains("正式版"), "{}", e.message);
     assert_eq!(repo.read_git(&["rev-list", "--count", "HEAD"]), "1");
