@@ -7,7 +7,7 @@
 | Task | 状态 | 产出文件 | 验证 |
 |---|---|---|---|
 | 1 补 `revert` 守卫 | 完成，用户已在真实窗口验收（2026-12-29） | `commit_ops.rs`、`tests/svn_group_commit.rs` | 新用例修之前失败、修之后通过；全量 `cargo test` 150 个测试程序 3144 条通过、7 条 ignored；fmt、clippy 无告警 |
-| 1b 去掉按组提交后多余的提醒 | 代码完成，待用户验收 | `svn_follow.rs`、`tests/svn_group_commit_follow.rs` | 新用例修之前失败、修之后通过；全量 `cargo test` 3146 条通过、7 条 ignored；gpui 473 条通过；fmt、clippy 无告警 |
+| 1b 去掉按组提交后多余的提醒 | 完成，用户已在真实窗口验收（2026-12-29） | `svn_follow.rs`、`tests/svn_group_commit_follow.rs` | 新用例修之前失败、修之后通过；全量 `cargo test` 3146 条通过、7 条 ignored；gpui 473 条通过；fmt、clippy 无告警 |
 | 2 搬走放错位置的函数 | 未开始 | | |
 | 3 收拢归属判断 | 未开始 | | |
 
