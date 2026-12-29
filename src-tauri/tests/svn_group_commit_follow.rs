@@ -335,6 +335,66 @@ fn far_apart_without_hooks_is_done() {
     assert_u1_kept(&fx, &out, &head_before, &tree_before);
 }
 
+// —— 报告不提醒「故意没交的那一组」 ——
+
+/// 报告里「没换成 SVN 版本的路径」（请确认）列出的提交说明。
+fn not_rewritten(out: &FollowOutcome) -> Vec<String> {
+    let FollowOutcome::Done { report, .. } = out else {
+        panic!("{out:?}");
+    };
+    report
+        .not_rewritten
+        .iter()
+        .map(|(oid, _)| report.commit_subjects[oid].clone())
+        .collect()
+}
+
+#[test]
+fn the_group_left_behind_is_not_flagged() {
+    // U1 没交是用户自己选的，S2 的内容已经在 SVN 上：两个都没有要用户确认的
+    for (hooks, events) in [(false, false), (true, false), (true, true)] {
+        let (fx, c1, c2, tree_before) = s1_u1_s2(15, 28);
+        let head_before = git(&fx, &["rev-parse", "HEAD"]);
+        if events {
+            commit_group_with_events(&fx, &[&c1, &c2]);
+        } else {
+            commit_group(&fx, &[&c1, &c2]);
+        }
+        i_am_the_committer(&fx);
+        let _h = if hooks { healthy() } else { unhooked() };
+        let out = run_follow(&fx);
+        assert_eq!(
+            not_rewritten(&out),
+            Vec::<String>::new(),
+            "钩子 {hooks} 事件 {events}"
+        );
+        assert_u1_kept(&fx, &out, &head_before, &tree_before);
+    }
+}
+
+#[test]
+fn a_later_partial_commit_of_the_group_left_behind_is_still_flagged() {
+    // 按组提交之后，又用 TortoiseSVN 交了 U 的一部分：剩下的那部分是不是漏交，要用户确认
+    let (fx, base) = seeded();
+    let s = edit(&base, &[(1, "S1")]);
+    write(&fx, F, &text(&s));
+    let c = commit_all(&fx, "[featureA] s");
+    let both = edit(&s, &[(10, "U1"), (20, "U2")]);
+    write(&fx, F, &text(&both));
+    commit_all(&fx, "[featureB] u");
+    commit_group(&fx, &[&c]);
+    write(&fx, F, &text(&edit(&s, &[(10, "U1")])));
+    svn_cmd(
+        &fx.wc(),
+        &["commit", "-m", "part", "--non-interactive", "--", F],
+    );
+    write(&fx, F, &text(&both));
+    i_am_the_committer(&fx);
+    let _h = unhooked();
+    let out = run_follow(&fx);
+    assert_eq!(not_rewritten(&out), vec!["[featureB] u".to_string()]);
+}
+
 // —— 记录与分支对不上 ——
 
 #[test]

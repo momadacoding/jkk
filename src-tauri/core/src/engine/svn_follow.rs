@@ -230,7 +230,8 @@ pub struct FollowReport {
     pub snapshot: Vec<(String, Vec<String>)>,
     /// (原 commit, 路径)：F2 ① 本来要换成 SVN 版本，但 commit 里有改动不在 SVN 版本里（比如
     /// TortoiseSVN 只提交了一部分），或者更早的 commit 在这条路径上已经照常重放，或者核对出错，照常
-    /// 重放了（计划 2026-11-27 Task 2）。只列当前分支的；6.10 快照规则换掉的不在内。
+    /// 重放了（计划 2026-11-27 Task 2）。只列当前分支的；6.10 快照规则换掉的不在内，按组提交时用户自己
+    /// 没选的那些提交也不在内。
     #[serde(default)]
     pub not_rewritten: Vec<(String, Vec<String>)>,
     /// 重放后与磁盘对不上的文件：磁盘是 SVN 的版本（= 新基线），分支 tip 却是别的内容，或者把 SVN
@@ -2657,7 +2658,9 @@ fn reflog_sources(
 
 /// 按组提交记录（`svn_group_record`）给的线索：每条记录一路，路径取 F 里这次跟进带进来、且新基线里
 /// 不早于记录 revision 的那些（与 [`reflog_sources`] 同一条理由：路径进来了不代表这次提交也进来了）；
-/// `head` 取提交时的 HEAD 与当前分支 `tip` 的公共祖先。同时返回 `only`：路径 → 可以换的提交（S 的并集）。
+/// `head` 取提交时的 HEAD 与当前分支 `tip` 的公共祖先。同时返回 `only`：路径 → 可以换的提交（S 的并集）；
+/// 和 `settled`：新基线里的 revision 就是某条记录那次提交的路径，之后没有人再交过。只用来决定报告里要不要
+/// 提醒，不影响换不换。
 ///
 /// 公共祖先已经在新基线的历史里（记录里的提交早被改写或跟进掉了）时，这条记录对这次跟进没有用，
 /// 它的限制也不加：否则一条过期记录会挡住之后 TortoiseSVN 提交在同一路径上的正常替换。
@@ -2668,11 +2671,16 @@ fn group_record_sources(
     changes: &[ExternalChange],
     new_base: &str,
     tip: &str,
-) -> (Vec<SupersedeSource>, BTreeMap<String, BTreeSet<String>>) {
+) -> (
+    Vec<SupersedeSource>,
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeSet<String>,
+) {
     let rev_in_new: BTreeMap<&str, u64> =
         changes.iter().map(|c| (c.path.as_str(), c.rev)).collect();
     let mut sources = Vec::new();
     let mut only: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut settled: BTreeSet<String> = BTreeSet::new();
     for r in read_group_records(repo) {
         let paths: BTreeSet<String> = r
             .paths
@@ -2718,6 +2726,9 @@ fn group_record_sources(
             only.entry(p.clone())
                 .or_default()
                 .extend(r.commits.iter().cloned());
+            if rev_in_new.get(p.as_str()) == Some(&r.rev) {
+                settled.insert(p.clone());
+            }
         }
         sources.push(SupersedeSource {
             from: format!("按组提交 r{}", r.rev),
@@ -2725,7 +2736,7 @@ fn group_record_sources(
             paths,
         });
     }
-    (sources, only)
+    (sources, only, settled)
 }
 
 fn check_git_version(repo: &str) -> Result<()> {
@@ -2966,7 +2977,8 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     // 快照写漏时也认得出（2026-11-30 使用报告方案 A）
     sources.extend(reflog_sources(repo, &who, &ext.changes, &old_head));
     // 按组提交自己的记录：不看钩子健康，带着「只许换哪些提交」（计划 2026-12-17 Task 3b）
-    let (group_sources, only) = group_record_sources(repo, &ext.changes, &new_base, &old_head);
+    let (group_sources, only, settled) =
+        group_record_sources(repo, &ext.changes, &new_base, &old_head);
     sources.extend(group_sources);
     // 换之前逐个提交核对，改动不全在 SVN 版本里就不换（2026-11-26 使用报告第 6.2 节）
     let mut plan = supersede_plan(repo, &sources, &only, &new_base, &branch, &old_head);
@@ -3218,6 +3230,15 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
             rewritten,
             resolved,
         } => {
+            // 按组提交就是这个文件最近一次 SVN 提交时，交了哪些、留下哪些都是用户自己选的：没交的那一组
+            // 照常重放正是要的结果；交了的、重放后变空的，内容都在 SVN 上。都没有要用户确认的
+            for (oid, kept) in report.not_rewritten.iter_mut() {
+                let gone = dropped.contains(oid);
+                kept.retain(|p| {
+                    !settled.contains(p) || (!gone && only.get(p).is_some_and(|s| s.contains(oid)))
+                });
+            }
+            report.not_rewritten.retain(|(_, kept)| !kept.is_empty());
             report.dropped = dropped;
             report.disk_resolved = resolved;
             let (snap, own) = split_snapshot(rewritten, &commits, &own_rule, &snapshot, &scope);

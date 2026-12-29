@@ -6,7 +6,8 @@
 
 | Task | 状态 | 产出文件 | 验证 |
 |---|---|---|---|
-| 1 补 `revert` 守卫 | 代码完成，待用户验收 | `commit_ops.rs`、`tests/svn_group_commit.rs` | 新用例修之前失败、修之后通过；全量 `cargo test` 150 个测试程序 3144 条通过、7 条 ignored；fmt、clippy 无告警 |
+| 1 补 `revert` 守卫 | 完成，用户已在真实窗口验收（2026-12-29） | `commit_ops.rs`、`tests/svn_group_commit.rs` | 新用例修之前失败、修之后通过；全量 `cargo test` 150 个测试程序 3144 条通过、7 条 ignored；fmt、clippy 无告警 |
+| 1b 去掉按组提交后多余的提醒 | 代码完成，待用户验收 | `svn_follow.rs`、`tests/svn_group_commit_follow.rs` | 新用例修之前失败、修之后通过；全量 `cargo test` 3146 条通过、7 条 ignored；gpui 473 条通过；fmt、clippy 无告警 |
 | 2 搬走放错位置的函数 | 未开始 | | |
 | 3 收拢归属判断 | 未开始 | | |
 
@@ -43,3 +44,29 @@
 - `is_ancestor` 三份**不合并**：`sync_in`、`sync_out` 两份用 git CLI，失败时的错误码不同；`git_read` 那份走 libgit2，错误也不同。
 - `parse_committed_rev` 两份逐字相同，合并。
 - 并发中的 PR 293 改 `svn_follow.rs` 的 `Who`、`prepare` 与 `plan_other`。Task 2 / 3 不搬 `Who`，避开它改的行。
+
+## Task 1b：按组提交后不再提醒「没换成 SVN 版本」
+
+用户验收 Task 1 时发现的，要求在同一个 PR 里修。
+
+### 现象
+
+两组改动在同一个文件上，按组只交 A。点「恢复」后的跟进报告把 B 列进「没换成 SVN 版本的路径」并要求确认。
+fixture 里还复现出第二种：交过的提交排在没交的后面时，它明明已经被丢弃（内容都在 SVN 上），也被列了进去。
+
+### 做法
+
+- 文件最近一次 SVN 提交就是按组提交那一次时，下面两种不再列：记录之外的提交（用户自己没选）；重放后变空、已丢弃的提交。
+- 只改报告，不改重放时换不换。性能记录里的数量也不变。
+
+### 为什么这么改是安全的
+
+- 按组提交之后又有人交过同一个文件（新基线里的 revision 更大）时照旧提醒：可能是用 TortoiseSVN 只交了一部分。
+  用例 `a_later_partial_commit_of_the_group_left_behind_is_still_flagged` 钉住。
+- 记录里的提交没被丢弃、又没换成 SVN 版本时照旧提醒。
+- 「和磁盘对不上」的检查是另一节，不受影响。
+- 代价：按组提交之后同事紧接着交了同一个文件时，仍会多提醒一次。
+
+### 计划没写的坑
+
+- 这段代码在归属判断里，Task 3 的 PR 把它移到了 `svn_attribution.rs`。两个 PR 合并时要把这处改动一起搬过去。
