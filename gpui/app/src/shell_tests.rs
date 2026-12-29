@@ -951,6 +951,21 @@ fn an_svn_repo_shows_both_histories_in_one_graph(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.click("delivered-svn:2", cx));
     cx.run_until_parked();
     assert_eq!(selected(cx).as_deref(), Some("svn:2"));
+
+    // 从 r2 打开文件历史：停在它带进来的提交上，不是后来那条还没交付的
+    view.update(cx, |v, cx| {
+        let crate::Load::Loaded(model) = &v.load else {
+            panic!("没有图");
+        };
+        let target = jkk_view::history::target_for_svn("Code/A.cs", &model.svn["svn:2"], false);
+        v.open_history(target, cx);
+    });
+    cx.run_until_parked();
+    let opened = view.read_with(cx, |v, cx| {
+        let history = v.history.as_ref().unwrap().read(cx);
+        history.selected().map(|e| e.id.clone())
+    });
+    assert_eq!(opened, Some(second));
 }
 
 /// 检出在基线分支上：HEAD 落在 SVN 节点上，照样能定位、能用真正的提交号。
@@ -971,4 +986,61 @@ fn head_on_the_svn_baseline_is_still_found(cx: &mut TestAppContext) {
         assert!(v.reveal(&tip, cx));
         assert_eq!(v.selected.as_deref(), Some("svn:1"));
     });
+}
+
+/// 同一个 revision 重建过基线：旧基线上还停着分支，要能定位；HEAD 在两条之间换，文件历史要重读。
+#[gpui_kit::test]
+fn an_older_baseline_of_a_revision_is_still_that_revision(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("two-baselines");
+    let old = svn.wc.read_git(&["rev-parse", "svn/base"]);
+    svn.wc.git(&["checkout", "-q", "svn/base"]);
+    let again = ["commit", "-q", "--amend", "--no-edit", "--date=@1700000000"];
+    svn.wc.git(&again);
+    let new = svn.wc.read_git(&["rev-parse", "HEAD"]);
+    assert_ne!(old, new);
+    let _config = Config::opened("two-baselines", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    view.update(cx, |v, cx| {
+        // 同一秒提交的两条谁算「新」不一定，两条都要能定位
+        for baseline in [&old, &new] {
+            v.selected = None;
+            assert!(v.reveal(baseline, cx));
+            assert_eq!(v.selected.as_deref(), Some("svn:1"));
+        }
+        let target = jkk_view::history::target_for_workdir("Code/A.cs", true);
+        v.open_history(target, cx);
+    });
+    cx.run_until_parked();
+    let listed = |cx: &VisualTestContext| {
+        view.read_with(cx, |v, cx| {
+            let history = v.history.as_ref().unwrap().read(cx);
+            history.selected().map(|e| e.id.clone())
+        })
+    };
+    assert_eq!(listed(cx), Some(new));
+    svn.wc.git(&["checkout", "-q", "work"]);
+    view.update(cx, |v, cx| v.reread(cx));
+    cx.run_until_parked();
+    assert_eq!(listed(cx), Some(old));
+}
+
+/// 正看着的本地提交被别处交付了：详情要指出它收进了哪个 revision。
+#[gpui_kit::test]
+fn a_selected_commit_that_gets_delivered_points_to_its_revision(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("delivered-while-open");
+    let mine = svn.work("a2\n", "mine");
+    let _config = Config::opened("delivered-while-open", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let selected = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.selected.clone());
+    assert_eq!(selected(cx).as_ref(), Some(&mine));
+    svn.deliver("mine, delivered");
+    view.update(cx, |v, cx| v.reread(cx));
+    cx.run_until_parked();
+    assert!(!graph_ids(&view, cx).contains(&mine));
+    assert_eq!(selected(cx).as_ref(), Some(&mine));
+    cx.update(|window, cx| window.click("delivered-svn:2", cx));
+    cx.run_until_parked();
+    assert_eq!(selected(cx).as_deref(), Some("svn:2"));
 }

@@ -11,7 +11,7 @@ use super::svn::{mixed_baseline_label, splice, SvnNode};
 use super::workdir::with_workdir_row;
 use jkk_core::engine::graph::{CommitNode, GraphData};
 use jkk_core::engine::refs::RefPointer;
-use jkk_core::engine::svn_log_cache::CachedRev;
+use jkk_core::engine::svn_log::LogPage;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -47,6 +47,8 @@ pub struct GraphModel {
     /// SVN 混合仓库里才有：节点 id → 它的 revision、基线、收进去的本地提交
     pub svn: HashMap<String, SvnNode>,
     hybrid: bool,
+    /// 见 `Spliced::baselines`
+    baselines: HashMap<String, String>,
     /// 见 `Spliced::missing`
     pub svn_missing: Option<u64>,
     /// 用到的车道数（最大车道号 + 1，没有行时为 0）
@@ -64,15 +66,20 @@ impl GraphModel {
     }
 
     /// SVN 混合仓库：先把 SVN 历史接进来。
-    pub fn build_hybrid(data: GraphData, revs: &[CachedRev]) -> Self {
+    pub fn build_hybrid(data: GraphData, page: &LogPage) -> Self {
         let head_commit = head_of(&data.refs);
-        let spliced = splice(revs, data);
+        let mut spliced = splice(&page.revs, data);
+        let last = page.revs.last().filter(|_| page.complete);
+        if let Some(node) = last.and_then(|r| spliced.nodes.get_mut(&format!("svn:{}", r.rev))) {
+            node.first = true;
+        }
         let data = GraphData {
             commits: spliced.commits,
             refs: spliced.refs,
         };
         let mut model = Self::lay_out(data, head_commit, Some(spliced.nodes));
         model.svn_missing = spliced.missing;
+        model.baselines = spliced.baselines;
         model
     }
 
@@ -100,6 +107,7 @@ impl GraphModel {
             head,
             head_commit,
             hybrid: svn.is_some(),
+            baselines: HashMap::new(),
             svn_missing: None,
             svn: svn.unwrap_or_default(),
             lane_count,
@@ -122,11 +130,7 @@ impl GraphModel {
     /// 这个提交在第几行。基线提交自己不在图上，算它对应的 SVN 节点。
     pub fn row_of(&self, id: &str) -> Option<usize> {
         let find = |id: &str| self.commits.iter().position(|c| c.id == id);
-        find(id).or_else(|| {
-            let mut nodes = self.svn.iter();
-            let (svn, _) = nodes.find(|(_, n)| n.baseline.as_deref() == Some(id))?;
-            find(svn)
-        })
+        find(id).or_else(|| find(self.baselines.get(id)?))
     }
 
     /// 收进某个 SVN 节点、不在图上的本地提交，和收着它的那个节点的 id。
@@ -220,6 +224,7 @@ pub fn visible_rows(len: usize, scroll_top: f32, viewport_height: f32) -> Range<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::svn::Gap;
     use crate::graph::test_support::r;
     use crate::graph::workdir::pseudo_commit;
 
@@ -288,8 +293,8 @@ mod tests {
         d
     }
 
-    fn rev(rev: u64) -> CachedRev {
-        CachedRev {
+    fn rev(rev: u64) -> jkk_core::engine::svn_log_cache::CachedRev {
+        jkk_core::engine::svn_log_cache::CachedRev {
             rev,
             author: String::new(),
             date: String::new(),
@@ -299,7 +304,11 @@ mod tests {
 
     #[test]
     fn head_on_an_svn_baseline_shows_on_the_revision_but_keeps_its_commit() {
-        let m = GraphModel::build_hybrid(hybrid_data(), &[rev(2), rev(1)]);
+        let mut page = LogPage {
+            revs: vec![rev(2), rev(1)],
+            complete: false,
+        };
+        let m = GraphModel::build_hybrid(hybrid_data(), &page);
         assert_eq!(m.head.as_deref(), Some("svn:2"));
         assert_eq!(m.head_commit.as_deref(), Some("B2"));
         let row = m.commits.iter().position(|c| c.id == "svn:2").unwrap();
@@ -311,6 +320,12 @@ mod tests {
         assert!(m.delivered("w").is_none());
         assert_eq!(m.row_of("B2"), Some(row));
         assert_eq!(m.row_of("mine"), None);
+        assert_eq!(m.svn["svn:1"].gap(), Some(Gap::Previous));
+        // 历史到头了：没有前一个，不是还没加载
+        page.complete = true;
+        let m = GraphModel::build_hybrid(hybrid_data(), &page);
+        assert_eq!(m.svn["svn:1"].gap(), Some(Gap::First));
+        assert_eq!(m.svn["svn:2"].gap(), None);
     }
 
     /// 从 git-svn 迁来的普通仓库满是基线标记，不能动它的历史。

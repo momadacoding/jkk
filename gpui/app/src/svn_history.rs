@@ -16,8 +16,10 @@ const PAGE: u32 = 200;
 
 #[derive(Default)]
 pub struct SvnHistory {
-    /// 已经读到的历史。普通 git 仓库、还没读过时为 None
+    /// 已经读到的历史。普通 git 仓库、还没读到时为 None
     pub page: Option<Arc<LogPage>>,
+    /// 打开后那一次联网拉过了
+    started: bool,
     /// 正在联网拉。丢掉它结果就不会送到，换仓库时靠这个作废
     fetching: Option<Task<()>>,
     /// 上一次没拉到：是不是在往前翻，和原因
@@ -30,39 +32,43 @@ pub struct SvnHistory {
 pub struct Read {
     pub graph: Result<GraphModel, String>,
     pub page: Option<Arc<LogPage>>,
+    hybrid: bool,
 }
 
 /// `page`：手上已有的历史；没有就读缓存。不走网络。
 pub fn read(path: &str, page: Option<Arc<LogPage>>) -> Read {
     let hybrid = jkk_core::vcs::detect_repo_kind(path) == RepoKind::SvnHybrid;
-    let page = hybrid.then(|| {
-        page.unwrap_or_else(|| {
-            // 读不到等于还没拉过：图照样画，联网那次再说原因
-            let empty = LogPage {
-                revs: Vec::new(),
-                complete: false,
-            };
-            Arc::new(svn_log::read_log(path).unwrap_or(empty))
-        })
-    });
+    // 读不到（比如工作副本正被别的 SVN 客户端占着）就先不带 SVN 历史画图，下次读图再试
+    let cached = || svn_log::read_log(path).ok().map(Arc::new);
+    let page = if hybrid { page.or_else(cached) } else { None };
     let graph = graph::load(path)
         .map(|data| match &page {
-            Some(page) => GraphModel::build_hybrid(data, &page.revs),
+            Some(page) => GraphModel::build_hybrid(data, page),
+            None if hybrid => {
+                let revs = Vec::new();
+                let complete = false;
+                GraphModel::build_hybrid(data, &LogPage { revs, complete })
+            }
             None => GraphModel::build(data),
         })
         .map_err(|e| e.message);
-    Read { graph, page }
+    Read {
+        graph,
+        page,
+        hybrid,
+    }
 }
 
 impl JkkWindow {
-    /// 图读回来之后调用。`page` 是那次用的历史。
-    pub fn svn_history_read(&mut self, page: Option<Arc<LogPage>>, cx: &mut Context<Self>) {
-        let first = self.svn.page.is_none() && page.is_some();
-        if first {
+    /// 用读回来的一份：换上图，记下历史，该联网时联网。
+    pub fn took_reading(&mut self, read: Read, cx: &mut Context<Self>) {
+        self.show_graph(read.graph, cx);
+        if self.svn.page.is_none() {
             // 读图期间可能已经拉到更新的，那时不盖回去
-            self.svn.page = page;
+            self.svn.page = read.page;
         }
-        if first {
+        if read.hybrid && !self.svn.started {
+            self.svn.started = true;
             self.fetch_svn(false, cx);
         } else {
             self.fetch_missing(cx);
@@ -96,14 +102,20 @@ impl JkkWindow {
                 this.svn.fetching = None;
                 match result {
                     Ok(page) => {
-                        let same = this.svn.page.as_ref().is_some_and(|p| p.revs == page.revs);
+                        let same = this.svn.page.as_ref().is_some_and(|p| **p == page);
                         this.svn.page = Some(Arc::new(page));
                         match &this.nudge {
                             Some(nudge) if !same => nudge.changed(),
                             _ => this.fetch_missing(cx),
                         }
                     }
-                    Err(e) => this.svn.failed = Some((older, e.message)),
+                    Err(e) => {
+                        this.svn.failed = Some((older, e.message));
+                        // 缓存也没读到：再试一次，不然断网时一条 SVN 历史都没有
+                        if let (None, Some(nudge)) = (&this.svn.page, &this.nudge) {
+                            nudge.changed();
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -155,5 +167,25 @@ impl JkkWindow {
             })
             .test_support()
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // 测试里 unwrap 即断言
+mod tests {
+    use super::read;
+    use crate::test_repo::Repo;
+
+    /// 工作副本被别的 SVN 客户端占着时读不到。记成「空的」，之后每次刷新都不会再去读。
+    #[test]
+    fn history_that_could_not_be_read_is_not_taken_for_empty() {
+        let repo = Repo::new("svn-unreadable");
+        repo.write("a.txt", b"a\n");
+        repo.commit();
+        std::fs::create_dir(repo.0.join(".svn")).unwrap();
+        repo.write(".git/mygitclient.json", b"{}");
+        let read = read(repo.path(), None);
+        assert!(read.graph.unwrap().is_hybrid());
+        assert!(read.page.is_none());
     }
 }

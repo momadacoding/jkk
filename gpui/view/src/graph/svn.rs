@@ -21,8 +21,13 @@ pub struct SvnNode {
     pub baseline: Option<String>,
     /// 图上紧挨着的更早一个 revision 的基线。没有就算不出改动，不能拿更早的冒充
     pub diff_base: Option<String>,
+    /// 历史已经到头，这是最早的一个
+    pub first: bool,
     /// 收进这个 revision 的本地提交，新的在前
     pub delivered: Vec<CommitNode>,
+    /// 基线和它带进来的提交，新的在前。交付录的基线自己什么都没改，改动在后面这些里；
+    /// 与 `delivered` 不同，还有别的分支指着、照常画在图上的也算
+    pub contents: Vec<String>,
 }
 
 /// 算不出一个 revision 的改动时，缺的是哪一头。
@@ -32,6 +37,8 @@ pub enum Gap {
     Own,
     /// 它自己有，前一个没有
     Previous,
+    /// 它就是最早的，没有前一个
+    First,
 }
 
 impl SvnNode {
@@ -44,6 +51,7 @@ impl SvnNode {
     pub fn gap(&self) -> Option<Gap> {
         match (&self.baseline, &self.diff_base) {
             (Some(_), Some(_)) => None,
+            (Some(_), None) if self.first => Some(Gap::First),
             (Some(_), None) => Some(Gap::Previous),
             (None, _) => Some(Gap::Own),
         }
@@ -74,6 +82,8 @@ pub struct Spliced {
     /// 指向基线的改指对应的 SVN 节点：基线自己不在图上，不改的话 `svn/base` 的标签没有行可放
     pub refs: Vec<RefPointer>,
     pub nodes: HashMap<String, SvnNode>,
+    /// 基线提交 → 图上代替它的 SVN 节点。同一个 revision 重建过会有几条
+    pub baselines: HashMap<String, String>,
     /// 基线走到了、但手上的历史里还没有的 revision，取最新的
     pub missing: Option<u64>,
 }
@@ -114,6 +124,7 @@ pub fn splice(revs: &[CachedRev], data: GraphData) -> Spliced {
         .filter_map(|c| c.baseline_rev.or(c.baseline_floor))
         .filter(|rev| !loaded.contains(&svn_id(*rev)))
         .max();
+    let by_id: HashMap<&str, &CommitNode> = commits.iter().map(|c| (c.id.as_str(), c)).collect();
     let mut nodes = HashMap::new();
     let times = times(revs);
     let mut chain = Vec::with_capacity(revs.len());
@@ -125,7 +136,8 @@ pub fn splice(revs: &[CachedRev], data: GraphData) -> Spliced {
         chain.push(CommitNode {
             author: r.author.clone(),
             time,
-            message: r.message.clone(),
+            // 开头的空行会让标题变成空的
+            message: r.message.trim_start().to_string(),
             ..pseudo_commit(&id, &parents)
         });
         let baseline = baseline_of.get(&r.rev).map(|b| b.to_string());
@@ -134,7 +146,12 @@ pub fn splice(revs: &[CachedRev], data: GraphData) -> Spliced {
             rev: r.rev,
             time_unknown,
             diff_base: baseline.as_ref().and(previous).map(|b| b.to_string()),
+            contents: baseline
+                .as_deref()
+                .map(|b| contents(b, &by_id))
+                .unwrap_or_default(),
             baseline,
+            first: false,
             delivered: by_svn.remove(&id).unwrap_or_default(),
         };
         nodes.insert(id, node);
@@ -169,8 +186,28 @@ pub fn splice(revs: &[CachedRev], data: GraphData) -> Spliced {
         commits: date_order(all),
         refs,
         nodes,
+        baselines: to_svn,
         missing,
     }
+}
+
+/// 从一条基线往回走到更早的基线为止，途中的提交。
+fn contents(baseline: &str, by_id: &HashMap<&str, &CommitNode>) -> Vec<String> {
+    let mut found = vec![baseline.to_string()];
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut at = 0;
+    while let Some(c) = found.get(at).and_then(|id| by_id.get(id.as_str())) {
+        for p in &c.parents {
+            let own = by_id
+                .get(p.as_str())
+                .is_some_and(|p| p.baseline_rev.is_none());
+            if own && seen.insert(p) {
+                found.push(p.clone());
+            }
+        }
+        at += 1;
+    }
+    found
 }
 
 /// 已交付的本地提交：只能经由基线才走得到。它们的内容已经是 SVN 历史的一部分，不进图，

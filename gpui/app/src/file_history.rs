@@ -158,8 +158,8 @@ impl FileHistory {
 
     /// 从列表里现找，不另存：重读之后原来选中的那条可能不在了。
     pub fn selected(&self) -> Option<&FileHistoryEntry> {
-        let wanted = self.picked.as_deref().filter(|id| self.entry(id).is_some());
-        initial_entry(self.entries(), wanted.or(self.target.focus.as_deref()))
+        let picked = self.picked.as_deref().and_then(|id| self.entry(id));
+        picked.or_else(|| initial_entry(self.entries(), &self.target.focus))
     }
 
     fn scroll_to_selected(&self) {
@@ -444,8 +444,8 @@ impl FileHistory {
         let missing = self
             .target
             .focus
-            .as_ref()
-            .filter(|id| self.entry(id).is_none());
+            .first()
+            .filter(|_| !self.target.focus.iter().any(|id| self.entry(id).is_some()));
         let missing = missing.map(|id| {
             note(format!(
                 "打开时的提交 {} 不在下面：只在合并时改动它的合并提交不会列出来，它改名之前的历史有时也追不到",

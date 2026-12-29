@@ -270,6 +270,19 @@ struct JkkWindow {
     _task: Option<Task<()>>,
 }
 
+/// 图上的一行，或收进某个 SVN 节点的本地提交，连同它在图上的处境。
+fn subject(model: &GraphModel, id: &str) -> Option<Subject> {
+    let on_graph = model.commits.iter().find(|c| c.id == id);
+    let folded = model.delivered(id);
+    let commit = on_graph.or(folded.map(|(commit, _)| commit))?;
+    Some(Subject {
+        branch: model.lane_branches.get(id).map(format_lane_branch),
+        svn: model.svn.get(id).cloned(),
+        owner: folded.map(|(_, owner)| owner.to_string()),
+        ..Subject::new(commit.clone())
+    })
+}
+
 impl JkkWindow {
     fn new(
         repo: PathBuf,
@@ -422,10 +435,7 @@ impl JkkWindow {
                     .background_executor()
                     .spawn(async move { svn_history::read(&graph_path, page) })
                     .await;
-                let shown = this.update(cx, |this, cx| {
-                    this.show_graph(read.graph, cx);
-                    this.svn_history_read(read.page, cx);
-                });
+                let shown = this.update(cx, |this, cx| this.took_reading(read, cx));
                 if shown.is_err() {
                     return;
                 }
@@ -478,7 +488,11 @@ impl JkkWindow {
         };
         self.refresh_error = None;
         if let Load::Loaded(old) = &self.load {
-            if let Some(history) = self.history.as_ref().filter(|_| old.head != model.head) {
+            if let Some(history) = self
+                .history
+                .as_ref()
+                .filter(|_| old.head_commit != model.head_commit)
+            {
                 history.update(cx, |history, cx| history.changed(true, cx));
             }
             let list = &self.scroll.0.borrow().base_handle;
@@ -493,16 +507,11 @@ impl JkkWindow {
             list.set_offset(offset);
         }
         if let Some(id) = &self.selected {
-            // 提交本身不会变，不重读；变的是它在哪条分支上。
+            // 提交本身不会变，不重读；变的是它在哪条分支上、收没收进 SVN 节点。
             // 不在图上了（被改写、分支删了、挤出条数上限）就收起详情
-            if let Some(commit) = model.commits.iter().find(|c| &c.id == id) {
-                let branch = model.lane_branches.get(id).map(format_lane_branch);
-                let svn = model.svn.get(id).cloned();
-                self.detail.update(cx, |detail, cx| {
-                    detail.set_branch(branch, cx);
-                    detail.set_parents(&commit.parents, cx);
-                    detail.set_svn(svn, cx);
-                });
+            if let Some(subject) = subject(&model, id) {
+                self.detail
+                    .update(cx, |detail, cx| detail.renew(subject, cx));
             }
         }
         let first = !matches!(self.load, Load::Loaded(_));
@@ -695,22 +704,11 @@ impl JkkWindow {
         let Load::Loaded(model) = &self.load else {
             return;
         };
-        let on_graph = model.commits.iter().find(|c| c.id == id);
-        let folded = model.delivered(id);
-        let (Some(commit), Some(repo)) = (
-            on_graph.or(folded.map(|(commit, _)| commit)),
-            self.repo.to_str(),
-        ) else {
-            return;
-        };
-        if self.selected.as_deref() == Some(commit.id.as_str()) {
+        if self.selected.as_deref() == Some(id) {
             return;
         }
-        let subject = Subject {
-            branch: model.lane_branches.get(id).map(format_lane_branch),
-            svn: model.svn.get(id).cloned(),
-            owner: folded.map(|(_, owner)| owner.to_string()),
-            ..Subject::new(commit.clone())
+        let (Some(subject), Some(repo)) = (subject(model, id), self.repo.to_str()) else {
+            return;
         };
         let repo = repo.to_string();
         self.show_commit(repo, subject, cx);

@@ -462,3 +462,36 @@ fn delivered_commits_are_listed_unless_that_only_repeats_the_message() {
     assert_eq!(listed(node(two, Some("B11")), "修登录"), 2);
     assert_eq!(listed(node(vec![], None), "修登录"), 0);
 }
+
+/// 交付录的基线和它的父内容相同，文件历史里不会列它：要知道改动在哪些提交里。
+#[test]
+fn a_revision_knows_the_commits_that_went_into_it() {
+    // classA 还有分支指着，照常画在图上，但 r2 的改动就在它里面
+    let out = run(revs([3, 2, 1]), deliveries(), &["local", "classA"]);
+    let two = &out.nodes["svn:2"];
+    assert!(two.delivered.is_empty());
+    assert_eq!(
+        two.contents,
+        [two.baseline.clone().unwrap(), "classA".into()]
+    );
+    let three = &out.nodes["svn:3"];
+    assert_eq!(three.contents[1..], ["many".to_string()]);
+}
+
+#[test]
+fn every_baseline_of_a_rebuilt_revision_leads_to_it() {
+    let commits = vec![baseline("b1", &[], 4), baseline("b0", &[], 4)];
+    let out = run(revs([4]), commits, &["b1", "b0"]);
+    assert_eq!(out.nodes["svn:4"].baseline.as_deref(), Some("b1"));
+    for b in ["b1", "b0"] {
+        assert_eq!(out.baselines[b], "svn:4");
+    }
+}
+
+#[test]
+fn a_message_that_starts_with_a_blank_line_keeps_its_title() {
+    let mut rev = svn(4);
+    rev.message = "\r\n\nfix login\n\nbody\n".into();
+    let out = run(vec![rev], vec![], &[]);
+    assert_eq!(out.commits[0].message, "fix login\n\nbody\n");
+}

@@ -279,10 +279,14 @@ impl DetailView {
         cx.notify();
     }
 
-    /// 这个 revision 或它前一个的内容，后来在本机记下了：改动从算不出变成能看。
-    pub fn set_svn(&mut self, svn: Option<SvnNode>, cx: &mut Context<Self>) {
+    /// 刷新后还是这个提交，但它的处境可能变了：换了分支、交付了、父提交成了 SVN 节点，
+    /// 或者这个 revision 的内容后来在本机记下了，改动从算不出变成能看。
+    pub fn renew(&mut self, subject: Subject, cx: &mut Context<Self>) {
         let before = self.scope();
-        self.svn = svn;
+        self.commit = Some(subject.commit);
+        self.branch = subject.branch;
+        self.svn = subject.svn;
+        self.owner = subject.owner;
         if self.scope() != before {
             self.changes = Changes::Loading;
             self.active = None;
@@ -300,25 +304,9 @@ impl DetailView {
         }
     }
 
-    /// 父提交是 SVN 基线时，那个 revision 拉到之后要改指它。
-    pub fn set_parents(&mut self, parents: &[String], cx: &mut Context<Self>) {
-        if let Some(commit) = self.commit.as_mut().filter(|c| c.parents != parents) {
-            commit.parents = parents.to_vec();
-            cx.notify();
-        }
-    }
-
     #[cfg(test)]
     pub fn parents(&self) -> Vec<String> {
         self.commit.iter().flat_map(|c| c.parents.clone()).collect()
-    }
-
-    /// 刷新后这个提交可能换了分支。
-    pub fn set_branch(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
-        if self.branch != branch {
-            self.branch = branch;
-            cx.notify();
-        }
     }
 
     /// 按当前的开关读这个提交的改动。读完之前，已经显示的内容留在原处。
@@ -578,6 +566,7 @@ impl DetailView {
         let svn = self.svn.as_ref()?;
         let missing = match svn.gap()? {
             Gap::Own => svn.rev.to_string(),
+            Gap::First => return Some("这是最早的一个 revision，前面没有可以对比的。".to_string()),
             Gap::Previous => match commit.parents.first() {
                 Some(p) => text::short_hash(p).trim_start_matches('r').to_string(),
                 None => {
