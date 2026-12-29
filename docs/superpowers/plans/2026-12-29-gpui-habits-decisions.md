@@ -4,9 +4,9 @@
 
 | Task | 状态 | 产出 | 验证 |
 |---|---|---|---|
-| 1 方向键 | 待用户验收 | `app/src/navigate.rs`、`shell.rs`、`main.rs` | 2 条规则测试（含露没露全）、4 条窗口测试；真窗口走过 |
-| 2 合并点 | 待用户验收 | `view/src/graph/merge_target.rs`、`app/src/navigate.rs` | 9 条规则测试、1 条窗口测试；真窗口走过 |
-| 3 记住布局 | 待用户验收 | `view/src/shell/layout.rs`、`app/src/panes.rs` | 6 条规则测试、1 条窗口测试；真窗口里拖完重开过 |
+| 1 方向键 | 完成，用户 2026-12-29 验收通过 | `app/src/navigate.rs`、`shell.rs`、`main.rs` | 2 条规则测试（含露没露全）、4 条窗口测试；真窗口走过 |
+| 2 合并点 | 完成，用户 2026-12-29 验收通过 | `view/src/graph/merge_target.rs`、`app/src/navigate.rs` | 9 条规则测试、1 条窗口测试；真窗口走过 |
+| 3 记住布局 | 完成，用户 2026-12-29 验收通过 | `view/src/shell/layout.rs`、`app/src/panes.rs` | 6 条规则测试、1 条窗口测试；真窗口里拖完重开过 |
 
 真窗口指 Windows 上的 debug 版，用窗口消息模拟鼠标键盘、逐步截图；仓库是临时建的。4K 滚动帧率、高分屏以外的缩放比例没有试。
 
