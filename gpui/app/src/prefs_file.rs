@@ -6,6 +6,7 @@
 
 use jkk_core::engine::app_settings;
 use jkk_view::diff::prefs::DiffPrefs;
+use jkk_view::shell::layout::Layout;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -80,24 +81,27 @@ pub fn auto_fetch_interval() -> Option<Duration> {
         .then(|| Duration::from_secs(u64::from(settings.auto_fetch_minutes) * 60))
 }
 
-/// 详情放在哪。只有 GPUI 版有这个开关，单独一个文件，正式版不会读到。
+/// 界面布局。正式版的那份在 WebView 里，读不到，所以单独一个文件。
 fn layout_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(APP_DIR).join("gpuiLayout.json"))
 }
 
-/// 用户把详情放到了下面还是右边；没选过时为 None，跟着窗口宽度走。
-pub fn detail_below() -> Option<bool> {
-    let raw = std::fs::read_to_string(layout_path()?).ok()?;
-    raw.contains("\"detailBelow\":true")
-        .then_some(true)
-        .or_else(|| raw.contains("\"detailBelow\":false").then_some(false))
+pub fn layout() -> Layout {
+    layout_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|raw| Layout::parse(&raw))
+        .unwrap_or_default()
 }
 
-pub fn save_detail_below(below: bool) {
-    write(
-        layout_path().as_deref(),
-        &format!("{{\"detailBelow\":{below}}}"),
-    );
+/// 改布局里的一项。每次都重读再改：几个标签页各改各的，不会互相盖掉。
+pub fn update_layout<T>(change: impl FnOnce(&mut Layout) -> T) -> T {
+    let mut layout = layout();
+    let old = layout.clone();
+    let result = change(&mut layout);
+    if layout != old {
+        write(layout_path().as_deref(), &layout.to_json());
+    }
+    result
 }
 
 pub fn load(path: Option<&Path>) -> DiffPrefs {

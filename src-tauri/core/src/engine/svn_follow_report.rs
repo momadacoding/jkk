@@ -40,7 +40,8 @@ pub struct FollowReport {
     pub snapshot: Vec<(String, Vec<String>)>,
     /// (原 commit, 路径)：F2 ① 本来要换成 SVN 版本，但 commit 里有改动不在 SVN 版本里（比如
     /// TortoiseSVN 只提交了一部分），或者更早的 commit 在这条路径上已经照常重放，或者核对出错，照常
-    /// 重放了（计划 2026-11-27 Task 2）。只列当前分支的；6.10 快照规则换掉的不在内。
+    /// 重放了（计划 2026-11-27 Task 2）。只列当前分支的；6.10 快照规则换掉的、重放后丢弃的、按组
+    /// 提交时用户自己没选的都不在内。
     #[serde(default)]
     pub not_rewritten: Vec<(String, Vec<String>)>,
     /// 重放后与磁盘对不上的文件：磁盘是 SVN 的版本（= 新基线），分支 tip 却是别的内容，或者把 SVN

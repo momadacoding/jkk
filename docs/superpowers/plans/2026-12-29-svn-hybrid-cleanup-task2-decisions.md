@@ -41,3 +41,8 @@
   `tabs_are_restored_and_read_only_when_looked_at` 失败过一次，单独跑三次、完整重跑一次都通过。
 - `gpui/` 的 `cargo clippy --all-targets -- -D warnings` **不通过**：`app/src/shell_tests.rs` 有两个未用的导入，
   `master`（`e050920`）上就有，本 PR 没碰 `gpui/`，不在这里修。
+
+## 合入 `master`（2026-12-30，PR 293、295 之后）
+
+- 冲突一处：`FollowReport` 等类型已搬到 `svn_follow_report.rs`，`master` 在 `svn_follow.rs` 原处改了 `not_rewritten`
+  的注释。把那句注释搬到新文件，其余字段与 `master` 逐行比过，没有别的差异。

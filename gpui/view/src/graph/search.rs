@@ -1,7 +1,7 @@
 //! 在图上搜提交：命中的标亮、能跳过去，不拿掉别的行（拿掉就断了父子关系，线没法画）。
 //! 移植自 `src/engine/commitSearch.ts`（测试对应 `tests/vitest/commitSearch.test.ts`）。
 //!
-//! 只搜读进图里的提交，说明也只有标题。SVN 节点不画在这个窗口里，那部分没有移植。
+//! 只搜读进图里的提交，说明也只有标题。SVN revision 改过哪些文件还搜不到（PR 5 接）。
 
 use std::collections::HashMap;
 
@@ -9,6 +9,7 @@ use jkk_core::engine::graph::CommitNode;
 use jkk_core::engine::refs::RefPointer;
 
 use super::owners::WORKDIR_ID;
+use super::svn::SvnNode;
 
 /// 提交号至少打这么多位才拿去比：再短的话 `add` 会命中一堆提交号。
 const MIN_HASH: usize = 4;
@@ -17,7 +18,9 @@ const MIN_HASH: usize = 4;
 pub struct Entry {
     /// 标题、作者、ref 名，小写，换行隔开：词里没有换行，不会跨着拼出命中
     text: String,
-    hash: String,
+    /// SVN 节点没有自己的，放的是收进去的本地提交的
+    hashes: Vec<String>,
+    rev: Option<u64>,
     /// 改过的文件，小写，换行隔开。还没读到时为空
     paths: String,
 }
@@ -30,10 +33,11 @@ pub fn terms(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// `paths`：提交 → 它改过的文件。
+/// `paths`：提交 → 它改过的文件。收进 SVN 节点的本地提交不在图上，搜到它们就是搜到那个节点。
 pub fn index(
     commits: &[CommitNode],
     refs: &[RefPointer],
+    svn: &HashMap<String, SvnNode>,
     paths: &HashMap<String, Vec<String>>,
 ) -> Vec<Entry> {
     let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -45,17 +49,27 @@ pub fn index(
         if c.id == WORKDIR_ID {
             return Entry {
                 text: String::new(),
-                hash: String::new(),
+                hashes: Vec::new(),
+                rev: None,
                 paths: String::new(),
             };
         }
         let mut parts = vec![c.message.as_str(), &c.author];
         parts.extend(names.get(c.id.as_str()).into_iter().flatten());
-        let files = paths.get(&c.id).map(|p| p.join("\n"));
+        let node = svn.get(&c.id);
+        let folded = node.map(|n| n.delivered.as_slice()).unwrap_or_default();
+        for f in folded {
+            parts.extend([f.message.as_str(), &f.author]);
+        }
+        let own = node.is_none().then_some(c);
+        let commits = || own.into_iter().chain(folded);
+        let files = commits().filter_map(|c| paths.get(&c.id)).flatten();
+        let files: Vec<&str> = files.map(String::as_str).collect();
         Entry {
             text: parts.join("\n").to_lowercase(),
-            hash: c.id.to_lowercase(),
-            paths: files.unwrap_or_default().to_lowercase(),
+            hashes: commits().map(|c| c.id.to_lowercase()).collect(),
+            rev: node.map(|n| n.rev),
+            paths: files.join("\n").to_lowercase(),
         }
     };
     commits.iter().map(entry).collect()
@@ -70,7 +84,9 @@ pub fn matches(index: &[Entry], terms: &[String]) -> Vec<usize> {
         e.text.contains(t.as_str())
             // 从资源管理器复制来的路径是反斜杠
             || e.paths.contains(&t.replace('\\', "/"))
-            || (t.len() >= MIN_HASH && e.hash.starts_with(t.as_str()))
+            || (t.len() >= MIN_HASH && e.hashes.iter().any(|h| h.starts_with(t.as_str())))
+            // 要整个号码：打 12 不该命中 r1234
+            || e.rev.is_some_and(|rev| t.strip_prefix('r').unwrap_or(t) == rev.to_string())
     };
     let rows = index.iter().enumerate();
     rows.filter(|(_, e)| terms.iter().all(|t| hit(e, t)))
@@ -117,9 +133,44 @@ mod tests {
             vec!["src/Login.ts".to_string(), "docs/a.md".to_string()],
         )]);
         matches(
-            &index(&[commit(WORKDIR_ID, 3), a, b], &refs, &paths),
+            &index(
+                &[commit(WORKDIR_ID, 3), a, b],
+                &refs,
+                &HashMap::new(),
+                &paths,
+            ),
             &terms(query),
         )
+    }
+
+    #[test]
+    fn a_revision_is_found_by_number_and_by_what_went_into_it() {
+        let node = SvnNode {
+            rev: 1234,
+            delivered: vec![CommitNode {
+                message: "修登录".into(),
+                ..commit(A, 1)
+            }],
+            ..SvnNode::default()
+        };
+        let svn = HashMap::from([("svn:1234".to_string(), node)]);
+        let paths = HashMap::from([(A.to_string(), vec!["src/Login.ts".to_string()])]);
+        let row = CommitNode {
+            message: "合并".into(),
+            ..commit("svn:1234", 1)
+        };
+        let index = index(&[row], &[], &svn, &paths);
+        for (query, hit) in [
+            ("1234", true),
+            ("R1234", true),
+            ("123", false),
+            ("svn:", false),
+            ("修登录", true),
+            ("aaaa", true),
+            ("login.ts", true),
+        ] {
+            assert_eq!(!matches(&index, &terms(query)).is_empty(), hit, "{query}");
+        }
     }
 
     #[test]

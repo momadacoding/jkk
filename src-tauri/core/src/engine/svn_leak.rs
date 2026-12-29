@@ -41,8 +41,9 @@
 //! 还有一个前提：A 收进去的只是本地改动。`svn update` 之后还没跟进时，A 可能把同事的改动也收了
 //! 进去，R 就会撤销它，所以工作副本此刻的 SVN BASE 必须与分支分叉点上的内容相同（[`base_is_current`]；
 //! 分支落后时分叉点比 `svn/base` 早）。
-//! 这只有提交那一刻的钩子看得到，所以只有 [`check_on_disk`] 做这个认定，结论随 Check-commit 事件
-//! 交给跟进（`TsvnEvent::cleared`）。
+//! 这只有提交那一刻的钩子看得到（[`check_on_disk`]），结论随 Check-commit 事件交给跟进
+//! （`TsvnEvent::cleared`）。文件是同事改的、本机没有事件时，跟进另凭服务器上的提交记录认定
+//! （[`drop_cancelled`]）。
 //!
 //! 全程只读对象（读取走 libgit2 是本项目的既定分工），不写任何东西。
 //!
@@ -287,13 +288,73 @@ pub fn check_on_disk(repo: &str, abs_paths: &[String]) -> Result<DiskCheck> {
             }
         }
     }
+    let base_ok =
+        |path: &str, at_fork: Entry, _: &[Edit]| base_is_current(&git, repo, path, at_fork);
     Ok(split_cancelled(
         &git,
-        repo,
         &commits,
         fork_tree.as_ref(),
         leaks,
+        &base_ok,
     ))
+}
+
+/// 跟进用：从 [`local_only_leaks`] 的结果里去掉抵消掉的 Local-Only Revert。
+///
+/// 钩子只在本机提交时跑，文件是同事改的就没有它的结论。提交那一刻的 SVN BASE 已经看不到了，换一个
+/// 证据：`only_others(path)` 说从分支分叉点到新基线，服务器上这个文件的每次提交都是别人做的。那么
+/// Revert 加回的行不是我带上去的。它自己出错时照旧报。
+///
+/// 还要在 `new_base` 上重演一遍：A 可能把 `svn update` 拿到、还没跟进的同事改动也收了进去，R 就会把它
+/// 改回去。所以带着这些抵消的提交与不带它们，结果必须逐字节相同（[`harmless_on`]）。
+///
+/// `commits` 是 `fork..head`，从旧到新。补丁本身（A）不受影响，照常判定。`only_others` 的第二个参数是
+/// 文件在分叉点上的内容。
+pub fn drop_cancelled(
+    repo: &str,
+    fork: &str,
+    commits: &[ReplayCommit],
+    leaks: Vec<Leak>,
+    new_base: &str,
+    only_others: &dyn Fn(&str, &[u8]) -> Result<bool>,
+) -> Result<Vec<Leak>> {
+    if leaks.is_empty() {
+        return Ok(leaks);
+    }
+    let git = Repository::open(repo)?;
+    let fork = git.find_commit(Oid::from_str(fork)?)?.tree()?;
+    let commits = commits
+        .iter()
+        .map(|c| Ok((git.find_commit(Oid::from_str(&c.oid)?)?, c.local_only)))
+        .collect::<Result<Vec<_>>>()?;
+    let new_tree = git.find_commit(Oid::from_str(new_base)?)?.tree()?;
+    let ok = |path: &str, at_fork: Entry, history: &[Edit]| -> Result<bool> {
+        let Some(at_fork) = bytes_of(&git, at_fork)? else {
+            return Ok(false);
+        };
+        // 先做本地的，过了才问服务器
+        Ok(harmless_on(&git, history, entry(Some(&new_tree), path))?
+            && only_others(path, &at_fork)?)
+    };
+    Ok(split_cancelled(&git, &commits, Some(&fork), leaks, &ok).leaks)
+}
+
+/// 认出抵消之后的最后一道核对：`(路径, 它在分叉点上的内容, 它的历史)`，`true` 才算数。
+type Trusted<'a> = dyn Fn(&str, Entry, &[Edit]) -> Result<bool> + 'a;
+
+/// 把 `history` 重演到 `onto` 上，带不带抵消掉的那些提交结果都一样。合不上时算不一样。
+fn harmless_on(git: &Repository, history: &[Edit], onto: Entry) -> Result<bool> {
+    let end = |skip: &dyn Fn(usize) -> bool| {
+        let start = State {
+            entry: onto,
+            merged: None,
+        };
+        replay(git, history, 0, start, skip)
+    };
+    let (Some(with), Some(without)) = (end(&|_| false)?, end(&|i| history[i].cancelled)?) else {
+        return Ok(false);
+    };
+    Ok(with.entry == without.entry)
 }
 
 /// 把判出来的泄漏里属于抵消掉的 Local-Only Revert 的挑出来。
@@ -303,10 +364,10 @@ pub fn check_on_disk(repo: &str, abs_paths: &[String]) -> Result<DiskCheck> {
 /// 读不出来不能连累别的文件的检查。
 fn split_cancelled(
     git: &Repository,
-    repo: &str,
     commits: &[(git2::Commit, bool)],
     fork: Option<&Tree>,
     leaks: Vec<Leak>,
+    trusted: &Trusted,
 ) -> DiskCheck {
     let mut reverts: std::collections::BTreeMap<String, BTreeSet<String>> = Default::default();
     let mut out = DiskCheck::default();
@@ -314,7 +375,7 @@ fn split_cancelled(
         let of_path = reverts.entry(leak.path.clone()).or_insert_with(|| {
             fork.map_or_else(
                 || Ok(BTreeSet::new()),
-                |fork| cancelled_reverts(git, repo, commits, fork, &leak.path),
+                |fork| cancelled_reverts(git, commits, fork, &leak.path, trusted),
             )
             .unwrap_or_else(|e| {
                 let why = &e.message;
@@ -334,10 +395,10 @@ fn split_cancelled(
 /// `path` 的历史里抵消掉的 Local-Only Revert 的 OID。
 fn cancelled_reverts(
     git: &Repository,
-    repo: &str,
     commits: &[(git2::Commit, bool)],
     fork: &Tree,
     path: &str,
+    trusted: &Trusted,
 ) -> Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     // 有合并提交就不认：把新基线合进来之后，分叉点比补丁所依据的内容新，下面拿分叉点与 SVN BASE
@@ -357,6 +418,7 @@ fn cancelled_reverts(
         }
         let mut edit = Edit {
             open: *local_only,
+            cancelled: false,
             old,
             new,
             delta: Delta::new(),
@@ -366,12 +428,13 @@ fn cancelled_reverts(
             if cancels(git, &mut past, &edit)? {
                 out.insert(oid_string(commit));
                 edit.open = false;
+                edit.cancelled = true;
             }
         }
         past.push(edit);
     }
-    // 只在真认出来时才去读工作副本
-    if !out.is_empty() && !base_is_current(git, repo, path, entry(Some(fork), path))? {
+    // 只在真认出来时才去读工作副本或问服务器
+    if !out.is_empty() && !trusted(path, entry(Some(fork), path), &past)? {
         out.clear();
     }
     Ok(out)
@@ -381,6 +444,8 @@ fn cancelled_reverts(
 struct Edit {
     /// 是 Local-Only 提交，并且还没有抵消掉：一个补丁只能抵消一次，认出来的 Revert 自己也不再参与。
     open: bool,
+    /// 属于抵消掉的一组：补丁，或者撤掉它的 Revert。
+    cancelled: bool,
     old: Entry,
     new: Entry,
     delta: Delta,
@@ -444,6 +509,7 @@ fn cancels(git: &Repository, past: &mut [Edit], r: &Edit) -> Result<bool> {
         if replay_without(git, past, &dropped)?.is_some_and(|end| end.entry == r.new) {
             for i in dropped {
                 past[i].open = false;
+                past[i].cancelled = true;
             }
             return Ok(true);
         }
@@ -462,12 +528,23 @@ struct State {
 /// 去掉 `dropped`（升序、非空）之后重演 `past`，得到最后的内容；中间合不上时是 `None`。
 fn replay_without(git: &Repository, past: &[Edit], dropped: &[usize]) -> Result<Option<State>> {
     let first = dropped[0];
-    let mut state = State {
+    let start = State {
         entry: past[first].old,
         merged: None,
     };
+    replay(git, past, first, start, &|i| dropped.contains(&i))
+}
+
+/// 从 `state` 起重演 `past[first..]`，跳过 `skip` 的；中间合不上时是 `None`。
+fn replay(
+    git: &Repository,
+    past: &[Edit],
+    first: usize,
+    mut state: State,
+    skip: &dyn Fn(usize) -> bool,
+) -> Result<Option<State>> {
     for (i, e) in past.iter().enumerate().skip(first) {
-        if dropped.contains(&i) || state.entry == e.new || e.old == e.new {
+        if skip(i) || state.entry == e.new || e.old == e.new {
             continue;
         }
         if state.entry == e.old {

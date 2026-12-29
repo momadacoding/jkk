@@ -340,7 +340,7 @@ pub fn run(path: &str, op: &Op) -> Result<Done, GitError> {
     })
 }
 
-/// SVN 的更新或交付没收尾时，引擎叫人去点 SVN 横幅，这个窗口还没有。
+/// SVN 的更新或交付没收尾时，引擎叫人去点横幅上的按钮，这个窗口的横幅还没有按钮。
 pub fn explain_svn(e: GitError) -> GitError {
     if e.code != "svn_sync_unfinished" {
         return e;
@@ -470,7 +470,7 @@ impl JkkWindow {
         self.follow = None;
         // 现在就记下：命令返回之前，监听可能已经让图重读过了
         let before = match &self.load {
-            Load::Loaded(model) => model.head.clone(),
+            Load::Loaded(model) => model.head_commit.clone(),
             _ => None,
         };
         self.op_seq += 1;

@@ -30,7 +30,7 @@ use crate::ask::OpenMenu;
 use crate::checkout::Target;
 use crate::icons::icon;
 use crate::ops::{Op, StashRef};
-use crate::theme;
+use crate::{prefs_file, theme};
 
 const LINE: f32 = 26.;
 
@@ -130,7 +130,7 @@ impl Sidebar {
             info: None,
             read_error: None,
             graph: None,
-            folds: Folds::new(),
+            folds: prefs_file::layout().folds(),
             filter,
             colors: HashMap::new(),
             pending: HashSet::new(),
@@ -328,6 +328,7 @@ impl Sidebar {
             .map_or(0, Vec::len);
         let open = is_open(&self.folds, fold, stashes);
         self.folds.insert(fold, !open);
+        prefs_file::update_layout(|l| l.set_fold(fold, !open));
         self.rebuild(cx);
     }
 
@@ -440,6 +441,7 @@ impl Sidebar {
                                 })),
                         )
                     })
+                    .test_support()
                     .into_any_element(),
             ));
         }

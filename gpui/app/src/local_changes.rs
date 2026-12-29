@@ -11,10 +11,11 @@ mod file_actions;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -39,9 +40,11 @@ use jkk_view::diff::prefs::DiffPrefs;
 use crate::detail::{line_counts, note, status_style, FILE_ROW_HEIGHT};
 use crate::diff_pane::{DiffPane, PrefsStore, Shown};
 use crate::icons::icon;
+use crate::panes::{self, Fixed, Pane, Shared};
 use crate::prepare::{prepare, Prepared};
+use crate::svn_state::Known;
 use crate::theme;
-use commit_box::CommitBox;
+use commit_box::{svn_head, CommitBox, SvnHead};
 use conflicts::OpenTool;
 use file_actions::Action;
 
@@ -59,6 +62,7 @@ struct Loaded {
     /// 停在哪个操作中间，见 `repo::state`
     state: &'static str,
     has_head: bool,
+    head: SvnHead,
 }
 
 impl Loaded {
@@ -70,6 +74,7 @@ impl Loaded {
             conflicts: self.status.unstaged.iter().filter(conflicted).count(),
             staged: self.status.staged.len(),
             has_head: self.has_head,
+            on_baseline: self.head.on_baseline,
         }
     }
 }
@@ -94,6 +99,8 @@ impl EventEmitter<WriteFailed> for LocalChanges {}
 pub struct LocalChanges {
     /// 当前仓库，以及读写的先后
     sync: Sync,
+    /// 上次核对的 SVN 状态，提交前用
+    svn: Option<Arc<Known>>,
     loaded: Option<Loaded>,
     read_error: Option<String>,
     write_error: Option<String>,
@@ -114,8 +121,8 @@ pub struct LocalChanges {
     commit_box: CommitBox,
     prefs: DiffPrefs,
     pane: Entity<DiffPane>,
-    split: Entity<ResizableState>,
-    lists_split: Entity<ResizableState>,
+    split: Pane<Fixed>,
+    lists_split: Pane<Shared>,
 }
 
 fn index(section: Section) -> usize {
@@ -150,6 +157,7 @@ fn read(path: &str) -> Result<Loaded, String> {
         conflicts: read_conflicts(path).ok(),
         counts,
         kind: vcs::detect_repo_kind(path),
+        head: svn_head(path),
         state: repo::state(path).map_err(|e| e.message)?,
         has_head: !repo::open(path)
             .map_err(|e| e.message)?
@@ -196,6 +204,7 @@ impl LocalChanges {
         };
         LocalChanges {
             sync: Sync::default(),
+            svn: None,
             loaded: None,
             read_error: None,
             write_error: None,
@@ -210,8 +219,8 @@ impl LocalChanges {
             commit_box: CommitBox::new(window, cx),
             prefs: prefs_store.read(cx).get(),
             pane: cx.new(|cx| DiffPane::new(prefs_store, cx)),
-            split: cx.new(|_| ResizableState::default()),
-            lists_split: cx.new(|_| ResizableState::default()),
+            split: Pane::<Fixed>::new(&panes::CHANGES, cx),
+            lists_split: Pane::<Shared>::new(&panes::CHANGES_LISTS, cx),
         }
     }
 
@@ -221,6 +230,7 @@ impl LocalChanges {
             .commit_box
             .switch(self.sync.repo(), repo.as_deref(), window, cx);
         self.sync.open(repo);
+        self.svn = None;
         self.too_soon = None;
         self.loaded = None;
         self.read_error = None;
@@ -248,7 +258,7 @@ impl LocalChanges {
 
     #[cfg(test)]
     pub fn commit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit(window, cx);
+        self.commit(Vec::new(), window, cx);
     }
 
     /// 提交框里还没提交的说明。
@@ -266,6 +276,10 @@ impl LocalChanges {
             self.visible = visible;
             self.show_diff(cx);
         }
+    }
+
+    pub fn set_svn(&mut self, known: Option<Arc<Known>>) {
+        self.svn = known;
     }
 
     /// 改动的文件数；没读回来或读失败时为 None，不谎称没有改动。
@@ -942,27 +956,24 @@ impl Render for LocalChanges {
             });
         };
         let commit = self.commit_panel(loaded, cx);
+        let [unstaged, staged] = self.lists_split.panels();
         let lists = v_resizable("changes-lists")
-            .with_state(&self.lists_split)
-            .child(resizable_panel().child(self.section_list(Section::Unstaged, cx)))
-            .child(resizable_panel().child(self.section_list(Section::Staged, cx)));
+            .with_state(&self.lists_split.state)
+            .child(unstaged.child(self.section_list(Section::Unstaged, cx)))
+            .child(staged.child(self.section_list(Section::Staged, cx)));
         root.child(
             div().flex_1().min_h_0().child(
                 h_resizable("changes-main")
-                    .with_state(&self.split)
+                    .with_state(&self.split.state)
                     .child(
-                        resizable_panel()
-                            .size(px(340.))
-                            .size_range(px(240.)..px(900.))
-                            .fixed()
-                            .child(
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().flex_1().min_h_0().child(lists))
-                                    .child(commit),
-                            ),
+                        self.split.panel(cx).child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .child(div().flex_1().min_h_0().child(lists))
+                                .child(commit),
+                        ),
                     )
                     .child(
                         resizable_panel().child(

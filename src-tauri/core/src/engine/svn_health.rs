@@ -1667,8 +1667,8 @@ fn check_grouped(
 
         let mut refused: BTreeSet<String> = BTreeSet::new();
         if !candidates.is_empty() {
-            // P4 保证所有单元同属一个仓库，HEAD 取哪个单元的 Repository Root 都一样
-            let head = match server_head_rev(repo_root, &units[0].repos_root) {
+            // P4 保证所有单元同属一个仓库，HEAD 问哪个单元都一样
+            let head = match server_head_rev(repo_root, &units) {
                 Ok(h) => h,
                 Err(e) => return unconfirmed(&candidates, e.message),
             };
