@@ -1,6 +1,7 @@
 //! 跟进报告的数据类型：跟进做了什么，给界面显示，也随 journal 落盘。
 //!
 //! 单独成模块：`svn_journal` 要存它，跟进的流程又要用 journal，放在 `svn_follow` 里两边就互相依赖。
+//! 经 `RestoreOutcome` 仍有一条间接的循环（`svn_restore_local_only` 要读 journal），这里没有消除。
 //! 字段名与 `default` 是落盘格式，旧版本写的 journal 要能读回来。
 
 use crate::engine::git_read::LineStat;

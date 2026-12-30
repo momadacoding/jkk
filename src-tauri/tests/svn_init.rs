@@ -968,7 +968,7 @@ fn two_concurrent_inits_never_delete_the_winner_s_repository() {
 /// trailer 的 rev 由调用方指定——用来造「基线自称 rN、内容其实是别的 revision」。
 ///
 /// 和 [`fixture_advance_baseline`] 一样故意不调用被测代码：trailer 文本在这里
-/// 手写，不走 `svn_baseline::format_trailer`。
+/// 手写，不走 `svn_basemap::format_trailer`。
 fn fixture_record_baseline_claiming(wc: &std::path::Path, rev: i64) {
     let git = |args: &[&str], idx: Option<&std::path::Path>| -> String {
         let mut c = Command::new("git");
