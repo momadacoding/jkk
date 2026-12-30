@@ -468,7 +468,7 @@ impl JkkWindow {
                     }
                 };
                 let buttons = vec![
-                    Button::plain("svn-only-switch", "仅切换", switch(false)),
+                    Button::risky("svn-only-switch", "仍要切换，不跟进", switch(false)),
                     Button::primary("svn-switch-follow", "切换并手动跟进", switch(true)),
                 ];
                 sheet_dialog::open(

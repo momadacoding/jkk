@@ -659,6 +659,6 @@ pub fn behind_sheet(branch: &str) -> Sheet {
     sheet
         .text(&format!("分支 {branch} 还停在更早的基线上。「切换并手动跟进」切过去之后接着把它重放到新基线上，未提交的改动会先收起来，冲突由你解决。"))
         .gap()
-        .add(Style::Bad, "「仅切换」的风险：这条分支里还是旧内容，切过去时 git 会把旧内容写回磁盘，TortoiseSVN 随即把它们显示成「已修改」。勾上提交的话，等于回退了已经在 SVN 上的内容。");
+        .add(Style::Bad, "不跟进的话，之后用 TortoiseSVN 提交，可能会退回同事已经提交的内容：切过去时磁盘会换回这条分支的旧内容，TortoiseSVN 把它们显示成「已修改」。");
     sheet
 }

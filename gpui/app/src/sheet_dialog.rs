@@ -15,10 +15,18 @@ use crate::{external, theme, JkkWindow};
 
 type Run = Rc<dyn Fn(&mut JkkWindow, &mut Window, &mut Context<JkkWindow>)>;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    Plain,
+    Primary,
+    /// 能做但多半不该做：红字，单独放在最左边，免得顺手点到
+    Risky,
+}
+
 pub struct Button {
     id: &'static str,
     label: &'static str,
-    primary: bool,
+    look: Look,
     run: Run,
 }
 
@@ -26,13 +34,13 @@ impl Button {
     fn new(
         id: &'static str,
         label: &'static str,
-        primary: bool,
+        look: Look,
         run: impl Fn(&mut JkkWindow, &mut Window, &mut Context<JkkWindow>) + 'static,
     ) -> Self {
         Button {
             id,
             label,
-            primary,
+            look,
             run: Rc::new(run),
         }
     }
@@ -42,7 +50,7 @@ impl Button {
         label: &'static str,
         run: impl Fn(&mut JkkWindow, &mut Window, &mut Context<JkkWindow>) + 'static,
     ) -> Self {
-        Self::new(id, label, false, run)
+        Self::new(id, label, Look::Plain, run)
     }
 
     pub fn primary(
@@ -50,7 +58,15 @@ impl Button {
         label: &'static str,
         run: impl Fn(&mut JkkWindow, &mut Window, &mut Context<JkkWindow>) + 'static,
     ) -> Self {
-        Self::new(id, label, true, run)
+        Self::new(id, label, Look::Primary, run)
+    }
+
+    pub fn risky(
+        id: &'static str,
+        label: &'static str,
+        run: impl Fn(&mut JkkWindow, &mut Window, &mut Context<JkkWindow>) + 'static,
+    ) -> Self {
+        Self::new(id, label, Look::Risky, run)
     }
 }
 
@@ -122,6 +138,21 @@ pub fn open(
         } else {
             close
         };
+        let draw_button = |b: &Button| {
+            let (run, act) = (b.run.clone(), act.clone());
+            let button = KitButton::new(b.id).label(b.label);
+            let button = match b.look {
+                Look::Plain => button,
+                Look::Primary => button.primary(),
+                Look::Risky => button.text_color(rgb(theme::ERROR)),
+            };
+            button.on_click(move |_, window, cx| {
+                window.close_dialog(cx);
+                act(run.clone(), window, cx);
+            })
+        };
+        let (risky, usual): (Vec<&Button>, Vec<&Button>) =
+            buttons.iter().partition(|b| b.look == Look::Risky);
         dialog
             .width(px(720.))
             .title(title.clone())
@@ -129,17 +160,14 @@ pub fn open(
             .child(body)
             .footer(
                 DialogFooter::new()
+                    .children(
+                        risky
+                            .into_iter()
+                            .map(|b| div().mr_auto().child(draw_button(b))),
+                    )
                     .child(copy)
                     .child(close.on_click(|_, window, cx| window.close_dialog(cx)))
-                    .children(buttons.iter().map(|b| {
-                        let (run, act) = (b.run.clone(), act.clone());
-                        let button = KitButton::new(b.id).label(b.label);
-                        let button = if b.primary { button.primary() } else { button };
-                        button.on_click(move |_, window, cx| {
-                            window.close_dialog(cx);
-                            act(run.clone(), window, cx);
-                        })
-                    })),
+                    .children(usual.into_iter().map(draw_button)),
             )
     });
 }
