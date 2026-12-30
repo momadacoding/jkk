@@ -43,6 +43,14 @@ pub struct ReplayCodes {
     pub failed: &'static str,
 }
 
+/// 重放给跟进的错误码。`too_old` 是兜底：预检已经挡在 F1 之前。
+pub(crate) const FOLLOW_CODES: ReplayCodes = ReplayCodes {
+    conflict: "svn_follow_conflict",
+    too_old: "svn_follow_git_too_old",
+    too_old_message: "跟进需要 git ≥ 2.43，请升级 git。",
+    failed: "svn_follow_replay_failed",
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayCommit {
     pub oid: String,
