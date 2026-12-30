@@ -60,6 +60,8 @@ pub struct GroupDialog {
     preview: Option<GroupCommitPreview>,
     preview_error: Option<String>,
     /// 正在读候选或检查。换成新的，旧的结果就不会送到
+    /// 正在重读候选。和检查分开放：这时改勾选不能把它冲掉，不然一直停在旧的提交号上
+    reading: Option<Task<()>>,
     checking: Option<Task<()>>,
     message: Entity<TextareaState>,
     /// 上一次替用户填的说明。框里的和它不一样，就是用户改过
@@ -112,6 +114,7 @@ pub fn open(
             excluded: HashSet::new(),
             preview: None,
             preview_error: None,
+            reading: None,
             checking: None,
             message,
             filled: String::new(),
@@ -156,6 +159,14 @@ impl GroupDialog {
         self.reload(cx);
     }
 
+    /// 别的操作刚结束：因为它没能检查的，再查一次。
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
+        let failed = self.preview_error.is_some() || self.unreadable.is_some();
+        if failed && self.busy.is_none() {
+            self.reload(cx);
+        }
+    }
+
     fn groups(&self) -> Vec<CommitGroup> {
         rules::build_groups(self.candidates.as_deref().unwrap_or_default())
     }
@@ -174,20 +185,21 @@ impl GroupDialog {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.forget_check();
+        self.checking = None;
         cx.notify();
         let repo = self.repo.clone();
         let work = cx
             .background_executor()
             .spawn(async move { group_candidates(&repo) });
         let handle = self.window;
-        self.checking = Some(cx.spawn(async move |this, cx| {
+        self.reading = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |this, cx| match result {
                     Ok(now) => this.took(now, window, cx),
                     Err(e) => {
                         this.unreadable = Some(e.message);
-                        this.checking = None;
+                        this.reading = None;
                         cx.notify();
                     }
                 })
@@ -196,23 +208,26 @@ impl GroupDialog {
     }
 
     fn took(&mut self, now: Vec<GroupCandidate>, window: &mut Window, cx: &mut Context<Self>) {
+        self.reading = None;
         let before = self.candidates.take().unwrap_or_default();
         self.excluded = rules::carry_excluded(&before, &self.excluded, &now);
         self.candidates = Some(now);
         self.unreadable = None;
         let groups = self.groups();
         let there = |name: &String| groups.iter().any(|g| g.name == *name);
-        if !self.group.as_ref().is_some_and(there) {
-            let wanted = self.wanted.take();
-            if let Some(gone) = wanted.as_ref().filter(|w| !there(w)) {
-                self.error = Some(format!(
-                    "当前分支上「{gone}」没有能提交的提交，下面选的是别的组"
-                ));
+        // 要的那一组没了时让用户自己选。替他换成别的组，下一次点提交就交错了
+        let wanted = self.group.take().or_else(|| self.wanted.take());
+        match wanted {
+            Some(name) if there(&name) => self.group = Some(name),
+            Some(gone) => {
+                let gone = rules::group_label(&gone);
+                let gone = format!("当前分支上「{gone}」没有能提交的提交了");
+                self.error = Some(match self.error.take() {
+                    Some(e) => format!("{e}\n{gone}"),
+                    None => gone,
+                });
             }
-            self.group = wanted
-                .filter(there)
-                .or_else(|| groups.first().map(|g| g.name.clone()));
-            self.filled = self.message.read(cx).value().to_string();
+            None => self.group = groups.first().map(|g| g.name.clone()),
         }
         self.check(window, cx);
     }
@@ -245,7 +260,8 @@ impl GroupDialog {
                 .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
             self.filled = text;
         }
-        if picked.is_empty() {
+        // 正在重读：手上的提交号可能已经旧了，读完会再来一次
+        if picked.is_empty() || self.reading.is_some() {
             return;
         }
         let repo = self.repo.clone();
@@ -303,7 +319,7 @@ impl GroupDialog {
         })
     }
 
-    fn commit(&mut self, cx: &mut Context<Self>) {
+    pub fn commit(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() || self.blocked(cx).is_some() {
             return;
         }
@@ -468,10 +484,14 @@ impl GroupDialog {
     fn checks(&self, cx: &mut Context<Self>) -> Div {
         let body = div().flex().flex_col().gap(px(6.));
         let Some(p) = &self.preview else {
-            let waiting = self.checking.is_some().then(|| dim("正在检查…"));
-            return body
-                .children(waiting)
-                .children(self.preview_error.clone().map(bad));
+            let waiting = self.checking.is_some() || self.reading.is_some();
+            return body.children(waiting.then(|| dim("正在检查…"))).children(
+                self.preview_error.clone().map(|why| {
+                    let again = link("group-recheck", "重新检查");
+                    let again = again.on_click(cx.listener(|this, _, _, cx| this.retry(cx)));
+                    boxed().child(bad(why)).child(again)
+                }),
+            );
         };
         let off = self.busy.is_some();
         let body = if p.blockers.is_empty() {
@@ -685,6 +705,15 @@ impl GroupDialog {
         cx.notify();
     }
 
+    pub fn toggle_nth(&mut self, nth: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let oid = self.current().unwrap().commits[nth].oid.clone();
+        self.toggle(&oid, false, window, cx);
+    }
+
+    pub fn knows(&self, oid: &str) -> bool {
+        self.candidates.iter().flatten().any(|c| c.oid == oid)
+    }
+
     pub fn focus_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.message.update(cx, |s, cx| s.focus(window, cx));
     }
@@ -773,8 +802,14 @@ impl Render for GroupDialog {
             }
             None => None,
         };
-        let empty = self.candidates.is_some() && group.is_none() && self.unreadable.is_none();
-        let body = group.as_ref().map(|g| {
+        let read = self.candidates.is_some() && self.unreadable.is_none();
+        let empty = read && self.groups().is_empty();
+        let choose = read && !empty && group.is_none();
+        let none = self.groups().is_empty();
+        let body = (!none).then(|| {
+            let Some(g) = group.as_ref() else {
+                return self.group_list(cx).into_any_element();
+            };
             let files = self.preview.as_ref().map_or(0, |p| p.files.len());
             // 检查排在最前：能不能提交、为什么不能，是先要知道的
             let detail = div()
@@ -813,6 +848,7 @@ impl Render for GroupDialog {
                         .overflow_y_scroll()
                         .child(detail),
                 )
+                .into_any_element()
         });
         // 说明不跟着上面滚：它和提交按钮是一对
         let compose = group.is_some().then(|| {
@@ -842,6 +878,7 @@ impl Render for GroupDialog {
             .children(empty.then(|| {
                 dim("没有可以提交的本地提交：比基线新的提交都是仅本地或 merge 提交，或者一个都没有。")
             }))
+            .children(choose.then(|| dim("选一组：")))
             .children(body)
             .children(compose)
             .children(self.error.clone().map(|e| {

@@ -14,6 +14,8 @@ use super::{
     window, Config, View,
 };
 use crate::group_dialog::{GroupDialog, Shown};
+use crate::ops::Op;
+use crate::svn_flow::SvnOp;
 use crate::test_repo::SvnRepo;
 
 const BASE: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
@@ -108,11 +110,81 @@ fn ticks_change_the_message_until_it_is_edited(cx: &mut TestAppContext) {
     assert_eq!(shown(&view, cx).message, "[b] bottom");
     click("group-cancel", cx);
 
-    // 那一组在这条分支上没有：不能不声不响地选成别的
+    // 那一组在这条分支上没有：让用户自己选，不替他换
     open("gone", cx);
     let s = shown(&view, cx);
-    assert_eq!(s.group, "a");
+    assert_eq!(s.group, "");
     assert!(s.error.unwrap().contains("gone"));
+    click(("group", 1usize), cx);
+    assert_eq!(shown(&view, cx).message, "[b] bottom");
+}
+
+/// 选着的那一组在别处提交掉了：跟进之后不换成别的组，提交按钮也点不动。
+#[gpui_kit::test]
+fn a_group_that_went_away_is_not_swapped_for_another(cx: &mut TestAppContext) {
+    let svn = two_groups("group-away");
+    let _config = Config::opened("group-away", &[&svn.wc]);
+    auto_follow(false);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    svn.mate_writes("Code/A.cs", ONLY_A);
+    svn.update();
+    check(&view, cx);
+    click("svn-group", cx);
+    click(("group", 1usize), cx);
+    assert_eq!(shown(&view, cx).group, "a");
+    click("group-follow", cx);
+    let s = shown(&view, cx);
+    assert_eq!(s.group, "");
+    assert!(s.error.unwrap().contains("「a」"));
+    dialog(&view, cx).update(cx, |d, cx| d.commit(cx));
+    cx.run_until_parked();
+    assert_eq!(on_server(&svn), ONLY_A);
+    assert!(dialog_open(cx));
+}
+
+/// 正在重读候选时改勾选：重读不能被冲掉，否则一直停在旧的提交号上。
+#[gpui_kit::test]
+fn a_tick_during_the_reread_does_not_cancel_it(cx: &mut TestAppContext) {
+    let svn = two_groups("group-reread");
+    svn.work(&BOTH.replace('5', "5a"), "[a] middle");
+    let _config = Config::opened("group-reread", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    click("svn-group", cx);
+    // 提交号全换掉
+    svn.wc.git(&[
+        "commit",
+        "-q",
+        "--amend",
+        "--no-edit",
+        "--date=2001-01-01T00:00:00",
+    ]);
+    dialog(&view, cx).update_in(cx, |d, window, cx| {
+        d.again(None, cx);
+        d.toggle_nth(0, window, cx);
+    });
+    cx.run_until_parked();
+    let s = shown(&view, cx);
+    assert_eq!((s.blocked, s.message.as_str()), (None, "[a] middle"));
+    let head = svn.wc.read_git(&["rev-parse", "HEAD"]);
+    dialog(&view, cx).read_with(cx, |d, _| assert!(d.knows(head.trim())));
+}
+
+/// 有别的操作在跑时从右键菜单来：不打开，说原因。
+#[gpui_kit::test]
+fn the_dialog_does_not_open_while_something_else_runs(cx: &mut TestAppContext) {
+    let svn = two_groups("group-busy");
+    let _config = Config::opened("group-busy", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    view.update_in(cx, |v, window, cx| {
+        v.start(Op::Svn(SvnOp::Follow), cx);
+        v.open_group_commit(Some("a".to_string()), window, cx);
+        assert!(v.notice.as_ref().unwrap().text.contains("等它结束"));
+    });
+    cx.run_until_parked();
+    assert!(!dialog_open(cx));
 }
 
 /// 在 TortoiseSVN 里更新过、还没跟进：在框里先跟进，去掉的勾还在，接着就能提交。

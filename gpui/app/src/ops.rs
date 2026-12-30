@@ -529,6 +529,7 @@ impl JkkWindow {
                     // 失败也重读：git 可能停在半路。没自动跟进的也要：
                     // 准备的那几秒不听文件变化，别处刚提交的会漏掉
                     this.reread(cx);
+                    this.retry_group_check(cx);
                 }
                 if let (true, Err(e), Op::Checkout(target)) = (here, &result, &op) {
                     if e.code == checkout::BEHIND {
@@ -619,9 +620,9 @@ impl JkkWindow {
                             matches!(op, Op::Svn(SvnOp::GroupCommit(_) | SvnOp::Follow));
                         let told = here
                             && from_group
-                            && !is_conflict_code(&e.code)
                             && this.group_again(Some(format!("{how}：{why}")), cx);
-                        if !told {
+                        // 有冲突时框会让给冲突清单，窗口上也要有一句
+                        if !told || is_conflict_code(&e.code) {
                             this.notice = Some(Notice {
                                 halfway: here && e.code == HALFWAY,
                                 ..Notice::error(format!("{place}{how}：{why}"))

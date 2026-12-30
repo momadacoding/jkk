@@ -482,6 +482,24 @@ impl JkkWindow {
         true
     }
 
+    /// 别的操作结束了：开着的框里没能检查的，再查一次。
+    pub fn retry_group_check(&mut self, cx: &mut Context<Self>) {
+        let group = self.svn_state.group.as_ref().and_then(WeakEntity::upgrade);
+        if let Some(group) = group {
+            group.update(cx, |g, cx| g.retry(cx));
+        }
+    }
+
+    /// 有别的操作在跑：分支可能停在半路，这时读到的、查到的都不作数。
+    fn group_must_wait(&self, cx: &App) -> Option<String> {
+        let what = self.doing();
+        if what.is_none() && !self.checking && !self.local.read(cx).busy() {
+            return None;
+        }
+        let what = what.unwrap_or_else(|| "上一次操作还没完成".to_string());
+        Some(format!("{what} 等它结束再按组提交"))
+    }
+
     /// 按组提交的框要做的事。返回没能开始的原因。
     pub fn start_for_group(
         &mut self,
@@ -492,8 +510,8 @@ impl JkkWindow {
         if self.opened != opened {
             return Err("窗口里已经换了仓库".to_string());
         }
-        if self.checking || self.on_svn_now() || self.local.read(cx).busy() {
-            return Err("上一次操作还没完成，稍后再试".to_string());
+        if let Some(why) = self.group_must_wait(cx) {
+            return Err(why);
         }
         self.start(Op::Svn(op), cx);
         Ok(())
@@ -509,6 +527,12 @@ impl JkkWindow {
         let Some(path) = self.repo_path() else { return };
         // 双击的第二下
         if self.checking {
+            return;
+        }
+        // 工具栏上的按钮这时点不动，右键菜单里的点得动
+        if let Some(why) = self.group_must_wait(cx) {
+            self.notice = Some(Notice::error(why));
+            cx.notify();
             return;
         }
         self.checking = true;
