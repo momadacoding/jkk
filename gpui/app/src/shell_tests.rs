@@ -28,6 +28,9 @@ use crate::sidebar::Ask;
 use crate::test_repo::{Repo, SvnRepo};
 use crate::{prefs_file, JkkWindow};
 
+#[path = "svn_flow_tests.rs"]
+mod svn_flow;
+
 /// 这个测试自己的配置目录。
 struct Config(PathBuf);
 
@@ -1051,6 +1054,8 @@ fn a_selected_commit_that_gets_delivered_points_to_its_revision(cx: &mut TestApp
 fn content_from_svn_is_not_committed_as_mine_without_asking(cx: &mut TestAppContext) {
     let svn = SvnRepo::new("guard");
     let _config = Config::opened("guard", &[&svn.wc]);
+    // 自动跟进会先把它们收进基线，轮不到问
+    svn_flow::auto_follow(false);
     let (shell, cx) = window(cx);
     let view = current(&shell, cx);
     view.update(cx, |v, cx| v.go_to(Page::Changes, cx));

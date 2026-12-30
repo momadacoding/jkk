@@ -24,6 +24,7 @@ use crate::delete_branch;
 use crate::delete_worktree;
 use crate::ops::Op;
 use crate::sidebar::Ask;
+use crate::svn_flow::SvnOp;
 use crate::text::{commit_info, revision_info, short_hash};
 use crate::{JkkWindow, Load, Notice, RepoEvent};
 
@@ -81,7 +82,8 @@ impl JkkWindow {
 
     pub fn ask_first(&self, confirm: Confirm, op: Op, window: &mut Window, cx: &mut Context<Self>) {
         let (this, opened) = (cx.weak_entity(), self.opened);
-        let danger = confirm.warning.is_some() || matches!(op, Op::Abort(_));
+        let danger =
+            confirm.warning.is_some() || matches!(op, Op::Abort(_) | Op::Svn(SvnOp::Abort { .. }));
         ask::confirm(confirm, danger, window, cx, move |_, cx| {
             let _ = this.update(cx, |this, cx| {
                 if this.opened == opened {
@@ -377,7 +379,7 @@ impl JkkWindow {
     }
 
     /// 会触发合并的：先查 merge driver 配没配，没配的话一起写进确认框。
-    fn ask_merge(
+    pub fn ask_merge(
         &mut self,
         mut confirm: Confirm,
         op: Op,
@@ -398,7 +400,13 @@ impl JkkWindow {
                 }
                 if let Some(risk) = risk {
                     let why = risk.warning.unwrap_or_default();
-                    confirm.warning = Some(format!("{}\n{why}", risk.message));
+                    // 原来就有的警告也要留着
+                    let own = confirm.warning.take().map(|w| format!("{w}\n\n"));
+                    confirm.warning = Some(format!(
+                        "{}{}\n{why}",
+                        own.unwrap_or_default(),
+                        risk.message
+                    ));
                     confirm.ok = risk.ok;
                 }
                 this.ask_first(confirm, op, window, cx);

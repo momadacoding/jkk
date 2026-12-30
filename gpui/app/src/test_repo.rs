@@ -121,11 +121,22 @@ impl SvnRepo {
 
     /// 同事提交一个 revision，这边还没更新。
     pub fn mate_commits(&self, message: &str) {
+        self.mate_writes("Code/B.cs", message);
+    }
+
+    pub fn mate_writes(&self, file: &str, content: &str) {
         let mate = self.root.join("mate");
         run(&mate, "svn", &["update", "-q"]);
-        std::fs::write(mate.join("Code/B.cs"), message).unwrap();
-        run(&mate, "svn", &["add", "-q", "--force", "Code/B.cs"]);
-        run(&mate, "svn", &["commit", "-q", "-m", message]);
+        let path = mate.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+        run(&mate, "svn", &["add", "-q", "--force", "--parents", file]);
+        run(&mate, "svn", &["commit", "-q", "-m", content]);
+    }
+
+    /// 在工作副本里跑一条 svn 命令，像用 TortoiseSVN 那样。
+    pub fn svn(&self, args: &[&str]) {
+        run(&self.wc.0, "svn", args);
     }
 
     /// 在这个窗口外面更新工作副本，像用 TortoiseSVN 那样。

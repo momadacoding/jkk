@@ -40,8 +40,10 @@ mod prepare;
 mod search_bar;
 mod session_file;
 mod settings;
+mod sheet_dialog;
 mod shell;
 mod sidebar;
+mod svn_flow;
 mod svn_history;
 mod svn_state;
 #[cfg(test)]
@@ -201,6 +203,8 @@ impl EventEmitter<RepoEvent> for JkkWindow {}
 
 /// 一个标签页：一个仓库的全部界面。
 struct JkkWindow {
+    /// 在后台做完事之后弹框用
+    handle: AnyWindowHandle,
     repo: PathBuf,
     /// 这个标签页正显示着。没显示的不能弹框：框会盖在别的仓库上，点下去动的却是这个
     shown: bool,
@@ -336,7 +340,11 @@ impl JkkWindow {
             this.on_window_active(window.is_window_active(), cx);
         })
         .detach();
+        // 可能刚打开了自动跟进
+        cx.observe_global::<settings::Saved>(|this, cx| this.check_svn(false, cx))
+            .detach();
         let mut this = JkkWindow {
+            handle: window.window_handle(),
             repo: repo.clone(),
             shown: true,
             load: Load::Loading,
@@ -1300,6 +1308,7 @@ impl Render for JkkWindow {
                                         .flex_col()
                                         .children(self.svn_bar(cx))
                                         .children(self.operation_bar(cx))
+                                        .children(self.svn_rows(cx))
                                         .children(notice.take())
                                         .children(self.offer_rows(cx))
                                         .child(div().flex_1().min_h_0().child(main)),

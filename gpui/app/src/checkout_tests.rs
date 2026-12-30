@@ -106,7 +106,7 @@ fn a_branch_that_is_gone_is_an_error() {
 
 /// 只有判定用得着的那几样：`.svn` 目录、配置文件、`svn/base` 分支。不需要真的 SVN。
 #[test]
-fn a_branch_behind_the_svn_baseline_is_left_to_the_released_app() {
+fn a_branch_behind_the_svn_baseline_is_not_switched_to_before_asking() {
     let repo = two_branches("co-svn");
     repo.git(&["branch", "svn/base", "main"]);
     repo.git(&["branch", "old", "main"]);

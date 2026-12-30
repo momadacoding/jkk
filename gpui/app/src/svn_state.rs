@@ -11,12 +11,18 @@ use gpui_kit::assets::IconName;
 use gpui_kit::*;
 use jiff::Timestamp;
 use jkk_core::engine::svn_config::{config_path, BASELINE_BRANCH};
+use jkk_core::engine::svn_conflict::{list_conflicts, SvnConflict};
 use jkk_core::engine::svn_follow_mark::{wc_db_stamps, write_mark, WcDbStamp};
+use jkk_core::engine::svn_journal::Journal;
 use jkk_core::engine::svn_sync::{check_sync, SyncStatus, SyncVerdict};
+use jkk_core::engine::svn_sync_in::{stranded_edits, wip_where, RecoveryRead};
 use jkk_core::engine::{git_read, svn_init, svn_journal, svn_lock};
-use jkk_view::svn::{banner, Banner, Facts, Sync, Tone};
+use jkk_view::svn::auto::Auto;
+use jkk_view::svn::sheet::Said;
+use jkk_view::svn::{banner, Action, Banner, Facts, Stranded, Sync, Tone};
 
 use crate::icons::icon;
+use crate::svn_flow::Popup;
 use crate::{theme, JkkWindow};
 
 /// 过这么久再看一眼。SVN 最后一次写 wc.db 没有文件事件，正式版也是这个间隔。
@@ -98,6 +104,7 @@ impl Known {
 pub struct Checked {
     pub facts: Facts,
     pub known: Option<Arc<Known>>,
+    head: Option<String>,
     /// 这次真的重新核对过
     fresh: bool,
 }
@@ -111,6 +118,7 @@ pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
             ..Facts::default()
         },
         known,
+        head: git_read::resolve(repo, "HEAD").ok().flatten(),
         fresh: false,
     };
     // 同步途中的样子不能算数，等它结束再核对
@@ -150,12 +158,30 @@ pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
             }
         }
     }
+    if let Sync::Unfinished(journal) = &sync {
+        out.facts.stranded = stranded(repo, journal);
+    }
     out.facts.sync = sync;
     out.facts.status = out.known.as_ref().map(|k| k.status.clone());
     out
 }
 
-fn read_sync(repo: &str) -> Sync {
+/// 更新停在半路、工作区是服务器原版时，改动都在哪、被什么卡住。
+fn stranded(repo: &str, journal: &Journal) -> Option<Stranded> {
+    let wip = wip_where(repo, journal);
+    if journal.flow != svn_journal::Flow::SyncIn || !wip.on_baseline {
+        return None;
+    }
+    // 登记着读：点「继续」时引擎会等它读完，不当成别的 SVN 程序在用
+    let _reading = RecoveryRead::start();
+    Some(Stranded {
+        wip,
+        conflicts: list_conflicts(repo).ok(),
+        edited: stranded_edits(repo).unwrap_or_default(),
+    })
+}
+
+pub fn read_sync(repo: &str) -> Sync {
     if svn_lock::is_held(repo) {
         return Sync::Running(svn_lock::holder(repo));
     }
@@ -189,7 +215,19 @@ fn mark(repo: &str, known: &Known) {
 #[derive(Default)]
 pub struct SvnState {
     hybrid: bool,
-    facts: Facts,
+    pub facts: Facts,
+    /// 核对那一刻的 HEAD
+    pub head: Option<String>,
+    pub auto: Auto,
+    pub auto_retry: Option<Task<()>>,
+    /// 做完的结果，一条一行
+    pub said: Vec<Said>,
+    /// 停在半路的那一次的详情：文件清单、备份编号。横幅上没有这些
+    pub stopped: Option<Said>,
+    /// 等着弹出来的
+    pub popup: Option<Popup>,
+    /// 更新留下的 SVN 冲突
+    pub conflicts: Vec<SvnConflict>,
     known: Option<Arc<Known>>,
     /// 正在核对。丢掉它结果就不会送到，换仓库时靠这个作废
     checking: Option<Task<()>>,
@@ -197,8 +235,37 @@ pub struct SvnState {
     again: bool,
     /// 过一会儿再看一眼
     later: Option<Task<()>>,
-    /// 横幅展开着
-    open: bool,
+    /// 用户展开或收起过横幅
+    open: Option<bool>,
+}
+
+impl SvnState {
+    pub fn unfinished(&self) -> bool {
+        matches!(self.facts.sync, Sync::Unfinished(_))
+    }
+
+    /// 不是混合仓库时为 None。
+    pub fn can_update(&self) -> Option<bool> {
+        self.hybrid.then(|| self.facts.sync == Sync::Idle)
+    }
+
+    /// 自己刚做完一次。`status`：顺带算出来的结论；没有就等下一次核对，不留着旧的。
+    pub fn take_result(&mut self, sync: Sync, status: Option<SyncStatus>) {
+        self.facts = Facts {
+            sync,
+            status: status.clone(),
+            ..Facts::default()
+        };
+        // 不记输入：下一次一定重新核对，这份只用来先把横幅换掉
+        self.known = status.map(|status| {
+            Arc::new(Known {
+                inputs: None,
+                status,
+                writing: None,
+            })
+        });
+        self.open = None;
+    }
 }
 
 impl JkkWindow {
@@ -242,11 +309,23 @@ impl JkkWindow {
         let busy = matches!(checked.facts.sync, Sync::Running(_))
             || matches!(&checked.facts.status, Some(s) if matches!(s.verdict, SyncVerdict::WcLocked { .. }));
         let later = busy || checked.fresh || !trailing;
+        if state.facts.sync != checked.facts.sync {
+            state.open = None;
+        }
         state.facts = checked.facts;
+        state.head = checked.head;
         state.known.clone_from(&checked.known);
+        state.renew_skip();
+        let again = std::mem::take(&mut state.again);
+        let recheck_conflicts = !state.conflicts.is_empty() && checked.fresh;
         self.local
             .update(cx, |local, _| local.set_svn(checked.known));
-        if std::mem::take(&mut self.svn_state.again) {
+        if recheck_conflicts {
+            // 可能在 TortoiseSVN 里解决了
+            self.list_svn_conflicts(false, cx);
+        }
+        let later = (!again && self.auto_follow(cx)) || later;
+        if again {
             self.check_svn(false, cx);
         } else if later {
             self.svn_state.later = Some(cx.spawn(async move |this, cx| {
@@ -260,6 +339,7 @@ impl JkkWindow {
     /// 切回或离开了这个窗口。
     pub fn on_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if active {
+            self.svn_state.auto.look_again();
             self.check_svn(false, cx);
         } else if self.shown {
             self.mark_svn(cx);
@@ -281,9 +361,15 @@ impl JkkWindow {
     }
 
     pub fn svn_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        // 自己正在做：工具栏上已经写着
+        let own = self.on_svn_now();
+        if own && matches!(self.svn_state.facts.sync, Sync::Running(_)) {
+            return None;
+        }
         let now = u64::try_from(Timestamp::now().as_second()).unwrap_or_default();
         let b = banner(&self.svn_state.facts, now)?;
-        let open = self.svn_state.open;
+        let open = self.svn_state.open.unwrap_or(b.open);
+        let busy = own || self.checking || self.local.read(cx).busy();
         let (bg, color, mark) = match b.tone {
             Tone::Quiet => (theme::RAISED, theme::MID, IconName::Info),
             Tone::Warn => (theme::WARN_BG, theme::WARN, IconName::TriangleAlert),
@@ -310,11 +396,43 @@ impl JkkWindow {
             })
         });
         let more = button("svn-more", if open { "收起" } else { "详情" }).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.svn_state.open = !this.svn_state.open;
+            move |this, _, _, cx| {
+                this.svn_state.open = Some(!open);
                 cx.notify();
             },
         ));
+        let actions = b.actions.iter().enumerate().map(|(ix, (action, label))| {
+            let action = *action;
+            let d = div()
+                .id(match action {
+                    Action::Follow => "svn-follow",
+                    Action::Continue => "svn-continue",
+                    Action::Abort => "svn-abort",
+                    Action::OpenConflicts => "svn-open-conflicts",
+                })
+                .flex_none()
+                .px(px(10.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .child(label.clone())
+                .test_support();
+            if busy {
+                return d.text_color(rgb(theme::META));
+            }
+            let d = if ix == 0 && action != Action::Abort {
+                d.bg(rgb(theme::ACCENT))
+                    .text_color(rgb(theme::ON_ACCENT))
+                    .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
+            } else {
+                d.bg(rgb(theme::RAISED))
+                    .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
+            };
+            d.cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| this.on_svn(action, window, cx)))
+        });
+        let actions: Vec<_> = actions.collect();
         let line = div()
             .flex()
             .items_center()
@@ -330,6 +448,7 @@ impl JkkWindow {
                     .child(div().font_weight(FontWeight::MEDIUM).child(b.title.clone()))
                     .child(div().text_color(rgb(theme::MID)).child(b.todo.clone())),
             )
+            .children(actions)
             .children(copy)
             .child(more);
         Some(
@@ -347,6 +466,85 @@ impl JkkWindow {
                 .child(line)
                 .children(open.then(|| details(b))),
         )
+    }
+
+    /// 做完的结果，和更新留下的 SVN 冲突，一条一行。
+    pub fn svn_rows(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let state = &self.svn_state;
+        let button = |id: ElementId, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .px(px(8.))
+                .rounded_sm()
+                .bg(rgb(theme::RAISED))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
+                .child(label)
+                .test_support()
+        };
+        let row = |warn: bool, title: String, summary: String| {
+            let color = if warn { theme::WARN } else { theme::ADDED };
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px_3()
+                .py(px(4.))
+                .border_b_1()
+                .border_color(rgb(theme::BORDER))
+                .child(div().flex_none().text_color(rgb(color)).child(title))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(theme::MID))
+                        .child(summary),
+                )
+        };
+        let mut rows = Vec::new();
+        if !state.conflicts.is_empty() {
+            let title = format!("SVN 有 {} 处冲突没解决", state.conflicts.len());
+            rows.push(
+                row(true, title, "解决之前不能再从 SVN 更新".to_string()).child(
+                    button("svn-conflicts".into(), "处理…").on_click(
+                        cx.listener(|this, _, window, cx| this.show_svn_conflicts(window, cx)),
+                    ),
+                ),
+            );
+        }
+        if let Some(said) = state.stopped.as_ref().filter(|_| state.unfinished()) {
+            let shown = said.clone();
+            rows.push(row(true, said.title.clone(), said.summary.clone()).child(
+                button("svn-stopped".into(), "查看详情").on_click(
+                    cx.listener(move |this, _, window, cx| this.show_said(&shown, window, cx)),
+                ),
+            ));
+        }
+        for (ix, said) in state.said.iter().enumerate() {
+            let shown = said.clone();
+            let more = said.sheet.is_some().then(|| {
+                button(("svn-said", ix).into(), "查看详情").on_click(
+                    cx.listener(move |this, _, window, cx| this.show_said(&shown, window, cx)),
+                )
+            });
+            let close = button(("svn-said-close", ix).into(), "关闭").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if ix < this.svn_state.said.len() {
+                        this.svn_state.said.remove(ix);
+                    }
+                    cx.notify();
+                },
+            ));
+            rows.push(
+                row(said.attention, said.title.clone(), said.summary.clone())
+                    .children(more)
+                    .child(close),
+            );
+        }
+        rows
     }
 
     #[cfg(test)]

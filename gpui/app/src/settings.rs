@@ -1,5 +1,5 @@
-//! 设置框。存在与正式版共用的 `settings.json` 里；这个窗口还没有的功能（托盘、全局快捷键、
-//! SVN 自动跟进）不在这里改，原来的值原样留着。
+//! 设置框。存在与正式版共用的 `settings.json` 里；这个窗口还没有的功能（托盘、全局快捷键）
+//! 不在这里改，原来的值原样留着。
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -18,6 +18,7 @@ use crate::{external, prefs_file, theme};
 
 struct Settings {
     auto_fetch: bool,
+    svn_auto_follow: bool,
     minutes: Entity<InputState>,
     commands: Entity<Commands>,
     problem: Option<String>,
@@ -31,10 +32,16 @@ fn parse_minutes(text: &str) -> Option<u32> {
         .then_some(n)
 }
 
-/// 只改这里管的两项。
-fn changed(old: AppSettings, auto_fetch: bool, minutes: Option<u32>) -> AppSettings {
+/// 只改这里管的几项。
+fn changed(
+    old: AppSettings,
+    auto_fetch: bool,
+    minutes: Option<u32>,
+    svn_auto_follow: bool,
+) -> AppSettings {
     AppSettings {
         auto_fetch,
+        svn_auto_follow,
         // 关着时不校验，也不丢掉原来的间隔
         auto_fetch_minutes: minutes.unwrap_or(old.auto_fetch_minutes),
         ..old
@@ -54,6 +61,7 @@ pub fn open(commands: Entity<Commands>, window: &mut Window, cx: &mut App) {
             .detach();
         Settings {
             auto_fetch: current.auto_fetch,
+            svn_auto_follow: current.svn_auto_follow,
             minutes,
             commands,
             problem: None,
@@ -89,6 +97,11 @@ pub fn open(commands: Entity<Commands>, window: &mut Window, cx: &mut App) {
     });
 }
 
+/// 每次保存都设一遍，开着的仓库据此重看。
+pub struct Saved;
+
+impl Global for Saved {}
+
 fn save(view: &Entity<Settings>, window: &mut Window, cx: &mut App) {
     let saved = view.update(cx, |this, cx| {
         let minutes = parse_minutes(&this.minutes.read(cx).value());
@@ -101,13 +114,15 @@ fn save(view: &Entity<Settings>, window: &mut Window, cx: &mut App) {
             .and_then(|path| {
                 // 存之前重读：框开着时正式版可能改过别的项
                 let old = app_settings::load_from(&path);
-                app_settings::save_to(&path, &changed(old, this.auto_fetch, minutes))
+                let new = changed(old, this.auto_fetch, minutes, this.svn_auto_follow);
+                app_settings::save_to(&path, &new)
             });
         this.problem = result.err().map(|e| format!("没有保存：{}", e.message));
         cx.notify();
         this.problem.is_none()
     });
     if saved {
+        cx.set_global(Saved);
         window.close_dialog(cx);
     }
 }
@@ -186,6 +201,21 @@ impl Render for Settings {
                     .child(hint(fetch_hint).when(wrong, |d| d.text_color(rgb(theme::ERROR)))),
             )
             .child(
+                section("SVN")
+                    .child(
+                        Checkbox::new("svn-auto-follow")
+                            .label("SVN 侧有新内容时自动跟进")
+                            .checked(self.svn_auto_follow)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.svn_auto_follow = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .child(hint(
+                        "在 TortoiseSVN 里更新或提交之后，自动把你的提交接到新内容上。不改工作目录里的文件；有冲突或拿不准时不做，留给你点「跟进」。",
+                    )),
+            )
+            .child(
                 section("用外部程序打开")
                     .child(hint(
                         "顶栏的 VS Code、终端等按钮。前两条直接摆在顶栏，其余在箭头里。",
@@ -228,7 +258,7 @@ impl Render for Settings {
                     ),
             )
             .child(hint(
-                "关窗进托盘、全局快捷键和 SVN 自动跟进，这一版还没有。正式版里设的值不受影响。",
+                "关窗进托盘和全局快捷键，这一版还没有。正式版里设的值不受影响。",
             ))
             .children(
                 self.problem
@@ -260,11 +290,12 @@ mod tests {
             auto_fetch: true,
             auto_fetch_minutes: 45,
         };
-        let new = changed(old.clone(), false, None);
+        let new = changed(old.clone(), false, None, true);
         assert_eq!(
             new,
             AppSettings {
                 auto_fetch: false,
+                svn_auto_follow: true,
                 ..old
             }
         );

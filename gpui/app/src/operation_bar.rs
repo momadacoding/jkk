@@ -14,6 +14,10 @@ use crate::{theme, JkkWindow, Notice};
 impl JkkWindow {
     pub fn operation_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let local = self.local.read(cx);
+        // SVN 的更新、手动跟进停在 rebase 上：从 SVN 的横幅收尾，这里的「放弃」会拆散它
+        if self.svn_state.unfinished() {
+            return None;
+        }
         let (state, conflicts) = local.operation()?;
         let b = banner(state, conflicts)?;
         let busy = self.checking || local.busy();

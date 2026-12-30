@@ -1,0 +1,650 @@
+//! 跟进、从 SVN 更新、继续、放弃、解决 SVN 冲突：怎么执行，做完怎么说。
+//!
+//! 规则和文案在 `jkk_view::svn`，互斥、失败提示、重读走 `ops`。
+
+use std::sync::Arc;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::*;
+use jkk_core::engine::app_settings;
+use jkk_core::engine::external_launch::exit_event;
+use jkk_core::engine::external_tools_config;
+use jkk_core::engine::merge_drivers::check_merge_drivers;
+use jkk_core::engine::repo_watch::WatchSuspension;
+use jkk_core::engine::svn_conflict::{
+    list_conflicts, open_conflict_merge, resolve_conflict, ResolveChoice, SvnConflict,
+};
+use jkk_core::engine::svn_follow::{
+    follow_auto_with_sync, follow_with_disk, follow_with_sync, manual_follow, resume_follow,
+    AutoFollowOutcome, FollowOutcome, SyncAfterFollow,
+};
+use jkk_core::engine::svn_journal::{self, Flow};
+use jkk_core::engine::svn_sync::SyncStatus;
+use jkk_core::engine::svn_sync_check::preview_sync_in;
+use jkk_core::engine::svn_sync_in::{
+    abort_sync, continue_sync, new_opid, remember_failure, run_sync_in, SyncInExpect, SyncInOutcome,
+};
+use jkk_core::engine::{svn_changelist, svn_lock};
+use jkk_core::error::GitError;
+use jkk_core::vcs;
+use jkk_view::changes::merge_tool::{exit_problem, tools_for, Job};
+use jkk_view::refs::merge_risk::merge_risk;
+use jkk_view::svn::auto::Scene;
+use jkk_view::svn::conflicts::{conflict_sheet, How, Resolve};
+use jkk_view::svn::follow::{self, DiskChoice, DISK_LABEL};
+use jkk_view::svn::sheet::Said;
+use jkk_view::svn::update::{ask_abort, ask_continue, ask_manual, outcome};
+use jkk_view::svn::{Action, Sync};
+
+use crate::ops::Op;
+use crate::pages::Page;
+use crate::sheet_dialog::{self, Button};
+use crate::svn_state::read_sync;
+use crate::{external, prefs_file, JkkWindow, Notice};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SvnOp {
+    Follow,
+    /// 冲突文件直接用磁盘上的内容
+    FollowDisk(DiskChoice),
+    FollowManual,
+    Auto,
+    /// `staged`：开始前暂存着的文件
+    Update {
+        staged: Vec<String>,
+    },
+    /// `opid` 是界面上看到的那一次
+    Continue {
+        opid: String,
+        flow: Flow,
+    },
+    Abort {
+        opid: String,
+        flow: Flow,
+    },
+    /// 切到停在旧基线上的分支。用户已经看过风险
+    Switch {
+        branch: String,
+        follow: bool,
+    },
+    Resolve {
+        path: String,
+        choice: ResolveChoice,
+    },
+}
+
+fn flow_name(flow: Flow) -> &'static str {
+    match flow {
+        Flow::Follow => "跟进",
+        Flow::FollowManual => "手动跟进",
+        _ => "更新",
+    }
+}
+
+impl SvnOp {
+    pub fn what(&self) -> String {
+        match self {
+            SvnOp::Follow => "跟进 SVN".to_string(),
+            SvnOp::FollowDisk(_) => DISK_LABEL.to_string(),
+            SvnOp::FollowManual => "手动跟进".to_string(),
+            SvnOp::Auto => "自动跟进 SVN".to_string(),
+            SvnOp::Update { .. } => "从 SVN 更新".to_string(),
+            SvnOp::Continue { flow, .. } => format!("继续{}", flow_name(*flow)),
+            SvnOp::Abort { flow, .. } => format!("放弃{}", flow_name(*flow)),
+            SvnOp::Switch { branch, follow } => {
+                let then = if *follow { " 并手动跟进" } else { "" };
+                format!("切换到 {branch}{then}")
+            }
+            SvnOp::Resolve { path, .. } => format!("解决 {path} 的 SVN 冲突"),
+        }
+    }
+
+    pub fn moves_head(&self) -> bool {
+        // 自动跟进没人点，不该把图从用户正看的地方拉走
+        !matches!(self, SvnOp::Auto | SvnOp::Resolve { .. })
+    }
+
+    /// 针对的是框里、横幅上看到的那一次。
+    pub fn finishes(&self) -> bool {
+        matches!(
+            self,
+            SvnOp::Continue { .. } | SvnOp::Abort { .. } | SvnOp::FollowDisk(_) | SvnOp::Auto
+        )
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum End {
+    Follow(FollowOutcome),
+    Auto(AutoFollowOutcome),
+    SyncIn {
+        outcome: SyncInOutcome,
+        manual: bool,
+        staged: Vec<String>,
+    },
+    /// 界面上看得出来，不用说
+    Plain,
+}
+
+/// 做完之后的样子。
+#[derive(Debug, PartialEq)]
+pub struct SvnDone {
+    end: End,
+    /// 跟进顺带算出的结论，横幅不用等下一次核对
+    status: Option<SyncStatus>,
+    sync: Sync,
+    /// 重新列过的 SVN 冲突；这次用不着列时为 None
+    conflicts: Option<Vec<SvnConflict>>,
+}
+
+impl SvnDone {
+    /// 没有自动跟进：什么都没动过。
+    pub fn skipped(&self) -> bool {
+        matches!(self.end, End::Auto(AutoFollowOutcome::Skipped { .. }))
+    }
+
+    /// 没走完时说为什么。「最近操作」里不能记成做完了。
+    pub fn incomplete(&self) -> Option<String> {
+        match &self.end {
+            End::Follow(FollowOutcome::Refused { message, .. }) => Some(message.clone()),
+            End::Follow(FollowOutcome::NeedsManual { .. }) => {
+                Some("要手动跟进，分支没有动".to_string())
+            }
+            End::SyncIn {
+                outcome: o, manual, ..
+            } if matches!(self.sync, Sync::Unfinished(_)) => Some(outcome(o, *manual, &[]).title),
+            _ => None,
+        }
+    }
+}
+
+/// 在后台线程调用。
+pub fn run(repo: &str, op: &SvnOp) -> Result<SvnDone, GitError> {
+    let before = svn_journal::read(repo).ok().flatten().map(|j| j.opid);
+    let result = {
+        // 途中 HEAD 停在基线上、改动压在 stash 里，那些变化不该引得界面重读
+        let _quiet = WatchSuspension::new(repo);
+        act(repo, op)
+    };
+    if let (Err(e), SvnOp::Update { .. } | SvnOp::Continue { .. } | SvnOp::Abort { .. }) =
+        (&result, op)
+    {
+        // 重开之后横幅据此说上次卡在哪。停着的已经是另一次时，别记到它头上
+        if e.code != OTHER_RUN {
+            remember_failure(repo, e, before.as_deref());
+        }
+    }
+    // TortoiseSVN 里的 changelist 会被 svn 摘掉，挂回去；它自己可能还要写一次，过一会儿再看
+    if let Some(settled) = svn_changelist::settle(repo) {
+        let repo = repo.to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(svn_changelist::RECHECK_DELAY);
+            svn_changelist::recheck(&repo, &settled.opid);
+        });
+    }
+    let (end, status) = result?;
+    let listed = match (&end, op) {
+        // 停在 git 冲突上时先把那边解决完
+        (End::SyncIn { outcome, .. }, _) => !matches!(
+            outcome,
+            SyncInOutcome::RebaseConflict { .. }
+                | SyncInOutcome::StashConflict { .. }
+                | SyncInOutcome::StashBlocked { .. }
+        ),
+        (_, SvnOp::Resolve { .. }) => true,
+        _ => false,
+    };
+    Ok(SvnDone {
+        end,
+        status,
+        sync: read_sync(repo),
+        conflicts: listed.then(|| list_conflicts(repo).ok()).flatten(),
+    })
+}
+
+type Ended = Result<(End, Option<SyncStatus>), GitError>;
+
+fn act(repo: &str, op: &SvnOp) -> Ended {
+    let sync_in = |outcome, manual, staged: &[String]| {
+        let staged = staged.to_vec();
+        Ok((
+            End::SyncIn {
+                outcome,
+                manual,
+                staged,
+            },
+            None,
+        ))
+    };
+    let followed = |(outcome, after): (FollowOutcome, Option<SyncAfterFollow>)| {
+        Ok((End::Follow(outcome), after.map(|a| a.status)))
+    };
+    match op {
+        SvnOp::Follow => followed(follow_with_sync(repo, &new_opid())?),
+        SvnOp::FollowDisk(c) => followed(follow_with_disk(
+            repo,
+            &new_opid(),
+            &c.files,
+            &c.base,
+            &c.same_as_svn,
+        )?),
+        SvnOp::FollowManual => sync_in(manual_follow(repo, &new_opid())?, true, &[]),
+        SvnOp::Auto => {
+            if let Some(message) = not_allowed(repo) {
+                let skipped = AutoFollowOutcome::Skipped {
+                    code: "merge_risk".to_string(),
+                    message,
+                    conflict: None,
+                };
+                return Ok((End::Auto(skipped), None));
+            }
+            let (outcome, after) = follow_auto_with_sync(repo, &new_opid())?;
+            Ok((End::Auto(outcome), after.map(|a| a.status)))
+        }
+        SvnOp::Update { staged } => {
+            let p = preview_sync_in(repo)?;
+            let expect = SyncInExpect {
+                orig_branch: p.orig_branch,
+                orig_head: p.orig_head,
+                baseline_oid: p.baseline_oid,
+            };
+            sync_in(run_sync_in(repo, &expect)?, false, staged)
+        }
+        SvnOp::Continue { opid, flow } => {
+            still_the_same(repo, opid)?;
+            if *flow == Flow::Follow {
+                return Ok((End::Follow(resume_follow(repo)?), None));
+            }
+            sync_in(continue_sync(repo)?, *flow == Flow::FollowManual, &[])
+        }
+        SvnOp::Abort { opid, flow } => {
+            still_the_same(repo, opid)?;
+            sync_in(abort_sync(repo)?, *flow == Flow::FollowManual, &[])
+        }
+        SvnOp::Switch { branch, follow } => {
+            vcs::backend_for(repo)?.checkout(branch)?;
+            if !follow {
+                return Ok((End::Plain, None));
+            }
+            let outcome = manual_follow(repo, &new_opid()).map_err(|e| {
+                GitError::new(
+                    &e.code,
+                    format!("已经切到 {branch}，手动跟进没有开始。{}", e.message),
+                )
+            })?;
+            sync_in(outcome, true, &[])
+        }
+        SvnOp::Resolve { path, choice } => {
+            resolve_conflict(repo, path, *choice)?;
+            Ok((End::Plain, None))
+        }
+    }
+}
+
+const OTHER_RUN: &str = "svn_unfinished_changed";
+
+/// 按钮点下去时，停着的可能已经是另一次。
+fn still_the_same(repo: &str, opid: &str) -> Result<(), GitError> {
+    if svn_journal::read(repo)?.is_some_and(|j| j.opid == opid) {
+        return Ok(());
+    }
+    Err(GitError::new(
+        OTHER_RUN,
+        "停着的那一次已经在别处收尾或换掉了，什么都没做",
+    ))
+}
+
+fn auto_follow_on() -> bool {
+    prefs_file::settings().is_none_or(|p| app_settings::load_from(&p).svn_auto_follow)
+}
+
+/// 不能替用户自动跟进的原因，引擎不管的那一条。
+fn not_allowed(repo: &str) -> Option<String> {
+    let risk = merge_risk(&check_merge_drivers(repo))?;
+    Some(format!(
+        "{}{}点「跟进」会先请你确认。",
+        risk.message,
+        risk.warning.unwrap_or_default()
+    ))
+}
+
+/// 做完要立刻弹出来的。
+#[derive(Debug)]
+pub enum Popup {
+    /// 只有「知道了」
+    Said(Said),
+    Follow(follow::Conflict),
+    Conflicts,
+    /// 切到落后分支之前
+    Behind(String),
+}
+
+/// 留着的结果最多几行，再多把图挤没了。
+const MAX_ROWS: usize = 3;
+
+impl JkkWindow {
+    /// 自动跟进没做时，调用方不用重读仓库。
+    pub fn svn_done(&mut self, done: SvnDone, cx: &mut Context<Self>) {
+        let state = &mut self.svn_state;
+        if !done.skipped() {
+            state.take_result(done.sync, done.status);
+            state.stopped = None;
+            // 可能正是它挡着自动跟进
+            state.auto.look_again();
+        }
+        if let Some(conflicts) = done.conflicts {
+            state.conflicts = conflicts;
+            if !state.conflicts.is_empty() {
+                state.popup = Some(Popup::Conflicts);
+            }
+        }
+        match done.end {
+            End::Plain => {}
+            End::Follow(FollowOutcome::Done { report }) => {
+                state.auto.done(Vec::new());
+                self.say(follow::report(&report, false), true);
+            }
+            End::Follow(FollowOutcome::Refused { message, .. }) => {
+                let text = format!("没有跟进：{message}\n分支、基线和暂存区都没有改动");
+                self.notice = Some(Notice::error(text));
+            }
+            End::Follow(o) => state.popup = follow::conflict(&o).map(Popup::Follow),
+            End::Auto(AutoFollowOutcome::Done { report }) => {
+                state.auto.done(report.held_back.clone());
+                self.say(follow::report(&report, true), false);
+            }
+            End::Auto(AutoFollowOutcome::Skipped {
+                code,
+                message,
+                conflict,
+            }) => {
+                if let Some(wait) = state.auto.skipped(&code, &message, conflict) {
+                    state.auto_retry = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.svn_state.auto.retry();
+                            this.check_svn(false, cx);
+                        });
+                    }));
+                }
+                state.renew_skip();
+            }
+            End::SyncIn {
+                outcome: o,
+                manual,
+                staged,
+            } => {
+                let said = outcome(&o, manual, &staged);
+                if self.svn_state.unfinished() {
+                    self.say_if_unseen(&format!("{}：{}", said.title, said.summary), cx);
+                    self.svn_state.stopped = Some(said.clone());
+                    self.svn_state.popup = Some(Popup::Said(said));
+                } else {
+                    self.say(said, true);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 留一行结果。`popup`：要用户留意的，直接把详情也打开。
+    fn say(&mut self, said: Said, popup: bool) {
+        let state = &mut self.svn_state;
+        if popup && said.attention && state.popup.is_none() {
+            state.popup = Some(Popup::Said(said.clone()));
+        }
+        // 没什么要看的，被新的结果换掉；要留意的留到用户自己关
+        state.said.retain(|s| s.attention);
+        state.said.push(said);
+        if state.said.len() > MAX_ROWS {
+            state.said.remove(0);
+        }
+    }
+
+    /// 引擎因为 SVN 冲突没做成：列出来。
+    pub fn list_svn_conflicts(&mut self, open: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo_path() else { return };
+        let (opened, window) = (self.opened, self.handle);
+        let work = cx.background_executor().spawn(async move {
+            // 正在同步时不读：样子是半成品
+            let _read = svn_lock::background_read(&repo)?;
+            list_conflicts(&repo)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(conflicts) = work.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.opened != opened {
+                    return;
+                }
+                let any = !conflicts.is_empty();
+                this.svn_state.conflicts = conflicts;
+                if open && any {
+                    this.svn_state.popup = Some(Popup::Conflicts);
+                }
+                cx.notify();
+            });
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| this.open_svn_popup(window, cx))
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_svn_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(popup) = self.svn_state.popup.take() else {
+            return;
+        };
+        // 切走了，或开着别的框：不盖上去。横幅和结果行还在，从那里再打开
+        if !self.shown || window.has_active_dialog(cx) {
+            match popup {
+                Popup::Behind(branch) => {
+                    let text =
+                        format!("没有切换到 {branch}：它落后于 SVN 基线，要先选怎么切。请再切一次");
+                    self.notice = Some(Notice::error(text));
+                }
+                Popup::Follow(_) => {
+                    let text = "跟进遇到冲突，要你来判断。请再点一次「跟进」";
+                    self.notice = Some(Notice::error(text));
+                }
+                Popup::Said(_) | Popup::Conflicts => {}
+            }
+            cx.notify();
+            return;
+        }
+        match popup {
+            Popup::Said(said) => self.show_said(&said, window, cx),
+            Popup::Conflicts => self.show_svn_conflicts(window, cx),
+            Popup::Behind(branch) => {
+                let switch = |follow| {
+                    let branch = branch.clone();
+                    move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        let branch = branch.clone();
+                        let op = Op::Svn(SvnOp::Switch { branch, follow });
+                        if follow {
+                            this.start_merge(op, window, cx);
+                        } else {
+                            this.start(op, cx);
+                        }
+                    }
+                };
+                let buttons = vec![
+                    Button::plain("svn-only-switch", "仅切换", switch(false)),
+                    Button::primary("svn-switch-follow", "切换并手动跟进", switch(true)),
+                ];
+                sheet_dialog::open(
+                    self,
+                    follow::behind_sheet(&branch),
+                    "取消",
+                    buttons,
+                    window,
+                    cx,
+                );
+            }
+            Popup::Follow(conflict) => {
+                let can_use_disk = conflict.disk.is_some();
+                let manual = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    let op = Op::Svn(SvnOp::FollowManual);
+                    if can_use_disk {
+                        // 框里讲的是另一条路，会写工作区这件事还没说过
+                        this.ask_merge(ask_manual(), op, window, cx);
+                    } else {
+                        this.start_merge(op, window, cx);
+                    }
+                };
+                let buttons = match conflict.disk {
+                    None => vec![Button::primary("svn-manual", "手动跟进", manual)],
+                    Some(choice) => vec![
+                        Button::plain("svn-manual", "手动跟进", manual),
+                        Button::primary("svn-disk", DISK_LABEL, move |this, _, cx| {
+                            let op = Op::Svn(SvnOp::FollowDisk(choice.clone()));
+                            this.start(op, cx);
+                        }),
+                    ],
+                };
+                sheet_dialog::open(self, conflict.sheet, "取消", buttons, window, cx);
+            }
+        }
+    }
+
+    pub fn show_said(&self, said: &Said, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sheet) = said.sheet.clone() {
+            sheet_dialog::open(self, sheet, "知道了", Vec::new(), window, cx);
+        }
+    }
+
+    pub fn show_svn_conflicts(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let sheet = conflict_sheet(&self.svn_state.conflicts);
+        sheet_dialog::open(self, sheet, "关闭", Vec::new(), window, cx);
+    }
+
+    /// 冲突列表里点了一个办法。
+    pub fn resolve_svn(&mut self, r: Resolve, window: &mut Window, cx: &mut Context<Self>) {
+        let How::Choose(choice) = r.how else {
+            return self.merge_svn(r.conflict.path, cx);
+        };
+        let op = Op::Svn(SvnOp::Resolve {
+            path: r.conflict.path.clone(),
+            choice,
+        });
+        match r.ask() {
+            Some(confirm) => self.ask_first(confirm, op, window, cx),
+            None => self.start(op, cx),
+        }
+    }
+
+    /// 用外部工具合并。退出后不替用户标记：看过结果再点「标记已解决」。
+    fn merge_svn(&mut self, file: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo_path() else { return };
+        let opened = self.opened;
+        let exit = Arc::new(external::Exit::default());
+        let work = cx.background_executor().spawn({
+            let (file, exit) = (file.clone(), exit.clone());
+            async move { launch_merge(&repo, &file, exit) }
+        });
+        cx.spawn(async move |this, cx| {
+            let problem = match work.await {
+                Ok(()) => exit_problem(&exit.wait().await),
+                Err(e) => Some(e.message),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.opened != opened {
+                    return;
+                }
+                if let Some(problem) = problem {
+                    this.notice = Some(Notice::error(format!("合并 {file}：{problem}")));
+                }
+                this.list_svn_conflicts(true, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 横幅上的按钮。
+    pub fn on_svn(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let journal = match &self.svn_state.facts.sync {
+            Sync::Unfinished(j) => Some(j.clone()),
+            _ => None,
+        };
+        match (action, journal) {
+            (Action::Follow, _) => self.start_merge(Op::Svn(SvnOp::Follow), window, cx),
+            (Action::OpenConflicts, _) => {
+                self.go_to(Page::Changes, cx);
+                self.local
+                    .update(cx, |local, cx| local.open_first_conflict(cx));
+            }
+            (Action::Continue, Some(j)) => {
+                let op = Op::Svn(SvnOp::Continue {
+                    opid: j.opid.clone(),
+                    flow: j.flow,
+                });
+                match ask_continue(&j) {
+                    Some(confirm) => self.ask_merge(confirm, op, window, cx),
+                    None => self.start_merge(op, window, cx),
+                }
+            }
+            (Action::Abort, Some(j)) => {
+                let op = Op::Svn(SvnOp::Abort {
+                    opid: j.opid.clone(),
+                    flow: j.flow,
+                });
+                self.ask_first(ask_abort(&j), op, window, cx);
+            }
+            (Action::Continue | Action::Abort, None) => {}
+        }
+    }
+
+    pub fn update_from_svn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let staged = self.local.read(cx).staged_edits();
+        self.start_merge(Op::Svn(SvnOp::Update { staged }), window, cx);
+    }
+
+    /// 现在这个样子该自动跟进就开始。返回 true：该做，但正忙，过一会儿再看。
+    pub fn auto_follow(&mut self, cx: &mut Context<Self>) -> bool {
+        let state = &mut self.svn_state;
+        let Some(scene) = state.scene().filter(|_| state.facts.sync == Sync::Idle) else {
+            return false;
+        };
+        if !self.shown || self.checking || self.local.read(cx).busy() || self.doing().is_some() {
+            return self.shown;
+        }
+        // 关着时不算试过：打开之后就该做
+        if !auto_follow_on() {
+            return false;
+        }
+        let go = self.svn_state.auto.begin(&scene);
+        self.svn_state.renew_skip();
+        if go {
+            self.start(Op::Svn(SvnOp::Auto), cx);
+        }
+        false
+    }
+}
+
+/// 在后台线程调用。
+fn launch_merge(repo: &str, file: &str, exit: Arc<external::Exit>) -> Result<(), GitError> {
+    let path = external::config_path()?;
+    let cfg = external_tools_config::load_from(&path)?;
+    let (first, others) = tools_for(&cfg, file, Job::Merge);
+    let tool = first.or(others.first().copied()).cloned().ok_or_else(|| {
+        GitError::new(
+            "external_tool_unsupported",
+            "没有配置能合并的外部工具，到「设置」里加一个",
+        )
+    })?;
+    let (worktree, name) = (repo.to_string(), file.to_string());
+    open_conflict_merge(repo, &cfg, &path, &tool.id.clone(), file, move |report| {
+        exit.put(exit_event(&worktree, &name, &tool, report));
+    })
+}
+
+impl crate::svn_state::SvnState {
+    pub fn scene(&self) -> Option<Scene> {
+        Scene::of(self.head.as_deref(), self.facts.status.as_ref()?)
+    }
+
+    pub fn renew_skip(&mut self) {
+        let scene = self.scene();
+        self.facts.skip = scene.and_then(|s| self.auto.skip_for(&s).cloned());
+    }
+}

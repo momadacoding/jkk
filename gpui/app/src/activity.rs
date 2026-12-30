@@ -42,6 +42,11 @@ impl Activity {
         });
         self.entries.truncate(KEEP);
     }
+
+    #[cfg(test)]
+    pub fn last_failed(&self) -> bool {
+        self.entries.front().is_some_and(|e| e.failed.is_some())
+    }
 }
 
 impl JkkWindow {
