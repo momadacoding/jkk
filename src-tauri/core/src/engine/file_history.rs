@@ -520,7 +520,7 @@ fn baseline_of(
     Some(BaselineInfo {
         file_rev: path.map_or(map.floor, |p| map.rev_of(p)),
         floor: map.floor,
-        delivered_rev: crate::engine::svn_baseline::parse_delivered_rev(msg),
+        delivered_rev: crate::engine::svn_basemap::parse_delivered_rev(msg),
     })
 }
 

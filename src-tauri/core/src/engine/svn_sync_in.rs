@@ -160,7 +160,7 @@ pub fn run_sync_in(repo: &str, expect: &SyncInExpect) -> Result<SyncInOutcome> {
     let opid = new_opid();
     let _lock = svn_lock::acquire(repo, &opid)?;
     if let Some(j) = svn_journal::read(repo)? {
-        return Err(crate::engine::svn_group_commit::unfinished_for(
+        return Err(crate::engine::svn_journal::unfinished_for(
             &j,
             unfinished_error(),
         ));
@@ -2495,9 +2495,7 @@ fn take_over(repo: &str) -> Result<(svn_lock::SyncLock, Journal)> {
         Flow::SyncIn | Flow::FollowManual => {}
         Flow::SyncOut => return Err(sync_out_unsupported()),
         Flow::Follow => return Err(follow_unsupported()),
-        Flow::GroupCommit => {
-            return Err(crate::engine::svn_group_commit::group_commit_unsupported())
-        }
+        Flow::GroupCommit => return Err(crate::engine::svn_journal::group_commit_unsupported()),
     }
     let lock = svn_lock::acquire(repo, &first.opid)?;
     // 拿锁之前那份只用来取 opid；两次读之间可能被另一个进程推进过

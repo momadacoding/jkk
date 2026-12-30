@@ -16,7 +16,7 @@
 //! （spec §5.1「读操作不阻塞」）。读到的可能是另一个进程正在推进的状态，
 //! 所以它的结论只能用来显示，不能用来决定动作。
 
-use crate::engine::svn_follow::FollowReport;
+use crate::engine::svn_follow_report::FollowReport;
 use crate::error::{GitError, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -453,5 +453,25 @@ fn sweep_stale_tmp(dir: &Path) {
         if name.starts_with(&prefix) && name.ends_with(".tmp") {
             let _ = std::fs::remove_file(e.path());
         }
+    }
+}
+
+/// 别的流程（更新、交付、跟进）碰到按组提交留下的 journal 时给的错误。它们的「继续 / 放弃」
+/// 一步都不能套用：按组提交没切过分支、没 stash，只在 F 上写过文件。
+pub(crate) fn group_commit_unsupported() -> GitError {
+    GitError::new(
+        "svn_group_commit_unfinished",
+        "这条记录是「按组提交」留下的，按组提交没有收尾。请用顶部横幅上的「恢复」处理，\
+         不要手工去动文件或分支。",
+    )
+}
+
+/// 别的流程在入口处发现 journal 时报的错：按组提交留下的换成 [`group_commit_unsupported`]，其余照旧用
+/// 调用方给的 `otherwise`。那些流程原来的文案说「继续」或「放弃」，按组提交的横幅上只有「恢复」。
+pub(crate) fn unfinished_for(j: &Journal, otherwise: GitError) -> GitError {
+    if j.flow == Flow::GroupCommit {
+        group_commit_unsupported()
+    } else {
+        otherwise
     }
 }
