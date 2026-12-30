@@ -18,8 +18,14 @@
 | 3.2 执行 | 完成 | `gpui/app/src/svn_flow.rs`、`ops.rs` | 真 SVN 窗口测试 |
 | 3.3 界面 | 完成 | `sheet_dialog.rs`、`svn_state.rs`、`toolbar.rs`、`checkout.rs` | 窗口测试、真窗口截图 |
 | 3.4 自动跟进 | 完成 | `gpui/view/src/svn/auto.rs`、`settings.rs` | 规则测试、窗口测试 |
-| 3.5 验证 | 待用户验收 | `svn_flow_tests.rs`、`flow_tests.rs` | fmt、clippy、全量测试 |
-| PR 4 到 5 | 未开始 | | |
+| 3.5 验证 | 完成，用户已验收，PR 300 已合并 | `svn_flow_tests.rs`、`flow_tests.rs` | fmt、clippy、全量测试 |
+| 4a.1 规则 | 未开始 | | |
+| 4a.2 执行 | 未开始 | | |
+| 4a.3 界面 | 未开始 | | |
+| 4a.4 验证 | 未开始 | | |
+| PR 4b、4c、5 | 未开始 | | |
+
+> PR 4 拆成 4a、4b、4c 三个：正式版里这三块各有自己的引擎入口和弹框，合在一起太大，不好验收。先做交付，因为「仅本地」和按组提交都是围绕它的。
 
 ## PR 1 历史
 
