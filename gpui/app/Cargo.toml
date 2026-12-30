@@ -20,6 +20,33 @@ jkk-view = { path = "../view" }
 gpui-kit = "1.0.0"
 # 本地时间。gpui-component 已经依赖 jiff 1（默认 feature 含系统时区），不新增 crate
 jiff = "1"
+# 引擎用 log 记，`logging.rs` 写进文件
+log = "0.4"
+
+# 托盘、全局快捷键。正式版经 Tauri 用的就是这两个库，同一个版本：快捷键的写法两边都能读
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.25", default-features = false }
+global-hotkey = "0.8"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  # 隐藏、呼出窗口，任务栏闪烁
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  # 任务栏角标
+  "Win32_UI_Shell",
+  "Win32_System_Com",
+  "Win32_Graphics_Gdi",
+  # 单实例：命名管道
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Pipes",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Threading",
+] }
+
+[build-dependencies]
+# exe 的图标和版本信息
+embed-resource = "3"
 
 [dev-dependencies]
 # 开出测试用的窗口，模拟按键和点击；只在测试时编进来
