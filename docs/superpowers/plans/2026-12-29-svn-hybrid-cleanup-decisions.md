@@ -8,8 +8,8 @@
 |---|---|---|---|
 | 1 补 `revert` 守卫 | 完成，用户已在真实窗口验收（2026-12-29） | `commit_ops.rs`、`tests/svn_group_commit.rs` | 新用例修之前失败、修之后通过；全量 `cargo test` 150 个测试程序 3144 条通过、7 条 ignored；fmt、clippy 无告警 |
 | 1b 去掉按组提交后多余的提醒 | 完成，用户已在真实窗口验收（2026-12-29；按 review 补的一处 2026-12-30） | `svn_follow.rs`、`tests/svn_group_commit_follow.rs` | 新用例修之前失败、修之后通过；全量 `cargo test` 3148 条通过、7 条 ignored；gpui 473 条通过；fmt、clippy 无告警 |
-| 2 搬走放错位置的函数 | 未开始 | | |
-| 3 收拢归属判断 | 未开始 | | |
+| 2 搬走放错位置的函数 | 完成，已合并（PR 296，2026-12-30） | `svn_journal.rs`、`svn_follow_report.rs`、`svn_basemap.rs`、`svn_sync_out.rs`；日志 `2026-12-29-svn-hybrid-cleanup-task2-decisions.md` | 不改行为；全量 `cargo test` 3157 条通过、7 条 ignored；gpui 561 条通过；fmt、clippy 无告警；独立 review 无阻断 |
+| 3 收拢归属判断 | 完成，已合并（PR 297，2026-12-30） | `svn_attribution.rs`、`svn_follow.rs`；日志 `2026-12-29-svn-hybrid-cleanup-task3-decisions.md` | 不改行为；全量 `cargo test` 3157 条通过、7 条 ignored，之后补的一个用例单独跑过；gpui 561 条通过；fmt、clippy 无告警；独立 review 无阻断 |
 
 ## Task 1
 
