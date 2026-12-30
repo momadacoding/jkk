@@ -40,8 +40,10 @@ mod prepare;
 mod search_bar;
 mod session_file;
 mod settings;
+mod sheet_dialog;
 mod shell;
 mod sidebar;
+mod svn_flow;
 mod svn_history;
 mod svn_state;
 #[cfg(test)]
@@ -74,6 +76,7 @@ use jkk_view::graph::lane_branch::format_lane_branch;
 use jkk_view::graph::model::{GraphModel, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, lane_tint};
 use jkk_view::graph::ref_pills::{build_ref_pills, gone_upstream_tooltip};
+use jkk_view::graph::standing::Standing;
 use jkk_view::graph::workdir::{is_unborn_head, unborn_graph_hint, GraphState};
 use jkk_view::refs::prs::PrIndex;
 use jkk_view::shell::palette::{scope_entries, Scope};
@@ -201,6 +204,8 @@ impl EventEmitter<RepoEvent> for JkkWindow {}
 
 /// 一个标签页：一个仓库的全部界面。
 struct JkkWindow {
+    /// 在后台做完事之后弹框用
+    handle: AnyWindowHandle,
     repo: PathBuf,
     /// 这个标签页正显示着。没显示的不能弹框：框会盖在别的仓库上，点下去动的却是这个
     shown: bool,
@@ -285,6 +290,34 @@ fn subject(model: &GraphModel, id: &str) -> Option<Subject> {
     })
 }
 
+/// 当前分支还没有的 revision，写明该点哪个按钮。
+fn standing_tag(ix: usize, standing: Standing) -> Option<impl IntoElement> {
+    let (label, tip) = match standing {
+        Standing::Here => return None,
+        Standing::ToFollow => ("待跟进", "当前分支还没有它，跟进之后才有"),
+        Standing::ToUpdate => (
+            "未更新",
+            "只在服务器上，还没更新下来。点工具栏的「SVN 更新」",
+        ),
+    };
+    Some(
+        div()
+            .id(("standing", ix))
+            .flex_none()
+            .px(px(5.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .text_color(rgb(theme::MID))
+            .text_size(px(10.))
+            .line_height(px(16.))
+            .child(label)
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+            }),
+    )
+}
+
 impl JkkWindow {
     fn new(
         repo: PathBuf,
@@ -336,7 +369,11 @@ impl JkkWindow {
             this.on_window_active(window.is_window_active(), cx);
         })
         .detach();
+        // 可能刚打开了自动跟进
+        cx.observe_global::<settings::Saved>(|this, cx| this.check_svn(false, cx))
+            .detach();
         let mut this = JkkWindow {
+            handle: window.window_handle(),
             repo: repo.clone(),
             shown: true,
             load: Load::Loading,
@@ -890,6 +927,9 @@ impl JkkWindow {
             .get(ix)
             .is_some_and(|c| self.selected.as_deref() == Some(c.id.as_str()));
         let colors = row_colors(selected);
+        let seen = self.svn_state.seen();
+        let standing = paint::standing(model, ix, seen.as_ref());
+        let missed = self.search.misses(ix) && !selected;
         let base = div()
             // 用提交 id 认行：按下到松开之间刷新了，也不会把点击算到新来的提交头上
             .id(row_id)
@@ -899,7 +939,11 @@ impl JkkWindow {
             .items_center()
             .gap(px(8.))
             .pl(px(graph_w + 8.))
-            .when(self.search.misses(ix) && !selected, |d| d.opacity(0.35))
+            .when(missed, |d| d.opacity(0.35))
+            .when(
+                standing == Standing::ToUpdate && !missed && !selected,
+                |d| d.opacity(0.6),
+            )
             .when_some(colors.bg, |d, bg| d.bg(rgba(bg)))
             .hover(|s| s.bg(rgba(colors.hover_bg)));
         let Some(c) = model.commits.get(ix) else {
@@ -1082,6 +1126,7 @@ impl JkkWindow {
                 .child(label)
         }))
         .child(pills)
+        .children(standing_tag(ix, standing))
         .child(
             div()
                 .ml_auto()
@@ -1129,6 +1174,7 @@ impl JkkWindow {
     fn graph(&self, model: &Rc<GraphModel>, cx: &mut Context<Self>) -> AnyElement {
         let graph_w = Self::graph_width(model);
         let paint_model = model.clone();
+        let seen = self.svn_state.seen();
         let scroll = self.scroll.clone();
         div()
             .id("graph-area")
@@ -1173,7 +1219,8 @@ impl JkkWindow {
                     move |bounds, _, window, _| {
                         // offset.y 是内容相对视口的位移，向下滚时为负
                         let scroll_top = -f32::from(scroll.0.borrow().base_handle.offset().y);
-                        paint::paint_graph(&paint_model, bounds, scroll_top, window);
+                        let seen = seen.as_ref();
+                        paint::paint_graph(&paint_model, bounds, scroll_top, seen, window);
                     },
                 )
                 .absolute()
@@ -1300,6 +1347,7 @@ impl Render for JkkWindow {
                                         .flex_col()
                                         .children(self.svn_bar(cx))
                                         .children(self.operation_bar(cx))
+                                        .children(self.svn_rows(cx))
                                         .children(notice.take())
                                         .children(self.offer_rows(cx))
                                         .child(div().flex_1().min_h_0().child(main)),

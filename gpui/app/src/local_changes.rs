@@ -293,6 +293,15 @@ impl LocalChanges {
         self.sync.busy()
     }
 
+    /// 暂存着的文件，不含新增的：更新之后新增的仍是暂存着，别的要重新暂存。
+    pub fn staged_edits(&self) -> Vec<String> {
+        let staged = self.loaded.iter().flat_map(|l| &l.status.staged);
+        staged
+            .filter(|f| f.status != "added")
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
     /// 别处要写这个仓库（检出）：和暂存、提交共用一把锁。正忙时返回 None。
     pub fn begin_outside_write(&mut self, cx: &mut Context<Self>) -> Option<Write> {
         let ticket = self.sync.begin_write(None);

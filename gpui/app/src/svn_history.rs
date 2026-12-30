@@ -5,6 +5,7 @@ use std::sync::Arc;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jkk_core::engine::graph;
+use jkk_core::engine::svn_basemap::read_base_map;
 use jkk_core::engine::svn_log::{self, LogPage};
 use jkk_core::vcs::RepoKind;
 use jkk_view::graph::model::{GraphModel, ROW_HEIGHT};
@@ -41,13 +42,17 @@ pub fn read(path: &str, page: Option<Arc<LogPage>>) -> Read {
     // 读不到（比如工作副本正被别的 SVN 客户端占着）就先不带 SVN 历史画图，下次读图再试
     let cached = || svn_log::read_log(path).ok().map(Arc::new);
     let page = if hybrid { page.or_else(cached) } else { None };
+    let top = |id: &str| {
+        let map = read_base_map(path, id).ok()?;
+        map.revs.into_values().chain(map.gone.into_values()).max()
+    };
     let graph = graph::load(path)
         .map(|data| match &page {
-            Some(page) => GraphModel::build_hybrid(data, page),
+            Some(page) => GraphModel::build_hybrid(data, page, &top),
             None if hybrid => {
                 let revs = Vec::new();
                 let complete = false;
-                GraphModel::build_hybrid(data, &LogPage { revs, complete })
+                GraphModel::build_hybrid(data, &LogPage { revs, complete }, &top)
             }
             None => GraphModel::build(data),
         })

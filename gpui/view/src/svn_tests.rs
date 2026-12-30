@@ -187,7 +187,7 @@ fn an_unsettled_sync_hides_every_other_banner() {
             status: Some(advanced()),
             baseline_missing: true,
             old_eol: true,
-            problem: None,
+            ..Facts::default()
         };
         banner(&facts, 100 + 180).unwrap()
     };
@@ -217,7 +217,10 @@ fn a_stopped_flow_says_which_one_and_where_the_changes_are() {
         let b = unfinished_banner(stopped(flow, phase));
         assert!(b.title.contains(title), "{flow:?}: {}", b.title);
         assert!(b.detail.contains(detail), "{flow:?}: {}", b.detail);
-        assert!(b.todo.contains("正式版"));
+        // 按组提交还没搬过来，其余的在这里就能收尾
+        let here = flow != Flow::GroupCommit;
+        assert_eq!(b.actions.iter().any(|(a, _)| *a == Action::Continue), here);
+        assert_eq!(b.todo.contains("正式版"), !here);
     }
     // 退回途中不能说「基线已经更新」
     let mut j = stopped(Flow::SyncIn, Phase::ApplyingStash);

@@ -51,16 +51,17 @@ pub fn run(path: &str, target: &Target) -> Result<(), GitError> {
     Ok(())
 }
 
-/// 正式版切到这种分支前会先问要不要跟进，那套流程还没搬过来。
-/// 直接切过去，工作副本里的文件会退回到旧版本，所以先不让切。
+/// 分支落后于 SVN 基线，要先问怎么切。
+pub const BEHIND: &str = "gpui_branch_behind";
+
+/// 直接切过去，工作副本里的文件会退回到旧版本，所以先不让切，由界面去问。
 fn refuse_behind_baseline(path: &str, name: &str) -> Result<(), GitError> {
     if vcs::detect_repo_kind(path) == RepoKind::SvnHybrid
         && svn_follow::branches_behind(path)?.iter().any(|b| b == name)
     {
         return Err(GitError::new(
-            "gpui_branch_behind",
-            "这条分支落后于 SVN 基线，切过去之前要先决定怎么跟进。\
-             这个窗口还不能跟进，请到正式版里切换。",
+            BEHIND,
+            "这条分支落后于 SVN 基线，切过去之前要先决定怎么跟进",
         ));
     }
     Ok(())

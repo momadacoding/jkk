@@ -11,6 +11,7 @@ pub mod paths;
 pub mod pending;
 pub mod ref_pills;
 pub mod search;
+pub mod standing;
 pub mod svn;
 pub mod workdir;
 

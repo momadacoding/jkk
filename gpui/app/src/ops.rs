@@ -9,9 +9,11 @@ use jkk_core::engine::{
 use jkk_core::error::GitError;
 use jkk_core::vcs;
 use jkk_view::changes::sync::same_repo;
+use jkk_view::svn::conflicts::is_conflict_code;
 
 use crate::checkout::{self, Target};
 use crate::pages::Page;
+use crate::svn_flow::{self, Popup, SvnDone, SvnOp};
 use crate::text::short_hash;
 use crate::{JkkWindow, Load, Notice};
 
@@ -65,6 +67,8 @@ pub enum Op {
     Continue(&'static str),
     /// 放弃停在半路的操作，会丢的都在框里写过
     Abort(AbortPlan),
+    /// 跟进、从 SVN 更新这一组
+    Svn(SvnOp),
 }
 
 /// 用户点的那一条 stash。序号会变，认提交号。
@@ -103,6 +107,7 @@ impl Op {
             Op::NewWorktree(name) => format!("新建 worktree {name}"),
             Op::Continue(state) => format!("继续 {}", state.trim_end_matches("-sequence")),
             Op::Abort(plan) => format!("放弃 {}", plan.state.trim_end_matches("-sequence")),
+            Op::Svn(op) => op.what(),
             // 放不回去时，只有靠提交号还能手工找回
             Op::StashRestore(s) => format!("恢复 stash「{}」（{}）", s.label, s.hash),
         }
@@ -165,10 +170,22 @@ impl Op {
 
     /// 针对的是正停着的那一次。等到能做时停着的可能已经是另一次，不能留着再试。
     fn finishes(&self) -> bool {
-        matches!(self, Op::Continue(_) | Op::Abort(_))
+        match self {
+            Op::Continue(_) | Op::Abort(_) => true,
+            Op::Svn(op) => op.finishes(),
+            _ => false,
+        }
+    }
+
+    /// 没人点，自己开始的。
+    fn is_auto(&self) -> bool {
+        matches!(self, Op::Svn(SvnOp::Auto))
     }
 
     fn moves_head(&self) -> bool {
+        if let Op::Svn(op) = self {
+            return op.moves_head();
+        }
         matches!(
             self,
             Op::Checkout(_)
@@ -242,17 +259,19 @@ fn add_offer(offers: &mut Vec<Offer>, new: Offer) {
 }
 
 /// 做完之后的样子。
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Done {
     /// HEAD 的提交；读不到时为空，操作本身已经成功
     pub head: String,
     /// 接着做下一个提交时又撞上了几个冲突
     pub next_conflicts: usize,
+    pub svn: Option<Box<SvnDone>>,
 }
 
 /// 在后台线程调用。
 pub fn run(path: &str, op: &Op) -> Result<Done, GitError> {
     let mut next_conflicts = 0;
+    let mut svn = None;
     match op {
         Op::Checkout(target) => checkout::run(path, target)?,
         Op::NewBranch { name, start } => {
@@ -333,22 +352,21 @@ pub fn run(path: &str, op: &Op) -> Result<Done, GitError> {
             }
         }
         Op::Abort(plan) => operation::abort_planned(path, plan).map_err(explain_svn)?,
+        Op::Svn(op) => svn = Some(Box::new(svn_flow::run(path, op)?)),
     }
     Ok(Done {
         head: repo::open(path).map(|r| r.head_hash).unwrap_or_default(),
         next_conflicts,
+        svn,
     })
 }
 
-/// SVN 的更新或交付没收尾时，引擎叫人去点横幅上的按钮，这个窗口的横幅还没有按钮。
+/// SVN 的更新、跟进或交付没收尾时，别的写操作都被引擎拦下。
 pub fn explain_svn(e: GitError) -> GitError {
     if e.code != "svn_sync_unfinished" {
         return e;
     }
-    GitError::new(
-        &e.code,
-        "上次 SVN 更新或交付还没有收尾。这个窗口还做不了，请到正式版里处理",
-    )
+    GitError::new(&e.code, "上次 SVN 操作还没有收尾，先按顶部横幅里说的处理")
 }
 
 /// 那一条现在排第几。git 只认序号，而界面上的列表可能是旧的。
@@ -456,6 +474,11 @@ impl JkkWindow {
             None
         };
         if again || (op.exclusive() && ticket.is_none()) {
+            if op.is_auto() {
+                // 没人在等它：过一会儿核对时再看
+                self.svn_state.auto.retry();
+                return;
+            }
             if op.finishes() {
                 let text = format!("上一次操作还没完成，没有{}。请再点一次", op.what());
                 self.notice = Some(Notice::passing(text));
@@ -465,9 +488,11 @@ impl JkkWindow {
             add_offer(&mut self.offers, Offer { op, failed: true });
             return;
         }
-        self.notice = None;
-        self.offers.retain(|o| o.op != op);
-        self.follow = None;
+        if !op.is_auto() {
+            self.notice = None;
+            self.offers.retain(|o| o.op != op);
+            self.follow = None;
+        }
         // 现在就记下：命令返回之前，监听可能已经让图重读过了
         let before = match &self.load {
             Load::Loaded(model) => model.head_commit.clone(),
@@ -485,6 +510,7 @@ impl JkkWindow {
         let work = cx
             .background_executor()
             .spawn(async move { run(&path, &asked) });
+        let window = self.handle;
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -497,18 +523,40 @@ impl JkkWindow {
                     this.local
                         .update(cx, |local, cx| local.end_outside_write(ticket, ok, cx));
                 }
+                // 没有自动跟进时什么都没动过，不用记进「最近操作」
+                let skipped = matches!(&result, Ok(Done { svn: Some(d), .. }) if d.skipped());
                 if here {
-                    // 失败也重读：git 可能停在半路
+                    // 失败也重读：git 可能停在半路。没自动跟进的也要：
+                    // 准备的那几秒不听文件变化，别处刚提交的会漏掉
                     this.reread(cx);
                 }
+                if let (true, Err(e), Op::Checkout(target)) = (here, &result, &op) {
+                    if e.code == checkout::BEHIND {
+                        this.svn_state.popup = Some(Popup::Behind(target.name()));
+                        return;
+                    }
+                }
+                let incomplete = match &result {
+                    Ok(Done { svn: Some(d), .. }) => d.incomplete(),
+                    _ => None,
+                };
                 let failed = result.as_ref().err().map(|e| e.message.as_str());
-                this.activity.add(&repo, op.what().to_string(), failed);
+                let failed = failed.or(incomplete.as_deref());
+                if !skipped {
+                    this.activity.add(&repo, op.what().to_string(), failed);
+                }
                 match result {
                     Ok(Done {
                         head,
                         next_conflicts,
+                        svn,
                     }) if here => {
-                        this.drop_passing_notice(cx);
+                        if !op.is_auto() {
+                            this.drop_passing_notice(cx);
+                        }
+                        if let Some(done) = svn {
+                            this.svn_done(*done, cx);
+                        }
                         let moved = before.as_deref() != Some(head.as_str());
                         if let Some(done) = op.done() {
                             this.notice = Some(Notice::done(done));
@@ -536,7 +584,9 @@ impl JkkWindow {
                             }
                             _ => {}
                         }
-                        if op.moves_head() && moved {
+                        // 正停在当前提交上：自动跟进换掉了它，跟过去
+                        let was_on_head = before.is_some() && this.selected == before;
+                        if (op.moves_head() || (op.is_auto() && was_on_head)) && moved {
                             let key = match &op {
                                 Op::Checkout(target) => target.key(),
                                 _ => None,
@@ -552,6 +602,9 @@ impl JkkWindow {
                         } else {
                             format!("{repo} ")
                         };
+                        if here && is_conflict_code(&e.code) {
+                            this.list_svn_conflicts(true, cx);
+                        }
                         let what = op.what();
                         // 被结束的可能已经做成了，不能说没有
                         let how = if was_ended(&e) {
@@ -571,8 +624,17 @@ impl JkkWindow {
                     }
                 }
             });
+            // 弹框要用窗口，等上面的都落定了再弹
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| this.open_svn_popup(window, cx))
+            });
         })
         .detach();
+    }
+
+    /// 自己正在动 SVN：横幅不用再说「有一次同步在进行」。
+    pub fn on_svn_now(&self) -> bool {
+        self.running_here().any(|r| matches!(r.op, Op::Svn(_)))
     }
 
     /// 工具栏上那句「正在…」。

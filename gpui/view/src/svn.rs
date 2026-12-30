@@ -1,13 +1,22 @@
 //! SVN 混合仓库的状态：顶部横幅说什么、提交前要不要提醒。
-//! 移植自 `src/engine/svnSync.ts`、`svnJournal.ts`、`svnCommitGuard.ts`，每条规则的来历写在那边。
-//!
-//! 跟进、更新、交付还没搬过来，所以横幅没有按钮，只说明情况、让用户到正式版里处理。
+//! 移植自 `src/engine/svnSync.ts`、`svnJournal.ts`、`svnCommitGuard.ts`、`syncRecovery.ts`，
+//! 每条规则的来历写在那边。交付、按组提交、重建基线还没搬过来，那几种情况让用户到正式版里处理。
+
+pub mod auto;
+pub mod conflicts;
+#[cfg(test)]
+mod flow_tests;
+pub mod follow;
+pub mod sheet;
+pub mod update;
 
 use std::collections::HashSet;
 
+use jkk_core::engine::svn_conflict::SvnConflict;
 use jkk_core::engine::svn_journal::{Flow, Journal, Phase};
 use jkk_core::engine::svn_lock::{describe_age, LockHolder};
 use jkk_core::engine::svn_sync::{ExternalChange, SyncStatus, SyncVerdict};
+use jkk_core::engine::svn_sync_in::WipWhere;
 
 use crate::changes::confirm::Confirm;
 
@@ -35,6 +44,31 @@ pub struct Facts {
     pub old_eol: bool,
     /// 核对失败，而且手上没有更早的结论
     pub problem: Option<String>,
+    /// 更新停在半路、工作区是服务器原版时才有
+    pub stranded: Option<Stranded>,
+    /// 没有自动跟进的原因
+    pub skip: Option<auto::Skip>,
+}
+
+/// 工作区停在服务器原版上：用户看不到自己的改动，会以为丢了。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stranded {
+    pub wip: WipWhere,
+    /// 卡住更新的冲突；读不出来时为 None
+    pub conflicts: Option<Vec<SvnConflict>>,
+    /// 停住之后被别的程序改了的文件
+    pub edited: Vec<String>,
+}
+
+/// 横幅上的按钮。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Follow,
+    /// 停在半路的那一次接着做
+    Continue,
+    Abort,
+    /// 打开「本地改动」里的第一个冲突文件
+    OpenConflicts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +90,10 @@ pub struct Banner {
     pub files: Vec<String>,
     /// 给用户照抄的命令
     pub command: Option<String>,
+    /// 头一个是主要的
+    pub actions: Vec<(Action, String)>,
+    /// 说明一开始就展开着
+    pub open: bool,
 }
 
 impl Banner {
@@ -67,7 +105,14 @@ impl Banner {
             detail: detail.into(),
             files: Vec::new(),
             command: None,
+            actions: Vec::new(),
+            open: false,
         }
+    }
+
+    fn with(mut self, action: Action, label: &str) -> Self {
+        self.actions.push((action, label.to_string()));
+        self
     }
 }
 
@@ -79,7 +124,12 @@ pub fn banner(facts: &Facts, now: u64) -> Option<Banner> {
     match &facts.sync {
         Sync::Idle => {}
         Sync::Running(holder) => return Some(running(holder.as_ref(), now)),
-        Sync::Unfinished(journal) => return Some(unfinished(journal)),
+        Sync::Unfinished(journal) => {
+            return Some(match &facts.stranded {
+                Some(s) => stranded(journal, s),
+                None => unfinished(journal),
+            })
+        }
         Sync::Unreadable(why) => {
             return Some(Banner::new(
                 Tone::Danger,
@@ -112,7 +162,7 @@ pub fn banner(facts: &Facts, now: u64) -> Option<Banner> {
         ));
     }
     match (&facts.status, &facts.problem) {
-        (Some(status), _) => out_of_step(status),
+        (Some(status), _) => out_of_step(status, facts.skip.as_ref()),
         (None, Some(why)) => Some(Banner::new(
             Tone::Quiet,
             "没能核对 SVN 状态",
@@ -171,13 +221,101 @@ fn unfinished(j: &Journal) -> Banner {
         Flow::FollowManual => "手动跟进",
         Flow::GroupCommit => "按组提交",
     };
-    let detail = detail.unwrap_or_else(|| unknown_phase(j));
-    Banner::new(
-        Tone::Danger,
-        format!("上次{what}没有正常结束"),
-        FINISH,
-        detail,
-    )
+    let title = format!("上次{what}没有正常结束");
+    let Some(detail) = detail else {
+        return Banner::new(Tone::Danger, title, FINISH, unknown_phase(j));
+    };
+    match j.flow {
+        Flow::Follow => Banner::new(Tone::Danger, title, "点「继续」把它走完", detail)
+            .with(Action::Continue, "继续"),
+        Flow::SyncIn | Flow::FollowManual => {
+            let todo = match j.phase {
+                Phase::Rebase => "解决冲突并暂存，再点「我已解决，继续」",
+                Phase::ApplyingStash => "处理好冲突或同名文件，再点「我已处理，继续」",
+                Phase::Start => "什么都没动过，清掉记录就行",
+                _ => "点「继续」接着走，或者放弃",
+            };
+            let detail = format!("{detail}继续和放弃都不会丢掉你的提交和未提交的改动。");
+            let mut b = finishing(Banner::new(Tone::Danger, title, todo, detail), j);
+            if matches!(j.phase, Phase::Rebase | Phase::ApplyingStash) {
+                b = b.with(Action::OpenConflicts, "看冲突文件");
+            }
+            b
+        }
+        _ => Banner::new(Tone::Danger, title, FINISH, detail),
+    }
+}
+
+fn finishing(mut b: Banner, j: &Journal) -> Banner {
+    let (go, stop) = update::buttons(j);
+    if let Some(go) = go {
+        b = b.with(Action::Continue, go);
+    }
+    if let Some(stop) = stop {
+        b = b.with(Action::Abort, stop);
+    }
+    b
+}
+
+/// 更新没走完，工作区停在服务器原版上。先说改动没丢，再说怎么走完。
+fn stranded(j: &Journal, s: &Stranded) -> Banner {
+    let code = j.last_error.as_ref().map(|e| e.code.as_str());
+    let conflicts: Vec<String> = s
+        .conflicts
+        .iter()
+        .flatten()
+        .filter(|c| c.stops_update)
+        .map(|c| {
+            let note = conflicts::tree_note(c).unwrap_or_else(|| conflicts::kind(c));
+            format!("{}：{note}", c.path)
+        })
+        .collect();
+    // 错误说的就是下面列着的冲突时不重复；别的原因要一起说
+    let repeats = conflicts::is_conflict_code(code.unwrap_or_default());
+    let todo = match code {
+        Some(_) if !conflicts.is_empty() && !repeats => {
+            "先处理下面的冲突和上次的失败原因，再点「继续」"
+        }
+        _ if !conflicts.is_empty() => "先在 TortoiseSVN 里处理下面的冲突，再点「继续」",
+        Some("sync_in_update_conflict") if s.conflicts.is_some() => {
+            "冲突都处理好了，点「继续」把这次更新跑完"
+        }
+        Some("sync_in_update_conflict") => "先在 TortoiseSVN 里解决（Resolve）冲突，再点「继续」",
+        Some("sync_in_files_in_use") => "关掉打开着这些文件的程序，再点「继续」",
+        Some(_) => "按下面上次失败的说明处理好，再点「继续」",
+        None => "点「继续」把这次更新跑完",
+    };
+    let place = match &j.orig_branch {
+        Some(b) => format!("分支 {b} 上"),
+        None => "你的分支上".to_string(),
+    };
+    let mut where_is = vec![match s.wip.commits {
+        None => format!("提交都在{place}"),
+        Some(0) => format!("{place}没有新提交"),
+        Some(n) => format!("{n} 个提交在{place}"),
+    }];
+    if let Some(n) = s.wip.stash_files.filter(|n| *n > 0) {
+        where_is.push(format!("{n} 个没提交的文件在 stash 里"));
+    }
+    let mut detail = format!(
+        "你的改动没丢：{}。现在工作区是服务器原版，不是你的分支，别在这里改文件。",
+        where_is.join("，")
+    );
+    if !s.edited.is_empty() {
+        detail.push_str(&format!(
+            "\n\n有程序改了下面这些 git 管的文件。先让它停下，否则点「继续」会被拦下：\n{}",
+            sheet::listed(&s.edited)
+        ));
+    }
+    let other = |_: &&_| conflicts.is_empty() || !repeats;
+    if let Some(e) = j.last_error.as_ref().filter(other) {
+        detail.push_str(&format!("\n\n上次失败的原因：{}", e.message));
+    }
+    let title = "这次更新没走完，工作区停在服务器原版上";
+    let mut b = finishing(Banner::new(Tone::Danger, title, todo, detail), j);
+    b.files = conflicts;
+    b.open = true;
+    b
 }
 
 /// 手写的、或别的版本写的记录，阶段可能是别的流程的。认不出也要有话说。
@@ -198,7 +336,7 @@ fn stopped_update(j: &Journal) -> Option<String> {
         Phase::CapturingBaseline => "正在录新基线。旧基线还在原处，磁盘上的文件一个都没动。",
         Phase::PublishingBaseline => "新基线可能已经发布，但工作分支还没恢复到原来那条。",
         Phase::BaselineReady => "新基线已经就位，只差切回你原来的分支。",
-        Phase::Rebase => "停在 rebase 冲突上。冲突文件在「本地改动」里看得到，可以先在这里改好并暂存，再去正式版里点「我已解决，继续」。",
+        Phase::Rebase => "停在 rebase 冲突上。冲突文件在「本地改动」里看得到，还有没解决的文件时，点「继续」什么都不改，只提示还剩哪些。",
         Phase::ApplyingStash if j.rolling_back => "这次已经退回，分支回到了原来的位置，正在把未提交的改动放回来。改动的备份一直在 stash 里。",
         Phase::ApplyingStash => "基线已经更新，正在把未提交的改动放回来。改动的备份一直在 stash 里。",
         _ => return None,
@@ -253,15 +391,16 @@ fn delivery(j: &Journal) -> Banner {
 }
 
 /// 工作副本和基线对不上，或者分支没跟上基线。
-fn out_of_step(status: &SyncStatus) -> Option<Banner> {
+fn out_of_step(status: &SyncStatus, skip: Option<&auto::Skip>) -> Option<Banner> {
     Some(match &status.verdict {
         SyncVerdict::InSync if !status.head_behind_base => return None,
         SyncVerdict::InSync => Banner::new(
             Tone::Warn,
             "当前分支落后 SVN 基线",
-            "到正式版里点「跟进」",
-            "基线已经前进，当前分支还停在更早的基线上，「本地改动」里会多出基线带进来的文件，它们不是你改的。",
-        ),
+            "点「跟进」把提交接到新基线上",
+            "基线已经前进，当前分支还停在更早的基线上，「本地改动」里会多出基线带进来的文件，它们不是你改的。跟进不会改动工作目录里的文件；磁盘上还是旧内容，或者有冲突时，会先问你要不要手动跟进。",
+        )
+        .with(Action::Follow, "跟进"),
         SyncVerdict::WcLocked { dirs } => {
             let target = match dirs.as_slice() {
                 [one] if one == "." => "工作副本根目录",
@@ -294,12 +433,19 @@ fn out_of_step(status: &SyncStatus) -> Option<Banner> {
             let mut b = Banner::new(
                 Tone::Warn,
                 format!("SVN 侧有 {} 个文件有新内容", files.len()),
-                "到正式版里点「跟进」，再提交你自己的改动",
+                if skip.is_some() {
+                    "没有自动跟进，原因见「详情」"
+                } else {
+                    "先跟进，再提交你自己的改动"
+                },
                 format!(
-                    "这些文件在 TortoiseSVN 里提交或更新过，基线还停在旧的内容上（r{}）。此刻「本地改动」里会把它们也算进去，它们不是你改的。",
+                    "{}这些文件在 TortoiseSVN 里提交或更新过，基线还停在旧的内容上（r{}）。此刻「本地改动」里会把它们也算进去，它们不是你改的。跟进不会改动工作目录里的文件。",
+                    skip.map(|s| format!("{}\n\n", auto::skip_text(s)))
+                        .unwrap_or_default(),
                     status.baseline_rev
                 ),
-            );
+            )
+            .with(Action::Follow, "跟进");
             b.files = files;
             b
         }
@@ -381,7 +527,7 @@ pub fn before_commit(staged: &[String], status: &SyncStatus) -> Option<Confirm> 
     Some(Confirm {
         title: "先跟进再提交".to_string(),
         message: format!(
-            "已暂存的这些文件里，有当前分支还没跟进的 SVN 新内容：\n{}\n\n建议先取消，到正式版里点「跟进」，再提交你自己的改动。",
+            "已暂存的这些文件里，有当前分支还没跟进的 SVN 新内容：\n{}\n\n建议先取消，点顶部的「跟进」，再提交你自己的改动。",
             lines.join("\n")
         ),
         warning: Some(

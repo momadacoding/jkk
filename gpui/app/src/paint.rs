@@ -5,7 +5,9 @@
 use gpui_kit::*;
 use jkk_view::graph::model::{GraphModel, NodeShape, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, visible_points, Viewport, DASH};
+use jkk_view::graph::standing::Standing;
 
+use crate::svn_state::Seen;
 use crate::theme;
 
 /// 线宽，与 SVG 的 `strokeWidth={2}` 相同。
@@ -22,6 +24,7 @@ pub fn paint_graph(
     model: &GraphModel,
     bounds: Bounds<Pixels>,
     scroll_top: f32,
+    seen: Option<&Seen>,
     window: &mut Window,
 ) {
     let origin = bounds.origin;
@@ -70,6 +73,7 @@ pub fn paint_graph(
             let cy = row as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.0;
             paint_node(
                 model.node_shape(row),
+                standing(model, row, seen) != Standing::Here,
                 to_screen(cx, cy),
                 color(lane_color(node.lane)),
                 window,
@@ -95,7 +99,13 @@ fn ring(center: Point<Pixels>, r: f32, stroke: f32, fill: Hsla, border: Hsla, wi
     ));
 }
 
-fn paint_node(shape: NodeShape, c: Point<Pixels>, lane: Hsla, window: &mut Window) {
+/// 这一行的 revision 当前分支有没有。
+pub fn standing(model: &GraphModel, row: usize, seen: Option<&Seen>) -> Standing {
+    model.standing(row, seen.map(Seen::status), seen.and_then(|s| s.disk))
+}
+
+/// `hollow`：SVN 节点，当前分支还没有它。
+fn paint_node(shape: NodeShape, hollow: bool, c: Point<Pixels>, lane: Hsla, window: &mut Window) {
     // 描边用底色：点和线之间留一圈缝，不再是一圈白边
     let gap: Hsla = rgb(theme::BG).into();
     match shape {
@@ -133,7 +143,11 @@ fn paint_node(shape: NodeShape, c: Point<Pixels>, lane: Hsla, window: &mut Windo
         }
         // SVN 节点：菱形，半对角线取圆半径的 1.3 倍，面积与圆点大致相当
         NodeShape::Svn { head } => {
-            let (r, stroke) = if head { (6.5, 2.5) } else { (5.0, 1.5) };
+            let (r, stroke) = match (head, hollow) {
+                (true, _) => (6.5, 2.5),
+                (_, true) => (4.5, 2.0),
+                _ => (5.0, 1.5),
+            };
             let d = px(r * 1.3);
             let corners = [
                 point(c.x, c.y - d),
@@ -148,7 +162,7 @@ fn paint_node(shape: NodeShape, c: Point<Pixels>, lane: Hsla, window: &mut Windo
             }
             fill.close();
             if let Ok(p) = fill.build() {
-                window.paint_path(p, lane);
+                window.paint_path(p, if hollow { gap } else { lane });
             }
             let mut edge = PathBuilder::stroke(px(stroke));
             edge.move_to(corners[0]);
@@ -158,7 +172,13 @@ fn paint_node(shape: NodeShape, c: Point<Pixels>, lane: Hsla, window: &mut Windo
             edge.close();
             if let Ok(p) = edge.build() {
                 // 当前提交的菱形描亮边，和别的版本区分开
-                let edge_color = if head { rgb(theme::FG).into() } else { gap };
+                let edge_color = if head {
+                    rgb(theme::FG).into()
+                } else if hollow {
+                    lane
+                } else {
+                    gap
+                };
                 window.paint_path(p, edge_color);
             }
         }
