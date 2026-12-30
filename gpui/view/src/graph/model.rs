@@ -7,12 +7,15 @@ use super::lane_branch::{compute_lane_branches, LaneBranch};
 use super::layout::{compute_layout, LayoutNode};
 use super::owners::WORKDIR_ID;
 use super::paths::{compute_paths, LanePath};
+use super::standing::{Reaches, Standing};
 use super::svn::{mixed_baseline_label, splice, SvnNode};
 use super::workdir::with_workdir_row;
 use jkk_core::engine::graph::{CommitNode, GraphData};
 use jkk_core::engine::refs::RefPointer;
+use jkk_core::engine::svn_config::BASELINE_BRANCH;
 use jkk_core::engine::svn_log::LogPage;
-use std::collections::HashMap;
+use jkk_core::engine::svn_sync::SyncStatus;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 /// 行高与车道宽，与 Tauri 版 `GraphView.tsx` 的 `ROW_HEIGHT` / `LANE_WIDTH` 相同。
@@ -47,6 +50,8 @@ pub struct GraphModel {
     /// SVN 混合仓库里才有：节点 id → 它的 revision、基线、收进去的本地提交
     pub svn: HashMap<String, SvnNode>,
     hybrid: bool,
+    /// 当前分支和基线各收到哪个 revision；说不清时为 None
+    reaches: Option<Reaches>,
     /// 见 `Spliced::baselines`
     baselines: HashMap<String, String>,
     /// 见 `Spliced::missing`
@@ -65,9 +70,22 @@ impl GraphModel {
         Self::lay_out(data, head, None)
     }
 
-    /// SVN 混合仓库：先把 SVN 历史接进来。
-    pub fn build_hybrid(data: GraphData, page: &LogPage) -> Self {
+    /// SVN 混合仓库：先把 SVN 历史接进来。`newer`：读一条混合基线单列的 revision。
+    pub fn build_hybrid(
+        data: GraphData,
+        page: &LogPage,
+        newer: &dyn Fn(&str) -> BTreeSet<u64>,
+    ) -> Self {
         let head_commit = head_of(&data.refs);
+        // 接合会把基线从图上拿掉，要先算
+        let base = data
+            .refs
+            .iter()
+            .find(|r| r.name.strip_prefix("refs/heads/") == Some(BASELINE_BRANCH));
+        let reaches = head_commit
+            .as_ref()
+            .zip(base)
+            .and_then(|(head, base)| Reaches::find(&data.commits, head, &base.hash, newer));
         let mut spliced = splice(&page.revs, data);
         let last = page.revs.last().filter(|_| page.complete);
         if let Some(node) = last.and_then(|r| spliced.nodes.get_mut(&format!("svn:{}", r.rev))) {
@@ -80,6 +98,7 @@ impl GraphModel {
         let mut model = Self::lay_out(data, head_commit, Some(spliced.nodes));
         model.svn_missing = spliced.missing;
         model.baselines = spliced.baselines;
+        model.reaches = reaches;
         model
     }
 
@@ -108,6 +127,7 @@ impl GraphModel {
             head_commit,
             hybrid: svn.is_some(),
             baselines: HashMap::new(),
+            reaches: None,
             svn_missing: None,
             svn: svn.unwrap_or_default(),
             lane_count,
@@ -120,6 +140,15 @@ impl GraphModel {
     pub fn mixed_label(&self, row: usize) -> Option<String> {
         let commit = self.commits.get(row).filter(|_| self.hybrid)?;
         mixed_baseline_label(commit)
+    }
+
+    /// 这一行的 revision 当前分支有没有。不是 SVN 节点的一律算有。
+    pub fn standing(&self, row: usize, status: Option<&SyncStatus>) -> Standing {
+        let node = self.commits.get(row).and_then(|c| self.svn.get(&c.id));
+        match (node, &self.reaches) {
+            (Some(node), Some(reaches)) => reaches.of(node.rev, status),
+            _ => Standing::Here,
+        }
     }
 
     /// SVN 混合仓库：历史接过 SVN 的，底下可以往前翻页。
@@ -308,7 +337,9 @@ mod tests {
             revs: vec![rev(2), rev(1)],
             complete: false,
         };
-        let m = GraphModel::build_hybrid(hybrid_data(), &page);
+        let build =
+            |page: &LogPage| GraphModel::build_hybrid(hybrid_data(), page, &|_| BTreeSet::new());
+        let m = build(&page);
         assert_eq!(m.head.as_deref(), Some("svn:2"));
         assert_eq!(m.head_commit.as_deref(), Some("B2"));
         let row = m.commits.iter().position(|c| c.id == "svn:2").unwrap();
@@ -323,7 +354,7 @@ mod tests {
         assert_eq!(m.svn["svn:1"].gap(), Some(Gap::Previous));
         // 历史到头了：没有前一个，不是还没加载
         page.complete = true;
-        let m = GraphModel::build_hybrid(hybrid_data(), &page);
+        let m = build(&page);
         assert_eq!(m.svn["svn:1"].gap(), Some(Gap::First));
         assert_eq!(m.svn["svn:2"].gap(), None);
     }

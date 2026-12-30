@@ -240,6 +240,11 @@ pub struct SvnState {
 }
 
 impl SvnState {
+    /// 图上标哪些 revision 当前分支还没有，靠它
+    pub fn known(&self) -> Option<Arc<Known>> {
+        self.known.clone()
+    }
+
     pub fn unfinished(&self) -> bool {
         matches!(self.facts.sync, Sync::Unfinished(_))
     }

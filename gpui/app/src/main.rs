@@ -76,6 +76,7 @@ use jkk_view::graph::lane_branch::format_lane_branch;
 use jkk_view::graph::model::{GraphModel, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, lane_tint};
 use jkk_view::graph::ref_pills::{build_ref_pills, gone_upstream_tooltip};
+use jkk_view::graph::standing::Standing;
 use jkk_view::graph::workdir::{is_unborn_head, unborn_graph_hint, GraphState};
 use jkk_view::refs::prs::PrIndex;
 use jkk_view::shell::palette::{scope_entries, Scope};
@@ -287,6 +288,34 @@ fn subject(model: &GraphModel, id: &str) -> Option<Subject> {
         owner: folded.map(|(_, owner)| owner.to_string()),
         ..Subject::new(commit.clone())
     })
+}
+
+/// 当前分支还没有的 revision，写明该点哪个按钮。
+fn standing_tag(ix: usize, standing: Standing) -> Option<impl IntoElement> {
+    let (label, tip) = match standing {
+        Standing::Here => return None,
+        Standing::ToFollow => ("待跟进", "当前分支还没有它。点横幅上的「跟进」接上去"),
+        Standing::ToUpdate => (
+            "未更新",
+            "只在服务器上，还没更新下来。点工具栏的「SVN 更新」",
+        ),
+    };
+    Some(
+        div()
+            .id(("standing", ix))
+            .flex_none()
+            .px(px(5.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .text_color(rgb(theme::MID))
+            .text_size(px(10.))
+            .line_height(px(16.))
+            .child(label)
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+            }),
+    )
 }
 
 impl JkkWindow {
@@ -898,6 +927,9 @@ impl JkkWindow {
             .get(ix)
             .is_some_and(|c| self.selected.as_deref() == Some(c.id.as_str()));
         let colors = row_colors(selected);
+        let known = self.svn_state.known();
+        let standing = model.standing(ix, known.as_ref().map(|k| &k.status));
+        let missed = self.search.misses(ix) && !selected;
         let base = div()
             // 用提交 id 认行：按下到松开之间刷新了，也不会把点击算到新来的提交头上
             .id(row_id)
@@ -907,7 +939,11 @@ impl JkkWindow {
             .items_center()
             .gap(px(8.))
             .pl(px(graph_w + 8.))
-            .when(self.search.misses(ix) && !selected, |d| d.opacity(0.35))
+            .when(missed, |d| d.opacity(0.35))
+            .when(
+                standing == Standing::ToUpdate && !missed && !selected,
+                |d| d.opacity(0.6),
+            )
             .when_some(colors.bg, |d, bg| d.bg(rgba(bg)))
             .hover(|s| s.bg(rgba(colors.hover_bg)));
         let Some(c) = model.commits.get(ix) else {
@@ -1090,6 +1126,7 @@ impl JkkWindow {
                 .child(label)
         }))
         .child(pills)
+        .children(standing_tag(ix, standing))
         .child(
             div()
                 .ml_auto()
@@ -1137,6 +1174,7 @@ impl JkkWindow {
     fn graph(&self, model: &Rc<GraphModel>, cx: &mut Context<Self>) -> AnyElement {
         let graph_w = Self::graph_width(model);
         let paint_model = model.clone();
+        let known = self.svn_state.known();
         let scroll = self.scroll.clone();
         div()
             .id("graph-area")
@@ -1181,7 +1219,8 @@ impl JkkWindow {
                     move |bounds, _, window, _| {
                         // offset.y 是内容相对视口的位移，向下滚时为负
                         let scroll_top = -f32::from(scroll.0.borrow().base_handle.offset().y);
-                        paint::paint_graph(&paint_model, bounds, scroll_top, window);
+                        let status = known.as_ref().map(|k| &k.status);
+                        paint::paint_graph(&paint_model, bounds, scroll_top, status, window);
                     },
                 )
                 .absolute()

@@ -5,6 +5,8 @@ use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use jkk_core::engine::app_settings::{self, AppSettings};
 use jkk_core::engine::svn_journal;
 
+use jkk_view::graph::standing::Standing;
+
 use super::{current, dialog_open, window, Config};
 use crate::checkout::Target;
 use crate::ops::Op;
@@ -45,6 +47,17 @@ fn click(id: impl Into<gpui_kit::ElementId>, cx: &mut VisualTestContext) {
 fn check(view: &View, cx: &mut VisualTestContext) {
     view.update(cx, |v, cx| v.check_svn(false, cx));
     cx.run_until_parked();
+}
+
+/// 图上那个 revision，当前分支有没有。
+fn standing(view: &View, rev: u64, cx: &VisualTestContext) -> Standing {
+    view.read_with(cx, |v, _| {
+        let crate::Load::Loaded(model) = &v.load else {
+            panic!("没有图");
+        };
+        let row = model.row_of(&format!("svn:{rev}")).unwrap();
+        model.standing(row, v.svn_state.known().as_ref().map(|k| &k.status))
+    })
 }
 
 fn disk(svn: &SvnRepo, file: &str) -> String {
@@ -171,6 +184,8 @@ fn an_update_stopped_by_a_conflict_can_be_abandoned_or_finished(cx: &mut TestApp
     let _config = Config::opened("flow-stopped", &[&svn.wc]);
     let (shell, cx) = window(cx);
     let view = current(&shell, cx);
+    assert_eq!(standing(&view, 1, cx), Standing::Here);
+    assert_eq!(standing(&view, 2, cx), Standing::ToUpdate);
     let git_bar =
         |cx: &mut VisualTestContext| view.update(cx, |v, cx| v.operation_bar(cx).is_some());
 
@@ -198,6 +213,8 @@ fn an_update_stopped_by_a_conflict_can_be_abandoned_or_finished(cx: &mut TestApp
     click("confirm-ok", cx);
     assert!(svn_journal::read(svn.wc.path()).unwrap().is_none());
     assert_eq!(svn.wc.read_git(&["rev-parse", "HEAD"]), before);
+    // 分支退回去了，基线没退
+    assert_eq!(standing(&view, 2, cx), Standing::ToFollow);
 
     // 再来一次，这回解决掉
     let op = Op::Svn(SvnOp::FollowManual);
@@ -209,6 +226,7 @@ fn an_update_stopped_by_a_conflict_can_be_abandoned_or_finished(cx: &mut TestApp
     click("svn-continue", cx);
     assert_eq!(banner(&view, cx), None);
     assert!(on_base(&svn));
+    assert_eq!(standing(&view, 2, cx), Standing::Here);
     assert_eq!(svn.wc.read_git(&["show", "HEAD:Code/A.cs"]), "both");
 }
 
