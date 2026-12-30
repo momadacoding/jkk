@@ -15,6 +15,7 @@ use app_lib::engine::svn_follow::fault;
 use app_lib::engine::svn_follow::{
     follow, follow_auto, manual_follow, AutoFollowOutcome, FollowOutcome, FollowReport,
 };
+use app_lib::engine::svn_follow_mark::write_mark;
 use app_lib::engine::svn_sync_in::SyncInOutcome;
 use app_lib::engine::tsvn_hooks::HookHealth;
 use std::process::Command;
@@ -163,6 +164,44 @@ fn s5_is_followed_automatically() {
         show(&fx, "HEAD:Code/A.cs"),
         "final\n2\n3\nsvn\n5\n6\n7\nfinal"
     );
+}
+
+#[test]
+fn a_path_refused_by_the_clues_but_recognised_here_is_not_reported_as_unsure() {
+    // 有失焦快照与作者作线索，但中间版带着一行 SVN 上没有的 debug，F2 ① 核对不通过；第 8 行
+    // 重放冲突后，这里认出来换掉了。
+    // 报告只能说「换了」，不能同时又说「没换」。中间版的提交还改了 B，不会被丢弃
+    let fx = hybrid_with_colleague();
+    seed_lines(&fx, A);
+    write(&fx, A, "1\n2\ndebug\n3\n4\n5\n6\n7\nmid\n");
+    write(&fx, B, "b-local\n");
+    let c1 = commit_all(&fx, "中间版本");
+    write(&fx, A, "final\n2\n3\n4\n5\n6\n7\nfinal\n");
+    commit_all(&fx, "最终版");
+    write_mark(&fx.wc_str()).unwrap();
+    tortoise_commit(&fx, A);
+    fx.colleague_commits(A, "final\n2\n3\n4\nsvn\n6\n7\nfinal\n");
+    svn_update(&fx, A);
+    let author = Command::new("svn")
+        .current_dir(fx.wc())
+        .args(["info", "--show-item", "last-changed-author", "--", A])
+        .output()
+        .unwrap();
+    let mut cfg = read_config(&fx.wc_str()).unwrap();
+    cfg.svn_user = Some(String::from_utf8_lossy(&author.stdout).trim().to_string());
+    write_config(&fx.wc_str(), &cfg).unwrap();
+    let _h = fault::pretend_hook_health(HookHealth::NotRegistered);
+
+    let rep = done(&fx);
+
+    assert_eq!(rep.two_end, vec![A.to_string()]);
+    assert!(!rep.dropped.contains(&c1), "{:?}", rep.dropped);
+    assert!(
+        rep.rewritten.contains(&(c1, vec![A.to_string()])),
+        "{:?}",
+        rep.rewritten
+    );
+    assert!(rep.not_rewritten.is_empty(), "{:?}", rep.not_rewritten);
 }
 
 #[test]
