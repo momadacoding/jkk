@@ -144,7 +144,8 @@ pub fn open(
             let button = match b.look {
                 Look::Plain => button,
                 Look::Primary => button.primary(),
-                Look::Risky => button.text_color(rgb(theme::ERROR)),
+                // 画在最左边，但焦点最后才到它：弹框打开时焦点落在第一个按钮上
+                Look::Risky => button.text_color(rgb(theme::ERROR)).tab_index(1),
             };
             button.on_click(move |_, window, cx| {
                 window.close_dialog(cx);

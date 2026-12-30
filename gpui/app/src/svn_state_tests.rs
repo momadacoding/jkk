@@ -5,13 +5,14 @@ use jkk_core::engine::svn_follow_mark::{mark_path, wc_db_stamps};
 use jkk_core::engine::svn_journal::{self, Flow, Journal, Phase};
 use jkk_core::engine::svn_lock;
 use jkk_core::engine::svn_sync::SyncVerdict;
+use jkk_view::graph::standing::OnDisk;
 use jkk_view::svn::Sync;
 
 // gpui 也有一个叫 test 的宏，不能整个引进来
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{check, mark, on_disk, read_sync, Checked, Known, Writing};
+use super::{check, mark, on_disk, read_sync, Checked, DiskRead, DiskState, Known, Writing};
 use crate::test_repo::SvnRepo;
 
 fn verdict(c: &Checked) -> &SyncVerdict {
@@ -48,10 +49,9 @@ fn files_git_ignores_count_towards_what_is_on_disk() {
     let svn = SvnRepo::new("state-disk");
     let repo = svn.wc.path();
     let first = check(repo, None).known.unwrap();
-    let disk = || {
-        on_disk(repo, &wc_db_stamps(repo).unwrap())
-            .unwrap()
-            .unwrap()
+    let disk = || match on_disk(repo, &wc_db_stamps(repo).unwrap()) {
+        DiskRead::Done(disk) => disk,
+        other => panic!("{other:?}"),
     };
     let before = disk();
     assert_eq!(before.low, before.high);
@@ -65,10 +65,30 @@ fn files_git_ignores_count_towards_what_is_on_disk() {
     assert_eq!((now.low, now.high), (before.low, before.high + 1));
     // 按旧样子去读：途中变过，不算数
     let old = &first.inputs.as_ref().unwrap().wc_dbs;
-    assert_eq!(on_disk(repo, old), None);
+    assert_eq!(on_disk(repo, old), DiskRead::Later);
     // 同步开始了：让给它，不记成「读不出来」
     let _sync = svn_lock::acquire(repo, "op").unwrap();
-    assert_eq!(on_disk(repo, &wc_db_stamps(repo).unwrap()), None);
+    assert_eq!(on_disk(repo, &wc_db_stamps(repo).unwrap()), DiskRead::Later);
+}
+
+/// 刚开机磁盘慢，读超时了：下次再读，但不会没完没了。
+#[test]
+fn a_slow_read_is_tried_again_but_not_forever() {
+    let done = |low| DiskRead::Done(OnDisk { low, high: low });
+    let mut state = DiskState::after(None, vec![], DiskRead::Failed);
+    assert!(!state.as_ref().unwrap().settled());
+    // 让给同步的不算
+    for _ in 0..5 {
+        state = DiskState::after(state, vec![], DiskRead::Later);
+    }
+    assert!(!state.as_ref().unwrap().settled());
+    let read = DiskState::after(state, vec![], done(3)).unwrap();
+    assert!(read.settled() && read.disk.is_some());
+    let mut state = None;
+    for _ in 0..3 {
+        state = DiskState::after(state, vec![], DiskRead::Failed);
+    }
+    assert!(state.unwrap().settled());
 }
 
 #[test]

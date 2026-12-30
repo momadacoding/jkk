@@ -1,7 +1,7 @@
 //! 跟进和更新：真的 SVN 仓库、真的窗口，点按钮看结果。
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{Entity, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 use jkk_core::engine::app_settings::{self, AppSettings};
 use jkk_core::engine::svn_journal;
 
@@ -282,6 +282,19 @@ fn switching_to_a_branch_left_behind_asks_first(cx: &mut TestAppContext) {
     ask(cx);
     click("sheet-close", cx);
     assert_eq!(branch(), "work");
+    // 弹框打开时焦点在第一个按钮上：不看就按空格，不会切过去
+    ask(cx);
+    let keystroke = Keystroke::parse("space").unwrap();
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    assert_eq!(branch(), "work");
+    assert!(cx.read_from_clipboard().is_some(), "先到的该是「复制」");
+    click("sheet-close", cx);
     ask(cx);
     click("svn-only-switch", cx);
     assert_eq!(branch(), "old");
