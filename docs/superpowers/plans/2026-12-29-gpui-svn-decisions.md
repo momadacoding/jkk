@@ -22,7 +22,7 @@
 | 4a.1 规则 | 完成 | `gpui/view/src/svn/group_commit.rs`、`group_commit_tests.rs`、`commit_menu.rs` | `jkk-view` 测试 |
 | 4a.2 执行 | 完成 | `gpui/app/src/svn_flow.rs`、`ops.rs` | 真 SVN 窗口测试 |
 | 4a.3 界面 | 完成 | `gpui/app/src/group_dialog.rs`、`toolbar.rs`、`commit_actions.rs`、`svn_state.rs` | 窗口测试、真窗口截图 |
-| 4a.4 验证 | 待用户验收 | `gpui/app/src/svn_group_tests.rs` | fmt、clippy、全量测试 |
+| 4a.4 验证 | 完成，用户已验收（PR 301） | `gpui/app/src/svn_group_tests.rs` | fmt、clippy、全量测试 |
 | PR 4b、5 | 未开始 | | |
 
 > PR 4 只做按组提交（4a）和「仅本地」（4b），**不搬「交付」**：用户说明它在正式版里也不是正式功能。代码里看不出来，正式版的 SVN 混合仓库工具栏上一直有这个按钮。按组提交有自己的引擎入口，不依赖交付。
