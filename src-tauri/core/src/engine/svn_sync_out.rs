@@ -143,7 +143,7 @@ pub fn run_sync_out_probed(
     let opid = new_opid();
     let _lock = svn_lock::acquire(repo, &opid)?;
     if let Some(j) = svn_journal::read(repo)? {
-        return Err(crate::engine::svn_group_commit::unfinished_for(
+        return Err(crate::engine::svn_journal::unfinished_for(
             &j,
             unfinished_error(),
         ));
@@ -424,7 +424,7 @@ fn error_codes(s: &str) -> Vec<String> {
     out
 }
 
-fn parse_committed_rev(stdout: &str) -> Option<u64> {
+pub(crate) fn parse_committed_rev(stdout: &str) -> Option<u64> {
     let rest = &stdout[stdout.find("Committed revision ")? + "Committed revision ".len()..];
     rest.chars()
         .take_while(char::is_ascii_digit)
@@ -1096,7 +1096,7 @@ fn wrong_flow(flow: Flow) -> GitError {
                 "这条记录是「手动跟进」流程留下的，请用横幅上的「继续」或「放弃」处理。"
             }
             Flow::GroupCommit => {
-                return crate::engine::svn_group_commit::group_commit_unsupported();
+                return crate::engine::svn_journal::group_commit_unsupported();
             }
             _ => "这条记录是「更新」流程留下的，请用横幅上更新那一组按钮处理。",
         },

@@ -5,9 +5,8 @@
 mod svn_fixtures;
 
 use app_lib::engine::git_cli::run_git;
-use app_lib::engine::svn_baseline::parse_trailer;
-use app_lib::engine::svn_baseline::{create_baseline_commit, TempIndex, Trailer};
-use app_lib::engine::svn_basemap::read_base_map;
+use app_lib::engine::svn_baseline::{create_baseline_commit, TempIndex};
+use app_lib::engine::svn_basemap::{parse_trailer, read_base_map, Trailer};
 use app_lib::engine::svn_config::read_config;
 use app_lib::engine::svn_init::record_server_tree_into;
 use app_lib::engine::svn_journal::{self, Phase};

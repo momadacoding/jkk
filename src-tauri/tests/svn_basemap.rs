@@ -8,9 +8,10 @@
 //! 2. 混合基线写进 commit 再读回来，映射必须完全相等，路径里的空格、`%`、中文一个字节都不能变
 
 use app_lib::engine::git_cli::{run_git, run_git_bytes};
-use app_lib::engine::svn_baseline::{create_baseline_commit_with, format_trailer, Trailer};
+use app_lib::engine::svn_baseline::create_baseline_commit_with;
 use app_lib::engine::svn_basemap::{
-    decode_path, encode_path, format_message, parse_message, read_base_map, BaseMap,
+    decode_path, encode_path, format_message, format_trailer, parse_message, read_base_map,
+    BaseMap, Trailer,
 };
 use std::collections::BTreeMap;
 
@@ -120,7 +121,7 @@ fn mixed_message_has_no_git_svn_id_line() {
         "混合基线写 git-svn-id 等于对旧读者撒谎：{msg}"
     );
     assert!(
-        app_lib::engine::svn_baseline::parse_trailer(&msg).is_none(),
+        app_lib::engine::svn_basemap::parse_trailer(&msg).is_none(),
         "旧解析器必须读不出它，而不是读错"
     );
     let first = msg.lines().next().unwrap();
