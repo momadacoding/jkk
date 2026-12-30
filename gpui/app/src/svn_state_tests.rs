@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)] // 测试里 unwrap 即断言
 
 use jkk_core::engine::svn_config::BASELINE_BRANCH;
-use jkk_core::engine::svn_follow_mark::mark_path;
+use jkk_core::engine::svn_follow_mark::{mark_path, wc_db_stamps};
 use jkk_core::engine::svn_journal::{self, Flow, Journal, Phase};
 use jkk_core::engine::svn_lock;
 use jkk_core::engine::svn_sync::SyncVerdict;
@@ -11,7 +11,7 @@ use jkk_view::svn::Sync;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{check, mark, read_sync, Checked, Known, Writing};
+use super::{check, mark, on_disk, read_sync, Checked, Known, Writing};
 use crate::test_repo::SvnRepo;
 
 fn verdict(c: &Checked) -> &SyncVerdict {
@@ -48,16 +48,27 @@ fn files_git_ignores_count_towards_what_is_on_disk() {
     let svn = SvnRepo::new("state-disk");
     let repo = svn.wc.path();
     let first = check(repo, None).known.unwrap();
-    let before = first.disk.unwrap();
+    let disk = || {
+        on_disk(repo, &wc_db_stamps(repo).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let before = disk();
     assert_eq!(before.low, before.high);
     std::fs::write(svn.wc.0.join("pic.png"), "png").unwrap();
     svn.svn(&["add", "-q", "pic.png"]);
     svn.svn(&["commit", "-q", "-m", "art", "pic.png"]);
-    let after = check(repo, Some(first));
+    let after = check(repo, Some(first.clone()));
     assert!(after.fresh);
     assert_eq!(*verdict(&after), SyncVerdict::InSync);
-    let disk = after.known.unwrap().disk.unwrap();
-    assert_eq!((disk.low, disk.high), (before.low, before.high + 1));
+    let now = disk();
+    assert_eq!((now.low, now.high), (before.low, before.high + 1));
+    // 按旧样子去读：途中变过，不算数
+    let old = &first.inputs.as_ref().unwrap().wc_dbs;
+    assert_eq!(on_disk(repo, old), None);
+    // 同步开始了：让给它，不记成「读不出来」
+    let _sync = svn_lock::acquire(repo, "op").unwrap();
+    assert_eq!(on_disk(repo, &wc_db_stamps(repo).unwrap()), None);
 }
 
 #[test]

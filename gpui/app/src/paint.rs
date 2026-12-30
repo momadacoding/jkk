@@ -7,7 +7,7 @@ use jkk_view::graph::model::{GraphModel, NodeShape, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, visible_points, Viewport, DASH};
 use jkk_view::graph::standing::Standing;
 
-use crate::svn_state::Known;
+use crate::svn_state::Seen;
 use crate::theme;
 
 /// 线宽，与 SVG 的 `strokeWidth={2}` 相同。
@@ -24,7 +24,7 @@ pub fn paint_graph(
     model: &GraphModel,
     bounds: Bounds<Pixels>,
     scroll_top: f32,
-    known: Option<&Known>,
+    seen: Option<&Seen>,
     window: &mut Window,
 ) {
     let origin = bounds.origin;
@@ -73,7 +73,7 @@ pub fn paint_graph(
             let cy = row as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.0;
             paint_node(
                 model.node_shape(row),
-                standing(model, row, known) != Standing::Here,
+                standing(model, row, seen) != Standing::Here,
                 to_screen(cx, cy),
                 color(lane_color(node.lane)),
                 window,
@@ -100,9 +100,8 @@ fn ring(center: Point<Pixels>, r: f32, stroke: f32, fill: Hsla, border: Hsla, wi
 }
 
 /// 这一行的 revision 当前分支有没有。
-pub fn standing(model: &GraphModel, row: usize, known: Option<&Known>) -> Standing {
-    let status = known.map(|k| &k.status);
-    model.standing(row, status, known.and_then(|k| k.disk))
+pub fn standing(model: &GraphModel, row: usize, seen: Option<&Seen>) -> Standing {
+    model.standing(row, seen.map(Seen::status), seen.and_then(|s| s.disk))
 }
 
 /// `hollow`：SVN 节点，当前分支还没有它。

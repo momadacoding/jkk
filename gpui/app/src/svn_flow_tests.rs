@@ -56,7 +56,7 @@ fn standing(view: &View, rev: u64, cx: &VisualTestContext) -> Standing {
             panic!("没有图");
         };
         let row = model.row_of(&format!("svn:{rev}")).unwrap();
-        crate::paint::standing(model, row, v.svn_state.known().as_deref())
+        crate::paint::standing(model, row, v.svn_state.seen().as_ref())
     })
 }
 
@@ -227,6 +227,8 @@ fn an_update_stopped_by_a_conflict_can_be_abandoned_or_finished(cx: &mut TestApp
     assert_eq!(banner(&view, cx), None);
     assert!(on_base(&svn));
     assert_eq!(standing(&view, 2, cx), Standing::Here);
+    let disk = view.read_with(cx, |v, _| v.svn_state.seen().and_then(|s| s.disk));
+    assert_eq!(disk.map(|d| (d.low, d.high)), Some((2, 2)));
     assert_eq!(svn.wc.read_git(&["show", "HEAD:Code/A.cs"]), "both");
 }
 

@@ -4,6 +4,7 @@
 //! 没变就沿用上次的结论：存盘、切窗口都很频繁。
 
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -55,16 +56,66 @@ fn inputs(repo: &str) -> Option<Inputs> {
     })
 }
 
+/// 读「更新到哪」最多花这么久。
+const DISK_LIMIT: Duration = Duration::from_secs(10);
+
 /// 各个工作副本合起来更新到哪。只问 `svnversion`：逐个列节点在 2 万文件上要慢 6 倍。
-fn on_disk(wcs: &[WcDbStamp]) -> Option<OnDisk> {
-    let of = |wc: &WcDbStamp| {
-        let mut cmd = proc::hidden_command("svnversion");
-        cmd.args(["-n", "."]).current_dir(&wc.wc_root);
-        let out = proc::output(&mut cmd).ok()?;
-        OnDisk::parse(&String::from_utf8_lossy(&out.stdout))
-    };
-    let all: Option<Vec<OnDisk>> = wcs.iter().map(of).collect();
-    all?.into_iter().reduce(OnDisk::and)
+/// 外层 None：没读成，下次再读，比如有同步开始了；里层 None：读不出来，再读也一样。
+fn on_disk(repo: &str, wcs: &[WcDbStamp]) -> Option<Option<OnDisk>> {
+    let _read = svn_lock::background_read(repo).ok()?;
+    let until = Instant::now() + DISK_LIMIT;
+    let mut all: Option<OnDisk> = None;
+    for wc in wcs {
+        let text = match svnversion(repo, &wc.wc_root, until) {
+            Ok(text) => text,
+            // 有同步在等：让给它
+            Err(_) if svn_lock::is_held(repo) => return None,
+            Err(_) => return Some(None),
+        };
+        let Some(one) = OnDisk::parse(&text) else {
+            return Some(None);
+        };
+        all = Some(all.map_or(one, |all| all.and(one)));
+    }
+    // 读的途中又变了，读到的是半成品
+    let same = wc_db_stamps(repo).is_ok_and(|now| now == wcs);
+    same.then_some(all)
+}
+
+/// 到点了、有同步要开始，就停下来：同步拿到锁之后会等这次读完。
+fn svnversion(repo: &str, root: &str, until: Instant) -> std::io::Result<String> {
+    let mut child = proc::hidden_command("svnversion")
+        .args(["-n", "."])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    proc::end_with_app(&child);
+    // 输出只有一行，不会塞满管道
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= until || svn_lock::is_held(repo) {
+            child.kill()?;
+            child.wait()?;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// 图上标哪些 revision 当前分支还没有，靠这些。
+pub struct Seen {
+    known: Arc<Known>,
+    /// 读不出来、还没读到时为 None，图上就不标「未更新」
+    pub disk: Option<OnDisk>,
+}
+
+impl Seen {
+    pub fn status(&self) -> &SyncStatus {
+        &self.known.status
+    }
 }
 
 type Stat = Option<(SystemTime, u64)>;
@@ -82,8 +133,6 @@ struct Writing {
 pub struct Known {
     inputs: Option<Inputs>,
     pub status: SyncStatus,
-    /// 整个工作副本更新到哪；读不出来时为 None，图上就不标「未更新」
-    pub disk: Option<OnDisk>,
     writing: Option<Writing>,
 }
 
@@ -149,10 +198,7 @@ pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
         let same = now.is_some() && out.known.as_ref().is_some_and(|k| k.inputs == now);
         if !same {
             // 登记着读：同一个程序里这时开始的同步会等它读完
-            let result = svn_lock::background_read(repo).and_then(|_read| {
-                let status = check_sync(repo)?;
-                Ok((status, now.as_ref().and_then(|n| on_disk(&n.wc_dbs))))
-            });
+            let result = svn_lock::background_read(repo).and_then(|_read| check_sync(repo));
             // 别的程序不会等。核对途中开始过同步的，结果是半成品，不要
             let after = read_sync(repo);
             let disturbed = after != sync;
@@ -160,11 +206,10 @@ pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
             match result {
                 // 算作有变化：过一会儿要重新核对
                 _ if disturbed => out.fresh = true,
-                Ok((status, disk)) => {
+                Ok(status) => {
                     out.known = Some(Arc::new(Known {
                         inputs: now,
                         status,
-                        disk,
                         writing: None,
                     }));
                     out.fresh = true;
@@ -248,6 +293,9 @@ pub struct SvnState {
     /// 更新留下的 SVN 冲突
     pub conflicts: Vec<SvnConflict>,
     known: Option<Arc<Known>>,
+    /// 工作副本是这个样子时，更新到了哪
+    disk: Option<(Vec<WcDbStamp>, Option<OnDisk>)>,
+    reading_disk: Option<Task<()>>,
     /// 正在核对。丢掉它结果就不会送到，换仓库时靠这个作废
     checking: Option<Task<()>>,
     /// 核对途中又有变化
@@ -259,10 +307,31 @@ pub struct SvnState {
 }
 
 impl SvnState {
-    /// 图上标哪些 revision 当前分支还没有，靠它。最近一次没核对成就不算数
-    pub fn known(&self) -> Option<Arc<Known>> {
+    /// 最近一次没核对成，旧结论就不算数
+    pub fn seen(&self) -> Option<Seen> {
         let failed = self.facts.problem.is_some();
-        self.known.clone().filter(|_| !failed)
+        let known = self.known.clone().filter(|_| !failed)?;
+        let wcs = known.inputs.as_ref().map(|i| &i.wc_dbs);
+        let read = self.disk.as_ref().filter(|(of, _)| Some(of) == wcs);
+        Some(Seen {
+            disk: read.and_then(|(_, disk)| *disk),
+            known,
+        })
+    }
+
+    /// 该去读「更新到哪」了：工作副本变过，而且结论用得上它。被占着时不读，免得那次更新等锁超时。
+    fn disk_wanted(&self) -> Option<Vec<WcDbStamp>> {
+        let known = self.known.as_ref()?;
+        let useful = matches!(
+            known.status.verdict,
+            SyncVerdict::InSync | SyncVerdict::ExternallyAdvanced { .. }
+        );
+        if !useful || self.facts.sync != Sync::Idle || self.reading_disk.is_some() {
+            return None;
+        }
+        let wcs = &known.inputs.as_ref()?.wc_dbs;
+        let read = matches!(&self.disk, Some((of, _)) if of == wcs);
+        (!read).then(|| wcs.clone())
     }
 
     pub fn unfinished(&self) -> bool {
@@ -286,7 +355,6 @@ impl SvnState {
             Arc::new(Known {
                 inputs: None,
                 status,
-                disk: None,
                 writing: None,
             })
         });
@@ -351,6 +419,7 @@ impl JkkWindow {
             self.list_svn_conflicts(false, cx);
         }
         let later = (!again && self.auto_follow(cx)) || later;
+        self.read_disk(cx);
         if again {
             self.check_svn(false, cx);
         } else if later {
@@ -360,6 +429,39 @@ impl JkkWindow {
             }));
         }
         cx.notify();
+    }
+
+    /// 不放进核对里：它要走遍整个工作副本，横幅和提交都不该等。
+    fn read_disk(&mut self, cx: &mut Context<Self>) {
+        // 自动跟进可能刚开始，做完会再核对一次
+        if self.doing().is_some() {
+            return;
+        }
+        let (Some(repo), Some(wcs)) = (self.repo_path(), self.svn_state.disk_wanted()) else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            let disk = on_disk(&repo, &wcs);
+            (wcs, disk)
+        });
+        self.svn_state.reading_disk = Some(cx.spawn(async move |this, cx| {
+            let read = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.svn_state.reading_disk = None;
+                let (of, disk) = read;
+                let known = this.svn_state.known.as_ref();
+                let now = known.and_then(|k| k.inputs.as_ref());
+                let moved = now.is_some_and(|i| i.wc_dbs != of);
+                if let Some(disk) = disk {
+                    this.svn_state.disk = Some((of, disk));
+                    cx.notify();
+                }
+                if moved {
+                    // 途中又核对过一次：按新的样子再读
+                    this.read_disk(cx);
+                }
+            });
+        }));
     }
 
     /// 切回或离开了这个窗口。

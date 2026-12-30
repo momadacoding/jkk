@@ -83,26 +83,32 @@ impl Reaches {
         })
     }
 
-    /// `status`、`disk`：上次核对的结论，和那时工作副本更新到哪。没有时只说基线的事。
+    /// `status`、`disk`：上次核对的结论，和那时工作副本更新到哪。`status` 没有时只说基线的事，
+    /// `disk` 没有时不说「未更新」。
     pub fn of(&self, rev: u64, status: Option<&SyncStatus>, disk: Option<OnDisk>) -> Standing {
+        if rev <= self.branch.floor {
+            return Standing::Here;
+        }
+        let verdict = status.map(|s| &s.verdict);
+        // 核对点了名的最准，要在混合基线的「说不准」之前看
+        if let Some(SyncVerdict::ExternallyAdvanced { changed, added, .. }) = verdict {
+            if changed.iter().chain(added).any(|c| c.rev == rev) {
+                return Standing::ToFollow;
+            }
+        }
         if rev <= self.branch.top {
             return Standing::Here;
         }
         if rev <= self.base.floor {
             return Standing::ToFollow;
         }
-        let (Some(status), Some(disk)) = (status, disk) else {
+        let (Some(verdict), Some(disk)) = (verdict, disk) else {
             return Standing::Here;
         };
         let beyond = rev > disk.high && rev > self.base.top;
-        match &status.verdict {
-            SyncVerdict::ExternallyAdvanced {
-                changed,
-                added,
-                removed,
-            } => {
-                let touched = changed.iter().chain(added).any(|c| c.rev == rev);
-                if touched || rev <= disk.low {
+        match verdict {
+            SyncVerdict::ExternallyAdvanced { removed, .. } => {
+                if rev <= disk.low {
                     Standing::ToFollow
                 } else if beyond && removed.is_empty() {
                     Standing::ToUpdate
@@ -280,6 +286,16 @@ mod tests {
         let of = |rev| behind().of(rev, Some(&s), disk(3, 5));
         assert_eq!(of(4), Standing::Here);
         assert_eq!(of(5), Standing::ToFollow);
+    }
+
+    #[test]
+    fn what_the_check_names_is_waiting_to_be_followed_whatever_else_is_unknown() {
+        let s = status(advanced(&[5], &[]), &[5, 8]);
+        // 自己先提交了 r8，后来才更新到同事的 r5
+        assert_eq!(on_mixed(8).of(5, Some(&s), disk(8, 8)), Standing::ToFollow);
+        // 不知道工作副本更新到哪
+        assert_eq!(behind().of(5, Some(&s), None), Standing::ToFollow);
+        assert_eq!(behind().of(9, Some(&s), None), Standing::Here);
     }
 
     #[test]
