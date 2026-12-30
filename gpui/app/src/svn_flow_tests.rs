@@ -56,7 +56,7 @@ fn standing(view: &View, rev: u64, cx: &VisualTestContext) -> Standing {
             panic!("没有图");
         };
         let row = model.row_of(&format!("svn:{rev}")).unwrap();
-        model.standing(row, v.svn_state.known().as_ref().map(|k| &k.status))
+        crate::paint::standing(model, row, v.svn_state.known().as_deref())
     })
 }
 

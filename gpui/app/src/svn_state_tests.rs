@@ -42,6 +42,24 @@ fn it_checks_again_only_when_something_it_depends_on_changed() {
     assert_eq!(added[0].path, "Code/B.cs");
 }
 
+/// git 不管的文件自己提交了：git 管的都没动，但工作副本里已经有那个 revision。
+#[test]
+fn files_git_ignores_count_towards_what_is_on_disk() {
+    let svn = SvnRepo::new("state-disk");
+    let repo = svn.wc.path();
+    let first = check(repo, None).known.unwrap();
+    let before = first.disk.unwrap();
+    assert_eq!(before.low, before.high);
+    std::fs::write(svn.wc.0.join("pic.png"), "png").unwrap();
+    svn.svn(&["add", "-q", "pic.png"]);
+    svn.svn(&["commit", "-q", "-m", "art", "pic.png"]);
+    let after = check(repo, Some(first));
+    assert!(after.fresh);
+    assert_eq!(*verdict(&after), SyncVerdict::InSync);
+    let disk = after.known.unwrap().disk.unwrap();
+    assert_eq!((disk.low, disk.high), (before.low, before.high + 1));
+}
+
 #[test]
 fn a_missing_baseline_drops_the_old_verdict() {
     let svn = SvnRepo::new("state-missing");

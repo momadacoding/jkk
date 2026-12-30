@@ -294,7 +294,7 @@ fn subject(model: &GraphModel, id: &str) -> Option<Subject> {
 fn standing_tag(ix: usize, standing: Standing) -> Option<impl IntoElement> {
     let (label, tip) = match standing {
         Standing::Here => return None,
-        Standing::ToFollow => ("待跟进", "当前分支还没有它。点横幅上的「跟进」接上去"),
+        Standing::ToFollow => ("待跟进", "当前分支还没有它，跟进之后才有"),
         Standing::ToUpdate => (
             "未更新",
             "只在服务器上，还没更新下来。点工具栏的「SVN 更新」",
@@ -928,7 +928,7 @@ impl JkkWindow {
             .is_some_and(|c| self.selected.as_deref() == Some(c.id.as_str()));
         let colors = row_colors(selected);
         let known = self.svn_state.known();
-        let standing = model.standing(ix, known.as_ref().map(|k| &k.status));
+        let standing = paint::standing(model, ix, known.as_deref());
         let missed = self.search.misses(ix) && !selected;
         let base = div()
             // 用提交 id 认行：按下到松开之间刷新了，也不会把点击算到新来的提交头上
@@ -1219,8 +1219,8 @@ impl JkkWindow {
                     move |bounds, _, window, _| {
                         // offset.y 是内容相对视口的位移，向下滚时为负
                         let scroll_top = -f32::from(scroll.0.borrow().base_handle.offset().y);
-                        let status = known.as_ref().map(|k| &k.status);
-                        paint::paint_graph(&paint_model, bounds, scroll_top, status, window);
+                        let known = known.as_deref();
+                        paint::paint_graph(&paint_model, bounds, scroll_top, known, window);
                     },
                 )
                 .absolute()

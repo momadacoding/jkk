@@ -16,7 +16,8 @@ use jkk_core::engine::svn_follow_mark::{wc_db_stamps, write_mark, WcDbStamp};
 use jkk_core::engine::svn_journal::Journal;
 use jkk_core::engine::svn_sync::{check_sync, SyncStatus, SyncVerdict};
 use jkk_core::engine::svn_sync_in::{stranded_edits, wip_where, RecoveryRead};
-use jkk_core::engine::{git_read, svn_init, svn_journal, svn_lock};
+use jkk_core::engine::{git_read, proc, svn_init, svn_journal, svn_lock};
+use jkk_view::graph::standing::OnDisk;
 use jkk_view::svn::auto::Auto;
 use jkk_view::svn::sheet::Said;
 use jkk_view::svn::{banner, Action, Banner, Facts, Stranded, Sync, Tone};
@@ -54,6 +55,18 @@ fn inputs(repo: &str) -> Option<Inputs> {
     })
 }
 
+/// 各个工作副本合起来更新到哪。只问 `svnversion`：逐个列节点在 2 万文件上要慢 6 倍。
+fn on_disk(wcs: &[WcDbStamp]) -> Option<OnDisk> {
+    let of = |wc: &WcDbStamp| {
+        let mut cmd = proc::hidden_command("svnversion");
+        cmd.args(["-n", "."]).current_dir(&wc.wc_root);
+        let out = proc::output(&mut cmd).ok()?;
+        OnDisk::parse(&String::from_utf8_lossy(&out.stdout))
+    };
+    let all: Option<Vec<OnDisk>> = wcs.iter().map(of).collect();
+    all?.into_iter().reduce(OnDisk::and)
+}
+
 type Stat = Option<(SystemTime, u64)>;
 
 /// 别的 SVN 客户端占着工作副本时，看它还在不在写。
@@ -69,6 +82,8 @@ struct Writing {
 pub struct Known {
     inputs: Option<Inputs>,
     pub status: SyncStatus,
+    /// 整个工作副本更新到哪；读不出来时为 None，图上就不标「未更新」
+    pub disk: Option<OnDisk>,
     writing: Option<Writing>,
 }
 
@@ -134,7 +149,10 @@ pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
         let same = now.is_some() && out.known.as_ref().is_some_and(|k| k.inputs == now);
         if !same {
             // 登记着读：同一个程序里这时开始的同步会等它读完
-            let result = svn_lock::background_read(repo).and_then(|_read| check_sync(repo));
+            let result = svn_lock::background_read(repo).and_then(|_read| {
+                let status = check_sync(repo)?;
+                Ok((status, now.as_ref().and_then(|n| on_disk(&n.wc_dbs))))
+            });
             // 别的程序不会等。核对途中开始过同步的，结果是半成品，不要
             let after = read_sync(repo);
             let disturbed = after != sync;
@@ -142,10 +160,11 @@ pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
             match result {
                 // 算作有变化：过一会儿要重新核对
                 _ if disturbed => out.fresh = true,
-                Ok(status) => {
+                Ok((status, disk)) => {
                     out.known = Some(Arc::new(Known {
                         inputs: now,
                         status,
+                        disk,
                         writing: None,
                     }));
                     out.fresh = true;
@@ -240,9 +259,10 @@ pub struct SvnState {
 }
 
 impl SvnState {
-    /// 图上标哪些 revision 当前分支还没有，靠它
+    /// 图上标哪些 revision 当前分支还没有，靠它。最近一次没核对成就不算数
     pub fn known(&self) -> Option<Arc<Known>> {
-        self.known.clone()
+        let failed = self.facts.problem.is_some();
+        self.known.clone().filter(|_| !failed)
     }
 
     pub fn unfinished(&self) -> bool {
@@ -266,6 +286,7 @@ impl SvnState {
             Arc::new(Known {
                 inputs: None,
                 status,
+                disk: None,
                 writing: None,
             })
         });

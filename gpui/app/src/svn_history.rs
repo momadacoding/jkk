@@ -1,6 +1,5 @@
 //! SVN 混合仓库的历史：先用缓存画图，再联网拉新的；图底下可以往前翻页。
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -43,18 +42,17 @@ pub fn read(path: &str, page: Option<Arc<LogPage>>) -> Read {
     // 读不到（比如工作副本正被别的 SVN 客户端占着）就先不带 SVN 历史画图，下次读图再试
     let cached = || svn_log::read_log(path).ok().map(Arc::new);
     let page = if hybrid { page.or_else(cached) } else { None };
-    // 读不出来就当没有单列的：最多少标一个「已经有了」
-    let newer = |id: &str| -> BTreeSet<u64> {
-        let map = read_base_map(path, id).ok();
-        map.into_iter().flat_map(|m| m.revs.into_values()).collect()
+    let top = |id: &str| {
+        let map = read_base_map(path, id).ok()?;
+        map.revs.into_values().chain(map.gone.into_values()).max()
     };
     let graph = graph::load(path)
         .map(|data| match &page {
-            Some(page) => GraphModel::build_hybrid(data, page, &newer),
+            Some(page) => GraphModel::build_hybrid(data, page, &top),
             None if hybrid => {
                 let revs = Vec::new();
                 let complete = false;
-                GraphModel::build_hybrid(data, &LogPage { revs, complete }, &newer)
+                GraphModel::build_hybrid(data, &LogPage { revs, complete }, &top)
             }
             None => GraphModel::build(data),
         })

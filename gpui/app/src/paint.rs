@@ -3,11 +3,11 @@
 //! 坐标来自 jkk-view（整条历史的绝对像素）；这里按滚动偏移平移到屏幕上，只画可见条带。
 
 use gpui_kit::*;
-use jkk_core::engine::svn_sync::SyncStatus;
 use jkk_view::graph::model::{GraphModel, NodeShape, LANE_WIDTH, ROW_HEIGHT};
 use jkk_view::graph::paths::{lane_color, visible_points, Viewport, DASH};
 use jkk_view::graph::standing::Standing;
 
+use crate::svn_state::Known;
 use crate::theme;
 
 /// 线宽，与 SVG 的 `strokeWidth={2}` 相同。
@@ -24,7 +24,7 @@ pub fn paint_graph(
     model: &GraphModel,
     bounds: Bounds<Pixels>,
     scroll_top: f32,
-    status: Option<&SyncStatus>,
+    known: Option<&Known>,
     window: &mut Window,
 ) {
     let origin = bounds.origin;
@@ -73,7 +73,7 @@ pub fn paint_graph(
             let cy = row as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.0;
             paint_node(
                 model.node_shape(row),
-                model.standing(row, status) != Standing::Here,
+                standing(model, row, known) != Standing::Here,
                 to_screen(cx, cy),
                 color(lane_color(node.lane)),
                 window,
@@ -97,6 +97,12 @@ fn ring(center: Point<Pixels>, r: f32, stroke: f32, fill: Hsla, border: Hsla, wi
         border,
         Default::default(),
     ));
+}
+
+/// 这一行的 revision 当前分支有没有。
+pub fn standing(model: &GraphModel, row: usize, known: Option<&Known>) -> Standing {
+    let status = known.map(|k| &k.status);
+    model.standing(row, status, known.and_then(|k| k.disk))
 }
 
 /// `hollow`：SVN 节点，当前分支还没有它。
