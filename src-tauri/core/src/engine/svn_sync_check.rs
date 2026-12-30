@@ -53,7 +53,7 @@ pub fn preview_sync_in(repo_root: &str) -> Result<SyncInPreview> {
     // review 第 3 条）。随本函数返回注销，之后的执行自己拿锁
     let _read = svn_lock::background_read(repo_root)?;
     if let Some(j) = svn_journal::read(repo_root)? {
-        return Err(crate::engine::svn_group_commit::unfinished_for(
+        return Err(crate::engine::svn_journal::unfinished_for(
             &j,
             unfinished_error(),
         ));

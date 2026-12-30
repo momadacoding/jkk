@@ -4,6 +4,7 @@ use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use jkk_core::engine::graph::CommitNode;
 use jkk_view::commit::detail::shown_time;
+use jkk_view::graph::svn::SvnNode;
 
 /// 提交图里的时间：作者时间优先（跟进重放过的提交，提交时间是跟进那一刻），见 `commitTime.ts` 的 `shownTime`。
 ///
@@ -32,6 +33,34 @@ pub fn commit_info(c: &CommitNode, tz: &TimeZone) -> String {
         commit_date_text(c, tz),
         c.message
     )
+}
+
+/// 复制到剪贴板的 SVN 提交信息。时间是借来的就不写出去，免得被当成真的。
+pub fn revision_info(c: &CommitNode, svn: &SvnNode, tz: &TimeZone) -> String {
+    format!(
+        "r{}\nAuthor: {}\nDate:   {}\n\n{}",
+        svn.rev,
+        author_text(c),
+        svn_date_text(c, svn, tz),
+        c.message
+    )
+}
+
+pub fn svn_date_text(c: &CommitNode, svn: &SvnNode, tz: &TimeZone) -> String {
+    if svn.time_unknown {
+        "时间未知".to_string()
+    } else {
+        commit_date_text(c, tz)
+    }
+}
+
+/// SVN 没返回作者时写明，留一块空白会让人以为是匿名提交。
+pub fn author_text(c: &CommitNode) -> String {
+    if c.author.is_empty() && c.id.starts_with("svn:") {
+        "SVN 未返回".to_string()
+    } else {
+        c.author.clone()
+    }
 }
 
 /// git 默认的 7 位缩写；SVN 节点（`svn:N`）显示 `rN`，截短 `svn:12346` 只会得到无意义的 `svn:123`。
@@ -102,6 +131,22 @@ mod tests {
             commit_date_text(&commit(i64::MAX, None), &TimeZone::UTC),
             "时间未知"
         );
+    }
+
+    #[test]
+    fn what_svn_did_not_return_is_said_not_guessed() {
+        let c = CommitNode {
+            id: "svn:12".into(),
+            ..commit(1_767_600_187, None)
+        };
+        let node = SvnNode {
+            rev: 12,
+            time_unknown: true,
+            ..SvnNode::default()
+        };
+        let info = revision_info(&c, &node, &TimeZone::UTC);
+        assert_eq!(info, "r12\nAuthor: SVN 未返回\nDate:   时间未知\n\n");
+        assert_eq!(author_text(&commit(0, None)), "");
     }
 
     #[test]

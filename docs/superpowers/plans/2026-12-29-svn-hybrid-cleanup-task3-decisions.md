@@ -52,3 +52,11 @@
 
 测试跑完后只改过三处注释里的引用，之后重跑了 clippy。没有新增测试：不改行为，用现有的跟进用例把关。
 没有在真实窗口里走过，前端没改，没跑 `pnpm build` / `pnpm test`。
+
+## 合入 `master`（2026-12-30，PR 295、296 之后）
+
+- 搬走的函数逐个比过，`master` 上只有 `group_record_sources` 变了（多返回 `settled`），照搬到 `svn_attribution`。
+- PR 295 在 `prepare` 里加的「哪些不用提醒」并进 `BranchRule::unsure`，条件不变。它要知道哪些提交被丢弃了，
+  所以改成重放完成之后才问，参数是丢弃的提交；冲突时不再算，那条路径本来就不用这个字段。
+- `FollowReport` 等类型以 PR 296 的 `svn_follow_report` 为准。
+- 上面「验证」一节的数字是合入之前的，合入之后的见 PR 的 Test plan。

@@ -10,10 +10,8 @@
 //! 4. `update-ref` 必须带旧 OID 作比较条件
 
 use app_lib::engine::git_cli::{run_git, run_git_code};
-use app_lib::engine::svn_baseline::{
-    hash_blob, parse_trailer, publish_baseline, IndexEdit, TempIndex,
-};
-use app_lib::engine::svn_basemap::BaseMap;
+use app_lib::engine::svn_baseline::{hash_blob, publish_baseline, IndexEdit, TempIndex};
+use app_lib::engine::svn_basemap::{parse_trailer, BaseMap};
 use app_lib::engine::svn_exclude::{generate_exclude, write_exclude};
 use std::fs;
 use std::path::Path;

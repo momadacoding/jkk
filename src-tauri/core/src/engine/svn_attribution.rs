@@ -75,6 +75,10 @@ pub(crate) struct Attribution<'a> {
     new_base: &'a str,
     /// 自己提交过的：原 commit → 核对结果。
     own: BTreeMap<String, SupersedeCheck>,
+    /// 按组提交记录：路径 → 用户选中的提交；以及最近一次 SVN 提交就是按组提交的路径
+    /// （见 [`group_record_sources`]）。只供 [`BranchRule::unsure`] 决定要不要提醒。
+    chosen: BTreeMap<String, BTreeSet<String>>,
+    settled: BTreeSet<String>,
     snapshot: SnapshotRule<'a>,
 }
 
@@ -108,7 +112,8 @@ impl<'a> Attribution<'a> {
             clues.head,
         ));
         // 按组提交自己的记录：不看钩子健康，带着「只许换哪些提交」（计划 2026-12-17 Task 3b）
-        let (group_sources, only) = group_record_sources(repo, clues.changes, new_base, clues.head);
+        let (group_sources, only, settled) =
+            group_record_sources(repo, clues.changes, new_base, clues.head);
         sources.extend(group_sources);
         // 换之前逐个提交核对，改动不全在 SVN 版本里就不换（2026-11-26 使用报告第 6.2 节）
         let mut plan = supersede_plan(repo, &sources, &only, new_base, clues.branch, clues.head);
@@ -174,6 +179,8 @@ impl<'a> Attribution<'a> {
             repo,
             new_base,
             own: plan,
+            chosen: only,
+            settled,
             snapshot: SnapshotRule::new(repo, new_base),
         }
     }
@@ -191,6 +198,8 @@ impl<'a> Attribution<'a> {
             repo,
             new_base,
             own,
+            chosen: BTreeMap::new(),
+            settled: BTreeSet::new(),
             snapshot: SnapshotRule::new(repo, new_base),
         }
     }
@@ -237,18 +246,29 @@ impl BranchRule<'_> {
         p
     }
 
-    /// 自己提交过、但核对没通过的路径，照常重放。被别的依据换掉的不列：报告两节说法会相反。
-    pub fn unsure(&self) -> PathsByCommit {
+    /// 要用户确认的：自己提交过、但核对没通过，照常重放了。重放完成之后问，`dropped` 是重放后丢弃的提交。
+    ///
+    /// 不列：
+    /// - 丢弃的提交：在分支上什么都没留下；
+    /// - 被别的依据换掉的路径：报告两节说法会相反；
+    /// - 按组提交就是这个文件最近一次 SVN 提交时，用户没选的提交：留下它是用户自己选的，照常重放正是要的
+    ///   结果。选中了却留在分支上的照旧列。
+    pub fn unsure(&self, dropped: &[String]) -> PathsByCommit {
         self.commits
             .iter()
+            .filter(|c| !dropped.contains(&c.oid))
             .filter_map(|c| {
                 let check = self.all.own.get(&c.oid)?;
                 let by_snapshot = self.all.snapshot.paths(self.scope, c);
                 let learned = self.learned.get(&c.oid);
+                let left_out = |p: &String| {
+                    let chosen = self.all.chosen.get(p);
+                    self.all.settled.contains(p) && !chosen.is_some_and(|s| s.contains(&c.oid))
+                };
                 let kept: Vec<String> = check
                     .refused
                     .difference(&by_snapshot)
-                    .filter(|p| !learned.is_some_and(|l| l.contains(*p)))
+                    .filter(|p| !learned.is_some_and(|l| l.contains(*p)) && !left_out(p))
                     .cloned()
                     .collect();
                 (!kept.is_empty()).then(|| (c.oid.clone(), kept))
@@ -856,7 +876,9 @@ fn reflog_sources(
 
 /// 按组提交记录（`svn_group_record`）给的线索：每条记录一路，路径取 F 里这次跟进带进来、且新基线里
 /// 不早于记录 revision 的那些（与 [`reflog_sources`] 同一条理由：路径进来了不代表这次提交也进来了）；
-/// `head` 取提交时的 HEAD 与当前分支 `tip` 的公共祖先。同时返回 `only`：路径 → 可以换的提交（S 的并集）。
+/// `head` 取提交时的 HEAD 与当前分支 `tip` 的公共祖先。同时返回 `only`：路径 → 可以换的提交（S 的并集）；
+/// 和 `settled`：新基线里的 revision 就是某条记录那次提交的路径，之后没有人再交过。只用来决定报告里要不要
+/// 提醒，不影响换不换。
 ///
 /// 公共祖先已经在新基线的历史里（记录里的提交早被改写或跟进掉了）时，这条记录对这次跟进没有用，
 /// 它的限制也不加：否则一条过期记录会挡住之后 TortoiseSVN 提交在同一路径上的正常替换。
@@ -867,11 +889,16 @@ fn group_record_sources(
     changes: &[ExternalChange],
     new_base: &str,
     tip: &str,
-) -> (Vec<SupersedeSource>, BTreeMap<String, BTreeSet<String>>) {
+) -> (
+    Vec<SupersedeSource>,
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeSet<String>,
+) {
     let rev_in_new: BTreeMap<&str, u64> =
         changes.iter().map(|c| (c.path.as_str(), c.rev)).collect();
     let mut sources = Vec::new();
     let mut only: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut settled: BTreeSet<String> = BTreeSet::new();
     for r in read_group_records(repo) {
         let paths: BTreeSet<String> = r
             .paths
@@ -917,6 +944,9 @@ fn group_record_sources(
             only.entry(p.clone())
                 .or_default()
                 .extend(r.commits.iter().cloned());
+            if rev_in_new.get(p.as_str()) == Some(&r.rev) {
+                settled.insert(p.clone());
+            }
         }
         sources.push(SupersedeSource {
             from: format!("按组提交 r{}", r.rev),
@@ -924,5 +954,5 @@ fn group_record_sources(
             paths,
         });
     }
-    (sources, only)
+    (sources, only, settled)
 }

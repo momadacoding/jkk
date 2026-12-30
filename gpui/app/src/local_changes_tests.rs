@@ -2,16 +2,15 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言
 
 // 不用 `super::*`：它带进来的 gpui `test` 宏会让 `#[test]` 展开失败
-use super::commit_box::commit;
+use super::commit_box::{ask_first, commit, mark_local, svn_head};
 use super::conflicts::Asked;
 use super::file_actions::discard_files;
 use super::{index, read, write_index, Loaded, Section};
-use crate::test_repo::Repo;
+use crate::test_repo::{Repo, SvnRepo};
 use jkk_core::engine::conflicts::ConflictCase;
 use jkk_core::engine::ops::discard_plan;
 use jkk_core::error::GitError;
-use jkk_core::vcs::{self, RepoKind};
-use jkk_view::changes::commit::commit_gate;
+use jkk_view::changes::commit::{commit_gate, Draft};
 use jkk_view::changes::confirm::{describe_discard, discard_targets, stage_conflicts, Discard};
 
 fn files(l: &Loaded, section: Section) -> Vec<String> {
@@ -208,7 +207,7 @@ fn a_merge_is_finished_by_committing_once_its_conflict_is_staged() {
 }
 
 #[test]
-fn an_svn_working_copy_is_never_committed_from_here() {
+fn an_svn_working_copy_that_is_not_set_up_is_never_committed() {
     let repo = Repo::new("commit-svn");
     repo.write("a.txt", b"1\n");
     repo.commit();
@@ -216,11 +215,6 @@ fn an_svn_working_copy_is_never_committed_from_here() {
     repo.git(&["add", "a.txt"]);
     // 界面读完状态之后才变成 SVN 工作副本，也要拦住
     std::fs::create_dir(repo.0.join(".svn")).unwrap();
-    let e = commit(repo.path(), "x", false).unwrap_err();
-    assert!(e.message.contains("正式版"), "{}", e.message);
-    // 初始化过的混合仓库：引擎自己肯提交，只有这里拦
-    repo.write(".git/mygitclient.json", b"{}");
-    assert_eq!(vcs::detect_repo_kind(repo.path()), RepoKind::SvnHybrid);
     let e = commit(repo.path(), "x", false).unwrap_err();
     assert!(e.message.contains("正式版"), "{}", e.message);
     assert_eq!(repo.read_git(&["rev-list", "--count", "HEAD"]), "1");
@@ -424,4 +418,65 @@ fn a_confirmation_only_counts_for_the_conflict_it_asked_about() {
     stop(&["cherry-pick", "side"]);
     let e = asked.check(repo.path()).unwrap_err();
     assert_eq!(e.code, "conflict_changed");
+}
+
+#[test]
+fn amending_a_local_only_commit_keeps_it_local() {
+    let svn = SvnRepo::new("amend-local");
+    let repo = svn.wc.path();
+    let draft = |local_only| Draft {
+        subject: "x".into(),
+        amend: true,
+        local_only,
+        ..Draft::default()
+    };
+    let marked = |d: &Draft| mark_local(repo, "x".into(), d).contains("Local-Only: true");
+    svn.work("a2\n", "mine");
+    assert!(!marked(&draft(None)));
+    svn.work("a3\n", "patch\n\nlocal-only: TRUE");
+    assert!(svn_head(repo).local_only);
+    assert!(marked(&draft(None)));
+    assert!(!marked(&draft(Some(false))), "明说了不要就去掉");
+    let plain = |local_only| Draft {
+        amend: false,
+        ..draft(local_only)
+    };
+    assert!(!marked(&plain(None)), "新提交不跟着上一个走");
+    assert!(marked(&plain(Some(true))));
+    // 普通 git 仓库不加这个标记
+    let git = Repo::new("amend-local-git");
+    let text = mark_local(git.path(), "x".into(), &plain(Some(true)));
+    assert_eq!(text, "x");
+}
+
+#[test]
+fn the_baseline_commit_is_never_amended() {
+    let svn = SvnRepo::new("amend-base");
+    let repo = svn.wc.path();
+    let head = || svn.wc.read_git(&["rev-parse", "HEAD"]);
+    let before = head();
+    assert!(read(repo).unwrap().head.on_baseline);
+    let e = commit(repo, "x", true).unwrap_err();
+    assert!(e.message.contains("基线"), "{}", e.message);
+    assert_eq!(head(), before);
+    svn.work("a2\n", "mine");
+    assert!(!read(repo).unwrap().head.on_baseline);
+    commit(repo, "renamed", true).unwrap();
+}
+
+#[test]
+fn files_staged_after_the_question_are_asked_about_again() {
+    let svn = SvnRepo::new("ask-again");
+    svn.mate_commits("theirs");
+    svn.update();
+    let paths = |p: &[&str]| p.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    let b = paths(&["Code/B.cs"]);
+    let ask = |staged: &[String], asked: &[String]| ask_first(svn.wc.path(), staged, asked, None);
+    assert!(ask(&b, &[]).is_some());
+    assert!(ask(&b, &b).is_none());
+    // 多出来的是自己的文件：不再问
+    assert!(ask(&paths(&["Code/A.cs", "Code/B.cs"]), &b).is_none());
+    // 问的是别的文件，B 是后来才暂存的
+    let a = paths(&["Code/A.cs"]);
+    assert!(ask(&paths(&["Code/A.cs", "Code/B.cs"]), &a).is_some());
 }

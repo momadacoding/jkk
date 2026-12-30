@@ -1707,3 +1707,54 @@ fn git_writes_are_allowed_once_the_disk_is_restored_even_if_the_result_is_unknow
     vcs.stage(&["Code/Other.cs".to_string()]).unwrap();
     std::fs::rename(&away, fx.repo()).unwrap();
 }
+
+/// 写回失败、F 在磁盘上停在 T 的现场。返回挡住写回的目录，删掉它「恢复」才能成功。
+fn leave_at_target(fx: &SvnFixture, sel: &[&str]) -> std::path::PathBuf {
+    let (dir, name) = F.rsplit_once('/').unwrap();
+    let blocker = fx
+        .wc()
+        .join(dir)
+        .join(format!(".{name}.mygitclient-{}.tmp", std::process::id()));
+    let p = preview(fx, sel);
+    let blocker2 = blocker.clone();
+    run_group_commit_probed(
+        &fx.wc_str(),
+        &expect_from(&p, sel, "m"),
+        &move |s: GroupStep, _: &str| {
+            if s == GroupStep::Committed {
+                std::fs::create_dir(&blocker2).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    blocker
+}
+
+#[test]
+fn revert_is_refused_while_a_file_is_left_at_the_group_version() {
+    // revert 不走 `trait Vcs`，七个写方法上的守卫拦不到它
+    use app_lib::engine::commit_ops::revert;
+    let (fx, _, ca, cb) = two_groups();
+    write(&fx, "Code/Other.cs", "x\n");
+    let other = commit_all(&fx, "[featureB] other");
+    let blocker = leave_at_target(&fx, &[&ca]);
+    let (head_before, disk_before) = (head(&fx), disk(&fx, F));
+    // 撤销的提交碰没碰停在 T 上的文件，都要拒绝
+    let got: Vec<String> = [&other, &cb]
+        .iter()
+        .map(|rev| code_of(revert(&fx.wc_str(), rev)))
+        .collect();
+    assert_eq!(
+        got,
+        ["svn_group_commit_unfinished", "svn_group_commit_unfinished"]
+    );
+    assert_eq!(head(&fx), head_before);
+    assert_eq!(disk(&fx, F), disk_before);
+    assert!(fx.wc().join("Code/Other.cs").exists());
+
+    // 写回之后放行
+    std::fs::remove_dir(&blocker).unwrap();
+    resume_group_commit(&fx.wc_str()).unwrap();
+    revert(&fx.wc_str(), &other).unwrap();
+    assert!(!fx.wc().join("Code/Other.cs").exists());
+}

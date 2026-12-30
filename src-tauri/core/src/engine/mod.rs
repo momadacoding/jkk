@@ -58,6 +58,7 @@ pub mod svn_follow_audit;
 pub mod svn_follow_disk;
 pub mod svn_follow_index;
 pub mod svn_follow_mark;
+pub mod svn_follow_report;
 mod svn_follow_superseded;
 pub mod svn_follow_two_end;
 pub mod svn_gitignore;

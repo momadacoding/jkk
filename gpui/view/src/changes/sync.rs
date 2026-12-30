@@ -120,6 +120,13 @@ impl Sync {
         })
     }
 
+    /// 拿到了写的机会，最后什么都没写：列表仍然是准的，不用等它读回来。
+    pub fn cancel_write(&mut self, write: Write) {
+        if let Some(i) = self.writing.iter().position(|w| *w == write.repo) {
+            self.writing.remove(i);
+        }
+    }
+
     /// 写完了。返回 true 时要重读：写的就是现在开着的仓库，哪怕中途重新打开过。
     /// 监听会把自己的写入滤掉，不在这里读就没人读了。
     pub fn end_write(&mut self, write: Write, ok: bool) -> bool {
@@ -164,6 +171,16 @@ mod tests {
             rows: Vec::new(),
             files: vec![row.to_string()],
         })
+    }
+
+    #[test]
+    fn a_write_that_was_called_off_leaves_nothing_to_wait_for() {
+        let mut s = opened("a");
+        let write = s.begin_write(None).expect("能写");
+        assert!(s.busy());
+        s.cancel_write(write);
+        assert!(!s.busy(), "列表没变，不用等读回来");
+        assert!(s.begin_write(None).is_some());
     }
 
     #[test]
