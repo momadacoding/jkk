@@ -11,7 +11,7 @@
 //! | 依据 | 什么时候 | 适用范围 |
 //! |---|---|---|
 //! | 自己提交过：失焦快照、reflog、按组提交记录，经 [`supersede_plan`] 核对 | 重放之前 | 线索覆盖到的 commit |
-//! | 上一次冲突框的结论（`svn_follow_superseded`） | 重放之前，分支、HEAD、新基线都没变时 | 当前分支 |
+//! | 上一次冲突框的结论（`svn_follow_superseded`） | 重放之前，当前分支、HEAD、新基线都没变时 | 按 commit 记，其他分支也含着的同样用 |
 //! | 快照进来的 SVN 内容（[`SnapshotRule`]） | 重放之前 | 各分支按自己的基线算 |
 //! | 两端判定（`svn_follow_two_end`） | 重放冲突之后，[`BranchRule::learn_from_conflict`] | 各分支按自己的两端算 |
 //!
