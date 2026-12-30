@@ -24,6 +24,7 @@ mod external;
 mod fatal;
 mod file_history;
 mod file_menu;
+mod group_dialog;
 mod holders;
 mod icons;
 mod local_changes;

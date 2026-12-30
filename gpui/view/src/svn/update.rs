@@ -249,7 +249,8 @@ pub fn ask_continue(j: &Journal) -> Option<Confirm> {
     let what = if manual { "手动跟进" } else { "更新" };
     let message = match (j.flow, j.phase) {
         (Flow::Follow, _) => "把上次中断的跟进走完。走不下去时会先把分支移回原处，再重新跟进一次。不会写工作区里的文件。".to_string(),
-        (_, Phase::Rebase) => return None,
+        // 往前收尾还是写回原样由引擎查了再定，没有要用户选的
+        (Flow::GroupCommit, _) | (_, Phase::Rebase) => return None,
         (_, Phase::ApplyingStash) => format!("确认冲突已解决（或同名文件已挪走）。会结束这次{what}；如果刚才放回时有冲突，原始备份会留在 stash 列表里，由你确认后自己删。"),
         _ => format!("从中断的地方接着走完这次{what}。"),
     };

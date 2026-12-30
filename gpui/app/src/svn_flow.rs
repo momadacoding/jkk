@@ -1,4 +1,4 @@
-//! 跟进、从 SVN 更新、继续、放弃、解决 SVN 冲突：怎么执行，做完怎么说。
+//! 跟进、从 SVN 更新、按组提交、继续、放弃、解决 SVN 冲突：怎么执行，做完怎么说。
 //!
 //! 规则和文案在 `jkk_view::svn`，互斥、失败提示、重读走 `ops`。
 
@@ -18,6 +18,9 @@ use jkk_core::engine::svn_follow::{
     follow_auto_with_sync, follow_with_disk, follow_with_sync, manual_follow, resume_follow,
     AutoFollowOutcome, FollowOutcome, SyncAfterFollow,
 };
+use jkk_core::engine::svn_group_commit::{
+    resume_group_commit, run_group_commit, GroupCommitExpect, GroupCommitOutcome,
+};
 use jkk_core::engine::svn_journal::{self, Flow};
 use jkk_core::engine::svn_sync::SyncStatus;
 use jkk_core::engine::svn_sync_check::preview_sync_in;
@@ -32,6 +35,7 @@ use jkk_view::refs::merge_risk::merge_risk;
 use jkk_view::svn::auto::Scene;
 use jkk_view::svn::conflicts::{conflict_sheet, How, Resolve};
 use jkk_view::svn::follow::{self, DiskChoice, DISK_LABEL};
+use jkk_view::svn::group_commit;
 use jkk_view::svn::sheet::Said;
 use jkk_view::svn::update::{ask_abort, ask_continue, ask_manual, outcome};
 use jkk_view::svn::{Action, Sync};
@@ -40,7 +44,7 @@ use crate::ops::Op;
 use crate::pages::Page;
 use crate::sheet_dialog::{self, Button};
 use crate::svn_state::read_sync;
-use crate::{external, prefs_file, JkkWindow, Notice};
+use crate::{ask, external, group_dialog, prefs_file, JkkWindow, Notice};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SvnOp {
@@ -71,12 +75,15 @@ pub enum SvnOp {
         path: String,
         choice: ResolveChoice,
     },
+    /// 框里看到并同意的样子。提交成了接着跟进
+    GroupCommit(Box<GroupCommitExpect>),
 }
 
 fn flow_name(flow: Flow) -> &'static str {
     match flow {
         Flow::Follow => "跟进",
         Flow::FollowManual => "手动跟进",
+        Flow::GroupCommit => "按组提交",
         _ => "更新",
     }
 }
@@ -89,6 +96,10 @@ impl SvnOp {
             SvnOp::FollowManual => "手动跟进".to_string(),
             SvnOp::Auto => "自动跟进 SVN".to_string(),
             SvnOp::Update { .. } => "从 SVN 更新".to_string(),
+            SvnOp::Continue {
+                flow: Flow::GroupCommit,
+                ..
+            } => "恢复按组提交".to_string(),
             SvnOp::Continue { flow, .. } => format!("继续{}", flow_name(*flow)),
             SvnOp::Abort { flow, .. } => format!("放弃{}", flow_name(*flow)),
             SvnOp::Switch { branch, follow } => {
@@ -96,6 +107,7 @@ impl SvnOp {
                 format!("切换到 {branch}{then}")
             }
             SvnOp::Resolve { path, .. } => format!("解决 {path} 的 SVN 冲突"),
+            SvnOp::GroupCommit(_) => "按组提交到 SVN".to_string(),
         }
     }
 
@@ -108,7 +120,11 @@ impl SvnOp {
     pub fn finishes(&self) -> bool {
         matches!(
             self,
-            SvnOp::Continue { .. } | SvnOp::Abort { .. } | SvnOp::FollowDisk(_) | SvnOp::Auto
+            SvnOp::Continue { .. }
+                | SvnOp::Abort { .. }
+                | SvnOp::FollowDisk(_)
+                | SvnOp::Auto
+                | SvnOp::GroupCommit(_)
         )
     }
 }
@@ -121,6 +137,11 @@ enum End {
         outcome: SyncInOutcome,
         manual: bool,
         staged: Vec<String>,
+    },
+    /// `follow`：提交成了才有
+    Group {
+        outcome: GroupCommitOutcome,
+        follow: Option<Result<FollowOutcome, String>>,
     },
     /// 界面上看得出来，不用说
     Plain,
@@ -145,10 +166,21 @@ impl SvnDone {
 
     /// 没走完时说为什么。「最近操作」里不能记成做完了。
     pub fn incomplete(&self) -> Option<String> {
+        let not_followed = |o: &FollowOutcome| match o {
+            FollowOutcome::Refused { message, .. } => Some(message.clone()),
+            FollowOutcome::NeedsManual { .. } => Some("要手动跟进，分支没有动".to_string()),
+            FollowOutcome::Done { .. } => None,
+        };
         match &self.end {
-            End::Follow(FollowOutcome::Refused { message, .. }) => Some(message.clone()),
-            End::Follow(FollowOutcome::NeedsManual { .. }) => {
-                Some("要手动跟进，分支没有动".to_string())
+            End::Follow(o) => not_followed(o),
+            End::Group { outcome, follow } => {
+                let title = group_commit::result(outcome).title;
+                let why = match follow {
+                    None => return Some(title),
+                    Some(Ok(o)) => not_followed(o)?,
+                    Some(Err(why)) => why.clone(),
+                };
+                Some(format!("{title}，但没有跟进：{why}"))
             }
             End::SyncIn {
                 outcome: o, manual, ..
@@ -219,6 +251,17 @@ fn act(repo: &str, op: &SvnOp) -> Ended {
     let followed = |(outcome, after): (FollowOutcome, Option<SyncAfterFollow>)| {
         Ok((End::Follow(outcome), after.map(|a| a.status)))
     };
+    let grouped = |outcome| {
+        // 分支上这一组的提交要换成 SVN 上的那次。没跟成也不能算没提交
+        let follow = group_commit::should_follow(&outcome);
+        let follow = follow.then(|| follow_with_sync(repo, &new_opid()));
+        let (follow, after) = match follow {
+            None => (None, None),
+            Some(Ok((o, after))) => (Some(Ok(o)), after),
+            Some(Err(e)) => (Some(Err(e.message)), None),
+        };
+        Ok((End::Group { outcome, follow }, after.map(|a| a.status)))
+    };
     match op {
         SvnOp::Follow => followed(follow_with_sync(repo, &new_opid())?),
         SvnOp::FollowDisk(c) => followed(follow_with_disk(
@@ -255,6 +298,9 @@ fn act(repo: &str, op: &SvnOp) -> Ended {
             if *flow == Flow::Follow {
                 return Ok((End::Follow(resume_follow(repo)?), None));
             }
+            if *flow == Flow::GroupCommit {
+                return grouped(resume_group_commit(repo)?);
+            }
             sync_in(continue_sync(repo)?, *flow == Flow::FollowManual, &[])
         }
         SvnOp::Abort { opid, flow } => {
@@ -278,6 +324,7 @@ fn act(repo: &str, op: &SvnOp) -> Ended {
             resolve_conflict(repo, path, *choice)?;
             Ok((End::Plain, None))
         }
+        SvnOp::GroupCommit(expect) => grouped(run_group_commit(repo, expect)?),
     }
 }
 
@@ -342,16 +389,41 @@ impl JkkWindow {
             End::Plain => {}
             End::Follow(FollowOutcome::Done { report }) => {
                 state.auto.done(Vec::new());
-                self.say(follow::report(&report, false), true);
+                // 从按组提交的框里点的：回到那个框，要看的留一行
+                let back = self.group_again(None, cx);
+                self.say(follow::report(&report, false), !back);
             }
-            End::Follow(FollowOutcome::Refused { message, .. }) => {
-                let text = format!("没有跟进：{message}\n分支、基线和暂存区都没有改动");
-                self.notice = Some(Notice::error(text));
+            End::Follow(o) => self.not_followed(&o, cx),
+            End::Group { outcome, follow } => {
+                state.group_over = true;
+                if group_commit::should_follow(&outcome) {
+                    self.fetch_own_commit(cx);
+                }
+                let said = group_commit::result(&outcome);
+                match follow {
+                    None => self.stopped_or_said(said, cx),
+                    Some(Ok(FollowOutcome::Done { report })) => {
+                        self.svn_state.auto.done(Vec::new());
+                        let after = follow::report(&report, false);
+                        self.say(group_commit::with_follow(said, after), true);
+                    }
+                    Some(Ok(o)) => {
+                        self.say(said, true);
+                        self.not_followed(&o, cx);
+                    }
+                    Some(Err(why)) => {
+                        let text = format!("{}，但没有跟进：{why}", said.title);
+                        self.say(said, true);
+                        self.say_if_unseen(&text, cx);
+                        self.notice = Some(Notice::error(text));
+                    }
+                }
             }
-            End::Follow(o) => state.popup = follow::conflict(&o).map(Popup::Follow),
             End::Auto(AutoFollowOutcome::Done { report }) => {
                 state.auto.done(report.held_back.clone());
                 self.say(follow::report(&report, true), false);
+                // 提交都换了编号，开着的框里的要重读
+                self.group_again(None, cx);
             }
             End::Auto(AutoFollowOutcome::Skipped {
                 code,
@@ -374,17 +446,110 @@ impl JkkWindow {
                 manual,
                 staged,
             } => {
-                let said = outcome(&o, manual, &staged);
-                if self.svn_state.unfinished() {
-                    self.say_if_unseen(&format!("{}：{}", said.title, said.summary), cx);
-                    self.svn_state.stopped = Some(said.clone());
-                    self.svn_state.popup = Some(Popup::Said(said));
-                } else {
-                    self.say(said, true);
-                }
+                self.stopped_or_said(outcome(&o, manual, &staged), cx);
             }
         }
         cx.notify();
+    }
+
+    fn stopped_or_said(&mut self, said: Said, cx: &mut Context<Self>) {
+        if self.svn_state.unfinished() {
+            self.say_if_unseen(&format!("{}：{}", said.title, said.summary), cx);
+            self.svn_state.stopped = Some(said.clone());
+            self.svn_state.popup = Some(Popup::Said(said));
+        } else {
+            self.say(said, true);
+        }
+    }
+
+    fn not_followed(&mut self, o: &FollowOutcome, cx: &mut Context<Self>) {
+        let FollowOutcome::Refused { message, .. } = o else {
+            self.svn_state.popup = follow::conflict(o).map(Popup::Follow);
+            return;
+        };
+        let text = format!("没有跟进：{message}\n分支、基线和暂存区都没有改动");
+        if self.svn_state.group_over || !self.group_again(Some(text.clone()), cx) {
+            self.notice = Some(Notice::error(text));
+        }
+    }
+
+    /// 按组提交的框开着时，让它重读。`error`：刚才没做成的原因。返回 false：没有开着的。
+    pub fn group_again(&mut self, error: Option<String>, cx: &mut Context<Self>) -> bool {
+        let Some(group) = self.svn_state.group.as_ref().and_then(WeakEntity::upgrade) else {
+            return false;
+        };
+        group.update(cx, |g, cx| g.again(error, cx));
+        true
+    }
+
+    /// 按组提交的框要做的事。返回没能开始的原因。
+    pub fn start_for_group(
+        &mut self,
+        opened: u64,
+        op: SvnOp,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.opened != opened {
+            return Err("窗口里已经换了仓库".to_string());
+        }
+        if self.checking || self.on_svn_now() || self.local.read(cx).busy() {
+            return Err("上一次操作还没完成，稍后再试".to_string());
+        }
+        self.start(Op::Svn(op), cx);
+        Ok(())
+    }
+
+    /// 打开按组提交的框。`group`：先选哪一组。
+    pub fn open_group_commit(
+        &mut self,
+        group: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.repo_path() else { return };
+        // 双击的第二下
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        cx.notify();
+        let opened = self.opened;
+        let repo = path.clone();
+        // 检查要在后台合并一次，会调用 merge driver
+        let work = cx
+            .background_executor()
+            .spawn(async move { merge_risk(&check_merge_drivers(&path)) });
+        cx.spawn_in(window, async move |this, cx| {
+            let risk = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.opened != opened {
+                    return;
+                }
+                this.checking = false;
+                cx.notify();
+                if !this.may_ask("按组提交", window, cx) {
+                    return;
+                }
+                let show = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    let (repo, group) = (repo.clone(), group.clone());
+                    let dialog = group_dialog::open(repo, opened, group, window, cx);
+                    this.svn_state.group = Some(dialog);
+                    this.svn_state.group_over = false;
+                };
+                let Some(risk) = risk else {
+                    return show(this, window, cx);
+                };
+                let this = cx.weak_entity();
+                ask::confirm(risk, true, window, cx, move |window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.opened == opened {
+                            show(this, window, cx);
+                        }
+                    });
+                });
+            });
+        })
+        .detach();
     }
 
     /// 留一行结果。`popup`：要用户留意的，直接把详情也打开。
@@ -431,6 +596,13 @@ impl JkkWindow {
     }
 
     pub fn open_svn_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 提交完了，或者有别的要用户看：按组提交的框让开
+        if std::mem::take(&mut self.svn_state.group_over) || self.svn_state.popup.is_some() {
+            let group = self.svn_state.group.take().and_then(|g| g.upgrade());
+            if let Some(group) = group {
+                group.update(cx, |g, cx| g.close(window, cx));
+            }
+        }
         let Some(popup) = self.svn_state.popup.take() else {
             return;
         };

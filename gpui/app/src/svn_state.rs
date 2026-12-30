@@ -24,6 +24,7 @@ use jkk_view::svn::auto::Auto;
 use jkk_view::svn::sheet::Said;
 use jkk_view::svn::{banner, Action, Banner, Facts, Stranded, Sync, Tone};
 
+use crate::group_dialog::GroupDialog;
 use crate::icons::icon;
 use crate::svn_flow::Popup;
 use crate::{theme, JkkWindow};
@@ -339,6 +340,10 @@ pub struct SvnState {
     pub stopped: Option<Said>,
     /// 等着弹出来的
     pub popup: Option<Popup>,
+    /// 开着的按组提交框。关掉之后就没了
+    pub group: Option<WeakEntity<GroupDialog>>,
+    /// 提交有了结局，该关掉它了
+    pub group_over: bool,
     /// 更新留下的 SVN 冲突
     pub conflicts: Vec<SvnConflict>,
     known: Option<Arc<Known>>,

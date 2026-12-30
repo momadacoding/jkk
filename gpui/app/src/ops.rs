@@ -361,7 +361,7 @@ pub fn run(path: &str, op: &Op) -> Result<Done, GitError> {
     })
 }
 
-/// SVN 的更新、跟进或交付没收尾时，别的写操作都被引擎拦下。
+/// SVN 的更新、跟进、按组提交或交付没收尾时，别的写操作都被引擎拦下。
 pub fn explain_svn(e: GitError) -> GitError {
     if e.code != "svn_sync_unfinished" {
         return e;
@@ -614,10 +614,19 @@ impl JkkWindow {
                         };
                         let why = e.message.trim_end();
                         this.say_if_unseen(&format!("{how}：{why}"), cx);
-                        this.notice = Some(Notice {
-                            halfway: here && e.code == HALFWAY,
-                            ..Notice::error(format!("{place}{how}：{why}"))
-                        });
+                        // 从按组提交的框里点的：在框里说，窗口上的提示被它挡着
+                        let from_group =
+                            matches!(op, Op::Svn(SvnOp::GroupCommit(_) | SvnOp::Follow));
+                        let told = here
+                            && from_group
+                            && !is_conflict_code(&e.code)
+                            && this.group_again(Some(format!("{how}：{why}")), cx);
+                        if !told {
+                            this.notice = Some(Notice {
+                                halfway: here && e.code == HALFWAY,
+                                ..Notice::error(format!("{place}{how}：{why}"))
+                            });
+                        }
                         if here && matches!(op, Op::StashRestore(_)) {
                             add_offer(&mut this.offers, Offer { op, failed: true });
                         }

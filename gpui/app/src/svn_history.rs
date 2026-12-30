@@ -93,6 +93,11 @@ impl JkkWindow {
         }
     }
 
+    /// 自己刚提交了一版。`fetch_missing` 认不出它：基线提交还停在旧的 revision，只是另有几个文件更新。
+    pub fn fetch_own_commit(&mut self, cx: &mut Context<Self>) {
+        self.fetch_svn(false, cx);
+    }
+
     /// `older`：往前翻一页；否则拉新的。
     fn fetch_svn(&mut self, older: bool, cx: &mut Context<Self>) {
         let (Some(repo), None) = (self.repo_path(), &self.svn.fetching) else {
