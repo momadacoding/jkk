@@ -6,15 +6,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ALL_CAPABILITIES } from '@/engine/capabilities'
 
 const SCAN_MS = 8000
+/** 每个 scope 读一次 diff 要多久；没列的立刻读完。 */
+const diffMs: Record<string, number> = {}
+let stagedNow: string[] | null = []
 const calls: { cmd: string; at: number }[] = []
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: (cmd: string) => {
-    calls.push({ cmd, at: performance.now() })
+  invoke: (cmd: string, args?: { scope?: string, paths?: string[] }) => {
+    calls.push({ cmd: args?.scope ? `${cmd} ${args.scope}` : cmd, at: performance.now() })
+    if (cmd === 'read_diff') {
+      return new Promise((r) => setTimeout(() => r({ files: [] }), diffMs[args?.scope ?? ''] ?? 0))
+    }
     if (cmd === 'read_status') {
       return new Promise((r) => setTimeout(() => r({ staged: [], unstaged: [] }), SCAN_MS))
     }
-    if (cmd === 'read_status_paths') return Promise.resolve({ staged: [], unstaged: [], ignoreCase: true })
+    if (cmd === 'read_status_paths') {
+      if (stagedNow === null) return Promise.reject(new Error('读不出来'))
+      return Promise.resolve({ staged: stagedNow.map((path) => ({ path })), unstaged: [], ignoreCase: true })
+    }
     return new Promise(() => {})
   },
 }))
@@ -28,13 +37,15 @@ vi.mock('@tauri-apps/api/event', () => ({
   },
 }))
 
-const { useRepoEffects, useRepoStore } = await import('@/store/repoStore')
+const { readStagedPaths, useRepoEffects, useRepoStore } = await import('@/store/repoStore')
 
-const mount = () => renderHook(({ path }) => {
+const mount = (scope: string | null = null) => renderHook(({ path, scope }) => {
   const store = useRepoStore()
-  useRepoEffects({ ...store.state, path, capabilities: ALL_CAPABILITIES }, store, 'changes', null, true)
-  return store
-}, { initialProps: { path: 'C:/r' } })
+  const { releaseRefresh } = useRepoEffects(
+    { ...store.state, path, capabilities: ALL_CAPABILITIES }, store, 'changes', scope, true,
+  )
+  return { ...store, releaseRefresh }
+}, { initialProps: { path: 'C:/r', scope } })
 
 const emit = (event: string, payload = 'C:/r') => act(async () => {
   for (const h of [...handlers]) if (h.event === event) h.handler({ payload })
@@ -44,6 +55,8 @@ const scans = (cmd = 'read_status') => calls.filter((c) => c.cmd === cmd).length
 
 beforeEach(() => {
   calls.length = 0
+  stagedNow = []
+  for (const k of Object.keys(diffMs)) delete diffMs[k]
   handlers.length = 0
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
 })
@@ -104,6 +117,42 @@ describe('文件事件引起的状态扫描', () => {
     expect(scans()).toBe(2)
   })
 
+  // 冲突的 cherry-pick 之类：命令失败时不直接刷新，靠监听的事件
+  it('用户点的 git 操作失败了：随后那次事件不等间隔', async () => {
+    const { result } = mount()
+    await emit('repo-changed')
+    await wait(SCAN_MS + 1000)
+    act(() => { result.current.releaseRefresh() })
+    await emit('repo-changed')
+    expect(scans()).toBe(2)
+  })
+
+  it('一个范围的 diff 读得慢，不拖累另一个范围', async () => {
+    diffMs['unstaged:big'] = 20_000
+    const view = mount('unstaged:big')
+    await wait(20_000)
+    await emit('repo-changed')
+    await wait(20_000)
+    view.rerender({ path: 'C:/r', scope: 'unstaged:small' })
+    await wait(100)
+    const before = scans('read_diff unstaged:small')
+    await emit('repo-changed')
+    expect(scans('read_diff unstaged:small')).toBe(before + 1)
+  })
+
+  it('等着的 diff 到点时已经切走：不再读旧的那个范围', async () => {
+    diffMs['unstaged:big'] = 5000
+    const view = mount('unstaged:big')
+    await wait(5000)
+    await emit('repo-changed')
+    await wait(6000)
+    await emit('repo-changed')
+    const before = scans('read_diff unstaged:big')
+    view.rerender({ path: 'C:/r', scope: 'unstaged:small' })
+    await wait(60_000)
+    expect(scans('read_diff unstaged:big')).toBe(before)
+  })
+
   it('别的仓库的 repo-settled 不算', async () => {
     mount()
     await emit('repo-changed')
@@ -118,8 +167,20 @@ describe('文件事件引起的状态扫描', () => {
     await emit('repo-changed')
     await wait(SCAN_MS + 1000)
     await emit('repo-changed')
-    view.rerender({ path: 'C:/other' })
+    view.rerender({ path: 'C:/other', scope: null })
     await wait(SCAN_MS * 3)
     expect(scans()).toBe(1)
+  })
+})
+
+describe('readStagedPaths（提交前的核对用）', () => {
+  it('现读，不用列表里可能还没刷新的那份', async () => {
+    stagedNow = ['a.txt', 'b.txt']
+    expect(await readStagedPaths('C:/r', ['a.txt'])).toEqual(['a.txt', 'b.txt'])
+  })
+
+  it('读不出来：退回列表里的那份', async () => {
+    stagedNow = null
+    expect(await readStagedPaths('C:/r', ['a.txt'])).toEqual(['a.txt'])
   })
 })
