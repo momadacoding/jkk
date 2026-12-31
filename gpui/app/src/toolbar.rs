@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jkk_core::engine::auto_fetch::Outcome;
@@ -75,6 +78,7 @@ impl JkkWindow {
             )
             .children(self.sync_buttons(cx))
             .children(self.svn_buttons(cx))
+            .children(self.svn_menu(cx))
             // 右边这几样靠右站：出现、消失都不挪动左边的按钮
             .child(
                 div()
@@ -303,6 +307,30 @@ impl JkkWindow {
             d.into_any_element()
         })
         .collect()
+    }
+
+    /// 不常用的 SVN 操作。做不了时点了会说为什么。
+    fn svn_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        self.svn_ready(cx)?;
+        let this = cx.weak_entity();
+        let menu = Button::new("svn-menu")
+            .label("SVN")
+            .dropdown_caret(true)
+            .ghost()
+            // 和旁边的按钮一样大小、一样深浅
+            .small()
+            .h(px(32.))
+            .text_size(px(13.))
+            .text_color(rgb(theme::MID))
+            .dropdown_menu(move |menu, _, _| {
+                let this = this.clone();
+                menu.item(
+                    PopupMenuItem::new("体检基线…").on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.start_check(window, cx));
+                    }),
+                )
+            });
+        Some(menu)
     }
 
     pub fn on_toolbar(

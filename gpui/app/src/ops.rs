@@ -647,6 +647,12 @@ impl JkkWindow {
         self.running_here().any(|r| matches!(r.op, Op::Svn(_)))
     }
 
+    /// 正在做换行符迁移。
+    pub fn migrating(&self) -> bool {
+        self.running_here()
+            .any(|r| r.op == Op::Svn(SvnOp::MigrateEol))
+    }
+
     /// 工具栏上那句「正在…」。
     pub fn doing(&self) -> Option<String> {
         let running = self.running_here().last()?;
@@ -656,11 +662,18 @@ impl JkkWindow {
     #[cfg(test)]
     pub fn pretend_running(&mut self, on: bool) {
         self.running.clear();
-        if let (true, Some(path)) = (on, self.repo_path()) {
+        if on {
+            self.pretend(Op::Svn(SvnOp::Follow));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pretend(&mut self, op: Op) {
+        if let Some(path) = self.repo_path() {
             self.running.push(Running {
                 seq: 0,
                 path,
-                op: Op::Svn(SvnOp::Follow),
+                op,
                 stopping: false,
             });
         }

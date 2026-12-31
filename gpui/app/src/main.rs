@@ -8,6 +8,7 @@
 
 mod activity;
 mod ask;
+mod baseline_check;
 #[cfg(feature = "scroll-bench")]
 mod bench;
 mod blame;
@@ -92,6 +93,7 @@ use jkk_view::refs::prs::PrIndex;
 use jkk_view::shell::palette::{scope_entries, Scope};
 use jkk_view::sidebar::rows::{Row, RowKind};
 use jkk_view::sidebar::stash_label::stash_commit;
+use jkk_view::svn::baseline::check_blocked;
 use local_changes::{LocalChanges, WriteFailed};
 use ops::{Offer, Running};
 use pages::Page;
@@ -673,6 +675,12 @@ impl JkkWindow {
         busy.then(|| "正在初始化…".to_string())
     }
 
+    /// 停在半路就没法收拾的事，做完之前不能退出。
+    pub fn must_finish(&self, cx: &App) -> Option<String> {
+        self.setting_up(cx)
+            .or_else(|| self.migrating().then(|| "正在重建基线…".to_string()))
+    }
+
     /// 等了一会儿之后，还能不能弹框。切走了就不弹，在这一页留句话；开着别的框时也不盖上去。
     fn may_ask(&mut self, what: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.shown {
@@ -844,6 +852,7 @@ impl JkkWindow {
             caps,
             busy: self.checking || self.syncing().is_some(),
             svn: self.svn_ready(cx),
+            svn_check: check_blocked(&self.svn_state.facts),
             unborn: model.head.is_none(),
             commands: &self.commands.read(cx).list,
         })

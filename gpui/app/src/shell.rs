@@ -309,18 +309,18 @@ impl Shell {
         true
     }
 
-    /// 现在能不能退出。正在建库时不能：停在半路，留下的 .git 谁都打不开。
+    /// 现在能不能退出。正在建库、换行符迁移时不能：停在半路，留下的仓库要么打不开，要么会慢慢冒出假的改动。
     pub fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
         let tabs = self.tabs.list().iter();
-        let building = tabs.filter(|t| {
-            let view = t.view.as_ref();
-            view.is_some_and(|v| v.read(cx).setting_up(cx).is_some())
+        let busy = tabs.filter_map(|t| {
+            let what = t.view.as_ref()?.read(cx).must_finish(cx)?;
+            Some(format!("{} {what}", basename(&t.path)))
         });
-        let names: Vec<_> = building.map(|t| basename(&t.path)).collect();
-        if names.is_empty() {
+        let busy: Vec<_> = busy.collect();
+        if busy.is_empty() {
             return true;
         }
-        self.note = Some(format!("{} 正在初始化，等它做完再退出", names.join("、")));
+        self.note = Some(format!("{} 等它做完再退出", busy.join("、")));
         cx.notify();
         false
     }
@@ -502,6 +502,7 @@ impl Shell {
             Act::Search => view.focus_search(window, cx),
             Act::SvnUpdate => view.update_from_svn(window, cx),
             Act::SvnGroupCommit => view.open_group_commit(None, window, cx),
+            Act::SvnCheck => view.start_check(window, cx),
             Act::NewBranch => view.ask(&Ask::NewBranch(None), window, cx),
             Act::File(tab, path) => view.open_file(tab, &path, cx),
             // 前三个上面处理过，选文件在命令窗口里自己接着做

@@ -1,4 +1,4 @@
-//! 跟进、从 SVN 更新、按组提交、继续、放弃、解决 SVN 冲突：怎么执行，做完怎么说。
+//! 跟进、从 SVN 更新、按组提交、继续、放弃、解决 SVN 冲突、重建基线：怎么执行，做完怎么说。
 //!
 //! 规则和文案在 `jkk_view::svn`，互斥、失败提示、重读走 `ops`。
 
@@ -23,6 +23,7 @@ use jkk_core::engine::svn_follow::{
 use jkk_core::engine::svn_group_commit::{
     resume_group_commit, run_group_commit, GroupCommitExpect, GroupCommitOutcome,
 };
+use jkk_core::engine::svn_init::{migrate_eol, rebuild_or_recover_baseline, RebuildReport};
 use jkk_core::engine::svn_journal::{self, Flow};
 use jkk_core::engine::svn_local_only_edit::{
     local_only_files, set_local_only, split_local_only, EditOutcome,
@@ -37,10 +38,11 @@ use jkk_core::engine::svn_sync_in::{
 };
 use jkk_core::engine::{svn_changelist, svn_lock};
 use jkk_core::error::GitError;
-use jkk_core::vcs;
+use jkk_core::vcs::{self, RepoKind};
 use jkk_view::changes::merge_tool::{exit_problem, tools_for, Job};
 use jkk_view::refs::merge_risk::merge_risk;
 use jkk_view::svn::auto::Scene;
+use jkk_view::svn::baseline;
 use jkk_view::svn::conflicts::{conflict_sheet, How, Resolve};
 use jkk_view::svn::follow::{self, DiskChoice, DISK_LABEL};
 use jkk_view::svn::group_commit;
@@ -103,6 +105,10 @@ pub enum SvnOp {
     RestorePatches(Vec<String>),
     /// 不放回：不再提醒，不动磁盘
     LeavePatches(Vec<String>),
+    /// 重建基线。基线不见了时从零录一条
+    Rebuild,
+    /// 装上行尾规则，再重建
+    MigrateEol,
 }
 
 fn flow_name(flow: Flow) -> &'static str {
@@ -139,6 +145,8 @@ impl SvnOp {
             SvnOp::SplitLocalOnly { .. } => "拆出部分文件".to_string(),
             SvnOp::RestorePatches(_) => "放回「仅本地」补丁".to_string(),
             SvnOp::LeavePatches(_) => "停止提醒「仅本地」补丁".to_string(),
+            SvnOp::Rebuild => "重建基线".to_string(),
+            SvnOp::MigrateEol => "重建基线以对齐行尾".to_string(),
         }
     }
 
@@ -152,6 +160,7 @@ impl SvnOp {
                 | SvnOp::SplitLocalOnly { .. }
                 | SvnOp::RestorePatches(_)
                 | SvnOp::LeavePatches(_)
+                | SvnOp::Rebuild
         )
     }
 
@@ -191,6 +200,7 @@ enum End {
     Restored(RestoreOutcome),
     /// 这些不再提醒了
     Left(Vec<String>),
+    Rebuilt(Box<RebuildReport>),
     /// 界面上看得出来，不用说
     Plain,
 }
@@ -293,6 +303,33 @@ fn still_on(path: &str, branch: &str) -> Result<(), GitError> {
         "branch_changed",
         format!("当前分支已经不是 {branch} 了（现在是 {now}），什么都没改"),
     ))
+}
+
+/// 移动基线之前拿住同步锁，做完才放。和正式版的 `hold_for_baseline_move` 一样。
+///
+/// 先看仓库类型：拿锁会替不存在的 `.git` 建目录。没收尾的记录查两次：
+/// 拿锁之前查，免得去接管崩溃留下的锁；拿锁之后查，刚好有一次同步停在冲突上时会放开锁、留着记录。
+fn hold_baseline(repo: &str) -> Result<svn_lock::SyncLock, GitError> {
+    if vcs::detect_repo_kind(repo) != RepoKind::SvnHybrid {
+        return Err(GitError::new(
+            "svn_not_hybrid",
+            "这个目录不是已初始化的混合仓库，没有基线可动",
+        ));
+    }
+    let settled = || {
+        if svn_journal::read(repo)?.is_none() {
+            return Ok(());
+        }
+        Err(GitError::new(
+            "sync_in_unfinished",
+            "上一次 SVN 操作还没有收尾，基线正被它依赖着。先按顶部的横幅收尾，再重建",
+        ))
+    };
+    settled()?;
+    // 横幅靠这个前缀认出是在重建，不是同步
+    let lock = svn_lock::acquire(repo, &format!("baseline-{}", new_opid()))?;
+    settled()?;
+    Ok(lock)
 }
 
 type Ended = Result<(End, Option<SyncStatus>), GitError>;
@@ -408,6 +445,15 @@ fn act(repo: &str, op: &SvnOp) -> Ended {
             dismiss_pending_restores(repo, &new_opid(), files)?;
             Ok((End::Left(files.clone()), None))
         }
+        SvnOp::Rebuild => {
+            let _lock = hold_baseline(repo)?;
+            let done = rebuild_or_recover_baseline(repo)?;
+            Ok((End::Rebuilt(Box::new(done)), None))
+        }
+        SvnOp::MigrateEol => {
+            let _lock = hold_baseline(repo)?;
+            Ok((End::Rebuilt(Box::new(migrate_eol(repo)?)), None))
+        }
     }
 }
 
@@ -461,7 +507,9 @@ impl JkkWindow {
             state.stopped = None;
             // 可能正是它挡着自动跟进
             state.auto.look_again();
+            self.drop_old_check();
         }
+        let state = &mut self.svn_state;
         if let Some(conflicts) = done.conflicts {
             state.conflicts = conflicts;
             if !state.conflicts.is_empty() {
@@ -482,6 +530,10 @@ impl JkkWindow {
                 self.say(local_only::restored(&o), true);
             }
             End::Left(files) => state.missing.retain(|p| !files.contains(&p.path)),
+            End::Rebuilt(report) => {
+                state.cleared.clear();
+                self.say(baseline::rebuilt(&report), true);
+            }
             End::Follow(FollowOutcome::Done { report }) => {
                 state.auto.done(Vec::new());
                 // 从按组提交的框里点的：回到那个框，要看的留一行
@@ -586,7 +638,7 @@ impl JkkWindow {
     }
 
     /// 有别的操作在跑：分支可能停在半路，这时读到的、查到的都不作数。
-    fn must_wait(&self, then: &str, cx: &App) -> Option<String> {
+    pub fn must_wait(&self, then: &str, cx: &App) -> Option<String> {
         let what = self.doing();
         if what.is_none() && !self.checking && !self.local.read(cx).busy() {
             return None;
@@ -940,6 +992,15 @@ impl JkkWindow {
                     flow: j.flow,
                 });
                 self.ask_first(ask_abort(&j), op, window, cx);
+            }
+            (Action::Check, _) => self.start_check(window, cx),
+            (Action::Rebuild, _) => {
+                let ask = baseline::ask_rebuild(self.svn_state.facts.baseline_missing);
+                self.ask_first(ask, Op::Svn(SvnOp::Rebuild), window, cx);
+            }
+            (Action::MigrateEol, _) => {
+                let op = Op::Svn(SvnOp::MigrateEol);
+                self.ask_first(baseline::ask_migrate(), op, window, cx);
             }
             (Action::Continue | Action::Abort, None) => {}
         }

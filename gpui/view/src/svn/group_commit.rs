@@ -177,9 +177,8 @@ pub fn describe_blocker(b: &Blocker) -> Reason {
             "服务器上这些文件有更新的版本（同事改过），这样提交会被 SVN 拒绝。先「SVN 更新」，再来。".into(),
             files,
         ),
-        // 重建基线还没搬过来
         Blocker::EolRuleMissing => (
-            "这个仓库还没装行尾规则，按组提交写文件、核对磁盘都依赖它。先到正式版里重建基线。".into(),
+            "这个仓库还没装行尾规则，按组提交写文件、核对磁盘都依赖它。先点顶部横幅上的「重建基线」。".into(),
             &[],
         ),
         Blocker::SyntaxError { issues } => {

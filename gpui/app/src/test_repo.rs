@@ -159,6 +159,11 @@ impl SvnRepo {
         std::fs::write(hook, "@echo no thanks 1>&2\r\n@exit 1\r\n").unwrap();
     }
 
+    /// 服务器连不上了。
+    pub fn unplug(&self) {
+        std::fs::rename(self.root.join("repo"), self.root.join("gone")).unwrap();
+    }
+
     /// 在工作副本里跑一条 svn 命令，像用 TortoiseSVN 那样。
     pub fn svn(&self, args: &[&str]) {
         run(&self.wc.0, "svn", args);
