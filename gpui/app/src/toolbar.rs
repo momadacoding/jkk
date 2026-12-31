@@ -74,7 +74,7 @@ impl JkkWindow {
                     .bg(rgb(theme::BORDER)),
             )
             .children(self.sync_buttons(cx))
-            .children(self.svn_update_button(cx))
+            .children(self.svn_buttons(cx))
             // 右边这几样靠右站：出现、消失都不挪动左边的按钮
             .child(
                 div()
@@ -250,27 +250,52 @@ impl JkkWindow {
     }
 
     /// 只有 SVN 混合仓库才有。
-    fn svn_update_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let ready = self.svn_state.can_update()?;
+    fn svn_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(ready) = self.svn_state.can_update() else {
+            return Vec::new();
+        };
         let off = !ready
             || self.checking
             || self.syncing().is_some()
             || self.on_svn_now()
             || self.local.read(cx).busy();
-        let tip = "从 SVN 服务器更新，再把你的提交接上去";
-        let d = button("svn-update")
-            .child(icon(IconName::ArrowDownToLine, 15.))
-            .child("SVN 更新")
-            .test_support()
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx));
-        Some(if off {
-            d.bg(rgb(theme::RAISED_OFF)).text_color(rgb(theme::META))
-        } else {
-            d.text_color(rgb(theme::MID))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(theme::HOVER_BG)).text_color(rgb(theme::FG)))
-                .on_click(cx.listener(|this, _, window, cx| this.update_from_svn(window, cx)))
+        type Click = fn(&mut JkkWindow, &mut Window, &mut Context<JkkWindow>);
+        let update: Click = |this, window, cx| this.update_from_svn(window, cx);
+        let group: Click = |this, window, cx| this.open_group_commit(None, window, cx);
+        [
+            (
+                "svn-update",
+                IconName::ArrowDownToLine,
+                "SVN 更新",
+                "从 SVN 服务器更新，再把你的提交接上去",
+                update,
+            ),
+            (
+                "svn-group",
+                IconName::ArrowUpFromLine,
+                "按组提交…",
+                "只把一组本地提交（说明以 [组名] 开头）改到的内容提交到 SVN",
+                group,
+            ),
+        ]
+        .into_iter()
+        .map(|(id, picture, label, tip, run)| {
+            let d = button(id)
+                .child(icon(picture, 15.))
+                .child(label)
+                .test_support()
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx));
+            let d = if off {
+                d.bg(rgb(theme::RAISED_OFF)).text_color(rgb(theme::META))
+            } else {
+                d.text_color(rgb(theme::MID))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(theme::HOVER_BG)).text_color(rgb(theme::FG)))
+                    .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
+            };
+            d.into_any_element()
         })
+        .collect()
     }
 
     pub fn on_toolbar(

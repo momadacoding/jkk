@@ -361,7 +361,7 @@ pub fn run(path: &str, op: &Op) -> Result<Done, GitError> {
     })
 }
 
-/// SVN 的更新、跟进或交付没收尾时，别的写操作都被引擎拦下。
+/// SVN 的更新、跟进、按组提交或交付没收尾时，别的写操作都被引擎拦下。
 pub fn explain_svn(e: GitError) -> GitError {
     if e.code != "svn_sync_unfinished" {
         return e;
@@ -529,6 +529,7 @@ impl JkkWindow {
                     // 失败也重读：git 可能停在半路。没自动跟进的也要：
                     // 准备的那几秒不听文件变化，别处刚提交的会漏掉
                     this.reread(cx);
+                    this.retry_group_check(cx);
                 }
                 if let (true, Err(e), Op::Checkout(target)) = (here, &result, &op) {
                     if e.code == checkout::BEHIND {
@@ -614,10 +615,19 @@ impl JkkWindow {
                         };
                         let why = e.message.trim_end();
                         this.say_if_unseen(&format!("{how}：{why}"), cx);
-                        this.notice = Some(Notice {
-                            halfway: here && e.code == HALFWAY,
-                            ..Notice::error(format!("{place}{how}：{why}"))
-                        });
+                        // 从按组提交的框里点的：在框里说，窗口上的提示被它挡着
+                        let from_group =
+                            matches!(op, Op::Svn(SvnOp::GroupCommit(_) | SvnOp::Follow));
+                        let told = here
+                            && from_group
+                            && this.group_again(Some(format!("{how}：{why}")), cx);
+                        // 有冲突时框会让给冲突清单，窗口上也要有一句
+                        if !told || is_conflict_code(&e.code) {
+                            this.notice = Some(Notice {
+                                halfway: here && e.code == HALFWAY,
+                                ..Notice::error(format!("{place}{how}：{why}"))
+                            });
+                        }
                         if here && matches!(op, Op::StashRestore(_)) {
                             add_offer(&mut this.offers, Offer { op, failed: true });
                         }
@@ -641,6 +651,19 @@ impl JkkWindow {
     pub fn doing(&self) -> Option<String> {
         let running = self.running_here().last()?;
         Some(format!("正在{}…", running.op.what()))
+    }
+
+    #[cfg(test)]
+    pub fn pretend_running(&mut self, on: bool) {
+        self.running.clear();
+        if let (true, Some(path)) = (on, self.repo_path()) {
+            self.running.push(Running {
+                seq: 0,
+                path,
+                op: Op::Svn(SvnOp::Follow),
+                stopping: false,
+            });
+        }
     }
 
     /// 这个仓库里正在做的。
@@ -672,7 +695,7 @@ impl JkkWindow {
     }
 
     /// HEAD 移动之后让图跟过去。正在看工作区的改动时不打断。
-    fn follow_head(&mut self, head: String, key: Option<String>, cx: &mut Context<Self>) {
+    pub fn follow_head(&mut self, head: String, key: Option<String>, cx: &mut Context<Self>) {
         if self.page == Page::Changes {
             return;
         }

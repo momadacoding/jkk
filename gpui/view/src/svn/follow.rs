@@ -140,7 +140,7 @@ fn sections(r: &FollowReport) -> Vec<Section> {
     add(
         Level::Danger,
         "分支与磁盘对不上",
-        "这些文件分支里的内容和磁盘上的 SVN 版本不同（或者分支把 SVN 已删的文件带了回来），「本地改动」里会出现它们。磁盘上的版本是对的，就把它提交进分支。例外：差的是 Local-Only 补丁时别提交，那会把补丁删掉。".into(),
+        "这些文件分支里的内容和磁盘上的 SVN 版本不同（或者分支把 SVN 已删的文件带了回来），「本地改动」里会出现它们。磁盘上的版本是对的，就把它提交进分支。例外：差的是「仅本地」补丁时别提交，那会把补丁删掉。".into(),
         one(drift.collect()),
     );
 
@@ -196,8 +196,8 @@ fn sections(r: &FollowReport) -> Vec<Section> {
     });
     add(
         Level::Attention,
-        "没放回的 Local-Only 补丁",
-        "跟进时，这些文件分支比磁盘只多 Local-Only 补丁，磁盘上是 SVN 的版本。「本地改动」里会显示成删掉了补丁，不要提交，那会把补丁删掉。要放回或不要了，到正式版的顶部横幅上选。".into(),
+        "没放回的「仅本地」补丁",
+        "跟进时，这些文件分支比磁盘只多「仅本地」补丁，磁盘上是 SVN 的版本。「本地改动」里会显示成删掉了补丁，不要提交，那会把补丁删掉。关掉这个框，顶部会有一行写着缺「仅本地」补丁：要补丁点「放回」，是你有意去掉的点「不放回」。暂时放不回的，等原因解除后才出现。".into(),
         one(waiting.collect()),
     );
     let part = part.into_iter().map(|p| {
@@ -283,7 +283,7 @@ fn sections(r: &FollowReport) -> Vec<Section> {
     let restored = restored.iter().map(|p| item(p, commits_of(p)));
     add(
         Level::Info,
-        "已放回的 Local-Only 补丁",
+        "已放回的「仅本地」补丁",
         "跟进之后把这些补丁写回了磁盘：git 里是干净的，SVN 里它们会显示为已修改。".into(),
         one(restored.collect()),
     );
@@ -411,7 +411,7 @@ pub fn report(r: &FollowReport, auto: bool) -> Said {
     };
     let restored = r.restore.as_ref().map_or(0, |x| x.restored.len());
     let safe = if restored > 0 {
-        format!("工作区里只放回了 {restored} 个文件的 Local-Only 补丁，其余文件没有改动。")
+        format!("工作区里只放回了 {restored} 个文件的「仅本地」补丁，其余文件没有改动。")
     } else {
         "工作区里的文件没有改动。".to_string()
     };
