@@ -314,7 +314,7 @@ fn is_readable(repo: &Repository, rel: &str) -> bool {
 /// 被忽略规则挡住的目录链接（Windows 上的 junction，pnpm 在多包仓库里常拿它链依赖）。
 ///
 /// libgit2 的 diff 把 junction 当成一个未跟踪的链接节点列出来，不套用只匹配目录的
-/// 忽略规则（`node_modules/`）；但 `repo.is_path_ignored` 按目录查到它被忽略，与
+/// 忽略规则（`node_modules/`）；但 `ignore::is_ignored` 按目录查到它被忽略，与
 /// git CLI 的 `ls-files --others --exclude-standard` 一致。不滤掉的话界面会多出
 /// 一条，点 Discard 还会把它塞给 `git checkout` 报 pathspec 错误。
 ///
@@ -332,7 +332,8 @@ fn is_ignored_directory_link(repo: &Repository, rel: &str) -> bool {
             && std::fs::metadata(&path)
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
-        is_dir_link && repo.is_path_ignored(rel).unwrap_or(false)
+        is_dir_link
+            && crate::engine::ignore::is_ignored(repo, std::path::Path::new(rel)).unwrap_or(false)
     }
     #[cfg(not(windows))]
     {

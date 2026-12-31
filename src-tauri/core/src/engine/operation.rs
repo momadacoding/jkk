@@ -6,6 +6,7 @@
 
 use crate::engine::git_cli::{git_command, run_git, run_git_env};
 use crate::engine::git_read::unmerged_paths;
+use crate::engine::ignore::is_ignored;
 use crate::engine::{proc, repo, svn_journal, svn_lock};
 use crate::error::{GitError, Result};
 use git2::{Repository, RepositoryState as S};
@@ -245,7 +246,7 @@ fn ignored_overwritten(repo: &Repository) -> Result<Vec<String>> {
         let Some(path) = delta.old_file().path() else {
             continue;
         };
-        if std::fs::symlink_metadata(root.join(path)).is_ok() && repo.is_path_ignored(path)? {
+        if std::fs::symlink_metadata(root.join(path)).is_ok() && is_ignored(repo, path)? {
             out.push(path.to_string_lossy().replace('\\', "/"));
         }
     }

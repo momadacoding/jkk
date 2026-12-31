@@ -3,6 +3,7 @@
 //! 不依赖 Tauri：变化用回调报告，Tauri 应用（`commands::watch`）和 GPUI 前端共用这一份判断。
 //! 要挂哪些目录见 `engine::watch`。
 
+use crate::engine::ignore::is_ignored;
 use crate::engine::path::normalize;
 use crate::engine::svn_lock;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -427,14 +428,37 @@ pub fn is_relevant(repo: Option<&git2::Repository>, root: &Path, target: &Path) 
         // git 内部：锁文件和对象库写入是高频噪声，refs / HEAD / index 才有意义
         return !(s.ends_with(".lock") || s.contains("/.git/objects/"));
     }
-    // 工作区：跳过被 .gitignore 忽略的路径（node_modules、target、dist 等）
+    // 工作区：跳过被忽略的路径（node_modules、target、dist 等），除非它被跟踪着
     match repo {
         Some(r) => target
             .strip_prefix(root)
-            .map(|rel| !r.is_path_ignored(rel).unwrap_or(false))
+            .map(|rel| !is_ignored(r, rel).unwrap_or(false) || is_tracked(r, rel, target))
             .unwrap_or(true),
         None => true,
     }
+}
+
+/// 被忽略的路径是不是仍被 git 跟踪（`add -f` 过，或先提交后加的规则），它的改动照样出现在 status 里。
+///
+/// 目录还在时不看里面有没有被跟踪的文件：往里写一个日志，Windows 也会给目录本身报一次 Modify，算进来
+/// 就又是一写日志就刷新；真有被跟踪的文件变了，它有自己那条事件。代价是把这样一个目录整个改名**挪回来**
+/// 时不刷新（只报目录这一条），要等下一次别的变动。目录没了才看：改名挪走同样只报目录这一条。
+///
+/// 只对被忽略的路径调用。`read(false)` 在 index 文件没变时只看一眼它的时间戳；读不了就当作被跟踪，
+/// 宁可多刷新一次。
+fn is_tracked(repo: &git2::Repository, rel: &Path, target: &Path) -> bool {
+    let Ok(mut index) = repo.index() else {
+        return true;
+    };
+    if index.read(false).is_err() {
+        return true;
+    }
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    // 0 是平常的条目，1–3 是冲突着的
+    if (0..=3).any(|stage| index.get_path(Path::new(&rel), stage).is_some()) {
+        return true;
+    }
+    target.symlink_metadata().is_err() && index.find_prefix(format!("{rel}/")).is_ok()
 }
 
 /// 监听线程报告的事。
@@ -1473,6 +1497,78 @@ mod tests {
         let mut index = repo.index().unwrap();
         index.clear().unwrap();
         index.write().unwrap();
+        assert_eq!(rx.recv_timeout(LONG), Ok(super::WatchEvent::Changed));
+    }
+
+    #[test]
+    fn writes_under_an_ignored_parent_do_not_wake_a_refresh() {
+        // 一小时 1823 次刷新里 1815 次来自这种目录：`!/A/**/` 不能把 `/A/B-*/` 里面的内容放回来
+        let (_d, root, repo) = real_repo();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "!/A/**/\n/A/B-*/\n").unwrap();
+        std::fs::create_dir_all(root.join("A/B-1/log/debug/case1")).unwrap();
+        let png = root.join("A/B-1/log/debug/case1/1.png");
+        std::fs::write(&png, "x").unwrap();
+        for p in [
+            root.join("A/B-1"),
+            root.join("A/B-1/log/debug"),
+            png.clone(),
+        ] {
+            assert!(!is_relevant(Some(&repo), &root, &p), "{}", p.display());
+        }
+        assert!(is_relevant(Some(&repo), &root, &root.join("A/C/sub/a.txt")));
+        // 整个目录删掉之后，迟到的事件也一样
+        std::fs::remove_dir_all(root.join("A/B-1")).unwrap();
+        assert!(!is_relevant(Some(&repo), &root, &png));
+    }
+
+    #[test]
+    fn a_tracked_file_in_an_ignored_directory_still_wakes_a_refresh() {
+        let (_d, root, repo) = real_repo();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "/out/\n").unwrap();
+        std::fs::create_dir_all(root.join("out/sub")).unwrap();
+        let tracked = root.join("out/sub/kept.txt");
+        std::fs::write(&tracked, "1").unwrap();
+        std::fs::write(root.join("out/sub/noise.txt"), "1").unwrap();
+        // 监听线程先看过一次空的 index，之后别的进程才 `add -f`：缓存要跟着更新
+        assert!(!is_relevant(Some(&repo), &root, &tracked));
+        {
+            let other = git2::Repository::open(&root).unwrap();
+            let mut index = other.index().unwrap();
+            index
+                .add_path(std::path::Path::new("out/sub/kept.txt"))
+                .unwrap();
+            index.write().unwrap();
+        }
+        assert!(is_relevant(Some(&repo), &root, &tracked));
+        assert!(!is_relevant(
+            Some(&repo),
+            &root,
+            &root.join("out/sub/noise.txt")
+        ));
+        // 目录还在：往里写一个日志，Windows 也会报目录本身变了，不能算
+        assert!(!is_relevant(Some(&repo), &root, &root.join("out/sub")));
+        // 整个目录改名挪走时只报目录这一条，里面有被跟踪的文件，要刷新
+        std::fs::rename(root.join("out/sub"), root.join("moved")).unwrap();
+        assert!(is_relevant(Some(&repo), &root, &root.join("out/sub")));
+        assert!(is_relevant(Some(&repo), &root, &tracked));
+    }
+
+    #[test]
+    fn a_busy_ignored_directory_is_not_reported() {
+        let (_d, root, _repo) = real_repo();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "!/A/**/\n/A/B-*/\n").unwrap();
+        let logs = root.join("A/B-1/log/debug/case1");
+        std::fs::create_dir_all(&logs).unwrap();
+        let (_watch, rx) = started(&root);
+        for i in 0..20 {
+            std::fs::write(logs.join(format!("{i}.png")), "x").unwrap();
+        }
+        assert!(rx.recv_timeout(QUIET).is_err(), "忽略目录里的写入报了改动");
+        // 对照：同时监听还活着
+        std::fs::write(root.join("a.txt"), "x").unwrap();
         assert_eq!(rx.recv_timeout(LONG), Ok(super::WatchEvent::Changed));
     }
 

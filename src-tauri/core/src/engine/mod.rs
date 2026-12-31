@@ -19,6 +19,7 @@ pub mod git_read;
 pub mod git_remote;
 pub mod github;
 pub mod graph;
+pub mod ignore;
 pub mod launcher;
 pub mod merge_drivers;
 pub mod operation;
