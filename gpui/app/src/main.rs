@@ -44,6 +44,7 @@ mod settings;
 mod sheet_dialog;
 mod shell;
 mod sidebar;
+mod split_dialog;
 mod svn_flow;
 mod svn_history;
 mod svn_state;
@@ -1099,7 +1100,7 @@ impl JkkWindow {
                     .child("仅本地")
                     .tooltip(|window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(
-                            "仅本地，不交付。注意：交付流程要到 Phase 3 才会读这条标记。",
+                            "一直留在你的分支上，按组提交时不参与",
                         )
                         .build(window, cx)
                     }),

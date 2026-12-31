@@ -16,17 +16,20 @@ use jkk_core::engine::svn_config::{config_path, BASELINE_BRANCH};
 use jkk_core::engine::svn_conflict::{list_conflicts, SvnConflict};
 use jkk_core::engine::svn_follow_mark::{wc_db_stamps, write_mark, WcDbStamp};
 use jkk_core::engine::svn_journal::Journal;
+use jkk_core::engine::svn_restore_local_only::{pending_restores, PendingRestore};
 use jkk_core::engine::svn_sync::{check_sync, SyncStatus, SyncVerdict};
 use jkk_core::engine::svn_sync_in::{stranded_edits, wip_where, RecoveryRead};
 use jkk_core::engine::{git_read, proc, svn_init, svn_journal, svn_lock};
 use jkk_view::graph::standing::OnDisk;
 use jkk_view::svn::auto::Auto;
+use jkk_view::svn::local_only::missing;
 use jkk_view::svn::sheet::Said;
 use jkk_view::svn::{banner, Action, Banner, Facts, Stranded, Sync, Tone};
 
 use crate::group_dialog::GroupDialog;
 use crate::icons::icon;
-use crate::svn_flow::Popup;
+use crate::ops::Op;
+use crate::svn_flow::{Popup, SvnOp};
 use crate::{theme, JkkWindow};
 
 /// 过这么久再看一眼。SVN 最后一次写 wc.db 没有文件事件，正式版也是这个间隔。
@@ -219,6 +222,8 @@ pub struct Checked {
     pub facts: Facts,
     pub known: Option<Arc<Known>>,
     head: Option<String>,
+    /// 磁盘上缺「仅本地」补丁的文件。这次说不准时为 None
+    missing: Option<Vec<PendingRestore>>,
     /// 这次真的重新核对过
     fresh: bool,
 }
@@ -233,6 +238,7 @@ pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
         },
         known,
         head: git_read::resolve(repo, "HEAD").ok().flatten(),
+        missing: None,
         fresh: false,
     };
     // 同步途中的样子不能算数，等它结束再核对
@@ -274,6 +280,10 @@ pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
     }
     if let Sync::Unfinished(journal) = &sync {
         out.facts.stranded = stranded(repo, journal);
+    }
+    // 同步途中引擎一律答「没有」，那不是真的没有
+    if !matches!(sync, Sync::Running(_)) {
+        out.missing = pending_restores(repo).ok();
     }
     out.facts.sync = sync;
     out.facts.status = out.known.as_ref().map(|k| k.status.clone());
@@ -344,6 +354,8 @@ pub struct SvnState {
     pub group: Option<WeakEntity<GroupDialog>>,
     /// 提交有了结局，该关掉它了
     pub group_over: bool,
+    /// 磁盘上缺「仅本地」补丁、现在就能放回的文件
+    pub missing: Vec<PendingRestore>,
     /// 更新留下的 SVN 冲突
     pub conflicts: Vec<SvnConflict>,
     known: Option<Arc<Known>>,
@@ -461,6 +473,9 @@ impl JkkWindow {
         }
         state.facts = checked.facts;
         state.head = checked.head;
+        if let Some(missing) = checked.missing {
+            state.missing = missing;
+        }
         state.known.clone_from(&checked.known);
         state.renew_skip();
         let again = std::mem::take(&mut state.again);
@@ -694,6 +709,31 @@ impl JkkWindow {
                     ),
                 ),
             );
+        }
+        if let Some(said) = missing(&state.missing) {
+            let files: Vec<String> = state.missing.iter().map(|p| p.path.clone()).collect();
+            let (put, leave) = (files.clone(), files);
+            let shown = said.clone();
+            let line = row(true, said.title, said.summary).child(
+                button("svn-missing".into(), "查看详情").on_click(
+                    cx.listener(move |this, _, window, cx| this.show_said(&shown, window, cx)),
+                ),
+            );
+            let line = if self.doing().is_some() {
+                line
+            } else {
+                line.child(button("svn-restore".into(), "放回").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.start(Op::Svn(SvnOp::RestorePatches(put.clone())), cx);
+                    },
+                )))
+                .child(button("svn-leave".into(), "不放回").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.start(Op::Svn(SvnOp::LeavePatches(leave.clone())), cx);
+                    },
+                )))
+            };
+            rows.push(line);
         }
         if let Some(said) = state.stopped.as_ref().filter(|_| state.unfinished()) {
             let shown = said.clone();

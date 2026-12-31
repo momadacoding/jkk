@@ -17,6 +17,9 @@ use crate::{prefs_file, JkkWindow};
 #[path = "svn_group_tests.rs"]
 mod group;
 
+#[path = "svn_local_only_tests.rs"]
+mod local_only;
+
 pub fn auto_follow(on: bool) {
     let settings = AppSettings {
         svn_auto_follow: on,

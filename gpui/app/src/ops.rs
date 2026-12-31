@@ -653,6 +653,19 @@ impl JkkWindow {
         Some(format!("正在{}…", running.op.what()))
     }
 
+    #[cfg(test)]
+    pub fn pretend_running(&mut self, on: bool) {
+        self.running.clear();
+        if let (true, Some(path)) = (on, self.repo_path()) {
+            self.running.push(Running {
+                seq: 0,
+                path,
+                op: Op::Svn(SvnOp::Follow),
+                stopping: false,
+            });
+        }
+    }
+
     /// 这个仓库里正在做的。
     fn running_here(&self) -> impl Iterator<Item = &Running> {
         let path = self.repo_path();
@@ -682,7 +695,7 @@ impl JkkWindow {
     }
 
     /// HEAD 移动之后让图跟过去。正在看工作区的改动时不打断。
-    fn follow_head(&mut self, head: String, key: Option<String>, cx: &mut Context<Self>) {
+    pub fn follow_head(&mut self, head: String, key: Option<String>, cx: &mut Context<Self>) {
         if self.page == Page::Changes {
             return;
         }

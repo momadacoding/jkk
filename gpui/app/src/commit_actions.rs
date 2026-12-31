@@ -17,6 +17,7 @@ use jkk_view::refs::commit_menu::{self, CommitAction};
 use jkk_view::refs::merge_risk::merge_risk;
 use jkk_view::refs::prs::PrIndex;
 use jkk_view::svn::group_commit::parse_group;
+use jkk_view::svn::local_only::ask_mark;
 use jkk_view::worktree::name;
 
 use crate::ask::{self, Prompt};
@@ -250,7 +251,8 @@ impl JkkWindow {
                 let menu = match entry.action {
                     CommitAction::Checkout
                     | CommitAction::SavePatch
-                    | CommitAction::GroupCommit => menu.separator(),
+                    | CommitAction::LocalOnlyOn
+                    | CommitAction::LocalOnlyOff => menu.separator(),
                     _ => menu,
                 };
                 menu.item(
@@ -287,7 +289,7 @@ impl JkkWindow {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
-    fn on_commit(
+    pub fn on_commit(
         &mut self,
         action: CommitAction,
         commit: &CommitNode,
@@ -330,6 +332,20 @@ impl JkkWindow {
                 self.ask_name(prompt, op, window, cx);
             }
             CommitAction::SavePatch => self.save_patch(id, cx),
+            CommitAction::LocalOnlyOn | CommitAction::LocalOnlyOff => {
+                let on = action == CommitAction::LocalOnlyOn;
+                let Some(branch) = self.branch_to_edit(cx) else {
+                    return;
+                };
+                let commit_id = id;
+                let op = Op::Svn(SvnOp::MarkLocalOnly {
+                    branch,
+                    commit: commit_id,
+                    on,
+                });
+                self.ask_first(ask_mark(commit, on), op, window, cx);
+            }
+            CommitAction::LocalOnlySplit => self.ask_split(commit, window, cx),
             CommitAction::GroupCommit => {
                 let group = parse_group(&commit.message).to_string();
                 self.open_group_commit(Some(group), window, cx);
