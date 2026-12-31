@@ -225,7 +225,9 @@ impl Shell {
         let doing = tab.and_then(|t| {
             let view = t.view.as_ref()?.read(cx);
             let writing = || view.local.read(cx).busy().then(|| "正在写入…".to_string());
-            view.doing().or_else(writing)
+            view.doing()
+                .or_else(writing)
+                .or_else(|| view.setting_up(cx))
         });
         let Some(doing) = doing else { return false };
         let name = tab.map_or("", |t| basename(&t.path));

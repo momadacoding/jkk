@@ -41,6 +41,7 @@ mod prepare;
 mod search_bar;
 mod session_file;
 mod settings;
+mod setup;
 mod sheet_dialog;
 mod shell;
 mod sidebar;
@@ -72,6 +73,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
 use jkk_core::engine::auto_fetch::AutoFetchStatus;
+use jkk_core::vcs::{self, RepoKind};
 use jkk_view::commit::detail::workdir_label;
 use jkk_view::graph::keep_scroll::kept_scroll;
 use jkk_view::graph::lane_branch::format_lane_branch;
@@ -150,6 +152,8 @@ enum Load {
     Loading,
     Loaded(Rc<GraphModel>),
     Failed(String),
+    /// SVN 工作副本，还没有交给 git 管
+    Setup(Entity<setup::Setup>),
 }
 
 /// 工具栏下面的一条提示，点「关闭」收起。
@@ -457,6 +461,19 @@ impl JkkWindow {
             cx.notify();
             return;
         };
+        if vcs::detect_repo_kind(&path) == RepoKind::SvnUninitialized {
+            // 不监听：建库途中 .git 一出现就去读图，会把还没看完的结果页换掉
+            self._task = None;
+            self.local
+                .update(cx, |local, cx| local.set_repo(None, window, cx));
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.set_repo(None, window, cx));
+            let owner = cx.weak_entity();
+            let setup = cx.new(|cx| setup::Setup::new(owner, path, window, cx));
+            self.load = Load::Setup(setup);
+            cx.notify();
+            return;
+        }
         self.load = Load::Loading;
         self.local.update(cx, |local, cx| {
             local.set_repo(Some(path.clone()), window, cx);
@@ -621,6 +638,15 @@ impl JkkWindow {
         } else if left {
             self.mark_svn(cx);
         }
+    }
+
+    /// 初始化页正在查或正在建库。
+    pub fn setting_up(&self, cx: &App) -> Option<String> {
+        let Load::Setup(setup) = &self.load else {
+            return None;
+        };
+        let busy = setup.read(cx).busy();
+        busy.then(|| "正在初始化…".to_string())
     }
 
     /// 等了一会儿之后，还能不能弹框。切走了就不弹，在这一页留句话；开着别的框时也不盖上去。
@@ -1261,7 +1287,7 @@ fn centered(message: impl Into<SharedString>, color: u32) -> AnyElement {
         .items_center()
         .justify_center()
         .text_color(rgb(color))
-        .child(message.into())
+        .child(div().max_w(px(720.)).px(px(24.)).child(message.into()))
         .into_any_element()
 }
 
@@ -1275,6 +1301,7 @@ impl Render for JkkWindow {
         let body = match &self.load {
             Load::Loading => centered("正在读取提交历史…", theme::META),
             Load::Failed(msg) => centered(format!("打不开这个仓库：{msg}"), theme::ERROR),
+            Load::Setup(setup) => setup.clone().into_any_element(),
             Load::Loaded(model) => {
                 let state = GraphState {
                     path: self.repo.to_str(),

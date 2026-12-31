@@ -71,6 +71,20 @@ pub struct SvnRepo {
 
 impl SvnRepo {
     pub fn new(name: &str) -> Self {
+        let svn = Self::raw(name);
+        jkk_core::engine::svn_init::init_hybrid(&jkk_core::engine::svn_init::InitRequest {
+            repo_root: svn.wc.path().to_string(),
+            whitelist: vec!["Code/".into()],
+            extensions: vec![".cs".into()],
+        })
+        .unwrap();
+        svn.wc.git(&["config", "user.name", "Test"]);
+        svn.wc.git(&["config", "user.email", "test@test.com"]);
+        svn
+    }
+
+    /// 刚从 SVN 签出来，还没有初始化。
+    pub fn raw(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("jkk-gpui-svn-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         run(&root, "svnadmin", &["create", "repo"]);
@@ -84,16 +98,7 @@ impl SvnRepo {
         run(&wc, "svn", &["commit", "-q", "-m", "r1"]);
         run(&wc, "svn", &["update", "-q"]);
         run(&root, "svn", &["checkout", "-q", &url, "mate"]);
-        let wc = Repo(wc);
-        jkk_core::engine::svn_init::init_hybrid(&jkk_core::engine::svn_init::InitRequest {
-            repo_root: wc.path().to_string(),
-            whitelist: vec!["Code/".into()],
-            extensions: vec![".cs".into()],
-        })
-        .unwrap();
-        wc.git(&["config", "user.name", "Test"]);
-        wc.git(&["config", "user.email", "test@test.com"]);
-        SvnRepo { root, wc }
+        SvnRepo { root, wc: Repo(wc) }
     }
 
     /// 改 `Code/A.cs` 并提交到本地。返回提交号。

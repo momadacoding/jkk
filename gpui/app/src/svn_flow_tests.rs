@@ -20,6 +20,9 @@ mod group;
 #[path = "svn_local_only_tests.rs"]
 mod local_only;
 
+#[path = "setup_tests.rs"]
+mod setup;
+
 pub fn auto_follow(on: bool) {
     let settings = AppSettings {
         svn_auto_follow: on,

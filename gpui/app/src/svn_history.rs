@@ -8,6 +8,7 @@ use jkk_core::engine::graph;
 use jkk_core::engine::svn_basemap::read_base_map;
 use jkk_core::engine::svn_log::{self, LogPage};
 use jkk_core::vcs::RepoKind;
+use jkk_view::changes::commit::FOREIGN_GIT;
 use jkk_view::graph::model::{GraphModel, ROW_HEIGHT};
 
 use crate::{theme, JkkWindow, Load};
@@ -40,7 +41,15 @@ pub struct Read {
 
 /// `page`：手上已有的历史；没有就读缓存。不走网络。
 pub fn read(path: &str, page: Option<Arc<LogPage>>) -> Read {
-    let hybrid = jkk_core::vcs::detect_repo_kind(path) == RepoKind::SvnHybrid;
+    let kind = jkk_core::vcs::detect_repo_kind(path);
+    if kind == RepoKind::SvnSuspicious {
+        return Read {
+            graph: Err(FOREIGN_GIT.to_string()),
+            page: None,
+            hybrid: false,
+        };
+    }
+    let hybrid = kind == RepoKind::SvnHybrid;
     // 读不到（比如工作副本正被别的 SVN 客户端占着）就先不带 SVN 历史画图，下次读图再试
     let cached = || svn_log::read_log(path).ok().map(Arc::new);
     let page = if hybrid { page.or_else(cached) } else { None };
