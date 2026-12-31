@@ -1388,3 +1388,116 @@ pub fn hybrid_whitelist_in_external() -> SvnFixture {
     .expect("fixture：在 external 形态上初始化混合仓库失败");
     SvnFixture { dir }
 }
+
+/// 自己起的 svnserve。丢掉（包括 panic）时停掉它。
+pub struct Serve {
+    child: std::process::Child,
+    conf: PathBuf,
+    /// `svn://127.0.0.1:<端口>`，仓库根
+    pub root: String,
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Serve {
+    /// 在本机起一个 svnserve，匿名可写，读写权限由 `authz` 决定。
+    ///
+    /// PATH 上没有 svnserve 时返回 `None`，用例据此跳过：SlikSvn 不带它，TortoiseSVN 带。
+    #[allow(clippy::print_stderr)] // 跳过要在测试输出里看得见；clippy 只放行 `#[test]` 函数里的打印
+    pub fn start(repo: &Path, authz: &str) -> Option<Self> {
+        let conf = repo.join("conf");
+        std::fs::write(
+            conf.join("svnserve.conf"),
+            "[general]\nanon-access = write\nauthz-db = authz\n",
+        )
+        .unwrap();
+        std::fs::write(conf.join("authz"), authz).unwrap();
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let child = Command::new("svnserve")
+            .args(["-d", "--foreground", "--listen-host", "127.0.0.1"])
+            .args(["--listen-port", &port.to_string(), "-r"])
+            .arg(repo)
+            .spawn();
+        let Ok(child) = child else {
+            eprintln!("PATH 上没有 svnserve，跳过");
+            return None;
+        };
+        let me = Self {
+            child,
+            conf,
+            root: format!("svn://127.0.0.1:{port}"),
+        };
+        let up = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+        });
+        assert!(up, "svnserve 没起来");
+        Some(me)
+    }
+
+    /// 换一份权限设置，下一次连接起生效。
+    pub fn set_authz(&self, authz: &str) {
+        std::fs::write(self.conf.join("authz"), authz).unwrap();
+    }
+}
+
+/// 账号读不了仓库根、只能读写 `/P`：wc1（已初始化的混合仓库）与 wc2（同事）都是 `/P` 的检出。
+/// 内容同 [`hybrid_with_colleague`]。没有 svnserve 时返回 `None`。
+pub fn hybrid_with_forbidden_root() -> Option<(SvnFixture, Serve)> {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    run(&root, "svnadmin", &["create", "repo"]);
+    let local = file_url(&root.join("repo"));
+    run(
+        &root,
+        "svn",
+        &[
+            "mkdir",
+            "-m",
+            "r1",
+            &format!("{local}/P"),
+            "--non-interactive",
+        ],
+    );
+    let serve = Serve::start(&root.join("repo"), "[/]\n* =\n[/P]\n* = rw\n")?;
+    assert!(
+        !try_svn(
+            &root,
+            &["info", "--non-interactive", &format!("{}@HEAD", serve.root)]
+        ),
+        "前提：仓库根读不了"
+    );
+    let url = format!("{}/P", serve.root);
+    run(
+        &root,
+        "svn",
+        &["checkout", &url, "wc1", "--non-interactive"],
+    );
+    let wc = root.join("wc1");
+    std::fs::create_dir_all(wc.join("Code")).unwrap();
+    std::fs::write(wc.join("Code/A.cs"), "a1\n").unwrap();
+    std::fs::write(wc.join("Code/B.cs"), "b1\n").unwrap();
+    run(&wc, "svn", &["add", "Code", "--non-interactive"]);
+    run(&wc, "svn", &["commit", "-m", "r2", "--non-interactive"]);
+    run(&wc, "svn", &["update", "--non-interactive"]);
+    run(
+        &root,
+        "svn",
+        &["checkout", &url, "wc2", "--non-interactive"],
+    );
+    app_lib::engine::svn_init::init_hybrid(&app_lib::engine::svn_init::InitRequest {
+        repo_root: wc.to_string_lossy().to_string(),
+        whitelist: vec!["Code/".to_string()],
+        extensions: vec![".cs".to_string()],
+    })
+    .expect("fixture：初始化混合仓库失败");
+    Some((SvnFixture { dir }, serve))
+}

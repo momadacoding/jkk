@@ -24,15 +24,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// 连不上服务器报 `svn_server_unreachable`。交付侧要的是另一个错误码和文案，
 /// 走 [`server_head_rev_with`]。
 pub fn server_head_rev(repo: &str, units: &[WcIdentity]) -> Result<u64> {
-    server_head_rev_with(repo, units, |raw| {
-        GitError::new(
-            "svn_server_unreachable",
-            format!("问服务器当前 revision 失败了。svn 原话：{raw}"),
-        )
+    server_head_rev_with(repo, units, |why, raw| {
+        GitError::new("svn_server_unreachable", format!("{why}。svn 原话：{raw}"))
     })
 }
 
-/// 同 [`server_head_rev`]，`svn info` 跑不成时用 `on_fail(svn 原话)` 造错误。
+/// 同 [`server_head_rev`]，`svn info` 跑不成时用 `on_fail(原因, svn 原话)` 造错误。原因是半句话、
+/// 不带句号；没有读权限时点出是哪个地址，不说成连不上。
 ///
 /// 逐个单元用它自己的 URL 问，都不行再问 Repository Root：账号常常只有自己那几个目录的读权限，
 /// 问根会被拒（E175013），而 HEAD 是整个仓库的，问哪个 URL 都一样。调用方保证单元同属一个仓库。
@@ -40,7 +38,7 @@ pub fn server_head_rev(repo: &str, units: &[WcIdentity]) -> Result<u64> {
 pub(crate) fn server_head_rev_with(
     repo: &str,
     units: &[WcIdentity],
-    on_fail: impl FnOnce(&str) -> GitError,
+    on_fail: impl FnOnce(&str, &str) -> GitError,
 ) -> Result<u64> {
     fault::hit(fault::Point::ServerHead)?;
     let mut urls: Vec<&str> = Vec::new();
@@ -54,7 +52,7 @@ pub(crate) fn server_head_rev_with(
             urls.push(u);
         }
     }
-    let mut first_err: Option<String> = None;
+    let mut first_err: Option<(&str, String)> = None;
     for url in urls {
         // peg 写法顺带避开 URL 里含 `@` 的歧义
         let target = format!("{url}@HEAD");
@@ -62,15 +60,34 @@ pub(crate) fn server_head_rev_with(
             Ok(xml) => return head_of(&xml),
             Err(e) => {
                 let next = only_this_url(&e.message);
-                first_err.get_or_insert(e.message);
+                first_err.get_or_insert((url, e.message));
                 if !next {
                     break;
                 }
             }
         }
     }
-    let raw = first_err.unwrap_or_else(|| "没有可以问的工作副本".to_string());
-    Err(on_fail(raw.trim()))
+    let (url, raw) = first_err.unwrap_or(("", "没有可以问的工作副本".to_string()));
+    let why = if read_denied(&raw) {
+        format!("账号没有权限读取这个地址：{url}")
+    } else {
+        "问服务器当前 revision 失败了".to_string()
+    };
+    Err(on_fail(&why, raw.trim()))
+}
+
+/// 是不是账号没有读权限。`text` 是 svn 的原话，或者带着原话的一句说明。
+///
+/// http 服务器拒绝时先报一行「连不上」（E170013），下一行才是 E175013，所以要在认「连不上」之前问。
+/// svnserve 只报 E170001（2026-12-31 实测），登录失败也可能带它，那时另有 E215004。
+pub(crate) fn read_denied(text: &str) -> bool {
+    let codes = error_codes(text);
+    let has = |c: &str| codes.iter().any(|x| x == c);
+    has("E175013")
+        || has("E220000")
+        || has("E220001")
+        || has("E220004")
+        || (has("E170001") && !has("E215004"))
 }
 
 fn head_of(xml: &str) -> Result<u64> {
@@ -140,6 +157,26 @@ pub fn confirm_absent(repo: &str, urls_at: &[(String, String)]) -> Result<BTreeM
             "svn_tombstone_no_such_rev",
             format!(
                 "核对删除记录时服务器说 revision 不存在。svn 原话：{}",
+                out.stderr.trim()
+            ),
+        ));
+    }
+    if read_denied(&out.stderr) {
+        // svnserve 的原话里没有地址，问了哪些由这里列出来
+        const SHOWN: usize = 5;
+        let mut asked = targets
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("、");
+        if targets.len() > SHOWN {
+            asked.push_str(&format!(" 等 {} 个", targets.len()));
+        }
+        return Err(GitError::new(
+            "svn_tombstone_check_failed",
+            format!(
+                "账号没有权限读取这个地址（问了几个时是其中至少一个）：{asked}。svn 原话：{}",
                 out.stderr.trim()
             ),
         ));
@@ -389,6 +426,27 @@ mod tests {
         let s = "svn: warning: W170000: URL 'x' non-existent\n\nsvn: E200009: 有些不存在\n";
         assert_eq!(error_codes(s), vec!["W170000", "E200009"]);
         assert!(error_codes("svn: XE1234567: nope").is_empty());
+    }
+
+    #[test]
+    fn a_missing_permission_is_told_apart_from_a_lost_connection() {
+        // http 服务器的现场原话：两种情况第一行都是 E170013
+        let forbidden = "svn: E170013: Unable to connect to a repository at URL 'https://x/svn'\n\
+                         svn: E175013: Access to '/svn' forbidden\n";
+        assert!(read_denied(forbidden));
+        // 外面包了一层说明也认得出
+        assert!(read_denied(&format!("问不到。svn 原话：{forbidden}")));
+        // svnserve（2026-12-31 实测）
+        assert!(read_denied("svn: E170001: Authorization failed\n"));
+        assert!(!read_denied(
+            "svn: E170013: Unable to connect to a repository at URL 'svn://x/P'\n\
+             svn: E730061: No connection could be made\n"
+        ));
+        // 密码不对，不是没有权限
+        assert!(!read_denied(
+            "svn: E170001: Authentication failed\nsvn: E215004: No more credentials\n"
+        ));
+        assert!(!read_denied(""));
     }
 
     #[test]

@@ -88,6 +88,18 @@ fn auth_beats_the_connect_line_it_comes_with() {
 }
 
 #[test]
+fn a_forbidden_address_is_not_blamed_on_the_connection() {
+    // 现场的原话：http 服务器拒绝读取时先报一行 E170013
+    let s = "svn: E170013: Unable to connect to a repository at URL 'https://x/svn'\n\
+             svn: E175013: Access to '/svn' forbidden\n";
+    let k = UpdateFailure::classify(s);
+    assert_eq!(k, UpdateFailure::Forbidden);
+    assert!(k.headline("svn update 失败了").contains("没有权限"));
+    assert!(!k.headline("svn update 失败了").contains("VPN"));
+    assert!(k.steps(false).contains("管理员"), "{}", k.steps(false));
+}
+
+#[test]
 fn network_failures_say_vpn_and_need_no_cleanup_unless_interrupted() {
     let s = "svn: E170013: Unable to connect to a repository at URL 'https://x/svn'\n\
              svn: E731001: No such host is known.\n";

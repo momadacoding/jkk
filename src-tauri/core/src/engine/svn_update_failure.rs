@@ -20,6 +20,8 @@ pub enum UpdateFailure {
     DbBusy,
     /// 上一次 svn 操作没跑完：留下了写锁或没做完的工作队列（E155004 / E155037 / E155009）。
     WcLocked,
+    /// 账号登得上，但没有权限读这个地址。
+    Forbidden,
     /// 连不上服务器。
     Unreachable,
     /// 认不出来：只给 svn 原话，不猜原因。
@@ -36,6 +38,10 @@ impl UpdateFailure {
         let has = |set: &[&str]| codes.iter().any(|c| set.contains(&c.as_str()));
         if has(&["E170001", "E215004"]) {
             return Self::Auth;
+        }
+        // http 服务器拒绝读取：先报一行 E170013「连不上」，下一行才是它
+        if has(&["E175013"]) {
+            return Self::Forbidden;
         }
         // E720005 拒绝访问（实测；只读属性、权限不够也是它，文案两种都说）；
         // E720032 / E720033 共享、锁冲突（Windows 错误 32 / 33 + 720000）
@@ -68,6 +74,7 @@ impl UpdateFailure {
                  （TortoiseSVN 正在做的 Update / Commit、另一个 svn 命令都会锁它）"
             }
             Self::WcLocked => "工作副本还锁着：上一次 svn 操作没跑完",
+            Self::Forbidden => "你的 SVN 账号没有权限读取这个地址（见 svn 原话）",
             Self::Unreachable => "连不上 SVN 服务器（VPN 没连、网络断了，或服务器停了）",
             Self::Other => return None,
         })
@@ -88,6 +95,7 @@ impl UpdateFailure {
             }
             Self::DbBusy => "等别的 SVN 操作结束",
             Self::WcLocked => "确认没有别的 SVN 操作还在跑",
+            Self::Forbidden => "联系 SVN 管理员开通读权限",
             Self::Unreachable => "连上 VPN、确认网络正常",
             Self::Other => "按 svn 的原话把问题处理好",
         }

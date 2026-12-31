@@ -16,7 +16,7 @@ use crate::engine::svn_sync::{check_sync, SyncVerdict};
 use crate::engine::svn_sync_check::{
     check_git_idle, current_branch, list_paths, precheck_include_set, rev_parse, unfinished_error,
 };
-use crate::engine::svn_tombstone::server_head_rev_with;
+use crate::engine::svn_tombstone::{read_denied, server_head_rev_with};
 use crate::engine::svn_util::short;
 use crate::engine::svn_wc::peg_safe;
 use crate::engine::svn_wc::units_cached;
@@ -444,10 +444,15 @@ fn refuse_mixed_baseline(base: &BaseMap) -> Result<()> {
 
 /// 服务器 HEAD revision。与墓碑核对共用 [`server_head_rev_with`]，只是错误码与文案是交付侧的。
 fn remote_head_rev(repo: &str) -> Result<u64> {
-    server_head_rev_with(repo, &units_cached(repo)?, |raw| {
+    server_head_rev_with(repo, &units_cached(repo)?, |why, raw| {
+        let next = if read_denied(raw) {
+            "请联系 SVN 管理员开通读权限后再试一次"
+        } else {
+            "请确认能连上 SVN 服务器后再试一次"
+        };
         GitError::new(
             "sync_out_server_unreachable",
-            format!("问服务器当前 revision 失败了，什么都没有改动。svn 原话：{raw}"),
+            format!("{why}，什么都没有改动。{next}。svn 原话：{raw}"),
         )
     })
 }
