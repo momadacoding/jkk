@@ -37,13 +37,20 @@ pub struct Gate {
     pub note: Option<String>,
 }
 
+/// 不当普通 git 仓库用：照它的内容签出，会拿不知道哪来的版本盖掉 SVN 工作副本。
+pub const FOREIGN_GIT: &str = "这里有 .svn，也有 .git，但没有 jkk 的配置。.git 可能是别的工具建的，也可能是上次初始化中途断了留下的，jkk 不会动它。确认里面没有要留的东西后，把 .git 移走再打开，就能重新初始化";
+
+/// 有 jkk 的配置，却一个提交都没有：建库先写配置，后录基线。
+pub const HALF_SET_UP: &str = "上次初始化没有做完，.git 里还没有任何提交。如果另一个 jkk 正在给它建库，等它做完。不是的话，把 .git 移走再打开，就能重新初始化；有被改名成 .gitignore.jkk-disabled 的，先改回原名";
+
 /// 这个窗口里能不能提交这类仓库。真正提交之前还要再查一次：界面上的可能是旧的。
 pub fn refuse_kind(kind: RepoKind) -> Option<&'static str> {
     match kind {
         RepoKind::Git | RepoKind::SvnHybrid => None,
-        RepoKind::SvnUninitialized | RepoKind::SvnSuspicious => {
-            Some("这个 SVN 工作副本还没有初始化好，不能提交。请到正式版里打开它完成初始化")
+        RepoKind::SvnUninitialized => {
+            Some("这个 SVN 工作副本还没有初始化，不能提交。重新打开它，按提示初始化")
         }
+        RepoKind::SvnSuspicious => Some(FOREIGN_GIT),
     }
 }
 
@@ -321,7 +328,7 @@ mod tests {
                 kind,
                 ..facts("normal", 0, 1)
             };
-            assert!(blocked(svn, false).is_some_and(|b| b.contains("正式版")));
+            assert!(blocked(svn, false).is_some_and(|b| b.contains("初始化")));
         }
     }
 

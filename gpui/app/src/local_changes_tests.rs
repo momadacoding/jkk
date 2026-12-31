@@ -216,7 +216,7 @@ fn an_svn_working_copy_that_is_not_set_up_is_never_committed() {
     // 界面读完状态之后才变成 SVN 工作副本，也要拦住
     std::fs::create_dir(repo.0.join(".svn")).unwrap();
     let e = commit(repo.path(), "x", false).unwrap_err();
-    assert!(e.message.contains("正式版"), "{}", e.message);
+    assert!(e.message.contains("没有 jkk 的配置"), "{}", e.message);
     assert_eq!(repo.read_git(&["rev-list", "--count", "HEAD"]), "1");
 }
 

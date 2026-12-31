@@ -129,6 +129,7 @@ impl JkkWindow {
                 (sidebar.color_at(head), name, note)
             }
             (Load::Failed(_), _) => (None, "打不开".to_string(), String::new()),
+            (Load::Setup(_), _) => (None, "还没有初始化".to_string(), "SVN 工作副本".to_string()),
             _ => (None, "正在读取…".to_string(), String::new()),
         };
         div()

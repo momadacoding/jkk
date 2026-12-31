@@ -282,6 +282,9 @@ impl Shell {
     fn open(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.open(path, || None);
         self.changed(window, cx);
+        if let Some(view) = self.view().cloned() {
+            view.update(cx, |view, cx| view.retry(window, cx));
+        }
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -295,13 +298,31 @@ impl Shell {
         let doing = tab.and_then(|t| {
             let view = t.view.as_ref()?.read(cx);
             let writing = || view.local.read(cx).busy().then(|| "正在写入…".to_string());
-            view.doing().or_else(writing)
+            view.doing()
+                .or_else(writing)
+                .or_else(|| view.setting_up(cx))
         });
         let Some(doing) = doing else { return false };
         let name = tab.map_or("", |t| basename(&t.path));
         self.note = Some(format!("{name} {doing} 等它做完再关"));
         cx.notify();
         true
+    }
+
+    /// 现在能不能退出。正在建库时不能：停在半路，留下的 .git 谁都打不开。
+    pub fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        let tabs = self.tabs.list().iter();
+        let building = tabs.filter(|t| {
+            let view = t.view.as_ref();
+            view.is_some_and(|v| v.read(cx).setting_up(cx).is_some())
+        });
+        let names: Vec<_> = building.map(|t| basename(&t.path)).collect();
+        if names.is_empty() {
+            return true;
+        }
+        self.note = Some(format!("{} 正在初始化，等它做完再退出", names.join("、")));
+        cx.notify();
+        false
     }
 
     /// 中键误点一下就关了，写了一半的说明不能跟着没。

@@ -45,6 +45,7 @@ mod prepare;
 mod search_bar;
 mod session_file;
 mod settings;
+mod setup;
 mod sheet_dialog;
 mod shell;
 mod sidebar;
@@ -157,6 +158,8 @@ enum Load {
     Loading,
     Loaded(Rc<GraphModel>),
     Failed(String),
+    /// SVN 工作副本，还没有交给 git 管
+    Setup(Entity<setup::Setup>),
 }
 
 /// 工具栏下面的一条提示，点「关闭」收起。
@@ -482,7 +485,7 @@ impl JkkWindow {
         let changes = Changes::watch(&path);
         self.nudge = Some(changes.nudge());
         // 一个仓库一条任务，从头管到尾：换仓库时它连同监听一起丢弃，旧仓库的结果不会再送到
-        self._task = Some(cx.spawn(async move |this, cx| {
+        self._task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 let graph_path = path.clone();
                 let Ok(page) = this.update(cx, |this, _| this.svn.page.clone()) else {
@@ -493,7 +496,9 @@ impl JkkWindow {
                     .background_executor()
                     .spawn(async move { svn_history::read(&graph_path, page) })
                     .await;
-                let shown = this.update(cx, |this, cx| this.took_reading(read, cx));
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.took_reading(read, window, cx);
+                });
                 if shown.is_err() {
                     return;
                 }
@@ -527,6 +532,31 @@ impl JkkWindow {
             }
         }));
         cx.notify();
+    }
+
+    /// 没初始化的 SVN 工作副本：换成初始化页。
+    fn show_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.repo_path() else { return };
+        // 不再监听：建库途中 .git 一出现就去读图，会把还没看完的结果页换掉
+        self._task = None;
+        self.nudge = None;
+        self._auto_fetch = None;
+        self.watch_problem = None;
+        self.local
+            .update(cx, |local, cx| local.set_repo(None, window, cx));
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_repo(None, window, cx));
+        let owner = cx.weak_entity();
+        let setup = cx.new(|cx| setup::Setup::new(owner, path, window, cx));
+        self.load = Load::Setup(setup);
+        cx.notify();
+    }
+
+    /// 又打开了一次：上次没打开的再试，可能已经处理好了。
+    pub fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.load, Load::Failed(_)) {
+            self.start_load(self.repo.clone(), window, cx);
+        }
     }
 
     /// 换上刚读回来的图，用户正在看的东西尽量不动。
@@ -632,6 +662,15 @@ impl JkkWindow {
         } else if left {
             self.mark_svn(cx);
         }
+    }
+
+    /// 初始化页正在查或正在建库。
+    pub fn setting_up(&self, cx: &App) -> Option<String> {
+        let Load::Setup(setup) = &self.load else {
+            return None;
+        };
+        let busy = setup.read(cx).busy();
+        busy.then(|| "正在初始化…".to_string())
     }
 
     /// 等了一会儿之后，还能不能弹框。切走了就不弹，在这一页留句话；开着别的框时也不盖上去。
@@ -1273,7 +1312,7 @@ fn centered(message: impl Into<SharedString>, color: u32) -> AnyElement {
         .items_center()
         .justify_center()
         .text_color(rgb(color))
-        .child(message.into())
+        .child(div().max_w(px(720.)).px(px(24.)).child(message.into()))
         .into_any_element()
 }
 
@@ -1287,6 +1326,7 @@ impl Render for JkkWindow {
         let body = match &self.load {
             Load::Loading => centered("正在读取提交历史…", theme::META),
             Load::Failed(msg) => centered(format!("打不开这个仓库：{msg}"), theme::ERROR),
+            Load::Setup(setup) => setup.clone().into_any_element(),
             Load::Loaded(model) => {
                 let state = GraphState {
                     path: self.repo.to_str(),
