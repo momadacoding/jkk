@@ -42,6 +42,7 @@ import {
 
 import { toErrorCode, toErrorMessage } from '../engine/errors'
 import { createLatestGate } from '@/engine/latestGate'
+import { createRefreshPacer } from '@/engine/refreshPacer'
 import { createSingleFlight } from '@/engine/singleFlight'
 import { createSvnCheckQueue } from '@/engine/svnCheckQueue'
 import type { LocalOnlyEditOutcome } from '@/engine/localOnlyEdit'
@@ -1951,6 +1952,28 @@ export function useRepoEffects(
     refreshDiff(state.path, diffScope, 0).catch(reportError)
   }, [state.selectedId, state.path, diffScope, diffOptions, active])
 
+  // 放 ref、按仓库路径清：下面的监听会因为 `vcs` 变了重新注册，等着的那次刷新不能跟着丢
+  const pacer = useRef(createRefreshPacer()).current
+  useEffect(() => () => pacer.clear(), [state.path])
+
+  // 后端跑完一次用户点的同步，紧接着会补发 `repo-changed`：那一次刷新不等间隔
+  useEffect(() => {
+    if (!state.path) return
+    const path = state.path
+    let unlisten: (() => void) | undefined
+    let disposed = false
+    listen<string>('repo-settled', (event) => {
+      if (samePath(event.payload, path)) pacer.release()
+    }).then((fn) => {
+      if (disposed) fn()
+      else unlisten = fn
+    })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [state.path])
+
   useEffect(() => {
     if (!state.path) return
     let unlisten: (() => void) | undefined
@@ -1977,16 +2000,19 @@ export function useRepoEffects(
         })
         .catch(ignore)
       void refreshGraph(path).catch(ignore)
-      void refreshStatus(path).catch(ignore)
+      // 扫工作区的两项按上一轮的耗时隔开（`createRefreshPacer`）。其余几项只读 refs / 元数据，照常立刻读
+      pacer.request('status', () => refreshStatus(path))
       void refreshWorktrees(path).catch(ignore)
       // 外部 push/fetch 会改变领先落后数，命令行 stash 也要反映到面板上
       void refreshUpstream(path).catch(ignore)
       void refreshStashes(path).catch(ignore)
       void refreshMergeDrivers(path).catch(ignore)
-      // 按事件到达时当前视图要的那份读，不按注册时的 diffScope：Stage 之后选中的文件
+      // 按开读那一刻当前视图要的那份读，不按注册时的 diffScope：Stage 之后选中的文件
       // 可能已经换了区，旧区那一份读回来只会被丢掉
-      const scope = refreshers.wantedDiffScope.current
-      if (scope) void refreshDiff(path, scope).catch(ignore)
+      pacer.request('diff', async () => {
+        const scope = refreshers.wantedDiffScope.current
+        if (scope) await refreshDiff(path, scope)
+      })
       // §6.6.3 的**分层**：高频通道上只跑第一档（比 wc.db 戳，戳没变时后端只有几次 `stat`），
       // 变了才跑第二档。
       //

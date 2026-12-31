@@ -367,6 +367,8 @@ fn with_watch_suspended<T>(
             }
         });
     }
+    // 用户点的操作做完了：前端对文件事件限了频（`refreshPacer`），先叫它这一次不等
+    let _ = handle.emit("repo-settled", path);
     let _ = handle.emit("repo-changed", path);
     r
 }
