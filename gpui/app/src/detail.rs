@@ -597,6 +597,11 @@ impl DetailView {
             }
         };
         let full = SharedString::from(full);
+        let what = if self.svn.is_some() {
+            " revision 号"
+        } else {
+            "提交号"
+        };
         let date = match &self.svn {
             Some(svn) => text::svn_date_text(commit, svn, &self.tz),
             None => text::commit_date_text(commit, &self.tz),
@@ -658,7 +663,7 @@ impl DetailView {
                     .child(text::short_hash(&commit.id))
                     .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                     .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                        crate::copied::copy(what, id.clone(), cx);
                     }),
             )
             .when_some(self.branch.clone(), |d, branch| {
@@ -918,7 +923,7 @@ impl DetailView {
                 let _ = send.update(cx, |_, cx| cx.emit(DetailEvent::File(ask)));
             });
             menu.item(PopupMenuItem::new("复制路径").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                crate::copied::copy("路径", copied.clone(), cx);
             }))
         }
     }

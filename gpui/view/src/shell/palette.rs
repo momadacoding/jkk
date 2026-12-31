@@ -1,7 +1,7 @@
 //! 命令窗口（Ctrl+P）：条目从哪来、怎么匹配、怎么排。移植自 `src/engine/commandPalette.ts` 与
 //! `paletteEntries.ts`（测试对应 `tests/vitest/` 下同名的两个）。
 //!
-//! SVN 的条目没有移植：GPUI 版还没有这些功能。
+//! SVN 只有「更新」和「按组提交」；体检、钩子、扩展名等搬过来时再加。
 
 use std::collections::HashMap;
 
@@ -57,6 +57,8 @@ pub enum Act {
     Changes,
     Search,
     NewBranch,
+    SvnUpdate,
+    SvnGroupCommit,
     /// 先选一个文件，再看它的历史或 Blame
     PickFile(Tab),
     File(Tab, String),
@@ -147,6 +149,8 @@ pub struct Scope<'a> {
     pub caps: Capabilities,
     /// 有同步操作在跑
     pub busy: bool,
+    /// SVN 混合仓库才有：现在能不能更新
+    pub svn: Option<bool>,
     /// 还没有提交
     pub unborn: bool,
     pub commands: &'a [CustomCommand],
@@ -183,6 +187,21 @@ pub fn scope_entries(s: &Scope) -> Vec<Entry> {
             let id = format!("worktree:{}", w.path);
             Entry::new(id, Group::Worktree, basename(&w.path), act).detail(w.branch.clone())
         }));
+    }
+    if let Some(ready) = s.svn {
+        for (id, label, keywords, act) in [
+            ("svn-update", "SVN 更新", "svn update", Act::SvnUpdate),
+            (
+                "svn-group",
+                "按组提交到 SVN…",
+                "svn group commit",
+                Act::SvnGroupCommit,
+            ),
+        ] {
+            let mut e = Entry::command(id, label, keywords, act);
+            e.blocked = (!ready).then_some("正在执行别的操作，或上一次 SVN 操作还没收尾");
+            out.push(e);
+        }
     }
     for action in visible(&s.caps) {
         for ctrl in [false, true] {
@@ -482,6 +501,10 @@ mod tests {
     }
 
     fn entries(caps: Capabilities, busy: bool) -> Vec<Entry> {
+        entries_with(caps, busy, None)
+    }
+
+    fn entries_with(caps: Capabilities, busy: bool, svn: Option<bool>) -> Vec<Entry> {
         let refs = [
             pointer("refs/heads/main", "c1", "branch"),
             pointer("refs/heads/feat/x", "c1", "branch"),
@@ -507,6 +530,7 @@ mod tests {
             path: &trees[0].path,
             caps,
             busy,
+            svn,
             unborn: false,
             commands: &[command.clone(), command],
         })
@@ -542,6 +566,19 @@ mod tests {
                 e.id
             );
         }
+    }
+
+    #[test]
+    fn svn_entries_are_only_for_svn_repos_and_wait_their_turn() {
+        let svn = |svn| {
+            let list = entries_with(Capabilities::all(), false, svn);
+            let list = list.into_iter();
+            let list = list.filter(|e| matches!(e.act, Act::SvnUpdate | Act::SvnGroupCommit));
+            list.map(|e| e.blocked.is_some()).collect::<Vec<_>>()
+        };
+        assert!(svn(None).is_empty());
+        assert_eq!(svn(Some(true)), [false, false]);
+        assert_eq!(svn(Some(false)), [true, true]);
     }
 
     #[test]
@@ -590,6 +627,7 @@ mod tests {
                 path: "repo",
                 caps: Capabilities::all(),
                 busy: false,
+                svn: None,
                 unborn,
                 commands: &[],
             });

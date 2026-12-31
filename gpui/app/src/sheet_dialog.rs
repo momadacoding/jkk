@@ -129,9 +129,7 @@ pub fn open(
         let copy = copy.clone();
         let copy = KitButton::new("sheet-copy")
             .label("复制")
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-            });
+            .on_click(move |_, _, cx| crate::copied::copy("全部内容", copy.clone(), cx));
         let close = KitButton::new("sheet-close").label(close);
         let close = if buttons.is_empty() {
             close.primary()

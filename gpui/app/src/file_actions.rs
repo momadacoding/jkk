@@ -381,6 +381,11 @@ fn fill_menu(
         });
     });
     menu.item(PopupMenuItem::new(copy).on_click(move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(copied.join("\n")));
+        let what = if copied.len() > 1 {
+            format!(" {} 个路径", copied.len())
+        } else {
+            "路径".to_string()
+        };
+        crate::copied::copy(&what, copied.join("\n"), cx);
     }))
 }

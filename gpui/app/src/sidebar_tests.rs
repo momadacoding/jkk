@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言
 
 // 不用 `super::*`：它带进来的 gpui `test` 宏会让 `#[test]` 展开失败
-use super::{double_click, menu_items, read, Action, SidebarEvent};
+use super::{double_click, menu_items, quick, read, Action, SidebarEvent};
 use crate::checkout::Target;
 use crate::ops::Op;
 use crate::test_repo::Repo;
@@ -148,4 +148,33 @@ fn a_stash_menu_carries_that_very_stash() {
         &items[2].action,
         Action::Do(Op::StashDrop(s)) if s.hash == hash && s.message.ends_with(": 改到一半")
     ));
+}
+
+#[test]
+fn the_buttons_on_a_row_leave_out_what_cannot_be_done() {
+    let repo = Repo::new("side-quick");
+    repo.write("a.txt", b"1\n");
+    repo.commit();
+    repo.git(&["branch", "-M", "main"]);
+    let wt = repo.0.join("wt");
+    repo.git(&["worktree", "add", "-q", "-b", "x", wt.to_str().unwrap()]);
+    repo.write("a.txt", b"2\n");
+    repo.git(&["stash", "push", "-q", "-m", "改到一半"]);
+    let rows = all_rows(&repo);
+    let labels = |row: &Row| {
+        let items = menu_items(row);
+        let picked = quick(row, &items).into_iter();
+        picked.map(|(_, _, i)| i.label.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(labels(row(&rows, "wt")), ["在标签页打开", "删除…"]);
+    assert_eq!(
+        labels(row(&rows, "改到一半")),
+        ["取回，保留这条", "删除（可撤销）"]
+    );
+    // 正开着的主工作区：打不开第二次，也删不掉
+    let here = rows
+        .iter()
+        .find(|r| matches!(r.kind, RowKind::Worktree { current: true, .. }));
+    assert!(labels(here.unwrap()).is_empty());
+    assert!(labels(row(&rows, "main")).is_empty());
 }

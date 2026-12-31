@@ -81,6 +81,7 @@ impl JkkWindow {
             self.fetch_missing(cx);
         }
         self.svn_changed(read.hybrid, cx);
+        self.check_drivers(cx);
     }
 
     /// 基线走到了还没拉过的 revision（在别处更新或交付过）：拉一次。

@@ -247,7 +247,7 @@ impl Browser {
                 let _ = this.update(cx, |_, cx| cx.emit(ask));
             });
             menu.item(PopupMenuItem::new("复制路径").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                crate::copied::copy("路径", copied.clone(), cx);
             }))
         })
         .into_any_element()

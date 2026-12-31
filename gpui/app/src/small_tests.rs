@@ -1,0 +1,149 @@
+//! 几处小地方：复制的反馈、没看过的标签页、merge driver 的横幅、命令窗口里的 SVN。
+
+use std::time::Duration;
+
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::TestAppContext;
+use jkk_view::changes::selection::Section;
+use jkk_view::shell::palette::{Act, Entry};
+
+use super::{current, repo, window, Config};
+use crate::copied;
+use crate::test_repo::{Repo, SvnRepo};
+
+/// `b` 的当前分支跟踪一个本地「远程」，远程上多一个提交，`b` 还不知道。
+fn behind(name: &str) -> (Repo, Repo) {
+    let (origin, b) = (repo(&format!("{name}-origin")), repo(name));
+    b.git(&["branch", "-M", "main"]);
+    origin.git(&["branch", "-M", "main"]);
+    b.git(&["remote", "add", "origin", origin.path()]);
+    b.git(&["fetch", "-q", "origin"]);
+    b.git(&["reset", "-q", "--hard", "origin/main"]);
+    b.git(&["branch", "-q", "--set-upstream-to=origin/main"]);
+    origin.write("a.txt", b"2\n");
+    origin.commit();
+    // 刚才那次 fetch 不算数，不然要等满一个间隔
+    let _ = std::fs::remove_file(b.0.join(".git/FETCH_HEAD"));
+    (origin, b)
+}
+
+#[gpui_kit::test]
+fn a_tab_never_looked_at_is_fetched_and_shows_how_far_behind(cx: &mut TestAppContext) {
+    let a = repo("unseen-a");
+    let (_origin, b) = behind("unseen-b");
+    let _config = Config::opened("unseen", &[&a, &b]);
+    let (shell, cx) = window(cx);
+    let known = |cx: &gpui_kit::VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let found = s.unseen.get(b.path())?.upstream.as_ref()?;
+            Some((found.branch.clone(), found.behind))
+        })
+    };
+    // 一打开不连远程
+    assert_eq!(known(cx), None);
+    cx.executor().advance_clock(Duration::from_secs(61));
+    cx.run_until_parked();
+    assert_eq!(known(cx), Some(("main".to_string(), 1)));
+    // 问的时候关掉的不留下
+    shell.update(cx, |s, cx| {
+        let nothing = crate::unseen::Unseen {
+            upstream: None,
+            fetched: None,
+        };
+        s.took_unseen("/closed".to_string(), nothing, cx);
+    });
+    assert!(shell.read_with(cx, |s, _| !s.unseen.contains_key("/closed")));
+    // 还是没读整个仓库
+    let unread = shell.read_with(cx, |s, _| s.tabs.list()[1].view.is_none());
+    assert!(unread);
+}
+
+#[gpui_kit::test]
+fn copying_says_so_for_a_moment(cx: &mut TestAppContext) {
+    let _config = Config::new("copied");
+    let (_shell, cx) = window(cx);
+    let said = |cx: &mut gpui_kit::VisualTestContext| cx.update(|_, cx| copied::said(cx));
+    let wait = |ms, cx: &mut gpui_kit::VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    cx.update(|_, cx| copied::copy("路径", "a.txt\nb.txt".to_string(), cx));
+    assert_eq!(said(cx).as_deref(), Some("已复制路径 a.txt"));
+    let text = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(text.as_deref(), Some("a.txt\nb.txt"));
+    // 紧接着又复制一次：上一次的计时不能把它收掉
+    wait(1000, cx);
+    cx.update(|_, cx| copied::copy("分支名", "main".to_string(), cx));
+    wait(1000, cx);
+    assert_eq!(said(cx).as_deref(), Some("已复制分支名 main"));
+    wait(1000, cx);
+    assert_eq!(said(cx), None);
+}
+
+#[gpui_kit::test]
+fn a_missing_merge_driver_is_said_on_top_until_it_is_set_up(cx: &mut TestAppContext) {
+    let a = Repo::new("driver");
+    a.write(".gitattributes", b"*.unity merge=jkk-test-yaml\n");
+    a.write("main.unity", b"1\n");
+    a.commit();
+    let _config = Config::opened("driver", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let titles = |cx: &gpui_kit::VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            let notes = v.drivers.notes.iter();
+            notes.map(|n| n.title.clone()).collect::<Vec<_>>()
+        })
+    };
+    let said = titles(cx);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("jkk-test-yaml"));
+    // 展开之后能复制示例
+    cx.update(|window, cx| window.click("driver-more", cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.click(("driver-copy", 0_usize), cx));
+    let text = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert!(text.is_some_and(|t| t.contains("[merge \"jkk-test-yaml\"]")));
+
+    a.git(&["config", "merge.jkk-test-yaml.driver", "true"]);
+    view.update(cx, |v, cx| v.check_drivers(cx));
+    cx.run_until_parked();
+    assert!(titles(cx).is_empty());
+}
+
+/// 在这里暂存不会引出一次重读图，横幅也要跟上。
+#[gpui_kit::test]
+fn staging_the_first_file_that_needs_the_driver_brings_the_warning(cx: &mut TestAppContext) {
+    let a = Repo::new("driver-stage");
+    a.write(".gitattributes", b"*.unity merge=jkk-test-yaml\n");
+    a.commit();
+    a.write("main.unity", b"1\n");
+    let _config = Config::opened("driver-stage", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let count = |cx: &gpui_kit::VisualTestContext| view.read_with(cx, |v, _| v.drivers.notes.len());
+    assert_eq!(count(cx), 0);
+    let local = view.read_with(cx, |v, _| v.local.clone());
+    let paths = vec!["main.unity".to_string()];
+    local.update_in(cx, |l, window, cx| {
+        l.act(Section::Unstaged, paths, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(count(cx), 1);
+}
+
+#[gpui_kit::test]
+fn the_palette_offers_svn_only_in_an_svn_repo(cx: &mut TestAppContext) {
+    let (svn, git) = (SvnRepo::new("palette-svn"), repo("palette-git"));
+    let _config = Config::opened("palette-svn", &[&svn.wc, &git]);
+    let (shell, cx) = window(cx);
+    let svn_entries = |cx: &gpui_kit::VisualTestContext| {
+        let list: Vec<Entry> = current(&shell, cx).read_with(cx, |v, cx| v.palette_entries(cx));
+        let list = list.into_iter().filter(|e| e.act == Act::SvnUpdate);
+        list.map(|e| e.blocked).collect::<Vec<_>>()
+    };
+    assert_eq!(svn_entries(cx), [None]);
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    assert!(svn_entries(cx).is_empty());
+}

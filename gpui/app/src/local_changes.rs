@@ -495,7 +495,7 @@ impl LocalChanges {
     }
 
     /// 双击和区头按钮的唯一出口：Unstaged 里的暂存，Staged 里的取消暂存。
-    fn act(
+    pub fn act(
         &mut self,
         section: Section,
         paths: Vec<String>,

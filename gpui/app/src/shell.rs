@@ -9,15 +9,18 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use jiff::tz::TimeZone;
 use jkk_core::engine::path::normalize;
 use jkk_core::engine::session::RecentRepo;
 use jkk_view::changes::commit::Draft;
+use jkk_view::remote::auto_fetch::tab_tooltip;
 use jkk_view::shell::palette::{app_entries, basename, repo_entries, touch, Act};
 use jkk_view::shell::tabs::Tabs;
 
 use crate::ask::OpenMenu;
 use crate::checkout::Target;
 use crate::commands::Commands;
+use crate::copied::{self, Copied};
 use crate::diff_pane::PrefsStore;
 use crate::icons::icon;
 use crate::ops::Op;
@@ -25,6 +28,7 @@ use crate::pages::Page;
 use crate::palette::{Palette, PaletteEvent};
 use crate::sidebar::Ask;
 use crate::single_instance::Handover;
+use crate::unseen::Unseen;
 use crate::{desktop, session_file, settings, startup, theme, JkkWindow, RepoEvent};
 
 pub struct Shell {
@@ -49,6 +53,10 @@ pub struct Shell {
     /// 关不掉标签页时说原因
     note: Option<String>,
     menu: OpenMenu,
+    /// 还没看过的标签页，按路径
+    unseen: HashMap<String, Unseen>,
+    tz: TimeZone,
+    _unseen: Option<Task<()>>,
     _keys: Subscription,
     _focus: Subscription,
 }
@@ -84,6 +92,10 @@ impl Shell {
             restoring: true,
             note: None,
             menu: OpenMenu::default(),
+            unseen: HashMap::new(),
+            tz: TimeZone::try_system().unwrap_or(TimeZone::UTC),
+            // 测帧率时不要有别的动静
+            _unseen: (!cfg!(feature = "scroll-bench")).then(|| Self::watch_unseen(cx)),
             _keys: keys,
             _focus: cx.observe_window_activation(window, |_, window, cx| {
                 if !window.is_window_active() {
@@ -91,6 +103,7 @@ impl Shell {
                 }
             }),
         };
+        cx.observe_global::<Copied>(|_, cx| cx.notify()).detach();
         let asked = repo.map(|p| p.to_string_lossy().into_owned());
         if cfg!(feature = "scroll-bench") {
             // 测帧率时只开要测的那个
@@ -140,6 +153,26 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    pub fn unseen_paths(&self) -> Vec<String> {
+        let tabs = self.tabs.list().iter().filter(|t| t.view.is_none());
+        tabs.map(|t| t.path.clone()).collect()
+    }
+
+    pub fn unknown(&self, paths: &[String]) -> Vec<String> {
+        let new = paths.iter().filter(|p| !self.unseen.contains_key(*p));
+        new.cloned().collect()
+    }
+
+    /// 问的时候可能已经切过去看了，或者关掉了：那就不要了。
+    pub fn took_unseen(&mut self, path: String, found: Unseen, cx: &mut Context<Self>) {
+        let wanted = self.unseen_paths();
+        self.unseen.retain(|p, _| wanted.contains(p));
+        if wanted.contains(&path) {
+            self.unseen.insert(path, found);
+            cx.notify();
+        }
     }
 
     fn view(&self) -> Option<&Entity<JkkWindow>> {
@@ -446,6 +479,8 @@ impl Shell {
             Act::Commits => view.go_to(Page::Commits, cx),
             Act::Changes => view.go_to(Page::Changes, cx),
             Act::Search => view.focus_search(window, cx),
+            Act::SvnUpdate => view.update_from_svn(window, cx),
+            Act::SvnGroupCommit => view.open_group_commit(None, window, cx),
             Act::NewBranch => view.ask(&Ask::NewBranch(None), window, cx),
             Act::File(tab, path) => view.open_file(tab, &path, cx),
             // 前三个上面处理过，选文件在命令窗口里自己接着做
@@ -457,9 +492,25 @@ impl Shell {
         let tab = self.tabs.list().get(ix)?;
         let on = ix == self.tabs.active_index();
         let view = tab.view.as_ref().map(|v| v.read(cx));
-        let behind = view.map_or(0, |v| v.sidebar.read(cx).ahead_behind().1);
+        // 看过的问它自己，没看过的看后台问来的
+        let unseen = self.unseen.get(&tab.path).filter(|_| view.is_none());
+        let branch = match view {
+            Some(v) => {
+                let sidebar = v.sidebar.read(cx);
+                sidebar.head().map(|name| (name, sidebar.ahead_behind().1))
+            }
+            None => unseen
+                .and_then(|u| u.upstream.as_ref())
+                .map(|u| (u.branch.clone(), u.behind)),
+        };
+        let fetched = match view {
+            Some(v) => v.auto_fetch.as_ref(),
+            None => unseen.and_then(|u| u.fetched.as_ref()),
+        };
+        let branch = branch.as_ref().map(|(name, n)| (name.as_str(), *n));
+        let behind = branch.map_or(0, |(_, n)| n);
         let halfway = view.is_some_and(|v| v.halfway(cx));
-        let tip = SharedString::from(tab.path.clone());
+        let tip = SharedString::from(tab_tooltip(&tab.path, branch, fetched, &self.tz));
         let this = cx.weak_entity();
         let el = div()
             .id(SharedString::from(format!("tab {}", tab.path)))
@@ -778,6 +829,7 @@ impl Render for Shell {
             .children(note)
             .child(body)
             .children(self.palette.clone())
+            .children(copied::toast(cx))
     }
 }
 

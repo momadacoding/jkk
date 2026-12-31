@@ -18,9 +18,9 @@ use crate::text::short_hash;
 use crate::{prefs_file, theme, JkkWindow, Load, Notice};
 
 /// 多久问一次要不要自动 Fetch。到没到期由引擎判断。
-const TICK: Duration = Duration::from_secs(60);
+pub const TICK: Duration = Duration::from_secs(60);
 /// 引擎说别的仓库正在自动 Fetch 时，多久再问。
-const BUSY_RETRY: Duration = Duration::from_secs(5);
+pub const BUSY_RETRY: Duration = Duration::from_secs(5);
 
 /// 顶栏按钮共同的样子。颜色各自定。
 fn button(id: &'static str) -> Stateful<Div> {
@@ -249,16 +249,22 @@ impl JkkWindow {
             .collect()
     }
 
-    /// 只有 SVN 混合仓库才有。
-    fn svn_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(ready) = self.svn_state.can_update() else {
-            return Vec::new();
-        };
-        let off = !ready
-            || self.checking
+    /// 现在能不能更新、按组提交。不是 SVN 混合仓库时为 None。
+    pub fn svn_ready(&self, cx: &App) -> Option<bool> {
+        let ready = self.svn_state.can_update()?;
+        let busy = self.checking
             || self.syncing().is_some()
             || self.on_svn_now()
             || self.local.read(cx).busy();
+        Some(ready && !busy)
+    }
+
+    /// 只有 SVN 混合仓库才有。
+    fn svn_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(ready) = self.svn_ready(cx) else {
+            return Vec::new();
+        };
+        let off = !ready;
         type Click = fn(&mut JkkWindow, &mut Window, &mut Context<JkkWindow>);
         let update: Click = |this, window, cx| this.update_from_svn(window, cx);
         let group: Click = |this, window, cx| this.open_group_commit(None, window, cx);
