@@ -217,10 +217,8 @@ fn a_stopped_flow_says_which_one_and_where_the_changes_are() {
         let b = unfinished_banner(stopped(flow, phase));
         assert!(b.title.contains(title), "{flow:?}: {}", b.title);
         assert!(b.detail.contains(detail), "{flow:?}: {}", b.detail);
-        // 按组提交还没搬过来，其余的在这里就能收尾
-        let here = flow != Flow::GroupCommit;
-        assert_eq!(b.actions.iter().any(|(a, _)| *a == Action::Continue), here);
-        assert_eq!(b.todo.contains("正式版"), !here);
+        assert!(b.actions.iter().any(|(a, _)| *a == Action::Continue));
+        assert!(!b.todo.contains("正式版"));
     }
     // 退回途中不能说「基线已经更新」
     let mut j = stopped(Flow::SyncIn, Phase::ApplyingStash);

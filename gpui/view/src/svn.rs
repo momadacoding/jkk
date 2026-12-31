@@ -1,12 +1,13 @@
 //! SVN 混合仓库的状态：顶部横幅说什么、提交前要不要提醒。
 //! 移植自 `src/engine/svnSync.ts`、`svnJournal.ts`、`svnCommitGuard.ts`、`syncRecovery.ts`，
-//! 每条规则的来历写在那边。交付、按组提交、重建基线还没搬过来，那几种情况让用户到正式版里处理。
+//! 每条规则的来历写在那边。没收尾的交付、重建基线让用户到正式版里处理。
 
 pub mod auto;
 pub mod conflicts;
 #[cfg(test)]
 mod flow_tests;
 pub mod follow;
+pub mod group_commit;
 pub mod sheet;
 pub mod update;
 
@@ -208,12 +209,12 @@ fn unfinished(j: &Journal) -> Banner {
             "跟进发布到一半就中断了。磁盘上的文件一个都没动，暂存区的旧内容也钉着，找得回来。基线和分支可能只移动了一部分，所以暂存区可能暂时不可用，或者看起来不对。在收尾之前请不要手工删 index.lock 或移动分支指针。".to_string()
         }),
         Flow::GroupCommit => match j.phase {
-            Phase::GroupWriting => Some("正在把这一组的内容写到磁盘上，还没提交到 SVN。别的组的改动都在分支上，丢不了。".to_string()),
-            Phase::GroupCommitting => Some("提交已经发出，但不知道有没有到服务器。".to_string()),
-            Phase::GroupRestoring => Some("提交已经到了 SVN，或者还没查清有没有到；别的组的改动还没全部写回磁盘。".to_string()),
+            Phase::GroupWriting => Some("正在把这一组的内容写到磁盘上，还没提交到 SVN。别的组的改动都在分支上，丢不了；点「恢复」把磁盘写回原样。".to_string()),
+            Phase::GroupCommitting => Some("提交已经发出，但不知道有没有到服务器。点「恢复」会去服务器上查：交上去了就补完收尾，没交上去就把磁盘写回原样。".to_string()),
+            Phase::GroupRestoring => Some("提交已经到了 SVN，或者还没查清有没有到；别的组的改动还没全部写回磁盘。点「恢复」会先查清，再把它们写回去。".to_string()),
             _ => None,
         }
-        .map(|d| format!("{d}收尾之前请不要改这些文件，也不要用 TortoiseSVN 提交或更新它们：磁盘上可能正是只有这一组改动的版本。")),
+        .map(|d| format!("{d}恢复之前请不要改这些文件，也不要用 TortoiseSVN 提交或更新它们：磁盘上可能正是只有这一组改动的版本。")),
     };
     let what = match j.flow {
         Flow::SyncIn | Flow::SyncOut => "更新",
@@ -242,7 +243,9 @@ fn unfinished(j: &Journal) -> Banner {
             }
             b
         }
-        _ => Banner::new(Tone::Danger, title, FINISH, detail),
+        Flow::GroupCommit => Banner::new(Tone::Danger, title, "点「恢复」，先别动这些文件", detail)
+            .with(Action::Continue, "恢复"),
+        Flow::SyncOut => Banner::new(Tone::Danger, title, FINISH, detail),
     }
 }
 

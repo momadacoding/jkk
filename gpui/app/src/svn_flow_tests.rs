@@ -14,6 +14,9 @@ use crate::svn_flow::SvnOp;
 use crate::test_repo::SvnRepo;
 use crate::{prefs_file, JkkWindow};
 
+#[path = "svn_group_tests.rs"]
+mod group;
+
 pub fn auto_follow(on: bool) {
     let settings = AppSettings {
         svn_auto_follow: on,

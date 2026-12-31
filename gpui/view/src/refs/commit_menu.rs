@@ -1,10 +1,11 @@
 //! 提交行的右键菜单。移植自 `src/engine/commitActions.ts` 的 `commitMenu`。
-//! SVN 混合仓库专有的几项（仅本地、按组提交）随 SVN 一起搬。
+//! 「仅本地」那几项还没搬。
 
 use jkk_core::engine::graph::CommitNode;
 use jkk_core::vcs::Capabilities;
 
 use crate::changes::confirm::Confirm;
+use crate::svn::group_commit::{parse_group, UNGROUPED};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitAction {
@@ -16,6 +17,8 @@ pub enum CommitAction {
     SavePatch,
     CopyHash,
     CopyInfo,
+    /// 打开按组提交，先选中这个提交所在的组
+    GroupCommit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +48,7 @@ pub fn entries(commit: &CommitNode, is_head: bool, caps: &Capabilities) -> Vec<E
         ];
     }
     let id = short(&commit.id);
+    let group = own_group(commit, caps);
     [
         (NewBranch, "在这里新建分支…".to_string(), true),
         (NewTag, "在这里新建标签…".to_string(), caps.tags),
@@ -54,6 +58,11 @@ pub fn entries(commit: &CommitNode, is_head: bool, caps: &Capabilities) -> Vec<E
         (SavePatch, "存为补丁…".to_string(), caps.patches),
         (CopyHash, "复制提交号".to_string(), true),
         (CopyInfo, "复制提交信息".to_string(), true),
+        (
+            GroupCommit,
+            format!("按组提交「{group}」…"),
+            group != UNGROUPED,
+        ),
     ]
     .into_iter()
     .filter(|(_, _, there)| *there)
@@ -63,6 +72,15 @@ pub fn entries(commit: &CommitNode, is_head: bool, caps: &Capabilities) -> Vec<E
         disabled: action == Checkout && is_head,
     })
     .collect()
+}
+
+/// 混合仓库里带 `[组名]` 的本地提交在哪一组。基线和仅本地的提交不参与。
+fn own_group<'a>(commit: &'a CommitNode, caps: &Capabilities) -> &'a str {
+    let baseline = commit.baseline_rev.is_some() || commit.baseline_floor.is_some();
+    if caps.vcs != "svn" || baseline || commit.local_only {
+        return UNGROUPED;
+    }
+    parse_group(&commit.message)
 }
 
 /// 会动工作区的三项先问一声；其余为 None。
@@ -124,6 +142,44 @@ mod tests {
         let entries = entries(&commit("svn:12", 0), true, &Capabilities::all());
         let actions: Vec<_> = entries.iter().map(|e| e.action).collect();
         assert_eq!(actions, [CopyHash, CopyInfo]);
+    }
+
+    #[test]
+    fn only_a_local_commit_with_a_group_offers_group_commit() {
+        let hybrid = Capabilities {
+            vcs: "svn",
+            ..Capabilities::all()
+        };
+        let mine = CommitNode {
+            message: "[featureA] 入口".to_string(),
+            ..commit(ID, 0)
+        };
+        let label = |c: &CommitNode, caps: &Capabilities| {
+            let entries = entries(c, true, caps);
+            let entry = entries.into_iter().find(|e| e.action == GroupCommit);
+            entry.map(|e| e.label)
+        };
+        assert_eq!(
+            label(&mine, &hybrid).as_deref(),
+            Some("按组提交「featureA」…")
+        );
+        assert_eq!(label(&mine, &Capabilities::all()), None);
+        assert_eq!(label(&commit(ID, 0), &hybrid), None);
+        let local_only = CommitNode {
+            local_only: true,
+            ..mine.clone()
+        };
+        let baseline = CommitNode {
+            baseline_rev: Some(3),
+            ..mine.clone()
+        };
+        let mixed = CommitNode {
+            baseline_floor: Some(3),
+            ..mine
+        };
+        for c in [local_only, baseline, mixed] {
+            assert_eq!(label(&c, &hybrid), None);
+        }
     }
 
     #[test]

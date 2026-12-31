@@ -23,6 +23,8 @@ pub struct SvnHistory {
     started: bool,
     /// 正在联网拉。丢掉它结果就不会送到，换仓库时靠这个作废
     fetching: Option<Task<()>>,
+    /// 拉的途中自己又提交了一版：拉完再拉一次
+    pending: bool,
     /// 上一次没拉到：是不是在往前翻，和原因
     failed: Option<(bool, String)>,
     /// 为了哪个还不在图上的 revision 拉过了。没有读权限的永远拉不到，不能反复拉
@@ -93,6 +95,15 @@ impl JkkWindow {
         }
     }
 
+    /// 自己刚提交了一版。`fetch_missing` 认不出它：基线提交还停在旧的 revision，只是另有几个文件更新。
+    pub fn fetch_own_commit(&mut self, cx: &mut Context<Self>) {
+        if self.svn.fetching.is_some() {
+            self.svn.pending = true;
+        } else {
+            self.fetch_svn(false, cx);
+        }
+    }
+
     /// `older`：往前翻一页；否则拉新的。
     fn fetch_svn(&mut self, older: bool, cx: &mut Context<Self>) {
         let (Some(repo), None) = (self.repo_path(), &self.svn.fetching) else {
@@ -122,6 +133,9 @@ impl JkkWindow {
                             nudge.changed();
                         }
                     }
+                }
+                if std::mem::take(&mut this.svn.pending) {
+                    this.fetch_svn(false, cx);
                 }
                 cx.notify();
             });

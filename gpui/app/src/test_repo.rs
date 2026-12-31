@@ -134,6 +134,26 @@ impl SvnRepo {
         run(&mate, "svn", &["commit", "-q", "-m", content]);
     }
 
+    /// 服务器上最新的内容。
+    pub fn server(&self, file: &str) -> String {
+        let path = self.root.join("repo");
+        let out = std::process::Command::new("svnlook")
+            .arg("cat")
+            .arg(path)
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// 服务器从此拒绝所有提交。
+    #[cfg(windows)]
+    pub fn refuse_commits(&self) {
+        let hook = self.root.join("repo/hooks/pre-commit.bat");
+        std::fs::write(hook, "@echo no thanks 1>&2\r\n@exit 1\r\n").unwrap();
+    }
+
     /// 在工作副本里跑一条 svn 命令，像用 TortoiseSVN 那样。
     pub fn svn(&self, args: &[&str]) {
         run(&self.wc.0, "svn", args);
