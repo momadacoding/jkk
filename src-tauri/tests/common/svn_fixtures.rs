@@ -1447,6 +1447,16 @@ impl Serve {
     pub fn set_authz(&self, authz: &str) {
         std::fs::write(self.conf.join("authz"), authz).unwrap();
     }
+
+    /// 改成必须登录，下一次连接起生效。本机没有存过这个服务器的密码，之后的 svn 命令都登录失败。
+    pub fn require_login(&self) {
+        std::fs::write(
+            self.conf.join("svnserve.conf"),
+            "[general]\nanon-access = none\npassword-db = passwd\nauthz-db = authz\n",
+        )
+        .unwrap();
+        std::fs::write(self.conf.join("passwd"), "[users]\nalice = x\n").unwrap();
+    }
 }
 
 /// 账号读不了仓库根、只能读写 `/P`：wc1（已初始化的混合仓库）与 wc2（同事）都是 `/P` 的检出。

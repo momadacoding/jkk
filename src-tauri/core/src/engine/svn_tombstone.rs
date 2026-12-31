@@ -14,6 +14,7 @@
 
 use crate::engine::svn_baseline::TempFile;
 use crate::engine::svn_cli::{run_svn, run_svn_code};
+use crate::engine::svn_health::server_unreachable;
 use crate::engine::svn_wc::WcIdentity;
 use crate::engine::svn_xml::parse_info;
 use crate::error::{GitError, Result};
@@ -79,7 +80,8 @@ pub(crate) fn server_head_rev_with(
 /// 是不是账号没有读权限。`text` 是 svn 的原话，或者带着原话的一句说明。
 ///
 /// http 服务器拒绝时先报一行「连不上」（E170013），下一行才是 E175013，所以要在认「连不上」之前问。
-/// svnserve 只报 E170001（2026-12-31 实测），登录失败也可能带它，那时另有 E215004。
+/// svnserve 只报 E170001。登录失败也带它，但那时还有一行 E170013（没有保存密码、密码不对、没有这个用户，
+/// 2027-01-01 实测），或者 E215004。
 pub(crate) fn read_denied(text: &str) -> bool {
     let codes = error_codes(text);
     let has = |c: &str| codes.iter().any(|x| x == c);
@@ -87,7 +89,30 @@ pub(crate) fn read_denied(text: &str) -> bool {
         || has("E220000")
         || has("E220001")
         || has("E220004")
-        || (has("E170001") && !has("E215004"))
+        || (has("E170001") && !has("E215004") && !has("E170013"))
+}
+
+/// 向服务器问不成时，用户该做什么。`text` 同 [`read_denied`]。服务器答了话的失败不能叫人去查网络。
+pub(crate) fn next_step(text: &str) -> &'static str {
+    if read_denied(text) {
+        return "请联系 SVN 管理员给这个账号开通读权限后再试一次";
+    }
+    if login_failed(text) {
+        return "SVN 服务器不接受你的账号（凭据过期或没保存）。请在 TortoiseSVN 里对工作副本打开 \
+                Repo-browser（只看、不改文件），按提示重新输入账号密码并勾选保存，再试一次";
+    }
+    if server_unreachable(text) {
+        return "请确认能连上 SVN 服务器后再试一次";
+    }
+    "请按 svn 的原话处理好之后再试一次"
+}
+
+/// 登录没成功。先排除 [`read_denied`]：那是登上了、没有权限。
+pub(crate) fn login_failed(text: &str) -> bool {
+    !read_denied(text)
+        && error_codes(text)
+            .iter()
+            .any(|c| c == "E170001" || c == "E215004")
 }
 
 fn head_of(xml: &str) -> Result<u64> {
@@ -447,6 +472,45 @@ mod tests {
             "svn: E170001: Authentication failed\nsvn: E215004: No more credentials\n"
         ));
         assert!(!read_denied(""));
+    }
+
+    /// svnserve 登录失败的原话（2027-01-01 用带 password-db 的 svnserve 实测）：没有保存密码、密码不对、
+    /// 没有这个用户。三种都不带 E215004，与没有权限的区别是多一行 E170013。
+    const LOGIN_FAILED: [&str; 3] = [
+        "Can't get username or password",
+        "Authentication error from server: Password incorrect",
+        "Authentication error from server: Username not found",
+    ];
+
+    #[test]
+    fn a_failed_svnserve_login_is_not_a_missing_permission() {
+        for why in LOGIN_FAILED {
+            let raw = format!(
+                "svn: E170013: Unable to connect to a repository at URL 'svn://x/P'\n\
+                 svn: E170001: {why}\n"
+            );
+            assert!(!read_denied(&raw), "{why}");
+            assert!(next_step(&raw).contains("重新输入账号密码"), "{why}");
+        }
+        assert!(next_step("svn: E170001: Authorization failed\n").contains("开通读权限"));
+    }
+
+    #[test]
+    fn only_a_lost_connection_is_told_to_check_the_connection() {
+        assert!(next_step(
+            "svn: E170013: Unable to connect to a repository at URL 'svn://x/P'\n\
+             svn: E730061: No connection could be made\n"
+        )
+        .contains("能连上"));
+        // http 的密码过期
+        assert!(next_step(
+            "svn: E170013: Unable to connect to a repository at URL 'https://x/P'\n\
+             svn: E215004: No more credentials or we tried too many times.\n"
+        )
+        .contains("重新输入账号密码"));
+        // 服务器答了话：地址在 HEAD 上已经没有了
+        let gone = next_step("svn: warning: W170000: URL 'x' non-existent\nsvn: E200009: x\n");
+        assert!(!gone.contains("能连上") && !gone.contains("密码"), "{gone}");
     }
 
     #[test]

@@ -36,12 +36,13 @@ impl UpdateFailure {
     pub fn classify(stderr: &str) -> Self {
         let codes = error_codes(stderr);
         let has = |set: &[&str]| codes.iter().any(|c| set.contains(&c.as_str()));
+        // 登上了、没有权限。http 会先报一行 E170013「连不上」，svnserve 只报 E170001，与登录失败的区别
+        // 见 `read_denied`
+        if crate::engine::svn_tombstone::read_denied(stderr) {
+            return Self::Forbidden;
+        }
         if has(&["E170001", "E215004"]) {
             return Self::Auth;
-        }
-        // http 服务器拒绝读取：先报一行 E170013「连不上」，下一行才是它
-        if has(&["E175013"]) {
-            return Self::Forbidden;
         }
         // E720005 拒绝访问（实测；只读属性、权限不够也是它，文案两种都说）；
         // E720032 / E720033 共享、锁冲突（Windows 错误 32 / 33 + 720000）

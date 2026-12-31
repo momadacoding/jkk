@@ -43,7 +43,7 @@ use crate::engine::svn_preflight::{check_targets, run_preflight_with, Preflight}
 use crate::engine::svn_pristine::{cat_base, BaseContent};
 use crate::engine::svn_scope::WScope;
 use crate::engine::svn_sync::{tree_files, BaseMapSummary};
-use crate::engine::svn_tombstone::read_denied;
+use crate::engine::svn_tombstone::next_step;
 use crate::engine::svn_wc::enumerate_wcs;
 use crate::engine::svn_xml::{parse_info, StatusEntry};
 use crate::error::{GitError, Result};
@@ -1009,17 +1009,13 @@ fn not_confirmed_error(files: &[String], reason: &str, tail: &str) -> GitError {
             listed(files)
         )
     };
-    let next = if read_denied(reason) {
-        "请联系 SVN 管理员给这个账号开通读权限后再试一次。"
-    } else {
-        "请确认能连上 SVN 服务器后再试一次。"
-    };
+    let next = next_step(reason);
     GitError::new(
         "svn_baseline_unconfirmed",
         format!(
             "录制前要向 SVN 服务器确认一些文件是已经删除、还是被排除在工作副本之外，\
              这一步没做成：{reason}\n{what}\
-             不确认就录，基线会把它们静默丢掉、也不记成删除，所以停下了。{tail}{next}"
+             不确认就录，基线会把它们静默丢掉、也不记成删除，所以停下了。{tail}{next}。"
         ),
     )
 }

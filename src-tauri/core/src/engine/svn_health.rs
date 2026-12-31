@@ -29,7 +29,7 @@ use crate::engine::svn_nodes::{read_node_status, NodeStatus};
 use crate::engine::svn_scope::WScope;
 use crate::engine::svn_tombstone::fault::{self, Point};
 use crate::engine::svn_tombstone::{
-    confirm_absent, decode_url, error_codes, read_denied, server_head_rev,
+    confirm_absent, decode_url, error_codes, login_failed, read_denied, server_head_rev,
 };
 use crate::engine::svn_wc::{server_url_at, strip_prefix_ci, unit_of, WcIdentity};
 use crate::engine::svn_xml::{parse_diff_summary, parse_excluded_nodes, parse_list};
@@ -1128,6 +1128,8 @@ fn check_probes(
                 // 没有读权限时 svn 也会先报一行「连不上」
                 let why = if read_denied(&e.message) {
                     format!("账号没有权限读取这个地址（{}）", targets.join("、"))
+                } else if login_failed(&e.message) {
+                    "登录 SVN 服务器没成功".to_string()
                 } else {
                     "连不上服务器".to_string()
                 };

@@ -101,6 +101,20 @@ fn the_delivery_check_passes_and_names_the_address_when_it_cannot_be_read() {
 }
 
 #[test]
+fn a_failed_login_is_reported_as_a_login_problem() {
+    let Some((fx, serve)) = hybrid_with_forbidden_root() else {
+        return;
+    };
+    write(&fx, "Code/A.cs", "a2\n");
+    git(&fx, &["commit", "-qam", "work"]);
+    serve.require_login();
+    let e = preview_sync_out(&fx.wc_str()).unwrap_err();
+    assert!(e.message.contains("重新输入账号密码"), "{}", e.message);
+    assert!(!e.message.contains("权限"), "{}", e.message);
+    assert!(!e.message.contains("请确认能连上"), "{}", e.message);
+}
+
+#[test]
 fn the_head_and_deletion_queries_name_the_address_they_could_not_read() {
     let Some((fx, serve)) = hybrid_with_forbidden_root() else {
         return;

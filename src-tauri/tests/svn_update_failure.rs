@@ -36,6 +36,22 @@ fn the_incident_lock_timeout_is_a_busy_database_not_the_network() {
 }
 
 #[test]
+fn svnserve_tells_a_missing_permission_from_a_failed_login_only_by_the_connect_line() {
+    // 两种都是 E170001（2027-01-01 用带 password-db 的 svnserve 实测）
+    assert_eq!(
+        UpdateFailure::classify("svn: E170001: Authorization failed\n"),
+        UpdateFailure::Forbidden
+    );
+    assert_eq!(
+        UpdateFailure::classify(
+            "svn: E170013: Unable to connect to a repository at URL 'svn://x/P'\n\
+             svn: E170001: Authentication error from server: Password incorrect\n"
+        ),
+        UpdateFailure::Auth
+    );
+}
+
+#[test]
 fn a_leftover_write_lock_asks_for_cleanup() {
     let k = UpdateFailure::classify(WC_LOCKED);
     assert_eq!(k, UpdateFailure::WcLocked);
