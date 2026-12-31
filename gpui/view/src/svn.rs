@@ -8,6 +8,7 @@ pub mod conflicts;
 mod flow_tests;
 pub mod follow;
 pub mod group_commit;
+pub mod local_only;
 pub mod sheet;
 pub mod update;
 

@@ -446,7 +446,7 @@ impl LocalChanges {
                     .local_only
                     .unwrap_or(amend && loaded.head.local_only);
                 Checkbox::new("local-only")
-                    .label("仅本地，不交付到 SVN")
+                    .label("仅本地，不提交到 SVN")
                     .small()
                     .text_size(px(12.))
                     .checked(checked)

@@ -1,5 +1,4 @@
 //! 提交行的右键菜单。移植自 `src/engine/commitActions.ts` 的 `commitMenu`。
-//! 「仅本地」那几项还没搬。
 
 use jkk_core::engine::graph::CommitNode;
 use jkk_core::vcs::Capabilities;
@@ -17,6 +16,10 @@ pub enum CommitAction {
     SavePatch,
     CopyHash,
     CopyInfo,
+    LocalOnlyOn,
+    LocalOnlyOff,
+    /// 从「仅本地」的提交里拆出一部分文件
+    LocalOnlySplit,
     /// 打开按组提交，先选中这个提交所在的组
     GroupCommit,
 }
@@ -48,6 +51,8 @@ pub fn entries(commit: &CommitNode, is_head: bool, caps: &Capabilities) -> Vec<E
         ];
     }
     let id = short(&commit.id);
+    let local = own_local(commit, caps);
+    let marked = local && commit.local_only;
     let group = own_group(commit, caps);
     [
         (NewBranch, "在这里新建分支…".to_string(), true),
@@ -58,6 +63,9 @@ pub fn entries(commit: &CommitNode, is_head: bool, caps: &Capabilities) -> Vec<E
         (SavePatch, "存为补丁…".to_string(), caps.patches),
         (CopyHash, "复制提交号".to_string(), true),
         (CopyInfo, "复制提交信息".to_string(), true),
+        (LocalOnlyOn, "标为仅本地…".to_string(), local && !marked),
+        (LocalOnlyOff, "取消仅本地…".to_string(), marked),
+        (LocalOnlySplit, "拆出部分文件上服务器…".to_string(), marked),
         (
             GroupCommit,
             format!("按组提交「{group}」…"),
@@ -74,10 +82,15 @@ pub fn entries(commit: &CommitNode, is_head: bool, caps: &Capabilities) -> Vec<E
     .collect()
 }
 
+/// 混合仓库里自己的提交，不是基线。
+fn own_local(commit: &CommitNode, caps: &Capabilities) -> bool {
+    let baseline = commit.baseline_rev.is_some() || commit.baseline_floor.is_some();
+    caps.vcs == "svn" && !baseline
+}
+
 /// 混合仓库里带 `[组名]` 的本地提交在哪一组。基线和仅本地的提交不参与。
 fn own_group<'a>(commit: &'a CommitNode, caps: &Capabilities) -> &'a str {
-    let baseline = commit.baseline_rev.is_some() || commit.baseline_floor.is_some();
-    if caps.vcs != "svn" || baseline || commit.local_only {
+    if !own_local(commit, caps) || commit.local_only {
         return UNGROUPED;
     }
     parse_group(&commit.message)
@@ -126,6 +139,30 @@ mod tests {
             .iter()
             .map(|e| e.action)
             .collect()
+    }
+
+    #[test]
+    fn own_svn_commits_can_be_marked_local_only() {
+        let caps = Capabilities {
+            vcs: "svn",
+            ..Capabilities::all()
+        };
+        let of = |c: &CommitNode| -> Vec<CommitAction> {
+            let all = entries(c, false, &caps);
+            all.iter().map(|e| e.action).skip(8).collect()
+        };
+        let plain = commit(ID, 0);
+        let marked = CommitNode {
+            local_only: true,
+            ..commit(ID, 0)
+        };
+        let baseline = CommitNode {
+            baseline_rev: Some(3),
+            ..commit(ID, 0)
+        };
+        assert_eq!(of(&plain), [LocalOnlyOn]);
+        assert_eq!(of(&marked), [LocalOnlyOff, LocalOnlySplit]);
+        assert_eq!(of(&baseline), []);
     }
 
     #[test]
