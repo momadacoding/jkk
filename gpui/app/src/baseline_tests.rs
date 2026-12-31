@@ -9,8 +9,8 @@ use jkk_core::engine::{svn_init, svn_lock};
 use jkk_view::svn::Action;
 
 use super::{
-    banner, check, click, current, dialog_open, disk, notice, on_base, said, subjects, window,
-    Config, View,
+    auto_follow, banner, check, click, current, dialog_open, disk, notice, on_base, said, subjects,
+    window, Config, View,
 };
 use crate::ops::Op;
 use crate::svn_flow::SvnOp;
@@ -119,6 +119,13 @@ fn a_check_sent_to_the_background_leaves_its_result(cx: &mut TestAppContext) {
     let (title, warn, running) = row(&view, cx).unwrap();
     assert!(title.contains("不符"), "{title}");
     assert!(warn && !running);
+    // 不动基线的操作做完，结果还在
+    view.update(cx, |v, cx| {
+        v.start(Op::Svn(SvnOp::LeavePatches(Vec::new())), cx);
+    });
+    cx.run_until_parked();
+    check(&view, cx);
+    assert!(row(&view, cx).is_some());
     click("check-open", cx);
     assert!(dialog_open(cx));
     assert_eq!(row(&view, cx), None);
@@ -146,21 +153,69 @@ fn being_offline_is_not_a_wrong_baseline(cx: &mut TestAppContext) {
     assert_eq!(row(&view, cx), None);
 }
 
+/// 刚在 TortoiseSVN 里更新过、界面还不知道就点了体检：该跟进，不是基线记错了。
+#[gpui_kit::test]
+fn an_update_nobody_noticed_yet_is_not_a_wrong_baseline(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("base-stale");
+    let _config = Config::opened("base-stale", &[&svn.wc]);
+    auto_follow(false);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    svn.mate_commits("theirs");
+    svn.update();
+    view.update_in(cx, |v, window, cx| {
+        v.start_check(window, cx);
+        gpui_kit::component::WindowExt::close_dialog(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(row(&view, cx).unwrap().0, "没能完成体检");
+}
+
+/// 接连存盘：查找一次只跑一个，查到的不会因为又存了一次就丢掉。
+#[gpui_kit::test]
+fn saving_again_and_again_does_not_pile_up_searches(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("base-busy");
+    spoil(&svn);
+    let _config = Config::opened("base-busy", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    view.update(cx, |v, _| v.svn_state.finding = true);
+    settle(&view, cx);
+    // 前一个还没完：只记下，不再开一个
+    view.read_with(cx, |v, _| assert!(v.svn_state.find_again));
+    assert_eq!(banner(&view, cx), None);
+    view.update(cx, |v, cx| {
+        v.svn_state.finding = false;
+        v.svn_state.find_again = false;
+        v.look_for_mismatch(cx);
+    });
+    settle(&view, cx);
+    assert!(banner(&view, cx).is_some());
+}
+
 /// 体检看不出来的差异：查过没问题的那组文件不再提醒，换了一组照样提醒。
 #[gpui_kit::test]
 fn files_that_passed_are_not_brought_up_again(cx: &mut TestAppContext) {
     let svn = SvnRepo::new("base-cleared");
     spoil(&svn);
+    let at = base(&svn);
     let _config = Config::opened("base-cleared", &[&svn.wc]);
     let (shell, cx) = window(cx);
     let view = current(&shell, cx);
     view.update(cx, |v, _| {
-        v.svn_state.cleared = vec!["Code/A.cs".into()];
+        v.svn_state.cleared = Some((Some(at.clone()), vec!["Code/A.cs".into()]));
     });
     settle(&view, cx);
     assert_eq!(banner(&view, cx), None);
     view.update(cx, |v, _| {
-        v.svn_state.cleared = vec!["Code/B.cs".into()];
+        v.svn_state.cleared = Some((Some(at), vec!["Code/B.cs".into()]));
+    });
+    settle(&view, cx);
+    assert!(banner(&view, cx).is_some());
+    // 同一组文件，但那是在另一条基线上查的
+    view.update(cx, |v, _| {
+        v.svn_state.cleared = Some((Some("older".into()), vec!["Code/A.cs".into()]));
+        v.svn_state.facts.mismatch = None;
     });
     settle(&view, cx);
     assert!(banner(&view, cx).is_some());

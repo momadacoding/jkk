@@ -46,7 +46,7 @@ pub struct Inputs {
     branch: Option<String>,
     /// 当前分支从基线的哪里分出来。不用 HEAD：普通提交不影响结论，不该重跑
     fork: Option<String>,
-    base: Option<String>,
+    pub base: Option<String>,
     config: Option<Vec<u8>>,
 }
 
@@ -361,10 +361,14 @@ pub struct SvnState {
     pub conflicts: Vec<SvnConflict>,
     /// 正在跑、或者还没看过结果的体检
     pub check: Option<Check>,
-    /// 体检过没问题的那组文件，不再为它们提醒
-    pub cleared: Vec<String>,
+    /// 在哪条基线上、哪组文件体检过没问题，不再为它们提醒
+    pub cleared: Option<(Option<String>, Vec<String>)>,
     /// 等改动停下来，去查 git 和 SVN 说法不一的文件
     pub comparing: Option<Task<()>>,
+    /// 正在查
+    pub finding: bool,
+    /// 查的时候又有变化
+    pub find_again: bool,
     known: Option<Arc<Known>>,
     disk: Option<DiskState>,
     reading_disk: Option<Task<()>>,
@@ -404,6 +408,11 @@ impl SvnState {
         let wcs = &known.inputs.as_ref()?.wc_dbs;
         let settled = matches!(&self.disk, Some(d) if d.of == *wcs && d.settled());
         (!settled).then(|| wcs.clone())
+    }
+
+    /// 最近一次核对时的基线。
+    pub fn base(&self) -> Option<&String> {
+        self.known.as_ref()?.inputs.as_ref()?.base.as_ref()
     }
 
     pub fn unfinished(&self) -> bool {
@@ -499,6 +508,7 @@ impl JkkWindow {
             self.list_svn_conflicts(false, cx);
         }
         let later = (!again && self.auto_follow(cx)) || later;
+        self.drop_outdated_check();
         if moved {
             self.look_for_mismatch(cx);
         }

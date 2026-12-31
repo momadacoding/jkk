@@ -31,7 +31,7 @@ use jkk_core::engine::svn_local_only_edit::{
 use jkk_core::engine::svn_restore_local_only::{
     dismiss_pending_restores, restore_local_only, RestoreOutcome,
 };
-use jkk_core::engine::svn_sync::SyncStatus;
+use jkk_core::engine::svn_sync::{check_sync, SyncStatus};
 use jkk_core::engine::svn_sync_check::preview_sync_in;
 use jkk_core::engine::svn_sync_in::{
     abort_sync, continue_sync, new_opid, remember_failure, run_sync_in, SyncInExpect, SyncInOutcome,
@@ -329,6 +329,11 @@ fn hold_baseline(repo: &str) -> Result<svn_lock::SyncLock, GitError> {
     // 横幅靠这个前缀认出是在重建，不是同步
     let lock = svn_lock::acquire(repo, &format!("baseline-{}", new_opid()))?;
     settled()?;
+    // 界面上的结论可能过时，拿着锁现场看。基线丢了时读不出结论，那时正要重建
+    let status = check_sync(repo).ok();
+    if let Some(why) = status.and_then(|s| baseline::rebuild_refused(&s.verdict)) {
+        return Err(GitError::new("svn_pinned_reset", why));
+    }
     Ok(lock)
 }
 
@@ -507,9 +512,7 @@ impl JkkWindow {
             state.stopped = None;
             // 可能正是它挡着自动跟进
             state.auto.look_again();
-            self.drop_old_check();
         }
-        let state = &mut self.svn_state;
         if let Some(conflicts) = done.conflicts {
             state.conflicts = conflicts;
             if !state.conflicts.is_empty() {
@@ -531,7 +534,6 @@ impl JkkWindow {
             }
             End::Left(files) => state.missing.retain(|p| !files.contains(&p.path)),
             End::Rebuilt(report) => {
-                state.cleared.clear();
                 self.say(baseline::rebuilt(&report), true);
             }
             End::Follow(FollowOutcome::Done { report }) => {

@@ -11,12 +11,13 @@ use gpui_kit::*;
 use jkk_core::engine::svn_health::Health;
 use jkk_core::engine::svn_init::check_current_baseline;
 use jkk_core::engine::svn_lock;
-use jkk_core::engine::svn_mismatch::find_baseline_mismatch;
-use jkk_view::svn::baseline::{check_blocked, cleared, mismatch_applies};
+use jkk_core::engine::svn_mismatch::{find_baseline_mismatch, BaselineMismatch};
+use jkk_core::engine::svn_sync::check_sync;
+use jkk_view::svn::baseline::{check_blocked, cleared, mismatch_applies, not_the_baseline};
 use jkk_view::svn::health::{describe_health, Tone};
 use jkk_view::svn::{Action, Sync};
 
-use crate::svn_state::{inputs, read_sync};
+use crate::svn_state::{inputs, read_sync, Inputs};
 use crate::{theme, JkkWindow, Notice};
 
 /// 改动停下来这么久再查：查一次要起一个 `svn status`，连着存盘时不该一次次地跑。
@@ -35,6 +36,8 @@ pub struct Check {
     phase: Phase,
     /// 点的时候横幅上列着的文件
     asked: Vec<String>,
+    /// 查的是哪一条基线。基线换了，结论就过时了
+    base: Option<String>,
     /// 开着的框。没开着时顶部留一行
     dialog: Option<EntityId>,
     _task: Task<()>,
@@ -56,12 +59,26 @@ impl Check {
 }
 
 /// 在后台线程调用。
-fn run(repo: &str) -> Result<Health, String> {
+fn run(repo: &str) -> (Result<Health, String>, Option<String>) {
     let before = inputs(repo);
+    let base = before.as_ref().and_then(|i| i.base.clone());
+    (judge(repo, before.as_ref()), base)
+}
+
+fn judge(repo: &str, before: Option<&Inputs>) -> Result<Health, String> {
+    // 登记着读：这时开始的 SVN 操作会等它，不会撞上它读 wc.db 而断在半路
+    let _read = svn_lock::background_read(repo).map_err(|e| e.message)?;
     let health = check_current_baseline(repo).map_err(|e| e.message)?;
+    if !matches!(health, Health::Lying { .. }) {
+        return Ok(health);
+    }
+    // 点之前刚在别处更新过的，界面上可能还不知道：现场再核对一次
+    let status = check_sync(repo).map_err(|e| e.message)?;
+    if let Some(why) = not_the_baseline(&status.verdict) {
+        return Err(why.into());
+    }
     // 途中更新或跟进过：拿新文件比旧基线，对不上是必然的
-    let lying = matches!(health, Health::Lying { .. });
-    if lying && (read_sync(repo) != Sync::Idle || inputs(repo) != before) {
+    if read_sync(repo) != Sync::Idle || inputs(repo).as_ref() != before {
         return Err(
             "体检途中工作副本或基线有了变化，这次的结论不作数。等它停下来再体检一次。".into(),
         );
@@ -89,10 +106,10 @@ impl JkkWindow {
         let opened = self.opened;
         let work = cx.background_executor().spawn(async move { run(&repo) });
         let task = cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let (result, base) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this.opened == opened {
-                    this.checked_baseline(result, cx);
+                    this.checked_baseline(result, base, cx);
                 }
             });
         });
@@ -100,25 +117,32 @@ impl JkkWindow {
         self.svn_state.check = Some(Check {
             phase: Phase::Running(Instant::now()),
             asked: mismatch.map(|m| m.files.clone()).unwrap_or_default(),
+            base: None,
             dialog: None,
             _task: task,
         });
         self.show_check(window, cx);
     }
 
-    fn checked_baseline(&mut self, result: Result<Health, String>, cx: &mut Context<Self>) {
+    fn checked_baseline(
+        &mut self,
+        result: Result<Health, String>,
+        base: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         cx.notify();
         let state = &mut self.svn_state;
         let Some(check) = &mut state.check else {
             return;
         };
+        check.base = base;
         let good = match &result {
             Ok(health) => {
                 if cleared(health, &check.asked) {
                     // 换行符、关键字这类差异体检看不出来，不记下的话横幅永远不走
-                    state.cleared.clone_from(&check.asked);
-                    let same = |m: &mut _| is_cleared(m, &check.asked);
-                    state.facts.mismatch.take_if(same);
+                    state.cleared = Some((check.base.clone(), check.asked.clone()));
+                    let asked = &check.asked;
+                    state.facts.mismatch.take_if(|m| m.files == *asked);
                 }
                 describe_health(health).tone == Tone::Good
             }
@@ -167,7 +191,18 @@ impl JkkWindow {
         cx.notify();
     }
 
-    /// 基线动过了：看过、没看过的结论都过时了。
+    /// 核对过一次状态：基线已经换了一条的话，原来的结论不留着。
+    pub fn drop_outdated_check(&mut self) {
+        let Some(base) = self.svn_state.base() else {
+            return;
+        };
+        let check = self.svn_state.check.as_ref();
+        if check.is_some_and(|c| !c.running() && c.base.as_ref() != Some(base)) {
+            self.drop_old_check();
+        }
+    }
+
+    /// 放到后台、已经有结论的，不要了。
     pub fn drop_old_check(&mut self) {
         self.svn_state
             .check
@@ -197,33 +232,57 @@ impl JkkWindow {
             self.svn_state.facts.mismatch = None;
             return;
         }
-        let Some(repo) = self.repo_path() else { return };
         // 换掉上一次的就是重新计时
         self.svn_state.comparing = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLED).await;
-            let find = async move {
-                // 登记着读：这时开始的同步会等它读完
-                let _read = svn_lock::background_read(&repo)?;
-                find_baseline_mismatch(&repo)
-            };
-            // 查不成就当没有：这只是提醒，手动体检还在
-            let found = cx.background_executor().spawn(find).await.ok();
-            let _ = this.update(cx, |this, cx| {
-                // 途中开始了别的操作，看到的是半成品；做完会再来一次
-                let steady = mismatch_applies(&this.svn_state.facts) && this.doing().is_none();
-                let cleared = &this.svn_state.cleared;
-                let found =
-                    found.filter(|m| steady && !m.files.is_empty() && !is_cleared(m, cleared));
-                this.svn_state.facts.mismatch = found;
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.find_mismatch(cx));
         }));
     }
-}
 
-/// 这组文件刚体检过，没问题。
-fn is_cleared(m: &jkk_core::engine::svn_mismatch::BaselineMismatch, cleared: &[String]) -> bool {
-    m.files == cleared
+    /// 同时只查一次：已经开始的停不下来，一次次叠起来会互相拖慢。
+    fn find_mismatch(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo_path() else { return };
+        if self.svn_state.finding {
+            self.svn_state.find_again = true;
+            return;
+        }
+        self.svn_state.finding = true;
+        let opened = self.opened;
+        let work = cx.background_executor().spawn(async move {
+            // 登记着读：这时开始的同步会等它读完
+            let _read = svn_lock::background_read(&repo)?;
+            find_baseline_mismatch(&repo)
+        });
+        cx.spawn(async move |this, cx| {
+            // 查不成就当没有：这只是提醒，手动体检还在
+            let found = work.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                if this.opened == opened {
+                    this.found_mismatch(found, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn found_mismatch(&mut self, found: Option<BaselineMismatch>, cx: &mut Context<Self>) {
+        // 途中开始了别的操作，看到的是半成品；做完会再来一次
+        let steady = mismatch_applies(&self.svn_state.facts) && self.doing().is_none();
+        let state = &mut self.svn_state;
+        state.finding = false;
+        // 只认同一条基线上查过的：基线换了，内容可能又不对了
+        let base = state.base().cloned();
+        let passed = |m: &BaselineMismatch| {
+            let cleared = state.cleared.as_ref();
+            cleared.is_some_and(|(of, files)| *of == base && *files == m.files)
+        };
+        let found = found.filter(|m| steady && !m.files.is_empty() && !passed(m));
+        state.facts.mismatch = found;
+        if std::mem::take(&mut state.find_again) {
+            self.look_for_mismatch(cx);
+        }
+        cx.notify();
+    }
 }
 
 struct CheckDialog {
@@ -294,7 +353,7 @@ impl Render for CheckDialog {
                     theme::FG,
                     "正在联系 SVN 服务器，逐个文件核对…".into(),
                 ))
-                .child("文件多、网络慢时要几十秒。可以放到后台，接着做别的，结果会留在顶部。")
+                .child("文件多、网络慢时要几十秒。可以放到后台，接着做别的，结果会留在顶部。这期间开始的 SVN 操作会先等它一会儿。")
                 .child(
                     div()
                         .text_color(rgb(theme::MID))

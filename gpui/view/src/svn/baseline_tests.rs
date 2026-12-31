@@ -170,6 +170,16 @@ fn every_broken_baseline_has_its_way_out_on_the_banner() {
 }
 
 #[test]
+fn a_moved_working_copy_is_not_a_wrong_baseline() {
+    assert!(not_the_baseline(&advanced()).unwrap().contains("跟进"));
+    assert!(not_the_baseline(&pinned()).unwrap().contains("更新回来"));
+    assert_eq!(not_the_baseline(&SyncVerdict::InSync), None);
+    assert_eq!(not_the_baseline(&diverged()), None);
+    assert!(rebuild_refused(&pinned()).is_some());
+    assert_eq!(rebuild_refused(&diverged()), None);
+}
+
+#[test]
 fn migrating_says_what_moves_and_what_is_taken_over() {
     let c = ask_migrate();
     assert!(c.message.contains("工作目录里的文件一个都不会动"));

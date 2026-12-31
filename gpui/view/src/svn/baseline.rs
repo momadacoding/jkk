@@ -82,6 +82,27 @@ pub fn check_blocked(facts: &Facts) -> Option<&'static str> {
         .then_some("SVN 侧有新内容，先点顶部横幅的「跟进」（跟进本身就会体检）")
 }
 
+/// 体检说「不符」，其实是工作副本换了版本：拿它比原来的基线必然对不上，不是基线记错了。
+pub fn not_the_baseline(verdict: &SyncVerdict) -> Option<&'static str> {
+    match verdict {
+        SyncVerdict::ExternallyAdvanced { .. } => Some(
+            "SVN 侧有新内容还没跟进，和原来的基线对不上是正常的。先点顶部横幅的「跟进」，跟进时会顺带体检。",
+        ),
+        SyncVerdict::PinnedReset { .. } => Some(PINNED),
+        SyncVerdict::WcLocked { .. } => {
+            Some("SVN 正在更新这个工作副本，这次的结论不作数。等它做完再体检一次。")
+        }
+        _ => None,
+    }
+}
+
+const PINNED: &str = "有目录被 svn:externals 拽回了固定的旧版本，和基线对不上是正常的，这时重建会把旧内容录成新的基线。先按顶部横幅上的命令把那个目录更新回来。";
+
+/// 这时重建会录错。
+pub fn rebuild_refused(verdict: &SyncVerdict) -> Option<&'static str> {
+    matches!(verdict, SyncVerdict::PinnedReset { .. }).then_some(PINNED)
+}
+
 /// `missing`：基线已经不见了，没有旧的可以找回。
 pub fn ask_rebuild(missing: bool) -> Confirm {
     Confirm {
