@@ -16,11 +16,13 @@ mod changes;
 mod checkout;
 mod commands;
 mod commit_actions;
+mod copied;
 mod delete_branch;
 mod delete_worktree;
 mod desktop;
 mod detail;
 mod diff_pane;
+mod driver_bar;
 mod external;
 mod fatal;
 mod file_history;
@@ -58,6 +60,7 @@ mod test_repo;
 mod text;
 mod theme;
 mod toolbar;
+mod unseen;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -252,6 +255,7 @@ struct JkkWindow {
     search: search_bar::Search,
     svn: svn_history::SvnHistory,
     svn_state: svn_state::SvnState,
+    drivers: driver_bar::Drivers,
     /// 点了还没真正开始：在查合并风险，或在算强推会丢什么
     checking: bool,
     auto_fetch: Option<AutoFetchStatus>,
@@ -352,6 +356,7 @@ impl JkkWindow {
         // 工作区那一行和工具栏写着改动数
         cx.observe(&local, |this, _, cx| {
             this.drop_halfway_notice(cx);
+            this.drivers_after_write(cx);
             cx.notify();
         })
         .detach();
@@ -410,6 +415,7 @@ impl JkkWindow {
             search,
             svn: svn_history::SvnHistory::default(),
             svn_state: svn_state::SvnState::default(),
+            drivers: driver_bar::Drivers::default(),
             checking: false,
             auto_fetch: None,
             _auto_fetch: None,
@@ -448,6 +454,7 @@ impl JkkWindow {
         self._auto_fetch = None;
         self.svn = svn_history::SvnHistory::default();
         self.svn_state = svn_state::SvnState::default();
+        self.drivers = driver_bar::Drivers::default();
         self.opened += 1;
         self.prs = Rc::default();
         self.menu.closed();
@@ -836,6 +843,7 @@ impl JkkWindow {
             path: self.repo.to_str().unwrap_or_default(),
             caps,
             busy: self.checking || self.syncing().is_some(),
+            svn: self.svn_ready(cx),
             unborn: model.head.is_none(),
             commands: &self.commands.read(cx).list,
         })
@@ -1393,6 +1401,7 @@ impl Render for JkkWindow {
                                         .flex_col()
                                         .children(self.svn_bar(cx))
                                         .children(self.operation_bar(cx))
+                                        .children(self.driver_bar(cx))
                                         .children(self.svn_rows(cx))
                                         .children(notice.take())
                                         .children(self.offer_rows(cx))

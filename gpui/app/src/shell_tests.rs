@@ -30,6 +30,8 @@ use crate::{prefs_file, JkkWindow};
 
 #[path = "desktop/shell_tests.rs"]
 mod desktop_tests;
+#[path = "small_tests.rs"]
+mod small;
 #[path = "svn_flow_tests.rs"]
 mod svn_flow;
 

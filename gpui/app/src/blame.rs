@@ -304,9 +304,9 @@ impl BlamePane {
                     let _ = this.update(cx, |_, cx| cx.emit(event(id.clone())));
                 }
             };
-            let copy = |text: String| {
+            let copy = |what: &'static str, text: String| {
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    crate::copied::copy(what, text.clone(), cx);
                 }
             };
             let this = this.clone();
@@ -332,9 +332,9 @@ impl BlamePane {
             .item(
                 PopupMenuItem::new("复制提交号")
                     .disabled(pending)
-                    .on_click(copy(id.clone())),
+                    .on_click(copy("提交号", id.clone())),
             )
-            .item(PopupMenuItem::new("复制这一行").on_click(copy(line.content.clone())))
+            .item(PopupMenuItem::new("复制这一行").on_click(copy("这一行", line.content.clone())))
         }
     }
 
