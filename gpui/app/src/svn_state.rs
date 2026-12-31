@@ -587,7 +587,7 @@ impl JkkWindow {
         };
         let copy = b.command.clone().map(|command| {
             button("svn-copy", "复制命令").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                crate::copied::copy("命令", command.clone(), cx);
             })
         });
         let more = button("svn-more", if open { "收起" } else { "详情" }).on_click(cx.listener(

@@ -10,6 +10,7 @@ icon_assets!(
     Extra,
     [
         Archive,
+        ArchiveRestore,
         ArrowDownToLine,
         ArrowUpFromLine,
         Code,
@@ -17,8 +18,10 @@ icon_assets!(
         GitBranch,
         GitCommitHorizontal,
         LocateFixed,
+        SquareArrowOutUpRight,
         SquarePen,
         Tag,
+        Trash,
         X
     ]
 );

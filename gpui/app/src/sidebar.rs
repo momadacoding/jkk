@@ -30,7 +30,7 @@ use crate::ask::OpenMenu;
 use crate::checkout::Target;
 use crate::icons::icon;
 use crate::ops::{Op, StashRef};
-use crate::{prefs_file, theme};
+use crate::{copied, prefs_file, theme};
 
 const LINE: f32 = 26.;
 
@@ -82,6 +82,8 @@ pub struct Sidebar {
     last_click: Option<String>,
     scroll: UniformListScrollHandle,
     menu: OpenMenu,
+    /// 鼠标在行尾的按钮上。这时收起整行的说明，不然它盖住按钮自己的
+    on_button: bool,
     prs: Rc<PrIndex>,
 }
 
@@ -139,6 +141,7 @@ impl Sidebar {
             last_click: None,
             scroll: UniformListScrollHandle::new(),
             menu: OpenMenu::default(),
+            on_button: false,
             prs: Rc::default(),
         }
     }
@@ -291,6 +294,8 @@ impl Sidebar {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        // 按钮所在的那一行可能没了，等不到「移开」
+        self.on_button = false;
         cx.notify();
         self.pending = match (&self.info, &self.graph) {
             (Some(info), Some(g)) => {
@@ -366,6 +371,8 @@ impl Sidebar {
         let base = div()
             // 用 key 认行：按下到松开之间刷新了，也不会点到新来的那一行
             .id(SharedString::from(row.key.clone()))
+            .group("row")
+            .relative()
             .size_full()
             .flex()
             .items_center()
@@ -505,15 +512,76 @@ impl Sidebar {
             }))
             .children(pr.as_ref().map(|pr| pr_badge(pr, lit)))
             .children(badges(&row, lit))
-            .when(!self.menu.is_open(), |d| {
+            .when(!self.menu.is_open() && !self.on_button, |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             });
         let items = menu_items(&row);
+        let el = el.children(self.quick(&row, &items, cx));
         if items.is_empty() {
             return Some(line(el.into_any_element()));
         }
         let menu = self.menu(items, cx);
         Some(line(el.context_menu(menu).into_any_element()))
+    }
+
+    /// 鼠标移上去才出现的按钮，浮在行尾：不占地方，出现时名字也不挪。
+    fn quick(
+        &self,
+        row: &Row,
+        items: &[MenuItem],
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let picked = quick(row, items);
+        if picked.is_empty() || self.menu.is_open() {
+            return None;
+        }
+        let session = self.sync.session();
+        let buttons = picked.into_iter().map(|(id, name, item)| {
+            let (this, action) = (cx.weak_entity(), item.action.clone());
+            let tip = SharedString::from(item.label.clone());
+            div()
+                .id(id)
+                .p(px(4.))
+                .rounded(px(5.))
+                .text_color(rgb(theme::MID))
+                .hover(|s| {
+                    s.bg(rgb(theme::RAISED_HOVER))
+                        .text_color(rgb(if id == "delete" {
+                            theme::ERROR
+                        } else {
+                            theme::FG
+                        }))
+                })
+                .child(icon(name, 13.))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(move |event: &ClickEvent, _, cx| {
+                    // 不拦的话，这一下还会选中这一行
+                    cx.stop_propagation();
+                    // 双击的第二下：第一条已经删掉，这时落在顶上来的下一条上
+                    if event.click_count() > 1 {
+                        return;
+                    }
+                    let _ = this.update(cx, |this, _| this.last_click = None);
+                    perform(&this, session, &action, cx);
+                })
+                .test_support()
+        });
+        Some(
+            div()
+                .id("quick")
+                .absolute()
+                .right(px(3.))
+                .flex()
+                .rounded(px(5.))
+                .bg(rgb(theme::RAISED))
+                .invisible()
+                .group_hover("row", |s| s.visible())
+                .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                    this.on_button = *on;
+                    cx.notify();
+                }))
+                .children(buttons),
+        )
     }
 
     fn menu_opened(&mut self, menu: &Entity<PopupMenu>, cx: &mut Context<Self>) {
@@ -522,6 +590,8 @@ impl Sidebar {
             cx.notify();
         });
         self.menu.opened(menu, closed);
+        // 菜单开着时按钮收起，等不到「移开」
+        self.on_button = false;
         cx.notify();
     }
 
@@ -540,27 +610,23 @@ impl Sidebar {
                 menu.item(
                     PopupMenuItem::new(item.label.clone())
                         .disabled(item.disabled)
-                        .on_click(move |_, _, cx| match &action {
-                            Action::Copy(text) => {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                            }
-                            Action::Do(op) => {
-                                emit(&this, session, SidebarEvent::Do(op.clone()), cx);
-                            }
-                            Action::Merge(op) => {
-                                emit(&this, session, SidebarEvent::Merge(op.clone()), cx);
-                            }
-                            Action::Ask(ask) => {
-                                emit(&this, session, SidebarEvent::Ask(ask.clone()), cx);
-                            }
-                            Action::Open(path) => {
-                                emit(&this, session, SidebarEvent::OpenWorktree(path.clone()), cx);
-                            }
-                        }),
+                        .on_click(move |_, _, cx| perform(&this, session, &action, cx)),
                 )
             })
         }
     }
+}
+
+/// 菜单里、行尾按钮上选了一项。
+fn perform(this: &WeakEntity<Sidebar>, session: u64, action: &Action, cx: &mut App) {
+    let event = match action {
+        Action::Copy(what, text) => return copied::copy(what, text.clone(), cx),
+        Action::Do(op) => SidebarEvent::Do(op.clone()),
+        Action::Merge(op) => SidebarEvent::Merge(op.clone()),
+        Action::Ask(ask) => SidebarEvent::Ask(ask.clone()),
+        Action::Open(path) => SidebarEvent::OpenWorktree(path.clone()),
+    };
+    emit(this, session, event, cx);
 }
 
 /// 菜单开着时换了仓库：那一下不能落到新仓库上。
@@ -574,7 +640,8 @@ fn emit(this: &WeakEntity<Sidebar>, session: u64, event: SidebarEvent, cx: &mut 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Action {
-    Copy(String),
+    /// 复制的是什么，内容
+    Copy(&'static str, String),
     Do(Op),
     Merge(Op),
     Ask(Ask),
@@ -625,7 +692,7 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
                 *current || *baseline,
                 Action::Ask(Ask::Delete(name.clone())),
             ),
-            item("复制分支名", false, Action::Copy(name)),
+            item("复制分支名", false, Action::Copy("分支名", name)),
         ],
         RowKind::Remote { .. } => vec![
             item(
@@ -633,7 +700,7 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
                 false,
                 checkout(Target::Remote(name.clone())),
             ),
-            item("复制分支名", false, Action::Copy(name.clone())),
+            item("复制分支名", false, Action::Copy("分支名", name.clone())),
             item("删除远程分支…", false, Action::Ask(Ask::DeleteRemote(name))),
         ],
         RowKind::Tag { .. } => vec![
@@ -643,7 +710,7 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
                 checkout(Target::Tag(name.clone())),
             ),
             item("推送标签", false, Action::Do(Op::PushTag(name.clone()))),
-            item("复制标签名", false, Action::Copy(name)),
+            item("复制标签名", false, Action::Copy("标签名", name)),
         ],
         RowKind::Worktree {
             path,
@@ -652,7 +719,7 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
             ..
         } => vec![
             item("在标签页打开", *current, Action::Open(path.clone())),
-            item("复制路径", false, Action::Copy(path.clone())),
+            item("复制路径", false, Action::Copy("路径", path.clone())),
             // 正开着的目录搬不走
             item(
                 "删除…",
@@ -686,6 +753,25 @@ fn menu_items(row: &Row) -> Vec<MenuItem> {
         }
         _ => Vec::new(),
     }
+}
+
+/// 行尾的按钮从右键菜单里挑最常用的两项，现在做不了的不摆出来。
+fn quick<'a>(row: &Row, items: &'a [MenuItem]) -> Vec<(&'static str, IconName, &'a MenuItem)> {
+    let wanted = match &row.kind {
+        RowKind::Worktree { .. } => [
+            ("open", IconName::SquareArrowOutUpRight, 0),
+            ("delete", IconName::Trash, 2),
+        ],
+        RowKind::Stash { .. } => [
+            ("apply", IconName::ArchiveRestore, 0),
+            ("delete", IconName::Trash, 2),
+        ],
+        _ => return Vec::new(),
+    };
+    let found = wanted
+        .into_iter()
+        .filter_map(|(id, icon, ix)| Some((id, icon, items.get(ix)?)));
+    found.filter(|(_, _, item)| !item.disabled).collect()
 }
 
 /// 双击做什么。远程分支不做：正式版也只在右键菜单里给，免得误建本地分支。
@@ -850,6 +936,8 @@ impl Render for Sidebar {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    // 滚走的那一行也等不到「移开」
+                    .on_scroll(cx.listener(|this, _, _, _| this.on_button = false))
                     .child(
                         uniform_list(
                             "sidebar",

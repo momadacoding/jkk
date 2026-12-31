@@ -98,7 +98,7 @@ pub fn conflict_view(info: Option<&ConflictInfo>, has_tool: bool) -> ConflictVie
         // 只有一个标题、没有任何按钮时，人不知道下一步做什么
         view.body = [
             view.body.as_str(),
-            "没有可用的外部合并工具。可以在编辑器里改好再暂存，或在正式版里右键这个文件，点「编辑外部工具配置…」配一个。",
+            "没有可用的外部合并工具。可以在编辑器里改好再暂存，或在设置里点「编辑外部工具…」配一个。",
         ]
         .into_iter()
         .filter(|s| !s.is_empty())

@@ -29,6 +29,21 @@ pub fn auto_fetch_note(status: &AutoFetchStatus, tz: &TimeZone) -> Option<String
     Some(format!("上次自动 Fetch：{}", at.strftime("%H:%M")))
 }
 
+/// 标签页的悬停说明：仓库路径，当前分支（名字、落后几个），上次自动 Fetch。
+pub fn tab_tooltip(
+    path: &str,
+    branch: Option<(&str, usize)>,
+    fetched: Option<&AutoFetchStatus>,
+    tz: &TimeZone,
+) -> String {
+    let mut lines = vec![path.to_string()];
+    if let Some((name, behind)) = branch.filter(|(_, behind)| *behind > 0) {
+        lines.push(format!("{name} 落后上游 {behind} 个提交"));
+    }
+    lines.extend(fetched.and_then(|s| auto_fetch_note(s, tz)));
+    lines.join("\n")
+}
+
 fn first_line(message: &str) -> String {
     let line = message
         .lines()
@@ -74,6 +89,22 @@ mod tests {
         assert!(text.ends_with('…'));
         assert!(!text.contains("second") && !text.contains("09:05"));
         assert!(text.chars().count() < 200);
+    }
+
+    #[test]
+    fn a_tab_says_how_far_behind_it_is_and_when_that_was_checked() {
+        let status = AutoFetchStatus {
+            outcome: Outcome::Fetched,
+            last_success: Some(AT),
+            last_error: None,
+        };
+        let tip = |branch, status| tab_tooltip("/w/a", branch, status, &TimeZone::UTC);
+        assert_eq!(tip(None, None), "/w/a");
+        assert_eq!(tip(Some(("main", 0)), None), "/w/a");
+        assert_eq!(
+            tip(Some(("main", 2)), Some(&status)),
+            "/w/a\nmain 落后上游 2 个提交\n上次自动 Fetch：09:05"
+        );
     }
 
     #[test]

@@ -282,11 +282,11 @@ impl JkkWindow {
         svn: &SvnNode,
         cx: &mut Context<Self>,
     ) {
-        let text = match action {
-            CommitAction::CopyHash => short_hash(&commit.id),
-            _ => revision_info(commit, svn, &self.tz),
+        let (what, text) = match action {
+            CommitAction::CopyHash => (" revision 号", short_hash(&commit.id)),
+            _ => (" revision 信息", revision_info(commit, svn, &self.tz)),
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        crate::copied::copy(what, text, cx);
     }
 
     pub fn on_commit(
@@ -298,10 +298,10 @@ impl JkkWindow {
     ) {
         let (id, short) = (commit.id.clone(), short_hash(&commit.id));
         match action {
-            CommitAction::CopyHash => cx.write_to_clipboard(ClipboardItem::new_string(id)),
+            CommitAction::CopyHash => crate::copied::copy("提交号", id, cx),
             CommitAction::CopyInfo => {
                 let info = commit_info(commit, &self.tz);
-                cx.write_to_clipboard(ClipboardItem::new_string(info));
+                crate::copied::copy("提交信息", info, cx);
             }
             CommitAction::NewBranch => {
                 let prompt = Prompt {
