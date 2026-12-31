@@ -2,6 +2,7 @@ use crate::error::Result;
 use git2::{DiffOptions, Repository};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 
 #[derive(Serialize, Debug, Clone)]
 pub struct FileChange {
@@ -469,6 +470,7 @@ fn unstaged_list(
     };
 
     let mut unstaged = Vec::new();
+    let mut dirs = HashMap::new();
     for delta in workdir_diff.deltas() {
         let path_str = delta_path(&delta);
         let Some(kind) = listed_status(delta.status()) else {
@@ -481,6 +483,14 @@ fn unstaged_list(
         }
         // 同一范围：libgit2 把被忽略目录的 junction 误报成未跟踪项
         if kind == "added" && is_ignored_directory_link(repo, &path_str) {
+            continue;
+        }
+        // libgit2 走进被忽略的目录（里面有已跟踪的文件）时，会把 `!` 规则命中的未跟踪文件也报出来，
+        // 见 `ignore::is_ignored`。只看未跟踪的，已跟踪的照常列
+        if delta.status() == git2::Delta::Untracked
+            && crate::engine::ignore::has_ignored_parent(repo, Path::new(&path_str), &mut dirs)
+                .unwrap_or(false)
+        {
             continue;
         }
         unstaged.push(change(path_str, kind, &unstaged_stats));

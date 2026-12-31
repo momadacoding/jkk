@@ -1,5 +1,6 @@
 //! 一个路径是不是被 git 忽略了。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// 按 git 的规则判断 `rel`（相对工作区根）是不是被忽略了。只看规则，不看它有没有被跟踪。
@@ -16,6 +17,15 @@ pub fn is_ignored(repo: &git2::Repository, rel: &Path) -> Result<bool, git2::Err
     if rel.as_os_str().is_empty() {
         return Ok(false);
     }
+    Ok(has_ignored_parent(repo, rel, &mut HashMap::new())? || repo.is_path_ignored(rel)?)
+}
+
+/// `rel` 的上级目录里有没有被忽略的。`seen` 记住问过的目录，同一批里查很多文件时每个目录只问一次。
+pub fn has_ignored_parent(
+    repo: &git2::Repository,
+    rel: &Path,
+    seen: &mut HashMap<PathBuf, bool>,
+) -> Result<bool, git2::Error> {
     let mut parents: Vec<&Path> = rel
         .ancestors()
         .skip(1)
@@ -23,13 +33,20 @@ pub fn is_ignored(repo: &git2::Repository, rel: &Path) -> Result<bool, git2::Err
         .collect();
     parents.reverse();
     for dir in parents {
-        // `join("")` 在末尾补一个分隔符
-        let dir: PathBuf = dir.join("");
-        if repo.is_path_ignored(&dir)? {
+        let ignored = match seen.get(dir) {
+            Some(known) => *known,
+            None => {
+                // `join("")` 在末尾补一个分隔符
+                let found = repo.is_path_ignored(dir.join(""))?;
+                seen.insert(dir.to_path_buf(), found);
+                found
+            }
+        };
+        if ignored {
             return Ok(true);
         }
     }
-    repo.is_path_ignored(rel)
+    Ok(false)
 }
 
 #[cfg(test)]
