@@ -205,6 +205,9 @@ fn commits_between_by_cli(
 /// 这里只给当前分支用，那些结果也记，并且**每次都核对输入**——新的父提交、换掉的路径、冲突处指定的
 /// blob、`drop_empty` 全部相同才算数，有一项不同就照常重放。因此基线变了、分支变了、磁盘上的冲突文件又
 /// 改过，都不需要另外作废。
+///
+/// git 配置（提交者身份、merge driver）与 merge 属性也影响结果，但这里不看：跨命令留着用的调用方自己核对
+/// （`svn_follow::reuse_stamp`）。
 #[derive(Debug, Default)]
 pub struct ReplayReuse {
     kept: BTreeMap<String, Kept>,

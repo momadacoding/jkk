@@ -2340,10 +2340,11 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     let mut rule = attribution.branch(&branch, &scope, &old_head, &commits);
     // 探测每解决一轮冲突、以及点按钮时都要再重放：沿用已经重放好的（输入相同才算数）。自动跟进不探测，
     // 每次的新基线又都是新建的提交，没有可沿用的
-    let mut reuse = match disk {
-        DiskUse::Off => ReplayReuse::default(),
-        _ => take_reuse(repo),
+    let stamp = match disk {
+        DiskUse::Off => None,
+        _ => reuse_stamp(repo),
     };
+    let mut reuse = stamp.map_or_else(ReplayReuse::default, |s| take_reuse(repo, s));
     reuse.keep_only(&commits);
     let first = replay_with_two_end(repo, &mut rule, &mut memo, &mut reuse)?;
     // 冲突框的试重放也要带上两端判定认出来的
@@ -2369,9 +2370,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
         }
         _ => None,
     };
-    if !matches!(disk, DiskUse::Off) {
-        put_reuse(repo, reuse);
-    }
+    put_reuse(repo, stamp, reuse);
     let mut disk_used = BTreeMap::new();
     let mut redraw = None;
     let replayed = match (disk, probe.as_mut()) {
@@ -2635,17 +2634,28 @@ fn accept_disk(
 }
 
 /// 每个仓库上一次探测留下的重放结果。冲突框弹出到用户点按钮之间隔着一次命令调用，只能放在进程里；
-/// 丢了也只是从头再重放。
-static REUSE: Mutex<BTreeMap<String, ReplayReuse>> = Mutex::new(BTreeMap::new());
+/// 丢了也只是从头再重放。旁边记着 [`reuse_stamp`]，不同就不用。
+static REUSE: Mutex<BTreeMap<String, (u64, ReplayReuse)>> = Mutex::new(BTreeMap::new());
 
-fn take_reuse(repo: &str) -> ReplayReuse {
-    let mut all = REUSE.lock().unwrap_or_else(PoisonError::into_inner);
-    all.remove(repo).unwrap_or_default()
+/// [`ReplayReuse`] 逐条核对的输入之外、还会影响结果的东西：整份 git 配置（提交者身份、merge driver、
+/// `merge.*`）与 merge 属性。一次命令之内当它不变，跨命令才要核对。算不出来就不沿用。
+fn reuse_stamp(repo: &str) -> Option<u64> {
+    let cfg = run_git(repo, &["config", "--list", "-z"]).ok()?;
+    crate::engine::merge_drivers::fingerprint(repo, &cfg).ok()
 }
 
-fn put_reuse(repo: &str, reuse: ReplayReuse) {
+fn take_reuse(repo: &str, stamp: u64) -> ReplayReuse {
     let mut all = REUSE.lock().unwrap_or_else(PoisonError::into_inner);
-    all.insert(repo.to_string(), reuse);
+    match all.remove(repo) {
+        Some((s, reuse)) if s == stamp => reuse,
+        _ => ReplayReuse::default(),
+    }
+}
+
+fn put_reuse(repo: &str, stamp: Option<u64>, reuse: ReplayReuse) {
+    let Some(stamp) = stamp else { return };
+    let mut all = REUSE.lock().unwrap_or_else(PoisonError::into_inner);
+    all.insert(repo.to_string(), (stamp, reuse));
 }
 
 /// 试重放的结果里，按「磁盘上就是 SVN 的新版本」用过的文件（[`same_as_svn`]）是不是都还是新基线的样子。

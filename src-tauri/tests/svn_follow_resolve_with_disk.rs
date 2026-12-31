@@ -634,3 +634,27 @@ fn a_file_merged_differently_after_the_dialog_is_not_served_from_the_kept_result
     );
     assert_eq!(git(&fx, &["status", "--porcelain", "--", "Code"]), "");
 }
+
+#[test]
+fn a_changed_git_identity_or_merge_attribute_drops_the_kept_results() {
+    // 独立 review：结果跨命令留着，而提交者取自配置、合并看属性与 merge driver，都不在每条记录的输入里
+    let (fx, commits) = many_rounds();
+    let files = conflict_files();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    assert!(manual(run(&fx)).0);
+
+    let info = fx.wc().join(".git/info/attributes");
+    let old = std::fs::read_to_string(&info).unwrap_or_default();
+    std::fs::write(&info, format!("{old}\n*.none merge=binary\n")).unwrap();
+    let (out, n) = merges(|| run(&fx));
+    assert!(manual(out).0);
+    assert!(n >= commits, "属性变了要重新合并，只合并了 {n} 次");
+
+    git(&fx, &["config", "user.email", "new@example.com"]);
+    done(with_disk(&fx, &files));
+    let who = git(&fx, &["log", "--format=%ce", "svn/base..HEAD"]);
+    assert!(
+        who.lines().all(|l| l == "new@example.com"),
+        "提交者要用点按钮时的身份：{who}"
+    );
+}
