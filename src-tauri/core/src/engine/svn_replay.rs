@@ -198,6 +198,61 @@ fn commits_between_by_cli(
     Ok(list)
 }
 
+/// 一次重放里每个提交的结果，连同得出它的全部输入，供同一条分支再重放时沿用（跟进有几轮冲突时，每解决
+/// 一轮就要再重放一遍；点「用磁盘上的内容跟进」时又是一遍）。
+///
+/// 与 `memo` 的区别：memo 只按原 commit 查，跨分支共享，所以用过 [`ReplayOpts::resolved`] 的结果不能进去。
+/// 这里只给当前分支用，那些结果也记，并且**每次都核对输入**——新的父提交、换掉的路径、冲突处指定的
+/// blob、`drop_empty` 全部相同才算数，有一项不同就照常重放。因此基线变了、分支变了、磁盘上的冲突文件又
+/// 改过，都不需要另外作废。
+#[derive(Debug, Default)]
+pub struct ReplayReuse {
+    kept: BTreeMap<String, Kept>,
+}
+
+#[derive(Debug)]
+struct Kept {
+    parent: String,
+    swapped: Vec<String>,
+    /// 冲突时采用的指定结果；空的是没有冲突（没冲突时根本不看 [`ReplayOpts::resolved`]）。
+    given: BTreeMap<String, Resolution>,
+    drop_empty: bool,
+    /// 等于 `parent` 是丢弃。
+    result: String,
+}
+
+impl ReplayReuse {
+    /// 只留 `commits` 里的，免得跨多次跟进越攒越多。
+    pub fn keep_only(&mut self, commits: &[ReplayCommit]) {
+        let oids: BTreeSet<&str> = commits.iter().map(|c| c.oid.as_str()).collect();
+        self.kept.retain(|oid, _| oids.contains(oid.as_str()));
+    }
+
+    /// `c` 在同样的输入下的结果。对象要真的还在、而且接在 `cur` 上：它没有 ref 指着，可能已经被 gc。
+    fn find(
+        &self,
+        repo: &str,
+        c: &ReplayCommit,
+        cur: &str,
+        swaps: &[Swap],
+        opts: &ReplayOpts,
+    ) -> Option<&Kept> {
+        let k = self.kept.get(&c.oid).filter(|_| !fault::reuse_off())?;
+        let same = k.parent == cur
+            && k.drop_empty == opts.drop_empty
+            && k.swapped.iter().eq(swaps.iter().map(|s| &s.path))
+            && (k.given.is_empty() || {
+                let now = (opts.resolved)(c);
+                k.given.iter().all(|(p, r)| now.get(p) == Some(r))
+            });
+        let there = || {
+            k.result == cur
+                || matches!(rev_parse(repo, &format!("{}^", k.result)), Ok(p) if p == cur)
+        };
+        (same && there()).then_some(k)
+    }
+}
+
 /// 把 `commits`（从旧到新、线性）逐个重放到 `onto` 上。**不写任何 ref、不动磁盘与索引。**
 ///
 /// `memo` 跨多次调用共享（R20）：几条分支共享的 commit 只重放一次。否则 `commit_like`
@@ -211,6 +266,19 @@ pub fn replay_onto(
     commits: &[ReplayCommit],
     opts: &ReplayOpts,
     memo: &mut BTreeMap<String, String>,
+) -> Result<ReplayOutcome> {
+    replay_onto_reusing(repo, onto, commits, opts, memo, &mut ReplayReuse::default())
+}
+
+/// 同 [`replay_onto`]，另外沿用、并补记 `reuse` 里的结果。冲突时已经走过的那一段也记下了：给出冲突的结果
+/// 再调一次，就从冲突的那个提交接着往后。
+pub fn replay_onto_reusing(
+    repo: &str,
+    onto: &str,
+    commits: &[ReplayCommit],
+    opts: &ReplayOpts,
+    memo: &mut BTreeMap<String, String>,
+    reuse: &mut ReplayReuse,
 ) -> Result<ReplayOutcome> {
     let codes = &opts.codes;
     let mut cur = onto.to_string();
@@ -264,6 +332,31 @@ pub fn replay_onto(
             continue;
         }
 
+        if let Some(k) = reuse.find(repo, c, &cur, &swaps, opts) {
+            if !k.given.is_empty() {
+                private = true;
+                resolved_paths.push((c.oid.clone(), k.given.keys().cloned().collect()));
+            }
+            if k.result == cur {
+                dropped.push(c.oid.clone());
+            } else {
+                cur = k.result.clone();
+                cur_tree = None;
+            }
+            map.insert(c.oid.clone(), cur.clone());
+            if !private {
+                memo.insert(c.oid.clone(), cur.clone());
+            }
+            continue;
+        }
+        let mut kept = Kept {
+            parent: cur.clone(),
+            swapped: swaps.iter().map(|s| s.path.clone()).collect(),
+            given: BTreeMap::new(),
+            drop_empty: opts.drop_empty,
+            result: cur.clone(),
+        };
+
         let theirs = if swaps.is_empty() {
             c.oid.clone()
         } else {
@@ -301,6 +394,10 @@ pub fn replay_onto(
                     })
                     .collect();
                 private = true;
+                kept.given = files
+                    .iter()
+                    .map(|f| (f.clone(), given[f].clone()))
+                    .collect();
                 resolved_paths.push((c.oid.clone(), files));
                 edit_tree(repo, &tree, &edits, codes)?
             }
@@ -318,6 +415,7 @@ pub fn replay_onto(
                 if !private {
                     memo.insert(c.oid.clone(), cur.clone());
                 }
+                reuse.kept.insert(c.oid.clone(), kept);
                 continue;
             }
         }
@@ -327,6 +425,8 @@ pub fn replay_onto(
         if !private {
             memo.insert(c.oid.clone(), cur.clone());
         }
+        kept.result = cur.clone();
+        reuse.kept.insert(c.oid.clone(), kept);
     }
     Ok(ReplayOutcome::Done {
         tip: cur,
@@ -827,6 +927,7 @@ pub mod fault {
 
     thread_local! {
         static SINGLE: Cell<bool> = const { Cell::new(false) };
+        static NO_REUSE: Cell<bool> = const { Cell::new(false) };
         static BREAK_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
         static GIT_VERSION: Cell<Option<GitVersion>> = const { Cell::new(None) };
         static SESSION_LINES: Cell<usize> = const { Cell::new(0) };
@@ -861,6 +962,12 @@ pub mod fault {
         Armed(())
     }
 
+    /// 本线程上不沿用任何重放结果（[`super::ReplayReuse`]）：对照测试拿它当「从头重放」。
+    pub fn no_reuse() -> Armed {
+        NO_REUSE.with(|c| c.set(true));
+        Armed(())
+    }
+
     /// 本线程上每个会话答完第 `n` 行之后被杀掉；`n == 0` 是进程一起来就杀掉（等同 git 不认识 `--stdin`）。
     pub fn break_session_after(n: usize) -> Armed {
         BREAK_AFTER.with(|c| c.set(Some(n)));
@@ -870,9 +977,14 @@ pub mod fault {
     impl Drop for Armed {
         fn drop(&mut self) {
             SINGLE.with(|c| c.set(false));
+            NO_REUSE.with(|c| c.set(false));
             BREAK_AFTER.with(|c| c.set(None));
             GIT_VERSION.with(|c| c.set(None));
         }
+    }
+
+    pub(super) fn reuse_off() -> bool {
+        NO_REUSE.with(Cell::get)
     }
 
     pub(super) fn single_forced() -> bool {

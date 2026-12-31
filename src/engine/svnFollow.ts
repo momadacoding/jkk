@@ -255,6 +255,11 @@ export type FollowOutcome =
       diskReady?: boolean
       /** `at`、`details` 的 `commit`、`snapshot` 里出现的 commit → 提交说明。旧后端没有。 */
       commitSubjects?: Record<string, string>
+      /**
+       * 点了「用磁盘上的内容跟进」却要再看一次冲突框的原因：SVN 又前进而且改了冲突的文件，或者磁盘 / 分支
+       * 在弹框之后变了。第一次弹框时为 null，旧后端没有。
+       */
+      redraw?: 'svnAdvanced' | 'stateChanged' | null
     }
   /** 什么都没动：前置条件不满足，或者准备阶段失败。 */
   | { kind: 'refused'; code: string; message: string }
@@ -1372,6 +1377,16 @@ function conflictOrigin(d: ConflictDetail | undefined): string {
   return '你的提交和 SVN 的新内容改了同一处。'
 }
 
+/** 点了按钮又弹出同一个框：第一句说为什么，不然看起来像没点上。 */
+function redrawNote(reason: 'svnAdvanced' | 'stateChanged' | null | undefined, diskReady: boolean): string {
+  if (!reason) return ''
+  const why =
+    reason === 'svnAdvanced'
+      ? '打开这个框之后 SVN 又有新提交，已按新版本重新检查。'
+      : '打开这个框之后，磁盘上的冲突文件（或分支上的提交）又有改动，已按现在的内容重新检查。'
+  return why + (diskReady ? '分支还没动，请再点一次。\n' : '分支还没动，请看下面的新结果。\n')
+}
+
 /**
  * 跟进冲突框（设计 2026-11-25-follow-resolve-with-disk §5）。不再内嵌冲突标记，每个文件一个外部对比按钮：
  * 能用磁盘内容时比「SVN 新版本 vs 磁盘上的合并结果」（右边是真实文件，改了也算数），不能用时比
@@ -1435,6 +1450,7 @@ export function describeFollowConflictModel(
   return {
     title: '跟进遇到冲突',
     intro:
+      redrawNote(o.redraw, diskReady) +
       (commits > 1
         ? `基线已经发布，但把分支上的提交重放到新基线上时（从 ${commitName(o.at, o.commitSubjects)} 起 ${commits} 个提交），有 ${n} 个文件冲突。`
         : `基线已经发布，但把提交 ${commitName(o.at, o.commitSubjects)} 重放到新基线上时，有 ${n} 个文件冲突。`) +

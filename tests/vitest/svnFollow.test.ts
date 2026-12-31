@@ -1889,6 +1889,21 @@ describe('describeFollowConflictModel（设计 2026-11-25-follow-resolve-with-di
     expect(m.confirmed).toEqual([f.path])
   })
 
+  it('点了按钮又弹出来：第一句写明原因，第一次弹框没有这句', () => {
+    const first = describeFollowConflictModel({ ...o({ kind: 'usable' }, true), redraw: null })
+    expect(first.intro).toMatch(/^基线已经发布/)
+    const svn = describeFollowConflictModel({ ...o({ kind: 'usable' }, true), redraw: 'svnAdvanced' })
+    expect(svn.intro).toMatch(
+      /^打开这个框之后 SVN 又有新提交，已按新版本重新检查。分支还没动，请再点一次。/,
+    )
+    const disk = describeFollowConflictModel({
+      ...o({ kind: 'refused', reason: '磁盘上还有冲突标记' }, false),
+      redraw: 'stateChanged',
+    })
+    expect(disk.intro).toMatch(/^打开这个框之后，磁盘上的冲突文件/)
+    expect(disk.intro).not.toContain('请再点一次')
+  })
+
   it('不能用：✗ 写明原因，对比 SVN 新版本与你的提交，只剩手动跟进时才有红色警告', () => {
     const m = describeFollowConflictModel(o({ kind: 'refused', reason: '磁盘上还有冲突标记' }, false))
     expect(m.diskReady).toBe(false)

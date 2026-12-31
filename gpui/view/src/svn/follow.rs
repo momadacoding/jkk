@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::svn_follow::{
-    ConflictDetail, DiskVerdict, Evidence, FollowOutcome, FollowReport,
+    ConflictDetail, DiskVerdict, Evidence, FollowOutcome, FollowReport, RedrawReason,
 };
 use jkk_core::engine::svn_follow_index::StageDecision;
 use jkk_core::engine::svn_leak::{Leak, LeakVerdict};
@@ -491,6 +491,7 @@ pub fn conflict(o: &FollowOutcome) -> Option<Conflict> {
         base,
         disk_ready,
         commit_subjects,
+        redraw,
         ..
     } = o
     else {
@@ -517,6 +518,19 @@ pub fn conflict(o: &FollowOutcome) -> Option<Conflict> {
             .iter()
             .map(|d| d.commit.as_deref().unwrap_or(at))
             .collect();
+        // 点了按钮又弹出同一个框：第一句说为什么（与 `svnFollow.ts` 的 `redrawNote` 同一段话）
+        if let Some(reason) = redraw {
+            let why = match reason {
+                RedrawReason::SvnAdvanced => "打开这个框之后 SVN 又有新提交，已按新版本重新检查。",
+                RedrawReason::StateChanged => "打开这个框之后，磁盘上的冲突文件（或分支上的提交）又有改动，已按现在的内容重新检查。",
+            };
+            let next = if *disk_ready && !base.is_empty() {
+                "分支还没动，请再点一次。"
+            } else {
+                "分支还没动，请看下面的新结果。"
+            };
+            sheet.text(&format!("{why}{next}")).gap();
+        }
         let name = commit_name(at, commit_subjects);
         let which = if commits.len() > 1 {
             format!(
