@@ -10,7 +10,7 @@ use jkk_view::shell::layout::Layout;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const APP_DIR: &str = if cfg!(debug_assertions) {
+pub const APP_DIR: &str = if cfg!(debug_assertions) {
     "com.momadacoding.jkk.dev"
 } else {
     "com.momadacoding.jkk"
@@ -42,6 +42,24 @@ fn config_dir() -> Option<PathBuf> {
     } else {
         var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
     }
+}
+
+/// 日志目录，取值与 Tauri 的 `app_log_dir()` 相同。
+pub fn logs() -> Option<PathBuf> {
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if cfg!(target_os = "macos") {
+        return var("HOME").map(|home| home.join("Library/Logs").join(APP_DIR));
+    }
+    let data = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
+    };
+    data.map(|dir| dir.join(APP_DIR).join("logs"))
 }
 
 pub fn path() -> Option<PathBuf> {
