@@ -24,7 +24,8 @@ use crate::ops::Op;
 use crate::pages::Page;
 use crate::palette::{Palette, PaletteEvent};
 use crate::sidebar::Ask;
-use crate::{session_file, settings, theme, JkkWindow, RepoEvent};
+use crate::single_instance::Handover;
+use crate::{desktop, session_file, settings, startup, theme, JkkWindow, RepoEvent};
 
 pub struct Shell {
     /// 还没切过去看过的没有 `JkkWindow`：上次开着十个仓库，不该一启动就全读一遍
@@ -49,6 +50,7 @@ pub struct Shell {
     note: Option<String>,
     menu: OpenMenu,
     _keys: Subscription,
+    _focus: Subscription,
 }
 
 impl Shell {
@@ -83,6 +85,11 @@ impl Shell {
             note: None,
             menu: OpenMenu::default(),
             _keys: keys,
+            _focus: cx.observe_window_activation(window, |_, window, cx| {
+                if !window.is_window_active() {
+                    desktop::on_blur(cx);
+                }
+            }),
         };
         let asked = repo.map(|p| p.to_string_lossy().into_owned());
         if cfg!(feature = "scroll-bench") {
@@ -180,7 +187,11 @@ impl Shell {
         })
         .detach();
         // 标签上写着落后几个
-        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        cx.observe(&view, |this, _, cx| {
+            this.report_blocked(cx);
+            cx.notify();
+        })
+        .detach();
         tab.view = Some(view);
     }
 
@@ -189,6 +200,8 @@ impl Shell {
         self.touched = true;
         self.note = None;
         self.show_active(window, cx);
+        // 关掉的标签页不再提醒
+        self.report_blocked(cx);
         // 上次的还没读回来，现在存会把它们盖掉。读回来时再存
         if self.restoring {
             return;
@@ -207,6 +220,30 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// 哪些仓库的自动跟进被挡下了：窗口不在眼前时靠任务栏和托盘提醒。
+    fn report_blocked(&self, cx: &mut App) {
+        let tabs = self.tabs.list().iter();
+        let now = tabs.filter_map(|tab| {
+            let view = tab.view.as_ref()?.read(cx);
+            let skip = view.svn_state.facts.skip.as_ref()?;
+            Some((tab.path.clone(), skip.message.clone()))
+        });
+        let now = now.collect();
+        desktop::blocked(now, cx);
+    }
+
+    /// 又启动了一次：窗口已经拿出来了，带着仓库的就打开它。
+    pub fn started(&mut self, by: Handover, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = by.repo {
+            self.open_picked(path, window, cx);
+        }
+        if by.perf && !jkk_core::engine::perf::enabled() {
+            let why = "jkk 已经在运行，--perf 没有生效。先完全退出，包括托盘图标，再带 --perf 启动";
+            self.note = Some(why.to_string());
+            cx.notify();
+        }
     }
 
     fn open(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -693,8 +730,12 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title(&match self.tabs.active() {
-            Some(tab) => format!("jkk（GPUI 预览） — {}", basename(&tab.path)),
-            None => "jkk（GPUI 预览）".to_string(),
+            Some(tab) => format!(
+                "{}（GPUI 预览） — {}",
+                startup::title(),
+                basename(&tab.path)
+            ),
+            None => format!("{}（GPUI 预览）", startup::title()),
         });
         let body = match self.view() {
             Some(view) => div()

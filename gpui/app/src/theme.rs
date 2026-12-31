@@ -166,8 +166,12 @@ mod tests {
     fn colors_are_only_written_here() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut seen = 0;
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
+        let mut left = vec![dir];
+        while let Some(path) = left.pop() {
+            if path.is_dir() {
+                left.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
             if path.file_name().is_some_and(|n| n == "theme.rs") {
                 continue;
             }

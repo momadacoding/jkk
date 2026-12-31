@@ -18,6 +18,7 @@ mod commands;
 mod commit_actions;
 mod delete_branch;
 mod delete_worktree;
+mod desktop;
 mod detail;
 mod diff_pane;
 mod external;
@@ -28,6 +29,7 @@ mod group_dialog;
 mod holders;
 mod icons;
 mod local_changes;
+mod logging;
 mod measure;
 mod navigate;
 mod operation_bar;
@@ -45,7 +47,9 @@ mod setup;
 mod sheet_dialog;
 mod shell;
 mod sidebar;
+mod single_instance;
 mod split_dialog;
+mod startup;
 mod svn_flow;
 mod svn_history;
 mod svn_state;
@@ -1405,9 +1409,26 @@ impl Render for JkkWindow {
 }
 
 fn main() {
-    // 相对路径存进会话的话，下次从别的目录启动，打开的就是另一个仓库
-    let repo = std::env::args_os().nth(1).map(PathBuf::from);
-    let repo = repo.map(|p| std::path::absolute(&p).unwrap_or(p));
+    let args: Vec<_> = std::env::args_os().collect();
+    // TortoiseSVN 把同一个 exe 当钩子调起：在单实例之前分流，不然会被转给开着的那个，提交前的检查就没了
+    if let Some(code) = jkk_core::engine::tsvn_hook_cli::tsvn_hook_main(args.clone()) {
+        std::process::exit(code);
+    }
+    let args = startup::parse(&args);
+    let (sender, events) = desktop::channel();
+    listen_for_later_starts(&args, &sender);
+    let logs = prefs_file::logs();
+    if let Some(logs) = &logs {
+        logging::install(logs);
+    }
+    if args.perf {
+        let logs = logs.ok_or_else(|| std::io::Error::other("找不到日志目录"));
+        if let Err(e) = logs.and_then(|logs| startup::open_perf(&logs, args.others)) {
+            log::warn!("性能记录没有打开：{e}");
+        }
+    }
+    log::info!("{} 启动", startup::title());
+    let repo = args.repo;
     application().with_assets(icons::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         // 只有深色一套（`theme.rs`），控件的主题也要跟着固定，不随系统变
@@ -1447,15 +1468,55 @@ fn main() {
         let opening = open_window(options, cx, move |window, cx| {
             cx.new(|cx| shell::Shell::new(repo, window, cx))
         });
-        cx.spawn(async move |_| {
-            if let Err(e) = opening.await {
-                fatal::exit_with_error(&format!("打不开窗口：{e:#}"));
+        cx.spawn(async move |cx| {
+            let (window, shell) = match opening.await {
+                Ok(opened) => opened,
+                Err(e) => {
+                    log::error!("打不开窗口：{e:#}");
+                    fatal::exit_with_error(&format!("打不开窗口：{e:#}"))
+                }
+            };
+            // 测帧率时不要有别的动静
+            if cfg!(feature = "scroll-bench") {
+                return;
             }
+            // 不在更新界面的途中建：建托盘、注册快捷键会当场派窗口消息
+            let native = desktop::native(&sender);
+            cx.update(|cx| desktop::start(window, shell.downgrade(), native, events, cx));
         })
         .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
     });
 }
+
+/// 已经开着一个时，把参数交过去就退出。
+#[cfg(windows)]
+fn listen_for_later_starts(args: &startup::Args, sender: &desktop::Sender) {
+    use single_instance::{claim, name, Claim, Handover};
+    if cfg!(any(debug_assertions, feature = "scroll-bench")) {
+        return;
+    }
+    let repo = args.repo.as_ref();
+    let handover = Handover {
+        repo: repo.map(|p| p.to_string_lossy().into_owned()),
+        perf: args.perf,
+    };
+    match claim(&name(prefs_file::APP_DIR), &handover) {
+        Claim::First(pipe) => {
+            let sender = sender.clone();
+            pipe.listen(move |handover| sender.send(desktop::Event::Started(handover)));
+        }
+        Claim::HandedOver => std::process::exit(0),
+        // 日志还没开始记，这里没处说；多开一个比打不开好
+        Claim::Alone => {}
+        Claim::Stuck(e) => fatal::exit_with_error(&format!(
+            "jkk 已经在运行，但没有回应。请从任务栏或托盘打开它；它是以管理员身份运行的话，也会这样。\n\n{e}"
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+fn listen_for_later_starts(_: &startup::Args, _: &desktop::Sender) {}
 
 #[cfg(test)]
 mod row_color_tests {

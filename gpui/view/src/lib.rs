@@ -4,6 +4,7 @@
 //! 过渡期两边并存，改其中一边的行为要同步另一边（迁移设计阶段 1）。
 pub mod changes;
 pub mod commit;
+pub mod desktop;
 pub mod diff;
 pub mod graph;
 pub mod history;
