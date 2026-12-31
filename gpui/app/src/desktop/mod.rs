@@ -218,13 +218,25 @@ pub fn start(
     cx: &mut App,
 ) {
     if let Some(native) = &native {
-        install(window, native.clone(), cx);
+        install(native.clone(), cx);
     }
+    let closing = shell.clone();
+    let _ = window.update(cx, |_, window, cx| {
+        window.on_window_should_close(cx, move |_, cx| should_close(&closing, cx));
+    });
     // 托盘没装上也要听：第二次启动交过来就退出了，这里不理就等于没反应
     cx.spawn(async move |cx| {
         while let Some(event) = events.next().await {
             match event {
-                Event::Quit => cx.update(|cx| cx.quit()),
+                Event::Quit => {
+                    let may = shell.update(cx, |shell, cx| shell.may_quit(cx));
+                    if may.unwrap_or(true) {
+                        cx.update(|cx| cx.quit());
+                    } else {
+                        // 原因写在窗口里
+                        show(window, native.as_deref(), cx);
+                    }
+                }
                 Event::Show => show(window, native.as_deref(), cx),
                 Event::Toggle => {
                     let Some(native) = native.as_deref() else {
@@ -249,23 +261,23 @@ pub fn start(
     .detach();
 }
 
-fn install(window: AnyWindowHandle, native: Rc<dyn Native>, cx: &mut App) {
+/// 点了窗口的关闭：能藏进托盘就藏，藏不了的真关，除非正在建库。
+fn should_close(shell: &WeakEntity<Shell>, cx: &mut App) -> bool {
+    if let Some(desktop) = cx.try_global::<Desktop>() {
+        if desktop.stays_in_tray() {
+            desktop.native.hide();
+            return false;
+        }
+    }
+    let may = shell.update(cx, |shell, cx| shell.may_quit(cx));
+    may.unwrap_or(true)
+}
+
+fn install(native: Rc<dyn Native>, cx: &mut App) {
     let mut desktop = Desktop::new(native);
     let settings = prefs_file::settings().map(|p| app_settings::load_from(&p));
     desktop.start(settings.unwrap_or_default().show_shortcut.as_deref());
     cx.set_global(desktop);
-    let _ = window.update(cx, |_, window, cx| {
-        window.on_window_should_close(cx, |_, cx| {
-            let Some(desktop) = cx.try_global::<Desktop>() else {
-                return true;
-            };
-            let stays = desktop.stays_in_tray();
-            if stays {
-                desktop.native.hide();
-            }
-            !stays
-        });
-    });
     cx.on_app_quit(|cx| {
         if let Some(desktop) = cx.try_global::<Desktop>() {
             desktop.native.close();

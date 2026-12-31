@@ -77,7 +77,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
 use jkk_core::engine::auto_fetch::AutoFetchStatus;
-use jkk_core::vcs::{self, RepoKind};
 use jkk_view::commit::detail::workdir_label;
 use jkk_view::graph::keep_scroll::kept_scroll;
 use jkk_view::graph::lane_branch::format_lane_branch;
@@ -465,19 +464,6 @@ impl JkkWindow {
             cx.notify();
             return;
         };
-        if vcs::detect_repo_kind(&path) == RepoKind::SvnUninitialized {
-            // 不监听：建库途中 .git 一出现就去读图，会把还没看完的结果页换掉
-            self._task = None;
-            self.local
-                .update(cx, |local, cx| local.set_repo(None, window, cx));
-            self.sidebar
-                .update(cx, |sidebar, cx| sidebar.set_repo(None, window, cx));
-            let owner = cx.weak_entity();
-            let setup = cx.new(|cx| setup::Setup::new(owner, path, window, cx));
-            self.load = Load::Setup(setup);
-            cx.notify();
-            return;
-        }
         self.load = Load::Loading;
         self.local.update(cx, |local, cx| {
             local.set_repo(Some(path.clone()), window, cx);
@@ -492,7 +478,7 @@ impl JkkWindow {
         let changes = Changes::watch(&path);
         self.nudge = Some(changes.nudge());
         // 一个仓库一条任务，从头管到尾：换仓库时它连同监听一起丢弃，旧仓库的结果不会再送到
-        self._task = Some(cx.spawn(async move |this, cx| {
+        self._task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 let graph_path = path.clone();
                 let Ok(page) = this.update(cx, |this, _| this.svn.page.clone()) else {
@@ -503,7 +489,9 @@ impl JkkWindow {
                     .background_executor()
                     .spawn(async move { svn_history::read(&graph_path, page) })
                     .await;
-                let shown = this.update(cx, |this, cx| this.took_reading(read, cx));
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.took_reading(read, window, cx);
+                });
                 if shown.is_err() {
                     return;
                 }
@@ -537,6 +525,31 @@ impl JkkWindow {
             }
         }));
         cx.notify();
+    }
+
+    /// 没初始化的 SVN 工作副本：换成初始化页。
+    fn show_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.repo_path() else { return };
+        // 不再监听：建库途中 .git 一出现就去读图，会把还没看完的结果页换掉
+        self._task = None;
+        self.nudge = None;
+        self._auto_fetch = None;
+        self.watch_problem = None;
+        self.local
+            .update(cx, |local, cx| local.set_repo(None, window, cx));
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_repo(None, window, cx));
+        let owner = cx.weak_entity();
+        let setup = cx.new(|cx| setup::Setup::new(owner, path, window, cx));
+        self.load = Load::Setup(setup);
+        cx.notify();
+    }
+
+    /// 又打开了一次：上次没打开的再试，可能已经处理好了。
+    pub fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.load, Load::Failed(_)) {
+            self.start_load(self.repo.clone(), window, cx);
+        }
     }
 
     /// 换上刚读回来的图，用户正在看的东西尽量不动。

@@ -172,3 +172,70 @@ fn the_tab_stays_while_it_is_being_set_up(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.close(0, window, cx));
     assert_eq!(tabs(cx), 0);
 }
+
+fn failed(view: &View, cx: &VisualTestContext) -> String {
+    view.read_with(cx, |v, _| match &v.load {
+        Load::Failed(why) => why.clone(),
+        _ => panic!("不该打开"),
+    })
+}
+
+/// 照提示移走 `.git`，再打开同一个文件夹：标签页还开着，也要重新看一遍。
+#[gpui_kit::test]
+fn moving_the_foreign_git_away_leads_to_setup(cx: &mut TestAppContext) {
+    let svn = SvnRepo::raw("setup-moved");
+    svn.wc.git(&["init", "-q"]);
+    let _config = Config::new("setup-moved");
+    let (shell, cx) = window(cx);
+    let view = open(&shell, &svn, cx);
+    failed(&view, cx);
+    std::fs::rename(svn.wc.0.join(".git"), svn.wc.0.join("old-git")).unwrap();
+    open(&shell, &svn, cx);
+    assert_eq!(shown(&view, cx).0, 0);
+}
+
+/// 建库建到一半被杀掉：配置在，提交一个都没有。
+#[gpui_kit::test]
+fn a_half_built_repository_is_explained(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("setup-half");
+    let config = disk(&svn, ".git/mygitclient.json");
+    std::fs::remove_dir_all(svn.wc.0.join(".git")).unwrap();
+    svn.wc.git(&["init", "-q"]);
+    svn.wc.write(".git/mygitclient.json", config.as_bytes());
+    let _config = Config::new("setup-half");
+    let (shell, cx) = window(cx);
+    let view = open(&shell, &svn, cx);
+    let why = failed(&view, cx);
+    assert!(why.contains("没有做完"), "{why}");
+}
+
+/// 建库要几分钟，人去了别的标签页：没做成也要看得到。
+#[gpui_kit::test]
+fn a_failure_on_a_hidden_tab_is_reported(cx: &mut TestAppContext) {
+    let (svn, other) = (SvnRepo::raw("setup-hidden"), SvnRepo::raw("setup-other"));
+    let _config = Config::new("setup-hidden");
+    let (shell, cx) = window(cx);
+    open(&shell, &other, cx);
+    let view = open(&shell, &svn, cx);
+    fill(&view, "Code", "cs", cx);
+    click("setup-check", cx);
+    svn.wc.write("Code/.gitignore", b"*.cs\n");
+    page(&view, cx).update(cx, |s, cx| s.build(cx));
+    shell.update_in(cx, |s, window, cx| s.activate(0, window, cx));
+    cx.run_until_parked();
+    let note = shell.read_with(cx, |s, _| s.note.clone()).unwrap();
+    assert!(note.contains("没有初始化好"), "{note}");
+}
+
+/// 正在建库时不退出，原因写在窗口里。
+#[gpui_kit::test]
+fn the_app_does_not_quit_while_building(cx: &mut TestAppContext) {
+    let svn = SvnRepo::raw("setup-quit");
+    let _config = Config::new("setup-quit");
+    let (shell, cx) = window(cx);
+    let view = open(&shell, &svn, cx);
+    assert!(shell.update(cx, |s, cx| s.may_quit(cx)));
+    page(&view, cx).update(cx, |s, _| s.pretend_busy(true));
+    assert!(!shell.update(cx, |s, cx| s.may_quit(cx)));
+    assert!(shell.read_with(cx, |s, _| s.note.is_some()));
+}

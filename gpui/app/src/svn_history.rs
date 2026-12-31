@@ -8,7 +8,7 @@ use jkk_core::engine::graph;
 use jkk_core::engine::svn_basemap::read_base_map;
 use jkk_core::engine::svn_log::{self, LogPage};
 use jkk_core::vcs::RepoKind;
-use jkk_view::changes::commit::FOREIGN_GIT;
+use jkk_view::changes::commit::{FOREIGN_GIT, HALF_SET_UP};
 use jkk_view::graph::model::{GraphModel, ROW_HEIGHT};
 
 use crate::{theme, JkkWindow, Load};
@@ -37,17 +37,23 @@ pub struct Read {
     pub graph: Result<GraphModel, String>,
     pub page: Option<Arc<LogPage>>,
     hybrid: bool,
+    /// SVN 工作副本，还没有初始化
+    raw: bool,
 }
 
 /// `page`：手上已有的历史；没有就读缓存。不走网络。
 pub fn read(path: &str, page: Option<Arc<LogPage>>) -> Read {
     let kind = jkk_core::vcs::detect_repo_kind(path);
-    if kind == RepoKind::SvnSuspicious {
-        return Read {
-            graph: Err(FOREIGN_GIT.to_string()),
-            page: None,
-            hybrid: false,
-        };
+    let not_ready = |why: &str| Read {
+        graph: Err(why.to_string()),
+        page: None,
+        hybrid: false,
+        raw: kind == RepoKind::SvnUninitialized,
+    };
+    match kind {
+        RepoKind::SvnSuspicious => return not_ready(FOREIGN_GIT),
+        RepoKind::SvnUninitialized => return not_ready("这里没有 .git"),
+        RepoKind::Git | RepoKind::SvnHybrid => {}
     }
     let hybrid = kind == RepoKind::SvnHybrid;
     // 读不到（比如工作副本正被别的 SVN 客户端占着）就先不带 SVN 历史画图，下次读图再试
@@ -57,7 +63,11 @@ pub fn read(path: &str, page: Option<Arc<LogPage>>) -> Read {
         let map = read_base_map(path, id).ok()?;
         map.revs.into_values().chain(map.gone.into_values()).max()
     };
-    let graph = graph::load(path)
+    let data = graph::load(path);
+    if hybrid && data.as_ref().is_ok_and(|d| d.commits.is_empty()) {
+        return not_ready(HALF_SET_UP);
+    }
+    let graph = data
         .map(|data| match &page {
             Some(page) => GraphModel::build_hybrid(data, page, &top),
             None if hybrid => {
@@ -72,12 +82,18 @@ pub fn read(path: &str, page: Option<Arc<LogPage>>) -> Read {
         graph,
         page,
         hybrid,
+        raw: false,
     }
 }
 
 impl JkkWindow {
     /// 用读回来的一份：换上图，记下历史，该联网时联网。
-    pub fn took_reading(&mut self, read: Read, cx: &mut Context<Self>) {
+    pub fn took_reading(&mut self, read: Read, window: &mut Window, cx: &mut Context<Self>) {
+        // 正看着图时 .git 没了，图先留着，照读不到说
+        if read.raw && !matches!(self.load, Load::Loaded(_)) {
+            self.show_setup(window, cx);
+            return;
+        }
         self.show_graph(read.graph, cx);
         if self.svn.page.is_none() {
             // 读图期间可能已经拉到更新的，那时不盖回去

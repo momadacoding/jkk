@@ -153,7 +153,7 @@ impl Setup {
         .detach();
     }
 
-    fn build(&mut self, cx: &mut Context<Self>) {
+    pub fn build(&mut self, cx: &mut Context<Self>) {
         let Page::Confirm(scope, found) = &self.page else {
             return;
         };
@@ -177,7 +177,7 @@ impl Setup {
                 whitelist: asked.dirs.clone(),
                 extensions: asked.extensions.clone(),
             };
-            let done = init_hybrid_with(&req, &choice);
+            let done = init_hybrid_with(&req, &choice).map_err(|e| left_behind(&repo, e));
             // 冒出了没给用户看过的 .gitignore：把新清单一起带回去
             let again = match &done {
                 Err(e) if needs_another_look(e) => {
@@ -196,7 +196,13 @@ impl Setup {
                 }
                 match done {
                     Ok(report) => this.page = Page::Done(report),
-                    Err(e) => this.error = Some(e),
+                    Err(e) => {
+                        let why = format!("没有初始化好：{}", failed(&e).title);
+                        let _ = this
+                            .owner
+                            .update(cx, |owner, cx| owner.say_if_unseen(&why, cx));
+                        this.error = Some(e);
+                    }
                 }
                 cx.notify();
             });
@@ -347,6 +353,16 @@ impl Setup {
         let e = self.error.as_ref()?;
         Some(note("setup-error", &failed(e)).into_any_element())
     }
+}
+
+/// 引擎删不掉自己刚建的 `.git` 时不吭声（杀毒软件正占着里面的文件）。
+fn left_behind(repo: &str, mut e: GitError) -> GitError {
+    let elsewhere = ["svn_already_initialized", "svn_unconfigured_git"].contains(&e.code.as_str());
+    if !elsewhere && std::path::Path::new(repo).join(".git").exists() {
+        e.message
+            .push_str("\n\n刚建的 .git 没能删干净，可能有别的程序正占着。把它移走再重试。");
+    }
+    e
 }
 
 fn column() -> Div {
