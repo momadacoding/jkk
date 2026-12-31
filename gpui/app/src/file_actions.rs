@@ -8,8 +8,10 @@ use std::rc::Rc;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
+use jkk_core::engine::diff::DiffHunk;
 use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::ops::{discard_plan, DiscardPlan};
+use jkk_core::engine::stage_block::Sides;
 use jkk_core::error::GitError;
 use jkk_core::vcs;
 use jkk_view::changes::confirm::{self, Confirm, Discard};
@@ -17,7 +19,7 @@ use jkk_view::changes::selection::{self, is_dir_row, row_path, Click, Section};
 use jkk_view::history::{target_for_change, target_for_workdir, Target};
 
 use super::conflicts::{Asked, Pick, Resolution};
-use super::{index, write_index, LocalChanges};
+use super::{index, write_block, write_index, LocalChanges};
 use crate::ask;
 use crate::file_menu::{FileAsk, FileMenu, Tools};
 
@@ -28,6 +30,8 @@ const CHANGED: &str = "没有丢弃任何文件。这些文件刚刚又变了，
 pub(super) enum Action {
     /// Unstaged 里的暂存，Staged 里的取消暂存
     Move(Section, Vec<String>),
+    /// 同上，但只动一个文件里的一块
+    Block(Section, [String; 1], DiffHunk, Sides),
     Discard(Section, Discard),
     /// 冲突文件整个取一种结果，只有一个文件。问过的话，动手前核对还是不是那一次冲突
     Resolve(Resolution, Option<Asked>, Vec<String>),
@@ -37,6 +41,7 @@ impl Action {
     pub(super) fn target(&self) -> (Section, &[String]) {
         match self {
             Action::Move(section, paths) => (*section, paths),
+            Action::Block(section, path, _, _) => (*section, path),
             Action::Discard(section, discard) => (*section, &discard.files),
             Action::Resolve(_, _, files) => (Section::Unstaged, files),
         }
@@ -46,6 +51,9 @@ impl Action {
     pub(super) fn run(&self, repo: &str) -> Result<(), GitError> {
         match self {
             Action::Move(section, paths) => write_index(repo, *section, paths),
+            Action::Block(section, [path], hunk, sides) => {
+                write_block(repo, *section, path, hunk, sides)
+            }
             Action::Discard(section, d) => discard_files(repo, *section, &d.files, &d.plan),
             Action::Resolve(how, asked, files) => {
                 asked.as_ref().map_or(Ok(()), |a| a.check(repo))?;

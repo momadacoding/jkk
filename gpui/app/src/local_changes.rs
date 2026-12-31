@@ -20,10 +20,11 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jkk_core::engine::conflicts::{read_conflicts, ConflictInfo};
-use jkk_core::engine::diff::{self, StatusData};
+use jkk_core::engine::diff::{self, DiffHunk, StatusData};
 use jkk_core::engine::external_tools_config::ExternalToolsConfig;
 use jkk_core::engine::repo;
 use jkk_core::engine::repo_watch::OwnIndexWrite;
+use jkk_core::engine::stage_block::{self, Sides};
 use jkk_core::error::GitError;
 use jkk_core::vcs::{self, RepoKind};
 use jkk_view::changes::commit::Draft;
@@ -38,7 +39,7 @@ use jkk_view::commit::file_tree::{visible_rows, RowKind, TreeRow};
 use jkk_view::diff::prefs::DiffPrefs;
 
 use crate::detail::{line_counts, note, status_style, FILE_ROW_HEIGHT};
-use crate::diff_pane::{DiffPane, PrefsStore, Shown};
+use crate::diff_pane::{BlockClicked, DiffPane, PrefsStore, Shown};
 use crate::icons::icon;
 use crate::panes::{self, Fixed, Pane, Shared};
 use crate::prepare::{prepare, Prepared};
@@ -176,6 +177,21 @@ fn write_index(repo: &str, section: Section, paths: &[String]) -> Result<(), Git
     }
 }
 
+fn write_block(
+    repo: &str,
+    section: Section,
+    path: &str,
+    hunk: &DiffHunk,
+    sides: &Sides,
+) -> Result<(), GitError> {
+    let _own = OwnIndexWrite::begin(repo);
+    let vcs = vcs::backend_for(repo)?;
+    match section {
+        Section::Unstaged => vcs.stage_block(path, hunk, sides),
+        Section::Staged => vcs.unstage_block(path, hunk, sides),
+    }
+}
+
 impl LocalChanges {
     pub fn new(
         prefs_store: Entity<PrefsStore>,
@@ -202,6 +218,11 @@ impl LocalChanges {
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
         };
+        let pane = cx.new(|cx| DiffPane::new(prefs_store.clone(), cx));
+        cx.subscribe(&pane, |this: &mut Self, _, clicked: &BlockClicked, cx| {
+            this.act_on_block(clicked, cx);
+        })
+        .detach();
         LocalChanges {
             sync: Sync::default(),
             svn: None,
@@ -218,7 +239,7 @@ impl LocalChanges {
             open_tools: Vec::new(),
             commit_box: CommitBox::new(window, cx),
             prefs: prefs_store.read(cx).get(),
-            pane: cx.new(|cx| DiffPane::new(prefs_store, cx)),
+            pane,
             split: Pane::<Fixed>::new(&panes::CHANGES, cx),
             lists_split: Pane::<Shared>::new(&panes::CHANGES_LISTS, cx),
         }
@@ -254,6 +275,16 @@ impl LocalChanges {
         let first = loaded.and_then(|l| l.status.unstaged.first().map(|f| f.path.clone()));
         let first: Vec<_> = first.into_iter().collect();
         self.discard(Section::Unstaged, &first, window, cx);
+    }
+
+    #[cfg(test)]
+    pub fn pane(&self) -> &Entity<DiffPane> {
+        &self.pane
+    }
+
+    #[cfg(test)]
+    pub fn error(&self) -> Option<&str> {
+        self.write_error.as_deref()
     }
 
     #[cfg(test)]
@@ -479,11 +510,26 @@ impl LocalChanges {
             return;
         }
         let key = scope.clone();
+        let shown = Shown {
+            block: Some(match active.section {
+                Section::Unstaged => "暂存这一块",
+                Section::Staged => "取消暂存这一块",
+            }),
+            ..Shown::default()
+        };
+        let staged = active.section == Section::Staged;
         let read = move |prefs: &DiffPrefs| {
+            // 先记两侧再读：反过来的话，中间变的那一下动手时发现不了。新增、删除的文件没有两侧
+            let seen = stage_block::sides(&repo, &active.row, staged).ok();
             let data =
                 diff::read_diff_with(&repo, scope, &prefs.backend()).map_err(|e| e.message)?;
             match data.files.iter().find(|f| f.path == active.row) {
-                Some(file) => prepare(file, prefs),
+                Some(file) => prepare(file, prefs).map(|mut p| {
+                    if let Prepared::Files { sides, .. } = &mut p {
+                        *sides = seen;
+                    }
+                    p
+                }),
                 None if prefs.ignore_whitespace => Ok(Prepared::Note(
                     "没有文本改动（忽略空白开着，只改了空白的文件不显示）",
                 )),
@@ -491,7 +537,23 @@ impl LocalChanges {
             }
         };
         self.pane
-            .update(cx, |pane, cx| pane.show(key, Shown::default(), read, cx));
+            .update(cx, |pane, cx| pane.show(key, shown, read, cx));
+    }
+
+    /// 只暂存、或只取消暂存右侧显示的一块。
+    fn act_on_block(&mut self, clicked: &BlockClicked, cx: &mut Context<Self>) {
+        // 点下去之前换了文件：那一块不在眼前了
+        let active = self
+            .active()
+            .filter(|a| a.diff_scope().as_ref() == Some(&clicked.key));
+        let Some(active) = active else { return };
+        if self.sync.busy() {
+            self.too_soon = Some(active.section);
+            cx.notify();
+            return;
+        }
+        let (hunk, sides) = (clicked.hunk.clone(), clicked.sides.clone());
+        self.write(Action::Block(active.section, [active.row], hunk, sides), cx);
     }
 
     /// 双击和区头按钮的唯一出口：Unstaged 里的暂存，Staged 里的取消暂存。
@@ -532,7 +594,9 @@ impl LocalChanges {
         let Some(repo) = self.sync.repo().map(str::to_string) else {
             return;
         };
-        let rows = if self.selection.section == Some(section) {
+        let partial = matches!(action, Action::Block(..));
+        // 只动了右侧那个文件的一块，别的选中的没动
+        let rows = if self.selection.section == Some(section) && !partial {
             self.selection.rows.clone()
         } else {
             Vec::new()
@@ -541,6 +605,7 @@ impl LocalChanges {
             section,
             rows,
             files: paths,
+            partial,
         };
         let Some(ticket) = self.sync.begin_write(Some(acted)) else {
             return;
@@ -896,6 +961,8 @@ impl LocalChanges {
 
 impl Render for LocalChanges {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.sync.busy();
+        self.pane.update(cx, |pane, cx| pane.set_busy(busy, cx));
         let (notice, show_diff) = match self.conflict_notice(cx) {
             Some((notice, show_diff)) => (Some(notice), show_diff),
             None => (None, true),

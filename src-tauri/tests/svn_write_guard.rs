@@ -23,6 +23,8 @@ use std::path::Path;
 const WRITE_METHODS: &[&str] = &[
     "stage",
     "unstage",
+    "stage_block",
+    "unstage_block",
     "discard",
     "commit",
     "create_branch",

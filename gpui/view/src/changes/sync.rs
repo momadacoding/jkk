@@ -170,6 +170,7 @@ mod tests {
             section: Section::Unstaged,
             rows: Vec::new(),
             files: vec![row.to_string()],
+            partial: false,
         })
     }
 

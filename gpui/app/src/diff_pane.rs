@@ -3,16 +3,21 @@
 //! 面板不管内容从哪来：调用方给一个在后台线程里跑的读取函数。
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::component::diff::{Diff, DiffLinePosition, DiffMode, DiffSide, DiffState};
 use gpui_kit::component::input::Copy as CopyText;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use jkk_core::engine::diff::DiffHunk;
+use jkk_core::engine::stage_block::Sides;
+use jkk_view::diff::blocks::Block;
 use jkk_view::diff::invisible::Marks;
 use jkk_view::diff::position::{nearest, top_row, Row};
 use jkk_view::diff::prefs::DiffPrefs;
 
+use crate::block_button::{markers, BlockButtons};
 use crate::detail::note;
 use crate::prepare::Prepared;
 use crate::{prefs_file, theme};
@@ -51,6 +56,8 @@ enum Pane {
         rows: Vec<Row>,
         /// 标了不可见字符时用的符号，复制时还原
         marks: Option<Marks>,
+        blocks: Rc<Vec<Block>>,
+        sides: Option<Sides>,
     },
 }
 
@@ -61,7 +68,18 @@ pub struct Shown {
     pub header: bool,
     /// 工具栏下面的一行说明
     pub notice: Option<&'static str>,
+    /// 每一块上的按钮写什么；不能分块操作的地方为 None
+    pub block: Option<&'static str>,
 }
+
+/// 按了某一块上的按钮。`key` 是那时显示的文件。
+pub struct BlockClicked {
+    pub key: String,
+    pub hunk: DiffHunk,
+    pub sides: Sides,
+}
+
+impl EventEmitter<BlockClicked> for DiffPane {}
 
 pub struct DiffPane {
     prefs: Entity<PrefsStore>,
@@ -69,6 +87,10 @@ pub struct DiffPane {
     /// `pane` 里是哪个文件。同一个文件重新准备时先留着旧的，免得每按一个开关闪一下
     key: Option<String>,
     shown: Shown,
+    /// 正在写暂存区，块上的按钮先不能点
+    busy: bool,
+    /// 正在重读，块可能已经不是显示的那样了
+    stale: bool,
     /// 换文件时旧任务被替换、随即取消，晚到的旧结果写不回来
     task: Option<Task<()>>,
 }
@@ -92,7 +114,51 @@ impl DiffPane {
             pane: Pane::Note("".into()),
             key: None,
             shown: Shown::default(),
+            busy: false,
+            stale: false,
             task: None,
+        }
+    }
+
+    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        if busy != self.busy {
+            self.busy = busy;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_prefs(&mut self, prefs: DiffPrefs, cx: &mut Context<Self>) {
+        self.prefs.update(cx, |store, cx| store.set(prefs, cx));
+    }
+
+    /// 正显示的这些块，给测试用。
+    #[cfg(test)]
+    pub fn blocks(&self) -> &[Block] {
+        match &self.pane {
+            Pane::Diff { blocks, .. } if self.shown.block.is_some() => blocks,
+            _ => &[],
+        }
+    }
+
+    pub fn click_block(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Pane::Diff {
+            blocks,
+            sides: Some(sides),
+            ..
+        } = &self.pane
+        else {
+            return;
+        };
+        let Some(key) = self.key.as_ref().filter(|_| !self.stale) else {
+            return;
+        };
+        if let Some(block) = blocks.get(ix) {
+            cx.emit(BlockClicked {
+                key: key.clone(),
+                hunk: block.hunk.clone(),
+                sides: sides.clone(),
+            });
         }
     }
 
@@ -124,6 +190,7 @@ impl DiffPane {
             self.key = Some(key);
         }
         self.shown = shown;
+        self.stale = true;
         let prefs = self.prefs.read(cx).get();
         let work = cx.background_executor().spawn(async move { read(&prefs) });
         self.task = Some(cx.spawn(async move |this, cx| {
@@ -137,11 +204,27 @@ impl DiffPane {
     }
 
     fn install(&mut self, result: Result<Prepared, String>, cx: &mut Context<Self>) {
+        self.stale = false;
         // 换过文件的话 `pane` 已经是「正在读取」，走到这里的一定是同一个文件
-        if let (Ok(Prepared::Files { patch: new, .. }), Pane::Diff { patch, .. }) =
-            (&result, &self.pane)
+        if let (
+            Ok(Prepared::Files {
+                patch: new,
+                blocks: now,
+                sides: at,
+                ..
+            }),
+            Pane::Diff {
+                patch,
+                blocks,
+                sides,
+                ..
+            },
+        ) = (&result, &mut self.pane)
         {
             if new == patch {
+                // 显示的没变，没显示出来的可能变了
+                *blocks = Rc::new(now.clone());
+                *sides = at.clone();
                 return;
             }
         }
@@ -152,6 +235,8 @@ impl DiffPane {
                 patch,
                 rows,
                 marks,
+                blocks,
+                sides,
             }) => {
                 let at = match &self.pane {
                     Pane::Diff { state, rows, .. } => reading_position(state.read(cx), rows),
@@ -176,6 +261,8 @@ impl DiffPane {
                     patch,
                     rows,
                     marks,
+                    blocks: Rc::new(blocks),
+                    sides,
                 }
             }
             Err(e) => Pane::Note(format!("读取改动失败：{e}").into()),
@@ -203,11 +290,34 @@ impl Render for DiffPane {
         let wrap = self.prefs.read(cx).get().wrap;
         let body = match &self.pane {
             Pane::Note(n) => note(n.clone()),
-            Pane::Diff { state, marks, .. } => {
+            Pane::Diff {
+                state,
+                marks,
+                blocks,
+                sides,
+                ..
+            } => {
+                let path = state.read(cx).files().first().map(|f| f.path().clone());
                 let diff = Diff::new(state)
                     .header_visible(self.shown.header)
                     .soft_wrap(wrap)
-                    .size_full();
+                    .size_full()
+                    .when_some(
+                        self.shown.block.filter(|_| sides.is_some()).zip(path),
+                        |diff, (label, path)| {
+                            let pane = cx.weak_entity();
+                            let buttons = BlockButtons {
+                                label,
+                                off: self.busy || self.stale,
+                                on_click: Rc::new(move |ix, _, cx| {
+                                    let _ = pane.update(cx, |pane, cx| pane.click_block(ix, cx));
+                                }),
+                            };
+                            let blocks = blocks.clone();
+                            diff.gutter_markers(markers(&path, &blocks))
+                                .render_gutter_marker(move |m, _, _| buttons.render(m, &blocks))
+                        },
+                    );
                 div()
                     .size_full()
                     // 画出来的符号不能进剪贴板：赶在控件自己的复制之前，还原后再写

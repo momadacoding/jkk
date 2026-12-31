@@ -186,7 +186,7 @@ fn realign_hunk(lines: &[DiffLine]) -> Option<Vec<DiffLine>> {
 }
 
 /// 按上下文行数重新切：改动前后各留 `context` 行，两段上下文挨上或重叠就并成一个 hunk（同 git）。
-fn rehunk(src: &DiffHunk, lines: &[DiffLine], context: usize) -> Vec<DiffHunk> {
+pub(super) fn rehunk(src: &DiffHunk, lines: &[DiffLine], context: usize) -> Vec<DiffHunk> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for (i, _) in lines.iter().enumerate().filter(|(_, l)| l.origin != ' ') {
         let from = i.saturating_sub(context);

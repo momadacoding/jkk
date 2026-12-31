@@ -11,9 +11,10 @@
 
 use super::git::GitBackend;
 use super::{Capabilities, Vcs};
-use crate::engine::diff::{DiffData, DiffViewOptions, StatusData, StatusPatch};
+use crate::engine::diff::{DiffData, DiffHunk, DiffViewOptions, StatusData, StatusPatch};
 use crate::engine::graph::GraphData;
 use crate::engine::repo::RepoInfo;
+use crate::engine::stage_block::Sides;
 use crate::engine::stash::StashEntry;
 use crate::engine::svn_config::{SvnConfig, BASELINE_BRANCH};
 use crate::engine::svn_journal;
@@ -112,6 +113,15 @@ impl Vcs for SvnGitBackend {
     fn unstage(&self, paths: &[String]) -> Result<()> {
         assert_not_syncing(&self.root)?;
         self.git.unstage(paths)
+    }
+    fn stage_block(&self, path: &str, block: &DiffHunk, seen: &Sides) -> Result<()> {
+        assert_not_syncing(&self.root)?;
+        refuse_while_files_at_target(&self.root)?;
+        self.git.stage_block(path, block, seen)
+    }
+    fn unstage_block(&self, path: &str, block: &DiffHunk, seen: &Sides) -> Result<()> {
+        assert_not_syncing(&self.root)?;
+        self.git.unstage_block(path, block, seen)
     }
     fn discard(&self, paths: &[String], staged: bool) -> Result<()> {
         assert_not_syncing(&self.root)?;

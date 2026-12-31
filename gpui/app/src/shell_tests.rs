@@ -28,6 +28,8 @@ use crate::sidebar::Ask;
 use crate::test_repo::{Repo, SvnRepo};
 use crate::{prefs_file, JkkWindow};
 
+#[path = "block_tests.rs"]
+mod block;
 #[path = "desktop/shell_tests.rs"]
 mod desktop_tests;
 #[path = "small_tests.rs"]
