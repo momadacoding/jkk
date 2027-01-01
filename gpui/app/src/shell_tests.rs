@@ -36,6 +36,8 @@ mod desktop_tests;
 mod small;
 #[path = "svn_flow_tests.rs"]
 mod svn_flow;
+#[path = "svn_rev_tests.rs"]
+mod svn_rev_tests;
 
 /// 这个测试自己的配置目录。
 struct Config(PathBuf);
@@ -945,10 +947,14 @@ fn an_svn_repo_shows_both_histories_in_one_graph(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.click("svn:2", cx));
     cx.run_until_parked();
     assert_eq!(files(cx), Some(vec!["Code/A.cs".to_string()]));
-    // r3 还没更新到本机：不拿别的冒充
+    // r3 还没更新到本机：不拿别的冒充，去问服务器
     cx.update(|window, cx| window.click("svn:3", cx));
     cx.run_until_parked();
     assert_eq!(files(cx), None);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(files(cx), Some(vec!["Code/B.cs".to_string()]));
 
     // 收进 r2 的提交点得开，也回得去
     cx.update(|window, cx| window.click("svn:2", cx));

@@ -65,7 +65,7 @@ impl Drop for Repo {
 /// 真的 SVN 服务器加两份工作副本：`wc` 是「你」，已经初始化成混合仓库；`mate` 是同事。
 /// 需要 PATH 里有 `svn` 和 `svnadmin`，引擎自己的测试也一样。
 pub struct SvnRepo {
-    root: std::path::PathBuf,
+    pub root: std::path::PathBuf,
     pub wc: Repo,
 }
 
