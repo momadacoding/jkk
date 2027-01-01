@@ -16,6 +16,7 @@ use jkk_core::engine::repo_watch::WatchSuspension;
 use jkk_core::engine::svn_conflict::{
     list_conflicts, open_conflict_merge, resolve_conflict, ResolveChoice, SvnConflict,
 };
+use jkk_core::engine::svn_extend::{append_extensions, AppendReport};
 use jkk_core::engine::svn_follow::{
     follow_auto_with_sync, follow_with_disk, follow_with_sync, manual_follow, resume_follow,
     AutoFollowOutcome, FollowOutcome, SyncAfterFollow,
@@ -44,6 +45,7 @@ use jkk_view::refs::merge_risk::merge_risk;
 use jkk_view::svn::auto::Scene;
 use jkk_view::svn::baseline;
 use jkk_view::svn::conflicts::{conflict_sheet, How, Resolve};
+use jkk_view::svn::extensions;
 use jkk_view::svn::follow::{self, DiskChoice, DISK_LABEL};
 use jkk_view::svn::group_commit;
 use jkk_view::svn::local_only;
@@ -109,6 +111,8 @@ pub enum SvnOp {
     Rebuild,
     /// 装上行尾规则，再重建
     MigrateEol,
+    /// 纳入这些扩展名，接着跟进
+    Extend(Vec<String>),
 }
 
 fn flow_name(flow: Flow) -> &'static str {
@@ -147,6 +151,7 @@ impl SvnOp {
             SvnOp::LeavePatches(_) => "停止提醒「仅本地」补丁".to_string(),
             SvnOp::Rebuild => "重建基线".to_string(),
             SvnOp::MigrateEol => "重建基线以对齐行尾".to_string(),
+            SvnOp::Extend(list) => format!("纳入 {}", list.join("、")),
         }
     }
 
@@ -201,6 +206,10 @@ enum End {
     /// 这些不再提醒了
     Left(Vec<String>),
     Rebuilt(Box<RebuildReport>),
+    Extended {
+        report: Box<AppendReport>,
+        follow: Result<FollowOutcome, String>,
+    },
     /// 界面上看得出来，不用说
     Plain,
 }
@@ -238,6 +247,14 @@ impl SvnDone {
                     Some(Ok(o)) => not_followed(o)?,
                     Some(Err(why)) => why.clone(),
                 };
+                Some(format!("{title}，但没有跟进：{why}"))
+            }
+            End::Extended { report, follow } => {
+                let why = match follow {
+                    Ok(o) => not_followed(o)?,
+                    Err(why) => why.clone(),
+                };
+                let title = extensions::appended(report).title;
                 Some(format!("{title}，但没有跟进：{why}"))
             }
             End::SyncIn {
@@ -309,7 +326,7 @@ fn still_on(path: &str, branch: &str) -> Result<(), GitError> {
 ///
 /// 先看仓库类型：拿锁会替不存在的 `.git` 建目录。没收尾的记录查两次：
 /// 拿锁之前查，免得去接管崩溃留下的锁；拿锁之后查，刚好有一次同步停在冲突上时会放开锁、留着记录。
-fn hold_baseline(repo: &str) -> Result<svn_lock::SyncLock, GitError> {
+pub fn hold_baseline(repo: &str) -> Result<svn_lock::SyncLock, GitError> {
     if vcs::detect_repo_kind(repo) != RepoKind::SvnHybrid {
         return Err(GitError::new(
             "svn_not_hybrid",
@@ -322,7 +339,7 @@ fn hold_baseline(repo: &str) -> Result<svn_lock::SyncLock, GitError> {
         }
         Err(GitError::new(
             "sync_in_unfinished",
-            "上一次 SVN 操作还没有收尾，基线正被它依赖着。先按顶部的横幅收尾，再重建",
+            "上一次 SVN 操作还没有收尾，基线正被它依赖着。先按顶部的横幅收尾，再来做这个",
         ))
     };
     settled()?;
@@ -336,6 +353,8 @@ fn hold_baseline(repo: &str) -> Result<svn_lock::SyncLock, GitError> {
     }
     Ok(lock)
 }
+
+const UNTOUCHED: &str = "分支、基线和暂存区都没有改动";
 
 type Ended = Result<(End, Option<SyncStatus>), GitError>;
 
@@ -459,6 +478,19 @@ fn act(repo: &str, op: &SvnOp) -> Ended {
             let _lock = hold_baseline(repo)?;
             Ok((End::Rebuilt(Box::new(migrate_eol(repo)?)), None))
         }
+        SvnOp::Extend(list) => {
+            let lock = hold_baseline(repo)?;
+            let report = Box::new(append_extensions(repo, list)?);
+            // 跟进自己要拿锁
+            drop(lock);
+            // 没跟成也不能算没纳入：基线已经换了
+            let (follow, after) = match follow_with_sync(repo, &new_opid()) {
+                Ok((o, after)) => (Ok(o), after),
+                Err(e) => (Err(e.message), None),
+            };
+            let status = after.map(|a| a.status);
+            Ok((End::Extended { report, follow }, status))
+        }
     }
 }
 
@@ -536,13 +568,18 @@ impl JkkWindow {
             End::Rebuilt(report) => {
                 self.say(baseline::rebuilt(&report), true);
             }
+            End::Extended { report, follow } => {
+                let said = extensions::appended(&report);
+                let moved = "基线和扩展名清单已经换成新的，只有分支还没跟上。处理好之后点顶部横幅里的「跟进」";
+                self.said_then_followed(said, follow, moved, cx);
+            }
             End::Follow(FollowOutcome::Done { report }) => {
                 state.auto.done(Vec::new());
                 // 从按组提交的框里点的：回到那个框，要看的留一行
                 let back = self.group_again(None, cx);
                 self.say(follow::report(&report, false), !back);
             }
-            End::Follow(o) => self.not_followed(&o, cx),
+            End::Follow(o) => self.not_followed(&o, UNTOUCHED, cx),
             End::Group { outcome, follow } => {
                 state.group_over = true;
                 if group_commit::should_follow(&outcome) {
@@ -551,21 +588,7 @@ impl JkkWindow {
                 let said = group_commit::result(&outcome);
                 match follow {
                     None => self.stopped_or_said(said, cx),
-                    Some(Ok(FollowOutcome::Done { report })) => {
-                        self.svn_state.auto.done(Vec::new());
-                        let after = follow::report(&report, false);
-                        self.say(group_commit::with_follow(said, after), true);
-                    }
-                    Some(Ok(o)) => {
-                        self.say(said, true);
-                        self.not_followed(&o, cx);
-                    }
-                    Some(Err(why)) => {
-                        let text = format!("{}，但没有跟进：{why}", said.title);
-                        self.say(said, true);
-                        self.say_if_unseen(&text, cx);
-                        self.notice = Some(Notice::error(text));
-                    }
+                    Some(follow) => self.said_then_followed(said, follow, UNTOUCHED, cx),
                 }
             }
             End::Auto(AutoFollowOutcome::Done { report }) => {
@@ -601,6 +624,33 @@ impl JkkWindow {
         cx.notify();
     }
 
+    /// 做完一件事又接着跟进：跟成了合成一条说，没跟成两件分开说。
+    fn said_then_followed(
+        &mut self,
+        said: Said,
+        follow: Result<FollowOutcome, String>,
+        left: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match follow {
+            Ok(FollowOutcome::Done { report }) => {
+                self.svn_state.auto.done(Vec::new());
+                let after = follow::report(&report, false);
+                self.say(group_commit::with_follow(said, after), true);
+            }
+            Ok(o) => {
+                self.say(said, true);
+                self.not_followed(&o, left, cx);
+            }
+            Err(why) => {
+                let text = format!("{}，但没有跟进：{why}", said.title);
+                self.say(said, true);
+                self.say_if_unseen(&text, cx);
+                self.notice = Some(Notice::error(text));
+            }
+        }
+    }
+
     fn stopped_or_said(&mut self, said: Said, cx: &mut Context<Self>) {
         if self.svn_state.unfinished() {
             self.say_if_unseen(&format!("{}：{}", said.title, said.summary), cx);
@@ -611,12 +661,13 @@ impl JkkWindow {
         }
     }
 
-    fn not_followed(&mut self, o: &FollowOutcome, cx: &mut Context<Self>) {
+    /// `left`：没跟进时，仓库停在什么样子。
+    fn not_followed(&mut self, o: &FollowOutcome, left: &str, cx: &mut Context<Self>) {
         let FollowOutcome::Refused { message, .. } = o else {
             self.svn_state.popup = follow::conflict(o).map(Popup::Follow);
             return;
         };
-        let text = format!("没有跟进：{message}\n分支、基线和暂存区都没有改动");
+        let text = format!("没有跟进：{message}\n{left}");
         if self.svn_state.group_over || !self.group_again(Some(text.clone()), cx) {
             self.notice = Some(Notice::error(text));
         }

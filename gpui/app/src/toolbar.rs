@@ -20,6 +20,9 @@ use crate::ops::Op;
 use crate::text::short_hash;
 use crate::{prefs_file, theme, JkkWindow, Load, Notice};
 
+/// 菜单里的一项做什么。
+type MenuRun = fn(&mut JkkWindow, &mut Window, &mut Context<JkkWindow>);
+
 /// 多久问一次要不要自动 Fetch。到没到期由引擎判断。
 pub const TICK: Duration = Duration::from_secs(60);
 /// 引擎说别的仓库正在自动 Fetch 时，多久再问。
@@ -324,11 +327,15 @@ impl JkkWindow {
             .text_color(rgb(theme::MID))
             .dropdown_menu(move |menu, _, _| {
                 let this = this.clone();
-                menu.item(
-                    PopupMenuItem::new("体检基线…").on_click(move |_, window, cx| {
-                        let _ = this.update(cx, |this, cx| this.start_check(window, cx));
-                    }),
-                )
+                let item = |label: &'static str, run: MenuRun| {
+                    let this = this.clone();
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| run(this, window, cx));
+                    })
+                };
+                menu.item(item("体检基线…", JkkWindow::start_check))
+                    .item(item("纳入更多扩展名…", JkkWindow::ask_extensions))
+                    .item(item("TortoiseSVN 钩子…", JkkWindow::ask_hooks))
             });
         Some(menu)
     }

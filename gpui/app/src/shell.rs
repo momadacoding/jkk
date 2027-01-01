@@ -503,6 +503,8 @@ impl Shell {
             Act::SvnUpdate => view.update_from_svn(window, cx),
             Act::SvnGroupCommit => view.open_group_commit(None, window, cx),
             Act::SvnCheck => view.start_check(window, cx),
+            Act::SvnExtend => view.ask_extensions(window, cx),
+            Act::SvnHooks => view.ask_hooks(window, cx),
             Act::NewBranch => view.ask(&Ask::NewBranch(None), window, cx),
             Act::File(tab, path) => view.open_file(tab, &path, cx),
             // 前三个上面处理过，选文件在命令窗口里自己接着做

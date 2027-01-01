@@ -2,14 +2,17 @@
 //! 移植自 `src/engine/svnSync.ts`、`svnJournal.ts`、`svnCommitGuard.ts`、`syncRecovery.ts`，
 //! 每条规则的来历写在那边。没收尾的交付让用户到正式版里处理。
 
+pub mod audit;
 pub mod auto;
 pub mod baseline;
 pub mod conflicts;
+pub mod extensions;
 #[cfg(test)]
 mod flow_tests;
 pub mod follow;
 pub mod group_commit;
 pub mod health;
+pub mod hooks;
 pub mod local_only;
 pub mod setup;
 pub mod sheet;

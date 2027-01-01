@@ -17,6 +17,9 @@ use crate::{prefs_file, JkkWindow};
 #[path = "baseline_tests.rs"]
 mod baseline;
 
+#[path = "svn_config_tests.rs"]
+mod config;
+
 #[path = "svn_group_tests.rs"]
 mod group;
 

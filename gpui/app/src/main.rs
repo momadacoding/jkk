@@ -25,12 +25,14 @@ mod desktop;
 mod detail;
 mod diff_pane;
 mod driver_bar;
+mod extend_dialog;
 mod external;
 mod fatal;
 mod file_history;
 mod file_menu;
 mod group_dialog;
 mod holders;
+mod hooks_dialog;
 mod icons;
 mod local_changes;
 mod logging;
@@ -45,6 +47,7 @@ mod panes;
 mod prefs_file;
 mod prepare;
 mod search_bar;
+mod server_audit;
 mod session_file;
 mod settings;
 mod setup;
@@ -95,6 +98,7 @@ use jkk_view::shell::palette::{scope_entries, Scope};
 use jkk_view::sidebar::rows::{Row, RowKind};
 use jkk_view::sidebar::stash_label::stash_commit;
 use jkk_view::svn::baseline::check_blocked;
+use jkk_view::svn::extensions::extend_blocked;
 use local_changes::{LocalChanges, WriteFailed};
 use ops::{Offer, Running};
 use pages::Page;
@@ -678,8 +682,7 @@ impl JkkWindow {
 
     /// 停在半路就没法收拾的事，做完之前不能退出。
     pub fn must_finish(&self, cx: &App) -> Option<String> {
-        self.setting_up(cx)
-            .or_else(|| self.migrating().then(|| "正在重建基线…".to_string()))
+        self.setting_up(cx).or_else(|| self.half_way())
     }
 
     /// 等了一会儿之后，还能不能弹框。切走了就不弹，在这一页留句话；开着别的框时也不盖上去。
@@ -854,6 +857,7 @@ impl JkkWindow {
             busy: self.checking || self.syncing().is_some(),
             svn: self.svn_ready(cx),
             svn_check: check_blocked(&self.svn_state.facts),
+            svn_extend: extend_blocked(&self.svn_state.facts),
             unborn: model.head.is_none(),
             commands: &self.commands.read(cx).list,
         })

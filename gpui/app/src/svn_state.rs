@@ -22,6 +22,7 @@ use jkk_core::engine::svn_sync_in::{stranded_edits, wip_where, RecoveryRead};
 use jkk_core::engine::{git_read, proc, svn_init, svn_journal, svn_lock};
 use jkk_view::graph::standing::OnDisk;
 use jkk_view::svn::auto::Auto;
+use jkk_view::svn::hooks::Hooked;
 use jkk_view::svn::local_only::missing;
 use jkk_view::svn::sheet::Said;
 use jkk_view::svn::{banner, Action, Banner, Facts, Stranded, Sync, Tone};
@@ -30,8 +31,11 @@ use crate::baseline_check::Check;
 use crate::group_dialog::GroupDialog;
 use crate::icons::icon;
 use crate::ops::Op;
+use crate::server_audit::Audit;
+use crate::svn_flow::hold_baseline;
 use crate::svn_flow::{Popup, SvnOp};
 use crate::{theme, JkkWindow};
+use jkk_core::engine::svn_extend::{interrupted, settle_interrupted};
 
 /// 过这么久再看一眼。SVN 最后一次写 wc.db 没有文件事件，正式版也是这个间隔。
 const RECHECK: Duration = Duration::from_secs(2);
@@ -231,6 +235,7 @@ pub struct Checked {
 
 /// 读一遍状态。`known`：上次的结论，输入没变就沿用。只在混合仓库上、后台线程里调用。
 pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
+    settle_extensions(repo);
     let mut sync = read_sync(repo);
     let mut out = Checked {
         facts: Facts {
@@ -289,6 +294,19 @@ pub fn check(repo: &str, known: Option<Arc<Known>>) -> Checked {
     out.facts.sync = sync;
     out.facts.status = out.known.as_ref().map(|k| k.status.clone());
     out
+}
+
+/// 上一次纳入扩展名中途被强行结束：配置换了、基线没换，顺手收拾。
+/// 要在登记读之前：拿锁会等登记着的读。拿不到锁就留到下一次；
+/// 收拾不了的，打开「纳入更多扩展名」时说原因。
+fn settle_extensions(repo: &str) {
+    if !interrupted(repo) {
+        return;
+    }
+    let settled = hold_baseline(repo).and_then(|_lock| settle_interrupted(repo));
+    if let Err(e) = settled {
+        log::warn!("没能收拾上一次纳入扩展名：[{}] {}", e.code, e.message);
+    }
 }
 
 /// 更新停在半路、工作区是服务器原版时，改动都在哪、被什么卡住。
@@ -369,6 +387,9 @@ pub struct SvnState {
     pub finding: bool,
     /// 查的时候又有变化
     pub find_again: bool,
+    /// TortoiseSVN 钩子挂着没有。还没读到时为 None
+    pub hooks: Option<Hooked>,
+    pub audit: Audit,
     known: Option<Arc<Known>>,
     disk: Option<DiskState>,
     reading_disk: Option<Task<()>>,
@@ -410,9 +431,14 @@ impl SvnState {
         (!settled).then(|| wcs.clone())
     }
 
+    /// 最近一次核对时的样子。
+    pub fn inputs(&self) -> Option<&Inputs> {
+        self.known.as_ref()?.inputs.as_ref()
+    }
+
     /// 最近一次核对时的基线。
     pub fn base(&self) -> Option<&String> {
-        self.known.as_ref()?.inputs.as_ref()?.base.as_ref()
+        self.inputs()?.base.as_ref()
     }
 
     pub fn unfinished(&self) -> bool {
@@ -511,6 +537,7 @@ impl JkkWindow {
         self.drop_outdated_check();
         if moved {
             self.look_for_mismatch(cx);
+            self.plan_audit(cx);
         }
         self.read_disk(cx);
         if again {
@@ -755,6 +782,21 @@ impl JkkWindow {
                     cx.notify();
                 }));
             rows.push(line.children((!running).then_some(close)));
+        }
+        if let Some(said) = self.audit_row() {
+            rows.push(row(true, said.title.clone(), said.summary.clone()).child(
+                button("svn-audit".into(), "查看详情").on_click(
+                    cx.listener(move |this, _, window, cx| this.show_said(&said, window, cx)),
+                ),
+            ));
+        }
+        if let Some((title, why)) = state.hooks.as_ref().and_then(Hooked::warning) {
+            rows.push(
+                row(true, title, why).child(
+                    button("svn-hooks".into(), "处理…")
+                        .on_click(cx.listener(|this, _, window, cx| this.ask_hooks(window, cx))),
+                ),
+            );
         }
         if let Some(said) = missing(&state.missing) {
             let files: Vec<String> = state.missing.iter().map(|p| p.path.clone()).collect();
