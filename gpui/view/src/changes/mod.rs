@@ -4,5 +4,6 @@ pub mod confirm;
 pub mod conflict;
 pub mod merge_tool;
 pub mod operation;
+pub mod pace;
 pub mod selection;
 pub mod sync;

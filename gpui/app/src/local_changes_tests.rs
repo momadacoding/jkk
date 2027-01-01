@@ -2,10 +2,10 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言
 
 // 不用 `super::*`：它带进来的 gpui `test` 宏会让 `#[test]` 展开失败
-use super::commit_box::{ask_first, commit, mark_local, svn_head};
+use super::commit_box::{ask_first, commit, mark_local, staged_now, svn_head};
 use super::conflicts::Asked;
-use super::file_actions::discard_files;
-use super::{index, read, write_index, Loaded, Section};
+use super::file_actions::{discard_files, Action};
+use super::{conflicted_among, index, read, write_index, Loaded, Section};
 use crate::test_repo::{Repo, SvnRepo};
 use jkk_core::engine::conflicts::ConflictCase;
 use jkk_core::engine::ops::discard_plan;
@@ -48,6 +48,17 @@ fn staging_moves_only_the_named_files() {
     write_index(repo.path(), Section::Staged, &paths(&["a[1].txt"])).unwrap();
     let l = read(repo.path()).unwrap();
     assert_eq!(files(&l, Section::Staged), ["中文 名.txt"]);
+}
+
+#[test]
+fn the_check_before_a_commit_sees_what_was_just_staged_elsewhere() {
+    let svn = SvnRepo::new("staged-now");
+    svn.wc.write("zz-new.txt", b"1\n");
+    svn.wc.git(&["add", "-f", "zz-new.txt"]);
+    assert_eq!(staged_now(svn.wc.path(), Vec::new()), ["zz-new.txt"]);
+    // 不是 SVN 混合仓库的不核对，也就不读
+    let plain = Repo::new("staged-now-git");
+    assert_eq!(staged_now(plain.path(), paths(&["x"])), ["x"]);
 }
 
 #[test]
@@ -107,8 +118,71 @@ fn a_real_conflict_is_held_up_until_its_markers_are_gone() {
     assert!(l.counts[index(Section::Unstaged)].is_empty());
     assert!(ask(&l).is_some());
 
+    // 列表还没刷新、不知道它冲突了：不能直接暂存
+    let stage = |asked: &[&str]| {
+        Action::Move(Section::Unstaged, paths(&["a.txt"]), paths(asked)).run(repo.path())
+    };
+    let e = stage(&[]).unwrap_err();
+    assert_eq!(e.code, "new_conflict");
+    assert!(e.message.contains("a.txt"), "{}", e.message);
+    assert_eq!(read(repo.path()).unwrap().conflicts.unwrap().len(), 1);
+
     repo.write("a.txt", b"both\n");
     assert!(ask(&read(repo.path()).unwrap()).is_none());
+    stage(&[]).unwrap();
+    assert!(read(repo.path()).unwrap().conflicts.unwrap().is_empty());
+}
+
+#[test]
+fn a_conflict_the_user_agreed_to_is_staged() {
+    let repo = Repo::new("conflict-agreed");
+    repo.write("a.txt", b"base\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "side"]);
+    repo.write("a.txt", b"side\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-"]);
+    repo.write("a.txt", b"main\n");
+    repo.commit();
+    let merged = std::process::Command::new("git")
+        .current_dir(&repo.0)
+        .args(["merge", "-q", "side"])
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "应当冲突");
+    let a = || paths(&["a.txt"]);
+
+    let stage =
+        |files: Vec<String>, asked| Action::Move(Section::Unstaged, files, asked).run(repo.path());
+    repo.write("other.txt", b"1\n");
+    // 冲突文件被别的程序独占打开、读不出来：不相干的文件照样能暂存
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = repo.0.join("a.txt");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(file)
+            .unwrap();
+        stage(paths(&["other.txt"]), Vec::new()).unwrap();
+        assert_eq!(stage(a(), Vec::new()).unwrap_err().code, "new_conflict");
+        drop(held);
+    }
+
+    // 框里列出的就是之后放行的：留着标记的、没读到的都在，清掉标记的不在
+    let mut l = read(repo.path()).unwrap();
+    assert_eq!(conflicted_among(&l, &a()), a());
+    assert!(conflicted_among(&l, &paths(&["other.txt"])).is_empty());
+    let asked = conflicted_among(&l, &a());
+    l.conflicts = None;
+    assert_eq!(conflicted_among(&l, &a()), a());
+    repo.write("a.txt", b"both\n");
+    assert!(conflicted_among(&read(repo.path()).unwrap(), &a()).is_empty());
+    repo.write("a.txt", b"<<<<<<< a\n1\n=======\n2\n>>>>>>> b\n");
+
+    stage(a(), asked).unwrap();
+    assert!(read(repo.path()).unwrap().conflicts.unwrap().is_empty());
 }
 
 #[test]

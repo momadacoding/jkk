@@ -564,6 +564,58 @@ fn discarding_a_staged_untracking_restores_the_file() {
 }
 
 #[test]
+fn edits_made_after_staging_are_reported_as_lost() {
+    // 界面上的列表可能还没刷新，只有现查磁盘才知道
+    let dir = repo();
+    fs::write(dir.path().join("tracked.txt"), "staged\n").unwrap();
+    run_git(dir.path(), &["add", "tracked.txt"]);
+    // 内容没变、只是重新存了一遍的不算
+    fs::write(dir.path().join("tracked.txt"), "staged\n").unwrap();
+    assert!(plan(&dir, "tracked.txt", true).overwritten.is_empty());
+    fs::write(dir.path().join("tracked.txt"), "later\n").unwrap();
+    assert_eq!(plan(&dir, "tracked.txt", true).overwritten, ["tracked.txt"]);
+    // Unstaged 区丢的本来就是这部分，不用另说
+    assert!(plan(&dir, "tracked.txt", false).overwritten.is_empty());
+    // 磁盘上已经删掉的没有内容可丢
+    fs::remove_file(dir.path().join("tracked.txt")).unwrap();
+    assert!(plan(&dir, "tracked.txt", true).overwritten.is_empty());
+}
+
+#[test]
+fn working_out_the_plan_does_not_touch_the_index() {
+    // 写了的话，监听会当成外部变化，弹个确认框就多刷新一轮
+    let dir = repo();
+    fs::write(dir.path().join("tracked.txt"), "staged\n").unwrap();
+    run_git(dir.path(), &["add", "tracked.txt"]);
+    let file = fs::File::options()
+        .write(true)
+        .open(dir.path().join("tracked.txt"))
+        .unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    file.set_modified(past).unwrap();
+    drop(file);
+    let before = fs::read(dir.path().join(".git/index")).unwrap();
+    assert!(plan(&dir, "tracked.txt", true).overwritten.is_empty());
+    assert_eq!(before, fs::read(dir.path().join(".git/index")).unwrap());
+}
+
+#[test]
+fn a_broken_submodule_does_not_block_the_other_files() {
+    let dir = repo_with_submodule();
+    let sub = dir.path().join("sub");
+    fs::write(sub.join("s.txt"), "s2").unwrap();
+    run_git(&sub, &["commit", "-q", "-am", "s2"]);
+    fs::write(dir.path().join("tracked.txt"), "staged\n").unwrap();
+    run_git(dir.path(), &["add", "sub", "tracked.txt"]);
+    fs::write(dir.path().join("tracked.txt"), "later\n").unwrap();
+    fs::remove_dir_all(sub.join(".git")).unwrap();
+    fs::write(sub.join(".git"), "gitdir: ../nowhere\n").unwrap();
+    let files = ["tracked.txt".to_string(), "sub".to_string()];
+    let plan = app_lib::engine::ops::discard_plan(&p(&dir), &files, true).unwrap();
+    assert_eq!(plan.overwritten, ["tracked.txt"]);
+}
+
+#[test]
 fn a_plain_staged_deletion_overwrites_nothing() {
     let dir = repo();
     run_git(dir.path(), &["rm", "-q", "tracked.txt"]);

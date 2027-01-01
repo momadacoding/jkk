@@ -58,6 +58,85 @@ fn a_tab_never_looked_at_is_fetched_and_shows_how_far_behind(cx: &mut TestAppCon
     assert!(unread);
 }
 
+/// 扫得慢的仓库：文件变化等间隔，自己的操作不等，最后一次变化不会漏。
+#[gpui_kit::test]
+fn slow_scans_are_spaced_out_but_not_for_my_own_actions(cx: &mut TestAppContext) {
+    let a = repo("pace");
+    let _config = Config::opened("pace", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let local = view.read_with(cx, |v, _| v.local.clone());
+    let nudge = view.read_with(cx, |v, _| v.nudge.clone()).unwrap();
+    let count = |cx: &gpui_kit::VisualTestContext| local.read_with(cx, |l, _| l.count());
+    assert_eq!(count(cx), Some(0));
+    let slow = |cx: &mut gpui_kit::VisualTestContext| {
+        local.update(cx, |l, cx| l.last_read_took(Duration::from_secs(8), cx));
+    };
+
+    // 间隔里来的变化先不扫，到点扫一遍
+    slow(cx);
+    a.write("b.txt", b"1\n");
+    nudge.watched();
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(0));
+    cx.executor().advance_clock(Duration::from_secs(7));
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(0));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(1));
+
+    // 自己的操作立刻扫，之前等着的那次跟着取消
+    slow(cx);
+    a.write("c.txt", b"1\n");
+    nudge.watched();
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(1));
+    assert!(local.read_with(cx, |l, _| l.paced()));
+    // 扫描一开始就取消：留着的话会在扫描中途到点，扫完马上又来一遍
+    local.update(cx, |l, cx| {
+        l.refresh(cx);
+        assert!(!l.paced());
+    });
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(2));
+
+    // 正在扫的时候来的变化：扫完要接着定下一次，不能一直攒着
+    local.update(cx, |l, cx| {
+        l.refresh(cx);
+        l.files_changed(cx);
+        assert!(!l.paced(), "还在读，读完再定");
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(!local.read_with(cx, |l, cx| l.owes_a_read(cx)));
+
+    // 换仓库：定好的那次一起丢掉
+    slow(cx);
+    nudge.watched();
+    cx.run_until_parked();
+    let path = a.path().to_string();
+    cx.update(|window, cx| {
+        local.update(cx, |l, cx| {
+            assert!(l.paced());
+            // 关掉仓库不会再读，只能靠它自己清
+            l.set_repo(None, window, cx);
+            assert!(!l.paced() && !l.owes_a_read(cx));
+            l.set_repo(Some(path), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(2));
+
+    // 提交、暂存走的通知也算自己的操作
+    slow(cx);
+    a.write("d.txt", b"1\n");
+    nudge.changed();
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(3));
+}
+
 #[gpui_kit::test]
 fn copying_says_so_for_a_moment(cx: &mut TestAppContext) {
     let _config = Config::new("copied");

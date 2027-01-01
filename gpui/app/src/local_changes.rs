@@ -19,7 +19,7 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use jkk_core::engine::conflicts::{read_conflicts, ConflictInfo};
+use jkk_core::engine::conflicts::{read_conflicts, ConflictCase, ConflictInfo};
 use jkk_core::engine::diff::{self, DiffHunk, StatusData};
 use jkk_core::engine::external_tools_config::ExternalToolsConfig;
 use jkk_core::engine::repo;
@@ -30,6 +30,7 @@ use jkk_core::vcs::{self, RepoKind};
 use jkk_view::changes::commit::Draft;
 use jkk_view::changes::commit::Facts;
 use jkk_view::changes::confirm::stage_conflicts;
+use jkk_view::changes::pace::Pace;
 use jkk_view::changes::selection::{
     self, dir_row_key, is_dir_row, marks, row_path, Acted, Active, Changes, Click, Mark, Section,
     Selection,
@@ -100,6 +101,10 @@ impl EventEmitter<WriteFailed> for LocalChanges {}
 pub struct LocalChanges {
     /// 当前仓库，以及读写的先后
     sync: Sync,
+    /// 文件变化引起的扫描隔多久一次
+    pace: Pace,
+    /// 等着到点再扫；丢掉就不扫了
+    _paced: Option<Task<()>>,
     /// 上次核对的 SVN 状态，提交前用
     svn: Option<Arc<Known>>,
     loaded: Option<Loaded>,
@@ -192,6 +197,26 @@ fn write_block(
     }
 }
 
+/// 这些文件里，列表上是冲突、又不能确定没有标记的：确认框里列的就是它们。
+fn conflicted_among(l: &Loaded, paths: &[String]) -> Vec<String> {
+    let picked: HashSet<&String> = paths.iter().collect();
+    let clean: HashSet<&String> = l
+        .conflicts
+        .iter()
+        .flatten()
+        .filter(|c| c.case != ConflictCase::Markers)
+        .map(|c| &c.path)
+        .collect();
+    l.status
+        .unstaged
+        .iter()
+        .filter(|f| f.status == "conflicted")
+        .map(|f| &f.path)
+        .filter(|p| picked.contains(p) && !clean.contains(p))
+        .cloned()
+        .collect()
+}
+
 impl LocalChanges {
     pub fn new(
         prefs_store: Entity<PrefsStore>,
@@ -225,6 +250,8 @@ impl LocalChanges {
         .detach();
         LocalChanges {
             sync: Sync::default(),
+            pace: Pace::default(),
+            _paced: None,
             svn: None,
             loaded: None,
             read_error: None,
@@ -251,6 +278,8 @@ impl LocalChanges {
             .commit_box
             .switch(self.sync.repo(), repo.as_deref(), window, cx);
         self.sync.open(repo);
+        self.pace = Pace::default();
+        self._paced = None;
         self.svn = None;
         self.too_soon = None;
         self.loaded = None;
@@ -350,7 +379,52 @@ impl LocalChanges {
         here
     }
 
-    /// 重读状态。正在读时不另起一个，读完再补一次。
+    /// 监听说文件变了。
+    pub fn files_changed(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.pace.changed(self.sync.reading(), now) {
+            self.refresh(cx);
+        } else {
+            self.read_later(cx);
+        }
+    }
+
+    /// 有攒着的变化、又没在读，就定好到点再读。已经定了的不另定。
+    fn read_later(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self._paced.is_some() || self.sync.reading() {
+            return;
+        }
+        let Some(wait) = self.pace.wait(now) else {
+            return;
+        };
+        self._paced = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| this.refresh(cx));
+        }));
+    }
+
+    /// 有没有定好到点再扫的。
+    #[cfg(test)]
+    pub fn paced(&self) -> bool {
+        self._paced.is_some()
+    }
+
+    /// 还有变化没扫到。
+    #[cfg(test)]
+    pub fn owes_a_read(&self, cx: &App) -> bool {
+        self.pace.wait(cx.background_executor().now()).is_some()
+    }
+
+    /// 当作刚扫了这么久。
+    #[cfg(test)]
+    pub fn last_read_took(&mut self, took: std::time::Duration, cx: &App) {
+        let now = cx.background_executor().now();
+        self.pace
+            .finished(now.checked_sub(took).unwrap_or(now), now);
+    }
+
+    /// 立刻重读状态：自己改了仓库时用，不等间隔。正在读时不另起一个，读完再补一次。
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.sync.repo().map(str::to_string) else {
             return;
@@ -358,11 +432,19 @@ impl LocalChanges {
         let Some(ticket) = self.sync.begin_read() else {
             return;
         };
+        self.pace.started();
+        // 定好的那次由这一遍代劳；留着会在读的中途到点，读完马上又来一遍
+        self._paced = None;
+        let started = cx.background_executor().now();
         let work = cx.background_executor().spawn(async move { read(&repo) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                let again = match this.sync.end_read(ticket) {
+                let landed = this.sync.end_read(ticket);
+                if landed != Landed::Ignore {
+                    this.pace.finished(started, cx.background_executor().now());
+                }
+                let again = match landed {
                     Landed::Ignore => return,
                     Landed::Reread => true,
                     Landed::Use { again } => {
@@ -372,6 +454,8 @@ impl LocalChanges {
                 };
                 if again {
                     this.refresh(cx);
+                } else {
+                    this.read_later(cx);
                 }
             });
         })
@@ -579,8 +663,13 @@ impl LocalChanges {
             _ => None,
         };
         match confirm {
-            Some(confirm) => self.ask(confirm, Action::Move(section, paths), window, cx),
-            None => self.write(Action::Move(section, paths), cx),
+            Some(confirm) => {
+                let asked = self.loaded.as_ref().map(|l| conflicted_among(l, &paths));
+                let asked = asked.unwrap_or_default();
+                let action = Action::Move(section, paths, asked);
+                self.ask(confirm, action, window, cx);
+            }
+            None => self.write(Action::Move(section, paths, Vec::new()), cx),
         }
     }
 
