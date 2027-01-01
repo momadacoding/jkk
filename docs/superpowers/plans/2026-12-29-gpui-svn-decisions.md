@@ -39,7 +39,7 @@
 | 5c.2 纳入更多扩展名 | 完成 | `app/src/extend_dialog.rs`、`svn_flow.rs` | 窗口测试，真窗口走过 |
 | 5c.3 TortoiseSVN 钩子 | 完成 | `app/src/hooks_dialog.rs` | 窗口测试（假的注册表）；真窗口只打开看过，没有点注册 |
 | 5c.4 服务器核对 | 完成 | `app/src/server_audit.rs`、`svn_state.rs` | 窗口测试，真窗口看过 |
-| 5c.5 验证 | 待用户验收 | `app/src/svn_config_tests.rs` | fmt、clippy、全量测试，真窗口走过 |
+| 5c.5 验证 | 用户已验收，PR 314 待合并 | `app/src/svn_config_tests.rs` | fmt、clippy、全量测试，真窗口走过 |
 | PR 5d | 未开始 | | |
 
 > PR 4 只做按组提交（4a）和「仅本地」（4b），**不搬「交付」**：用户说明它在正式版里也不是正式功能。代码里看不出来，正式版的 SVN 混合仓库工具栏上一直有这个按钮。按组提交有自己的引擎入口，不依赖交付。
