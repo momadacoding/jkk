@@ -366,21 +366,30 @@ pub fn svn_rev_file_diff(
             Err(e) => return Err(e),
         }
     };
+    diff_contents(repo, peg_path, old.as_deref(), Some(&new), view)
+}
+
+/// 同一个路径前后两份内容的 diff；哪一侧没有就是新增 / 删除。两份内容只写进内存对象库。
+pub(crate) fn diff_contents(
+    repo: &str,
+    path: &str,
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+    view: &crate::engine::diff::DiffViewOptions,
+) -> Result<crate::engine::diff::DiffData> {
     let r = git2::Repository::open(repo)?;
     // 优先级高于默认的 loose（1）/ packed（2）后端：写入都落到内存里
     r.odb()?.add_new_mempack_backend(1000)?;
-    let new_tree = tree_with_file(&r, peg_path, &new)?;
-    let old_tree = old
-        .as_deref()
-        .map(|b| tree_with_file(&r, peg_path, b))
-        .transpose()?;
-    let old_tree = old_tree.map(|o| r.find_tree(o)).transpose()?;
-    let new_tree = r.find_tree(new_tree)?;
+    let tree = |bytes: Option<&[u8]>| -> Result<Option<git2::Tree<'_>>> {
+        let Some(bytes) = bytes else { return Ok(None) };
+        Ok(Some(r.find_tree(tree_with_file(&r, path, bytes)?)?))
+    };
+    let (old, new) = (tree(old)?, tree(new)?);
     let mut opts = view.options();
-    opts.pathspec(peg_path);
+    opts.pathspec(path);
     opts.disable_pathspec_match(true);
-    let diff = r.diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), Some(&mut opts))?;
-    crate::engine::diff::diff_to_data_only(diff, Some(peg_path))
+    let diff = r.diff_tree_to_tree(old.as_ref(), new.as_ref(), Some(&mut opts))?;
+    crate::engine::diff::diff_to_data_only(diff, Some(path))
 }
 
 /// 路径所在单元的仓库 UUID，缓存键用：同一个 URL 在进程存活期间被重建成另一个仓库时不串。
@@ -390,7 +399,7 @@ fn unit_uuid<'a>(units: &'a [WcIdentity], path: &str) -> &'a str {
 
 /// `--ignore-keywords`：不展开 `$Id$` 这类关键字。展开结果每个版本都不同，两侧一比就多出一行
 /// 与这次提交无关的改动，和 `svn diff -c N` 对不上（ultrareview 第 4 条）。
-fn svn_cat(repo: &str, uuid: &str, target: &str, rev: u64) -> Result<Vec<u8>> {
+pub(crate) fn svn_cat(repo: &str, uuid: &str, target: &str, rev: u64) -> Result<Vec<u8>> {
     let key = format!("cat\u{1f}{uuid}\u{1f}{target}\u{1f}{rev}");
     if let Some(CacheVal::Bytes(hit)) = cache_get(&key) {
         return Ok(hit);
@@ -406,8 +415,19 @@ fn svn_cat(repo: &str, uuid: &str, target: &str, rev: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// 跑一条结果永远不变的只读查询（revision 写死在参数里的 `log` / `ls`），按 `uuid` + 参数缓存输出。
+pub(crate) fn svn_text_cached(repo: &str, uuid: &str, args: &[&str]) -> Result<String> {
+    let key = format!("text\u{1f}{uuid}\u{1f}{}", args.join("\u{1f}"));
+    if let Some(CacheVal::Bytes(hit)) = cache_get(&key) {
+        return Ok(String::from_utf8_lossy(&hit).into_owned());
+    }
+    let out = run_svn_deadline(repo, args, SVN_QUERY_TIMEOUT).map_err(timeout_as_unreachable)?;
+    cache_put(key, CacheVal::Bytes(out.clone().into_bytes()));
+    Ok(out)
+}
+
 /// `svn log` / `svn cat` 15 秒都没回：按设计 §7 当成连不上。只有 blame 的超时另说。
-fn timeout_as_unreachable(e: GitError) -> GitError {
+pub(crate) fn timeout_as_unreachable(e: GitError) -> GitError {
     if e.code == "svn_timeout" {
         GitError::new("svn_unreachable", e.message)
     } else {

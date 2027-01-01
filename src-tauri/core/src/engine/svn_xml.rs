@@ -1159,6 +1159,46 @@ pub fn parse_log(xml: &str) -> Result<Vec<SvnLogEntry>> {
     Ok(out)
 }
 
+/// `svn log -v --xml` 里一个 revision 对一个路径做了什么。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvnPathChange {
+    /// 仓库根相对、已解码（`/trunk/Code/A.cs`）。
+    pub path: String,
+    /// `A` / `M` / `D` / `R`（同一个 revision 里删掉又新建）。
+    pub action: char,
+    pub dir: bool,
+    /// 从哪个路径的哪个 revision 复制来的；改名 = 复制 + 删掉原来的。
+    pub copy_from: Option<(String, u64)>,
+    /// 内容有没有变。老服务器不给这个属性，那时是 None。
+    pub text_mods: Option<bool>,
+}
+
+/// `svn log -v --xml -c N` 里 N 改的路径。没有返回这个 revision 时为 `None`；返回了但路径都不给
+/// （没有读权限）时为空列表。
+pub fn parse_log_changes(xml: &str) -> Result<Option<Vec<SvnPathChange>>> {
+    let doc = parse_doc(xml)?;
+    let Some(entry) = doc.descendants().find(|n| n.has_tag_name("logentry")) else {
+        return Ok(None);
+    };
+    let paths = entry
+        .children()
+        .filter(|n| n.has_tag_name("paths"))
+        .flat_map(|ps| ps.children().filter(|n| n.has_tag_name("path")));
+    let changes = paths.filter_map(|p| {
+        let path: String = p.children().filter_map(|t| t.text()).collect();
+        let from = p.attribute("copyfrom-path");
+        let from_rev = p.attribute("copyfrom-rev").and_then(|r| r.parse().ok());
+        Some(SvnPathChange {
+            action: p.attribute("action")?.chars().next()?,
+            dir: p.attribute("kind") == Some("dir"),
+            copy_from: from.map(str::to_string).zip(from_rev),
+            text_mods: p.attribute("text-mods").map(|t| t == "true"),
+            path,
+        })
+    });
+    Ok(Some(changes.filter(|c| !c.path.is_empty()).collect()))
+}
+
 /// `svn blame --xml` 里一行的出处。
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1263,6 +1303,25 @@ pub fn parse_lists(xml: &str) -> Result<Vec<SvnListResult>> {
         ));
     }
     Ok(lists)
+}
+
+/// `svn info --xml` 里各个 target 是不是目录，按出现顺序。
+pub fn parse_info_is_dir(xml: &str) -> Result<Vec<bool>> {
+    let doc = parse_doc(xml)?;
+    let entries = doc.descendants().filter(|n| n.has_tag_name("entry"));
+    Ok(entries
+        .map(|n| n.attribute("kind") == Some("dir"))
+        .collect())
+}
+
+/// 一次列了几个文件的 `svn ls --xml` 里最大的那个有多少字节。服务器没给大小的按 0 算。
+pub fn parse_largest_size(xml: &str) -> Result<u64> {
+    let doc = parse_doc(xml)?;
+    let sizes = doc.descendants().filter(|n| n.has_tag_name("size"));
+    Ok(sizes
+        .filter_map(|n| n.text()?.trim().parse().ok())
+        .max()
+        .unwrap_or(0))
 }
 
 fn list_of(list: &Node) -> SvnListResult {

@@ -381,8 +381,8 @@ fn wait_svn_deadline(
 /// 也会先报一行「连不上」（E170013），所以先认认证，再认路径，最后才认连接。
 pub fn classify_svn_error(stderr: &str) -> &'static str {
     let has = |codes: &[&str]| codes.iter().any(|c| stderr.contains(c));
-    // E175013：http 服务器拒绝读取，前面也有一行 E170013
-    if has(&["E170001", "E215004", "E175013"]) {
+    // E175013：http 服务器拒绝读取，前面也有一行 E170013；E220004：svn:// 服务器拒绝读取
+    if has(&["E170001", "E215004", "E175013", "E220004"]) {
         return "svn_auth";
     }
     // E195012：peg 处有这个节点、但往回追到的那个 revision 里还没有它（`svn cat -r <创建版 - 1>`、
@@ -1161,6 +1161,13 @@ mod deadline_tests {
         let stderr =
             "svn: E195012: Unable to find repository location for 'file:///r/N.cs' in revision 1\n";
         assert_eq!(classify_svn_error(stderr), "svn_path_missing");
+    }
+
+    #[test]
+    fn a_forbidden_url_is_a_permission_problem_not_an_unreachable_server() {
+        let stderr = "svn: E170013: Unable to connect to a repository at URL 'http://h/svn/r'\n\
+                      svn: E175013: Access to '/svn/r' forbidden\n";
+        assert_eq!(classify_svn_error(stderr), "svn_auth");
     }
 
     #[test]

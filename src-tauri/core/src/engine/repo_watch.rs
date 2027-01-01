@@ -448,6 +448,10 @@ fn is_relevant_with(
         if s.contains("/.git/mygitclient-svnlog.") {
             return false;
         }
+        // 每个 revision 改了哪些文件（`svn_rev_cache`）：看一个没看过的 revision 就写一次，只给详情用
+        if s.contains("/.git/mygitclient-svnrevs/") || s.ends_with("/.git/mygitclient-svnrevs") {
+            return false;
+        }
         // git 内部的**目录**本身不带信息（决策日志 2026-11-22 T1）：`.git` 下建了又删一个临时文件
         // （git 的 index.lock、本应用的临时索引），Windows 会对所在目录报一次 Modify，哪怕什么都没改。
         // 一条只读的 `git status` 就有一次（`an_idle_git_status_does_not_wake_a_refresh`）。真有改动时
@@ -964,7 +968,10 @@ mod tests {
         let repo = root.to_str().unwrap();
         let cache = crate::engine::svn_log_cache::cache_path(repo);
         let tmp = cache.with_file_name("mygitclient-svnlog.123.1730000000000000000.tmp");
-        for p in [cache, tmp] {
+        // 看一个没看过的 revision 时写的那些也一样
+        let revs = crate::engine::svn_rev_cache::cache_dir(repo);
+        let of_rev = ["7.json", "7.123.1730000000000000000.tmp"].map(|f| revs.join(f));
+        for p in [cache, tmp, revs].into_iter().chain(of_rev) {
             assert!(!is_relevant(None, &root, &p), "{}", p.display());
         }
         // 只挡这一族：同步 journal 仍然相关
