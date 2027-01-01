@@ -24,10 +24,13 @@ use jkk_core::engine::svn_conflict::SvnConflict;
 use jkk_core::engine::svn_journal::{Flow, Journal, Phase};
 use jkk_core::engine::svn_lock::{describe_age, LockHolder};
 use jkk_core::engine::svn_mismatch::BaselineMismatch;
+use jkk_core::engine::svn_server_set::ServerAudit;
 use jkk_core::engine::svn_sync::{ExternalChange, SyncStatus, SyncVerdict};
 use jkk_core::engine::svn_sync_in::WipWhere;
 
 use crate::changes::confirm::Confirm;
+
+use audit::Held;
 
 /// 同步锁，和上次没收尾的记录。
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -59,6 +62,8 @@ pub struct Facts {
     pub skip: Option<auto::Skip>,
     /// jkk 说改了、SVN 说没改的文件。基线可能记错了
     pub mismatch: Option<BaselineMismatch>,
+    /// 最近一次问服务器有没有本地缺的文件。没问到过时为 None
+    pub audit: Option<ServerAudit>,
 }
 
 /// 工作区停在服务器原版上：用户看不到自己的改动，会以为丢了。
@@ -180,7 +185,19 @@ pub fn banner(facts: &Facts, now: u64) -> Option<Banner> {
         }
     }
     match (&facts.status, &facts.problem) {
-        (Some(status), _) => out_of_step(status, facts.skip.as_ref()),
+        (Some(status), _) => {
+            let held = audit::held(facts);
+            // 没有新内容，只是本地缺文件：那一行提醒已经说了
+            if held == Some(Held::All) {
+                return None;
+            }
+            let mut b = out_of_step(status, facts.skip.as_ref())?;
+            if held.is_some() {
+                b.todo = "先把缺的文件更新回来，才能跟进".to_string();
+                b.actions.clear();
+            }
+            Some(b)
+        }
         (None, Some(why)) => Some(Banner::new(
             Tone::Quiet,
             "没能核对 SVN 状态",

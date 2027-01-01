@@ -8,7 +8,8 @@ use jkk_core::engine::tsvn_hooks::parse_hooks;
 use jkk_view::svn::hooks::Hooked;
 
 use super::{
-    auto_follow, check, click, current, dialog_open, disk, notice, said, window, Config, View,
+    auto_follow, banner, check, click, current, dialog_open, disk, notice, said, window, Config,
+    View,
 };
 use crate::extend_dialog::load;
 use crate::hooks_dialog::fake;
@@ -267,8 +268,36 @@ fn files_only_on_the_server_are_reported(cx: &mut TestAppContext) {
     later(&view, 61, cx);
     later(&view, 61, cx);
     assert!(row(cx).unwrap().contains("Code/Deep/D.cs"));
+    // 同一件事不再说成「有新内容」
+    assert_eq!(banner(&view, cx), None);
     svn.unplug();
     svn.wc.write("Code/A.cs", b"again\n");
     later(&view, 400, cx);
     assert!(row(cx).is_some());
+    assert_eq!(banner(&view, cx), None);
+}
+
+/// 另外还有同事的新内容：两条都在，但不给会被拒绝的「跟进」。文件更新回来就恢复。
+#[gpui_kit::test]
+fn following_waits_for_the_missing_files(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("audit-part");
+    svn.mate_writes("Code/Deep/D.cs", "deep\n");
+    svn.update();
+    let _config = Config::opened("audit-part", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    // 先让基线记下它
+    check(&view, cx);
+    auto_follow(false);
+    svn.svn(&["update", "-q", "--set-depth=exclude", "Code/Deep"]);
+    svn.mate_commits("theirs");
+    svn.update();
+    later(&view, 4, cx);
+    later(&view, 61, cx);
+    let shown = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.svn_banner()).unwrap();
+    assert!(shown(cx).todo.contains("更新回来"), "{:?}", shown(cx));
+    assert!(shown(cx).actions.is_empty());
+    svn.svn(&["update", "-q", "--set-depth=infinity", "Code/Deep"]);
+    check(&view, cx);
+    assert!(!shown(cx).actions.is_empty());
 }

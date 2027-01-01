@@ -455,6 +455,7 @@ impl SvnState {
         self.facts = Facts {
             sync,
             status: status.clone(),
+            audit: self.facts.audit.take(),
             ..Facts::default()
         };
         // 不记输入：下一次一定重新核对，这份只用来先把横幅换掉
@@ -515,8 +516,10 @@ impl JkkWindow {
             state.open = None;
         }
         let mismatch = state.facts.mismatch.take();
+        let audit = state.facts.audit.take();
         state.facts = Facts {
             mismatch,
+            audit,
             ..checked.facts
         };
         state.head = checked.head;

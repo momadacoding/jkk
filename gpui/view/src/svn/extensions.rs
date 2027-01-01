@@ -3,6 +3,7 @@
 use jkk_core::engine::svn_extend::{AppendReport, ExtensionsPreview};
 use jkk_core::engine::svn_sync::SyncVerdict;
 
+use super::audit::{held, HELD};
 use super::baseline::{eol_comes_first, rebuilt};
 use super::sheet::Said;
 use super::{Facts, Sync};
@@ -89,6 +90,9 @@ pub fn extend_blocked(facts: &Facts) -> Option<&'static str> {
     }
     // 还没有结论时让引擎现场判断
     let status = facts.status.as_ref()?;
+    if held(facts).is_some() {
+        return Some(HELD);
+    }
     if status.verdict != SyncVerdict::InSync {
         return Some("工作副本和基线还没对齐，先处理顶部的横幅");
     }

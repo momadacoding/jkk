@@ -24,7 +24,6 @@ struct Asked {
 
 #[derive(Default)]
 pub struct Audit {
-    found: Option<ServerAudit>,
     last: Option<Asked>,
     running: bool,
     /// 到点再问。换掉它就是重新计时
@@ -34,7 +33,8 @@ pub struct Audit {
 type Found = Result<ServerAudit, GitError>;
 
 impl Audit {
-    fn take(&mut self, of: Option<Inputs>, found: Found) {
+    /// 返回得出的结论。没问成不等于没漏，那时为 None，原来的留着。
+    fn take(&mut self, of: Option<Inputs>, found: Found) -> Option<ServerAudit> {
         self.running = false;
         let settled = matches!(
             found,
@@ -45,10 +45,7 @@ impl Audit {
             of,
             settled,
         });
-        // 没问成不等于没漏：原来的提醒留着
-        if let (true, Ok(found)) = (settled, found) {
-            self.found = Some(found);
-        }
+        found.ok().filter(|_| settled)
     }
 }
 
@@ -96,7 +93,9 @@ impl JkkWindow {
                 if this.opened != opened {
                     return;
                 }
-                this.svn_state.audit.take(of, found);
+                if let Some(found) = this.svn_state.audit.take(of, found) {
+                    this.svn_state.facts.audit = Some(found);
+                }
                 this.plan_audit(cx);
                 cx.notify();
             });
@@ -106,9 +105,7 @@ impl JkkWindow {
 
     /// 停在半路时，缺的文件多半是途中的样子，先不说。
     pub fn audit_row(&self) -> Option<Said> {
-        let found = self.svn_state.audit.found.as_ref();
-        found
-            .filter(|_| self.svn_state.facts.sync == Sync::Idle)
-            .and_then(missing)
+        let facts = &self.svn_state.facts;
+        (facts.sync == Sync::Idle).then(|| missing(facts)).flatten()
     }
 }
