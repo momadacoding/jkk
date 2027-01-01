@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use svn_fixtures::{
     file_url, svn_cmd, svn_repo_for_health, svn_repo_for_health_at_r2, svn_repo_three_revisions,
     svn_repo_with_cross_repo_nested_external, svn_repo_with_same_repo_nested_external,
-    NestedExternal, SvnFixture,
+    NestedExternal, Serve, SvnFixture,
 };
 
 fn wl(items: &[&str]) -> Vec<String> {
@@ -981,49 +981,17 @@ fn head_revision_does_not_need_the_repository_root() {
     assert_eq!(err.code, "svn_server_unreachable", "{err:?}");
 }
 
-/// 测试结束（包括 panic）时停掉自己起的 svnserve。
-struct Serve(std::process::Child);
-impl Drop for Serve {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 #[test]
 fn a_deletion_is_confirmed_when_only_the_repository_root_is_forbidden() {
     // 真的权限设置：svnserve + authz，根目录不可读、`/Code` 可读。SlikSvn 不带 svnserve，
     // 没有时跳过；上一个用例不依赖它
     let fx = commit_rm_b();
-    let conf = fx.repo().join("conf");
-    std::fs::write(
-        conf.join("svnserve.conf"),
-        "[general]\nanon-access = read\nauthz-db = authz\n",
-    )
-    .unwrap();
-    std::fs::write(conf.join("authz"), "[/]\n* =\n[/Code]\n* = r\n").unwrap();
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let child = std::process::Command::new("svnserve")
-        .args(["-d", "--foreground", "--listen-host", "127.0.0.1"])
-        .args(["--listen-port", &port.to_string(), "-r"])
-        .arg(fx.repo())
-        .spawn();
-    let Ok(child) = child else {
-        eprintln!("PATH 上没有 svnserve，跳过");
+    let Some(serve) = Serve::start(&fx.repo(), "[/]\n* =\n[/Code]\n* = r\n") else {
         return;
     };
-    let _serve = Serve(child);
-    let up = (0..100).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
-    });
-    assert!(up, "svnserve 没起来");
 
     let mut us = units(&fx);
-    let root = format!("svn://127.0.0.1:{port}");
+    let root = serve.root.clone();
     us[0].url = format!("{root}/Code");
     us[0].repos_root = root.clone();
     let denied = app_lib::engine::svn_cli::run_svn(

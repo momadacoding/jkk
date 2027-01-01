@@ -36,6 +36,27 @@ fn the_incident_lock_timeout_is_a_busy_database_not_the_network() {
 }
 
 #[test]
+fn svnserve_tells_a_missing_permission_from_a_failed_login_only_by_its_words() {
+    // 两种都是 E170001（2027-01-01 用带 password-db 的 svnserve 实测）
+    assert_eq!(
+        UpdateFailure::classify("svn: E170001: Authorization failed\n"),
+        UpdateFailure::Forbidden
+    );
+    assert_eq!(
+        UpdateFailure::classify(
+            "svn: E170013: Unable to connect to a repository at URL 'svn://x/P'\n\
+             svn: E170001: Authentication error from server: Password incorrect\n"
+        ),
+        UpdateFailure::Auth
+    );
+    // 允许匿名读的服务器：会话已经打开，没有 E170013 那行
+    assert_eq!(
+        UpdateFailure::classify("svn: E170001: Can't get username or password\n"),
+        UpdateFailure::Auth
+    );
+}
+
+#[test]
 fn a_leftover_write_lock_asks_for_cleanup() {
     let k = UpdateFailure::classify(WC_LOCKED);
     assert_eq!(k, UpdateFailure::WcLocked);
@@ -85,6 +106,18 @@ fn auth_beats_the_connect_line_it_comes_with() {
     let s = "svn: E170013: Unable to connect to a repository at URL 'https://x/svn'\n\
              svn: E215004: No more credentials or we tried too many times.\n";
     assert_eq!(UpdateFailure::classify(s), UpdateFailure::Auth);
+}
+
+#[test]
+fn a_forbidden_address_is_not_blamed_on_the_connection() {
+    // 现场的原话：http 服务器拒绝读取时先报一行 E170013
+    let s = "svn: E170013: Unable to connect to a repository at URL 'https://x/svn'\n\
+             svn: E175013: Access to '/svn' forbidden\n";
+    let k = UpdateFailure::classify(s);
+    assert_eq!(k, UpdateFailure::Forbidden);
+    assert!(k.headline("svn update 失败了").contains("没有权限"));
+    assert!(!k.headline("svn update 失败了").contains("VPN"));
+    assert!(k.steps(false).contains("管理员"), "{}", k.steps(false));
 }
 
 #[test]

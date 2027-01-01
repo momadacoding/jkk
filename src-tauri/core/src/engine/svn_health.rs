@@ -28,7 +28,9 @@ use crate::engine::svn_basemap::BaseMap;
 use crate::engine::svn_nodes::{read_node_status, NodeStatus};
 use crate::engine::svn_scope::WScope;
 use crate::engine::svn_tombstone::fault::{self, Point};
-use crate::engine::svn_tombstone::{confirm_absent, decode_url, error_codes, server_head_rev};
+use crate::engine::svn_tombstone::{
+    confirm_absent, decode_url, error_codes, login_failed, read_denied, server_head_rev,
+};
 use crate::engine::svn_wc::{server_url_at, strip_prefix_ci, unit_of, WcIdentity};
 use crate::engine::svn_xml::{parse_diff_summary, parse_excluded_nodes, parse_list};
 use crate::error::{GitError, Result};
@@ -1123,8 +1125,16 @@ fn check_probes(
             Ok(x) => x,
             Err(e) if server_unreachable(&e.message) => {
                 let names: Vec<&str> = batch.iter().map(|u| u.wc_root.as_str()).collect();
+                // 没有读权限时 svn 也会先报一行「连不上」
+                let why = if read_denied(&e.message) {
+                    format!("账号没有权限读取这个地址（{}）", targets.join("、"))
+                } else if login_failed(&e.message) {
+                    "SVN 服务器不接受这个账号（没登录成功，或没有读权限）".to_string()
+                } else {
+                    "连不上服务器".to_string()
+                };
                 return Probed::Unreachable(format!(
-                    "比对 `{}` 时连不上服务器：{}",
+                    "比对 `{}` 时{why}：{}",
                     names.join("、"),
                     e.message
                 ));

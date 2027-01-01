@@ -43,6 +43,7 @@ use crate::engine::svn_preflight::{check_targets, run_preflight_with, Preflight}
 use crate::engine::svn_pristine::{cat_base, BaseContent};
 use crate::engine::svn_scope::WScope;
 use crate::engine::svn_sync::{tree_files, BaseMapSummary};
+use crate::engine::svn_tombstone::next_step;
 use crate::engine::svn_wc::enumerate_wcs;
 use crate::engine::svn_xml::{parse_info, StatusEntry};
 use crate::error::{GitError, Result};
@@ -233,8 +234,27 @@ fn human_duration(millis: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_duration, PhaseClock};
+    use super::{human_duration, not_confirmed_error, PhaseClock};
     use crate::error::{GitError, Result};
+
+    #[test]
+    fn an_unconfirmed_deletion_blames_the_permission_only_when_it_is_one() {
+        let files = ["Code/B.cs".to_string()];
+        let forbidden =
+            "账号没有权限读取这个地址：https://x/svn。svn 原话：svn: E170013: Unable to \
+                         connect to a repository at URL 'https://x/svn'\nsvn: E175013: forbidden";
+        let m = not_confirmed_error(&files, forbidden, "").message;
+        assert!(
+            m.contains("https://x/svn") && m.contains("开通读权限"),
+            "{m}"
+        );
+        assert!(!m.contains("能连上 SVN 服务器"), "{m}");
+
+        let down = "svn 原话：svn: E170013: Unable to connect\nsvn: E730061: refused";
+        let m = not_confirmed_error(&files, down, "").message;
+        assert!(m.contains("能连上 SVN 服务器"), "{m}");
+        assert!(!m.contains("权限"), "{m}");
+    }
 
     /// 第二轮 review：失败若发生在两个计时阶段之间（比如建临时索引），原来的
     /// 耗时表一个失败标记都没有，用户只会以为是表里最后那一步出的事。
@@ -989,13 +1009,13 @@ fn not_confirmed_error(files: &[String], reason: &str, tail: &str) -> GitError {
             listed(files)
         )
     };
+    let next = next_step(reason);
     GitError::new(
         "svn_baseline_unconfirmed",
         format!(
             "录制前要向 SVN 服务器确认一些文件是已经删除、还是被排除在工作副本之外，\
              这一步没做成：{reason}\n{what}\
-             不确认就录，基线会把它们静默丢掉、也不记成删除，所以停下了。{tail}\
-             请确认能连上 SVN 服务器后再试一次。"
+             不确认就录，基线会把它们静默丢掉、也不记成删除，所以停下了。{tail}{next}。"
         ),
     )
 }

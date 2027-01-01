@@ -20,6 +20,8 @@ pub enum UpdateFailure {
     DbBusy,
     /// 上一次 svn 操作没跑完：留下了写锁或没做完的工作队列（E155004 / E155037 / E155009）。
     WcLocked,
+    /// 账号登得上，但没有权限读这个地址。
+    Forbidden,
     /// 连不上服务器。
     Unreachable,
     /// 认不出来：只给 svn 原话，不猜原因。
@@ -34,6 +36,11 @@ impl UpdateFailure {
     pub fn classify(stderr: &str) -> Self {
         let codes = error_codes(stderr);
         let has = |set: &[&str]| codes.iter().any(|c| set.contains(&c.as_str()));
+        // 登上了、没有权限。http 会先报一行 E170013「连不上」，svnserve 报 E170001，与登录失败的区别
+        // 见 `read_denied`
+        if crate::engine::svn_tombstone::read_denied(stderr) {
+            return Self::Forbidden;
+        }
         if has(&["E170001", "E215004"]) {
             return Self::Auth;
         }
@@ -58,7 +65,7 @@ impl UpdateFailure {
     /// 接在「svn update 失败了」后面的原因，认不出来时为 `None`。
     pub fn cause(self) -> Option<&'static str> {
         Some(match self {
-            Self::Auth => "SVN 服务器不接受你的账号（凭据过期或没保存）",
+            Self::Auth => "SVN 服务器不接受你的账号（凭据过期、没保存，或没有读权限）",
             Self::FileInUse => {
                 "svn 写不进某个文件：被别的程序占着（多半是 Unity，也可能是 IDE 或杀毒软件），\
                  或者文件是只读的、没有写权限"
@@ -68,6 +75,7 @@ impl UpdateFailure {
                  （TortoiseSVN 正在做的 Update / Commit、另一个 svn 命令都会锁它）"
             }
             Self::WcLocked => "工作副本还锁着：上一次 svn 操作没跑完",
+            Self::Forbidden => "你的 SVN 账号没有权限读取这个地址（见 svn 原话）",
             Self::Unreachable => "连不上 SVN 服务器（VPN 没连、网络断了，或服务器停了）",
             Self::Other => return None,
         })
@@ -88,6 +96,7 @@ impl UpdateFailure {
             }
             Self::DbBusy => "等别的 SVN 操作结束",
             Self::WcLocked => "确认没有别的 SVN 操作还在跑",
+            Self::Forbidden => "联系 SVN 管理员开通读权限",
             Self::Unreachable => "连上 VPN、确认网络正常",
             Self::Other => "按 svn 的原话把问题处理好",
         }
