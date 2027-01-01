@@ -34,7 +34,7 @@
 | 5b.1 规则 | 完成 | `view/src/svn/baseline.rs`、`svn.rs` | 单元测试通过 |
 | 5b.2 执行 | 完成 | `app/src/svn_flow.rs`、`shell.rs` | 窗口测试通过 |
 | 5b.3 界面 | 完成 | `app/src/baseline_check.rs`、`svn_state.rs`、`toolbar.rs` | 窗口测试、真窗口截图 |
-| 5b.4 验证 | 待用户验收 | `app/src/baseline_tests.rs` | fmt、clippy、全量测试，真窗口走过 |
+| 5b.4 验证 | 完成，用户已验收 | `app/src/baseline_tests.rs` | fmt、clippy、全量测试，真窗口走过 |
 | PR 5c、5d | 未开始 | | |
 
 > PR 4 只做按组提交（4a）和「仅本地」（4b），**不搬「交付」**：用户说明它在正式版里也不是正式功能。代码里看不出来，正式版的 SVN 混合仓库工具栏上一直有这个按钮。按组提交有自己的引擎入口，不依赖交付。
