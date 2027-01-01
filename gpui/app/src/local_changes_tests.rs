@@ -5,7 +5,7 @@
 use super::commit_box::{ask_first, commit, mark_local, staged_now, svn_head};
 use super::conflicts::Asked;
 use super::file_actions::{discard_files, Action};
-use super::{index, read, write_index, Loaded, Section};
+use super::{conflicted_among, index, read, write_index, Loaded, Section};
 use crate::test_repo::{Repo, SvnRepo};
 use jkk_core::engine::conflicts::ConflictCase;
 use jkk_core::engine::ops::discard_plan;
@@ -151,9 +151,37 @@ fn a_conflict_the_user_agreed_to_is_staged() {
         .unwrap();
     assert!(!merged.status.success(), "应当冲突");
     let a = || paths(&["a.txt"]);
-    Action::Move(Section::Unstaged, a(), a())
-        .run(repo.path())
-        .unwrap();
+
+    let stage =
+        |files: Vec<String>, asked| Action::Move(Section::Unstaged, files, asked).run(repo.path());
+    repo.write("other.txt", b"1\n");
+    // 冲突文件被别的程序独占打开、读不出来：不相干的文件照样能暂存
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = repo.0.join("a.txt");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(file)
+            .unwrap();
+        stage(paths(&["other.txt"]), Vec::new()).unwrap();
+        assert_eq!(stage(a(), Vec::new()).unwrap_err().code, "new_conflict");
+        drop(held);
+    }
+
+    // 框里列出的就是之后放行的：留着标记的、没读到的都在，清掉标记的不在
+    let mut l = read(repo.path()).unwrap();
+    assert_eq!(conflicted_among(&l, &a()), a());
+    assert!(conflicted_among(&l, &paths(&["other.txt"])).is_empty());
+    let asked = conflicted_among(&l, &a());
+    l.conflicts = None;
+    assert_eq!(conflicted_among(&l, &a()), a());
+    repo.write("a.txt", b"both\n");
+    assert!(conflicted_among(&read(repo.path()).unwrap(), &a()).is_empty());
+    repo.write("a.txt", b"<<<<<<< a\n1\n=======\n2\n>>>>>>> b\n");
+
+    stage(a(), asked).unwrap();
     assert!(read(repo.path()).unwrap().conflicts.unwrap().is_empty());
 }
 

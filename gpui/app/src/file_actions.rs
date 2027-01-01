@@ -12,6 +12,7 @@ use gpui_kit::*;
 use jkk_core::engine::conflicts::{read_conflicts, ConflictCase};
 use jkk_core::engine::diff::DiffHunk;
 use jkk_core::engine::external_diff::DiffTarget;
+use jkk_core::engine::git_read::unmerged_paths;
 use jkk_core::engine::ops::{discard_plan, DiscardPlan};
 use jkk_core::engine::stage_block::Sides;
 use jkk_core::error::GitError;
@@ -74,18 +75,23 @@ impl Action {
 /// 暂存冲突文件等于标成已解决。列表可能还没刷新，所以动手前现查：有没问过用户的冲突标记就整批不动。
 fn refuse_new_conflicts(repo: &str, paths: &[String], asked: &[String]) -> Result<(), GitError> {
     let picked: HashSet<&String> = paths.iter().collect();
-    let new: Vec<String> = read_conflicts(repo)?
-        .into_iter()
-        .filter(|c| c.case == ConflictCase::Markers)
-        .map(|c| c.path)
-        .filter(|p| picked.contains(p) && !asked.contains(p))
-        .collect();
+    let asked: HashSet<&String> = asked.iter().collect();
+    let mut new = unmerged_paths(repo)?;
+    new.retain(|p| picked.contains(p) && !asked.contains(p));
+    // 要读全仓库的冲突文件，有一个读不出来就失败，所以只在真的牵涉到时才读；读不出来当作有标记
+    if !new.is_empty() {
+        if let Ok(all) = read_conflicts(repo) {
+            let clean = all.iter().filter(|c| c.case != ConflictCase::Markers);
+            let clean: HashSet<&String> = clean.map(|c| &c.path).collect();
+            new.retain(|p| !clean.contains(p));
+        }
+    }
     let Some(first) = new.first() else {
         return Ok(());
     };
     let what = match new.len() {
-        1 => format!("{first} 里还有冲突标记"),
-        n => format!("{first} 等 {n} 个文件里还有冲突标记"),
+        1 => format!("{first} 可能还有冲突标记"),
+        n => format!("{first} 等 {n} 个文件可能还有冲突标记"),
     };
     Err(GitError::new(
         "new_conflict",

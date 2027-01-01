@@ -197,6 +197,26 @@ fn write_block(
     }
 }
 
+/// 这些文件里，列表上是冲突、又不能确定没有标记的：确认框里列的就是它们。
+fn conflicted_among(l: &Loaded, paths: &[String]) -> Vec<String> {
+    let picked: HashSet<&String> = paths.iter().collect();
+    let clean: HashSet<&String> = l
+        .conflicts
+        .iter()
+        .flatten()
+        .filter(|c| c.case != ConflictCase::Markers)
+        .map(|c| &c.path)
+        .collect();
+    l.status
+        .unstaged
+        .iter()
+        .filter(|f| f.status == "conflicted")
+        .map(|f| &f.path)
+        .filter(|p| picked.contains(p) && !clean.contains(p))
+        .cloned()
+        .collect()
+}
+
 impl LocalChanges {
     pub fn new(
         prefs_store: Entity<PrefsStore>,
@@ -644,36 +664,13 @@ impl LocalChanges {
         };
         match confirm {
             Some(confirm) => {
-                // 框里列的是留着标记的和没读到的，答应的就是这些
-                let asked = self.conflicted_among(&paths);
+                let asked = self.loaded.as_ref().map(|l| conflicted_among(l, &paths));
+                let asked = asked.unwrap_or_default();
                 let action = Action::Move(section, paths, asked);
                 self.ask(confirm, action, window, cx);
             }
             None => self.write(Action::Move(section, paths, Vec::new()), cx),
         }
-    }
-
-    /// 这些文件里，列表上是冲突、又不能确定没有标记的。
-    fn conflicted_among(&self, paths: &[String]) -> Vec<String> {
-        let Some(l) = &self.loaded else {
-            return Vec::new();
-        };
-        let picked: HashSet<&String> = paths.iter().collect();
-        let clean: HashSet<&String> = l
-            .conflicts
-            .iter()
-            .flatten()
-            .filter(|c| c.case != ConflictCase::Markers)
-            .map(|c| &c.path)
-            .collect();
-        l.status
-            .unstaged
-            .iter()
-            .filter(|f| f.status == "conflicted")
-            .map(|f| &f.path)
-            .filter(|p| picked.contains(p) && !clean.contains(p))
-            .cloned()
-            .collect()
     }
 
     fn write(&mut self, action: Action, cx: &mut Context<Self>) {

@@ -329,19 +329,27 @@ pub fn discard_plan(path: &str, paths: &[String], staged: bool) -> Result<Discar
         HashSet::new()
     };
 
-    // 暂存之后又改过的。界面上的列表可能还没刷新，不能靠它。`git diff` 会顺手把刷新过的
-    // index 写回去，监听会当成一次变化，所以关掉可选的写入
+    // 暂存之后又改过的。界面上的列表可能还没刷新，不能靠它。不用 `git diff`：它关不掉写回
+    // index（`--no-optional-locks` 对它没用，实测 2027-01-01，git 2.51.2），监听会当成一次变化；
+    // 它还会进子模块，子模块坏了就整条失败
     let edited = if staged {
         let probe = [
             "--no-optional-locks",
             "--literal-pathspecs",
-            "diff",
-            "--name-only",
-            "--no-relative",
+            "status",
+            "--porcelain=v1",
             "-z",
+            "--no-renames",
+            "--untracked-files=no",
+            "--ignore-submodules=all",
             "--",
         ];
+        // 每条是 `XY 路径`，Y 是工作区相对暂存区
         path_set_batched(path, &probe, &all)?
+            .iter()
+            .filter(|line| line.as_bytes().get(1).is_some_and(|y| *y != b' '))
+            .filter_map(|line| line.get(3..).map(str::to_string))
+            .collect()
     } else {
         HashSet::new()
     };

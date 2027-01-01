@@ -120,8 +120,10 @@ fn slow_scans_are_spaced_out_but_not_for_my_own_actions(cx: &mut TestAppContext)
     cx.update(|window, cx| {
         local.update(cx, |l, cx| {
             assert!(l.paced());
-            l.set_repo(Some(path), window, cx);
+            // 关掉仓库不会再读，只能靠它自己清
+            l.set_repo(None, window, cx);
             assert!(!l.paced() && !l.owes_a_read(cx));
+            l.set_repo(Some(path), window, cx);
         });
     });
     cx.run_until_parked();
