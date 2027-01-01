@@ -510,3 +510,24 @@ fn a_listed_revision_is_read_from_disk_next_time() {
     );
     assert!(!c.data.files.is_empty() && c.outside > 0);
 }
+
+/// 删掉的上级目录里，有一个单元那时还不存在：svn 为它整条命令报错。也要记得住，不然断网就看不了。
+#[test]
+fn a_directory_that_was_not_there_yet_is_remembered_as_empty() {
+    let fx = Fx::new();
+    fx.put("trunk/Late/L.cs", "l1\n");
+    fx.ci("r2");
+    // 从 r1 复制：那时还没有 Late
+    fx.svn(&["cp", "-q", "trunk@1", "branch"]);
+    fx.ci("r3");
+    fx.put("branch/Late/L.cs", "l2\n");
+    fx.ci("r4");
+    let url = file_url(&fx.dir.path().join("repo"));
+    svn_cmd(&fx.wc(), &["switch", "-q", &format!("{url}/branch")]);
+    fx.track(&["Code/", "Late/"]);
+    let before = files(&fx.read(3));
+    assert_eq!(before.len(), 4, "{before:?}");
+    let repo = fx.dir.path().join("repo");
+    std::fs::rename(&repo, fx.dir.path().join("away")).unwrap();
+    assert_eq!(files(&fx.read(3)), before);
+}

@@ -25,6 +25,9 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 /// 最多留这么多个 revision，多了删最早存的。
 pub const MAX_REVS: usize = 1000;
 
+/// 加起来最多占这么多，同样先删最早存的。
+const MAX_TOTAL: u64 = 200 * 1024 * 1024;
+
 #[derive(Serialize, Deserialize)]
 struct Stored {
     version: u32,
@@ -126,27 +129,29 @@ fn write(repo: &str, rev: u64, stored: &Stored) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    prune(&dir, MAX_REVS);
+    prune(&dir, MAX_REVS, MAX_TOTAL);
     Ok(())
 }
 
-/// 只留最近存的 `max` 个。
-fn prune(dir: &Path, max: usize) {
+/// 只留最近存的：不超过 `max` 个、`bytes` 字节。
+fn prune(dir: &Path, max: usize, bytes: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<(SystemTime, PathBuf)> = entries
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
         .filter_map(|e| {
             let e = e.ok()?;
-            Some((e.metadata().ok()?.modified().ok()?, e.path()))
+            let meta = e.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
         })
         .collect();
-    if files.len() <= max {
-        return;
-    }
     files.sort();
-    for (_, path) in files.iter().take(files.len() - max) {
-        let _ = std::fs::remove_file(path);
+    let mut total = 0;
+    for (nth, (_, size, path)) in files.iter().rev().enumerate() {
+        total += size;
+        if nth >= max || total > bytes {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -195,7 +200,7 @@ mod tests {
         let dir = repo();
         for n in 1..=5u64 {
             let p = dir.path().join(format!("{n}.json"));
-            std::fs::write(&p, "x").unwrap();
+            std::fs::write(&p, "12345").unwrap();
             let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(n);
             std::fs::File::options()
                 .write(true)
@@ -205,10 +210,14 @@ mod tests {
                 .unwrap();
         }
         std::fs::remove_dir(dir.path().join(".git")).unwrap();
-        prune(dir.path(), 2);
-        let left: Vec<bool> = (1..=5)
-            .map(|n| dir.path().join(format!("{n}.json")).exists())
-            .collect();
-        assert_eq!(left, [false, false, false, true, true]);
+        let left = || -> Vec<bool> {
+            let there = |n| dir.path().join(format!("{n}.json")).exists();
+            (1..=5).map(there).collect()
+        };
+        prune(dir.path(), 3, 100);
+        assert_eq!(left(), [false, false, true, true, true]);
+        // 个数没超，总大小超了
+        prune(dir.path(), 3, 14);
+        assert_eq!(left(), [false, false, false, true, true]);
     }
 }

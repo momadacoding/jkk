@@ -292,31 +292,38 @@ fn ls_files(
     let urls: Vec<String> = targets.iter().map(|t| side_url(repos_root, t)).collect();
     let one = |url: &str| -> Result<Vec<SvnListResult>> {
         let args = ["ls", "-R", "--xml", "--", url];
-        match answers.ask(&args) {
-            Ok(xml) => {
-                answers.keep(&args, &xml);
-                parse_lists(&xml)
-            }
-            // 复制的是上级目录、而来源那时还没有这个单元：那里就是什么都没有
-            Err(e) if e.code == "svn_path_missing" => Ok(vec![SvnListResult {
+        let xml = match answers.ask(&args) {
+            // 复制的是上级目录、而来源那时还没有这个单元：那里就是什么都没有。记成空的，下次不再问
+            Err(e) if e.code == "svn_path_missing" => String::new(),
+            answer => answer?,
+        };
+        answers.keep(&args, &xml);
+        if xml.is_empty() {
+            return Ok(vec![SvnListResult {
                 base: String::new(),
                 entries: Vec::new(),
-            }]),
-            Err(e) => Err(e),
+            }]);
         }
+        parse_lists(&xml)
     };
     let each = || -> Result<Vec<SvnListResult>> {
         let lists: Result<Vec<_>> = urls.iter().map(|u| one(u)).collect();
         Ok(lists?.concat())
     };
-    let lists = match ask_all(answers, &["ls", "-R", "--xml", "--"], &urls) {
-        Ok(outputs) => {
-            let lists: Result<Vec<_>> = outputs.iter().map(|x| parse_lists(x)).collect();
-            lists?.concat()
+    // 上次是逐个问的，就不用再拿整条命令去碰一次
+    let known = |u: &String| answers.stored(&["ls", "-R", "--xml", "--", u]).is_some();
+    let lists = if urls.iter().all(known) {
+        each()?
+    } else {
+        match ask_all(answers, &["ls", "-R", "--xml", "--"], &urls) {
+            Ok(outputs) => {
+                let lists: Result<Vec<_>> = outputs.iter().map(|x| parse_lists(x)).collect();
+                lists?.concat()
+            }
+            // 有一个不在，整条命令就算失败
+            Err(e) if e.code == "svn_path_missing" => each()?,
+            Err(e) => return Err(e),
         }
-        // 有一个不在，整条命令就算失败
-        Err(e) if e.code == "svn_path_missing" => each()?,
-        Err(e) => return Err(e),
     };
     if lists.len() != targets.len() {
         return Err(GitError::new("svn_xml", "svn ls 列出的目录数和问的对不上"));
