@@ -6,9 +6,10 @@
 
 use super::{Capabilities, Vcs};
 use crate::engine;
-use crate::engine::diff::{DiffData, DiffViewOptions, StatusData, StatusPatch};
+use crate::engine::diff::{DiffData, DiffHunk, DiffViewOptions, StatusData, StatusPatch};
 use crate::engine::graph::GraphData;
 use crate::engine::repo::RepoInfo;
+use crate::engine::stage_block::Sides;
 use crate::engine::stash::StashEntry;
 use crate::error::Result;
 
@@ -84,6 +85,14 @@ impl Vcs for GitBackend {
             paths,
         )?;
         Ok(())
+    }
+
+    fn stage_block(&self, path: &str, block: &DiffHunk, seen: &Sides) -> Result<()> {
+        engine::stage_block::stage(&self.root, path, block, seen)
+    }
+
+    fn unstage_block(&self, path: &str, block: &DiffHunk, seen: &Sides) -> Result<()> {
+        engine::stage_block::unstage(&self.root, path, block, seen)
     }
 
     fn discard(&self, paths: &[String], staged: bool) -> Result<()> {

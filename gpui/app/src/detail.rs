@@ -416,6 +416,7 @@ impl DetailView {
             notice: loaded.data.context_narrowed.then_some(
                 "这次的改动文件太多，上下文按默认 3 行显示；「整个文件」和调大的上下文只在文件不多时生效",
             ),
+            block: None,
         };
         let loaded = loaded.clone();
         let repo = self.repo.clone();

@@ -45,6 +45,8 @@ pub struct Acted {
     pub rows: Vec<String>,
     /// 实际交给 git 的文件。没有选中时点 Stage All，`rows` 是空的
     pub files: Vec<String>,
+    /// 只动了文件里的一块：文件还在这一区的话，留着选中
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +262,10 @@ impl Changes {
     /// 只有外部（终端里 `git add`）引起的移动才跟（[`Self::reconcile`]）。
     pub fn after_action(&self, current: Selection, acted: &Acted) -> Selection {
         if current.section != Some(acted.section) {
+            return self.reconcile(current);
+        }
+        let still_here = |f: &String| self.section(acted.section).rows.contains(f);
+        if acted.partial && acted.files.iter().any(still_here) {
             return self.reconcile(current);
         }
         // 结果回来之前可能又点过别的：只去掉动过的那些
@@ -661,7 +667,35 @@ mod tests {
             section: Unstaged,
             rows: owned(rows),
             files: owned(files),
+            partial: false,
         }
+    }
+
+    #[test]
+    fn staging_one_block_keeps_the_file_while_it_has_more() {
+        let part = Acted {
+            partial: true,
+            ..acted(&["a"], &["a"])
+        };
+        // 还有别的块：接着看它
+        let more = changes(&["a", "b"], &["a"]);
+        let picked = sel(Unstaged, &["a"]);
+        assert_eq!(more.after_action(picked.clone(), &part), picked);
+        // 最后一块也进去了：去下一个文件，不跟到另一区
+        let done = changes(&["b"], &["a"]);
+        assert_eq!(done.after_action(picked, &part), Selection::default());
+        // 一起选中的别的文件没动过，留着
+        let part_only = Acted {
+            rows: Vec::new(),
+            ..part.clone()
+        };
+        let two = sel(Unstaged, &["b", "a"]);
+        assert_eq!(done.after_action(two, &part_only).rows, v(&["b"]));
+        // 没有选中、看的是默认第一个文件时，还是没有选中
+        assert_eq!(
+            more.after_action(Selection::default(), &part),
+            Selection::default()
+        );
     }
 
     #[test]

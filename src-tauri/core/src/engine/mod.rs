@@ -35,6 +35,7 @@ pub mod repo;
 pub mod repo_watch;
 pub mod reveal;
 pub mod session;
+pub mod stage_block;
 pub mod stash;
 pub mod svn_attributes;
 mod svn_attribution;

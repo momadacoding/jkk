@@ -11,6 +11,7 @@ mod ask;
 #[cfg(feature = "scroll-bench")]
 mod bench;
 mod blame;
+mod block_button;
 mod browse;
 mod changes;
 mod checkout;

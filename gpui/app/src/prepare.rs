@@ -4,8 +4,10 @@
 
 use gpui_kit::component::diff::DiffFile;
 use jkk_core::engine::diff::{self, FileDiff};
+use jkk_core::engine::stage_block::Sides;
 use jkk_view::commit::detail::file_note;
 use jkk_view::commit::patch::patch_text;
+use jkk_view::diff::blocks::{blocks, Block};
 use jkk_view::diff::eol::ignore_eol_changes;
 use jkk_view::diff::invisible::Marks;
 use jkk_view::diff::position::{rows, Row};
@@ -22,6 +24,10 @@ pub enum Prepared {
         rows: Vec<Row>,
         /// 标了不可见字符时用的符号，复制时要还原
         marks: Option<Marks>,
+        /// 能单独暂存的一块块
+        blocks: Vec<Block>,
+        /// 读 diff 之前两侧的内容，暂存一块时核对用；没有就不能分块操作
+        sides: Option<Sides>,
     },
 }
 
@@ -43,6 +49,8 @@ pub fn prepare(file: &FileDiff, prefs: &DiffPrefs) -> Result<Prepared, String> {
             patch,
             rows: rows(&file.hunks),
             marks,
+            blocks: blocks(&file.status, &file.hunks, prefs.full_file),
+            sides: None,
         })
         .map_err(|e| format!("第 {} 行：{}", e.line(), e.message()))
 }

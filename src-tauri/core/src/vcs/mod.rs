@@ -11,9 +11,10 @@
 pub mod git;
 pub mod svn;
 
-use crate::engine::diff::{DiffData, DiffViewOptions, StatusData, StatusPatch};
+use crate::engine::diff::{DiffData, DiffHunk, DiffViewOptions, StatusData, StatusPatch};
 use crate::engine::graph::GraphData;
 use crate::engine::repo::RepoInfo;
+use crate::engine::stage_block::Sides;
 use crate::engine::stash::StashEntry;
 use crate::error::Result;
 use serde::Serialize;
@@ -134,6 +135,12 @@ pub trait Vcs: Send + Sync {
     /// 契约见 [`Vcs::discard`] 的空 paths 说明，同样适用。git 实现上这条尤其
     /// 要紧：`git reset HEAD` 不带 pathspec 会清空整个暂存区且退出 0。
     fn unstage(&self, paths: &[String]) -> Result<()>;
+
+    /// 只把文件里的一块加入暂存区。`block` 是界面正显示的那一块，`seen` 是读它之前两侧的内容，见 [`crate::engine::stage_block`]。
+    fn stage_block(&self, path: &str, block: &DiffHunk, seen: &Sides) -> Result<()>;
+
+    /// 只把文件里的一块移出暂存区。
+    fn unstage_block(&self, path: &str, block: &DiffHunk, seen: &Sides) -> Result<()>;
 
     /// 丢弃指定路径的改动。`staged` 决定回退到暂存区还是 HEAD。
     ///
