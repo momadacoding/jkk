@@ -564,6 +564,24 @@ fn discarding_a_staged_untracking_restores_the_file() {
 }
 
 #[test]
+fn edits_made_after_staging_are_reported_as_lost() {
+    // 界面上的列表可能还没刷新，只有现查磁盘才知道
+    let dir = repo();
+    fs::write(dir.path().join("tracked.txt"), "staged\n").unwrap();
+    run_git(dir.path(), &["add", "tracked.txt"]);
+    // 内容没变、只是重新存了一遍的不算
+    fs::write(dir.path().join("tracked.txt"), "staged\n").unwrap();
+    assert!(plan(&dir, "tracked.txt", true).overwritten.is_empty());
+    fs::write(dir.path().join("tracked.txt"), "later\n").unwrap();
+    assert_eq!(plan(&dir, "tracked.txt", true).overwritten, ["tracked.txt"]);
+    // Unstaged 区丢的本来就是这部分，不用另说
+    assert!(plan(&dir, "tracked.txt", false).overwritten.is_empty());
+    // 磁盘上已经删掉的没有内容可丢
+    fs::remove_file(dir.path().join("tracked.txt")).unwrap();
+    assert!(plan(&dir, "tracked.txt", true).overwritten.is_empty());
+}
+
+#[test]
 fn a_plain_staged_deletion_overwrites_nothing() {
     let dir = repo();
     run_git(dir.path(), &["rm", "-q", "tracked.txt"]);

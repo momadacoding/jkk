@@ -101,6 +101,32 @@ fn slow_scans_are_spaced_out_but_not_for_my_own_actions(cx: &mut TestAppContext)
     cx.run_until_parked();
     assert_eq!(count(cx), Some(2));
 
+    // 正在扫的时候来的变化：扫完要接着定下一次，不能一直攒着
+    local.update(cx, |l, cx| {
+        l.refresh(cx);
+        l.files_changed(cx);
+        assert!(!l.paced(), "还在读，读完再定");
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(!local.read_with(cx, |l, cx| l.owes_a_read(cx)));
+
+    // 换仓库：定好的那次一起丢掉
+    slow(cx);
+    nudge.watched();
+    cx.run_until_parked();
+    let path = a.path().to_string();
+    cx.update(|window, cx| {
+        local.update(cx, |l, cx| {
+            assert!(l.paced());
+            l.set_repo(Some(path), window, cx);
+            assert!(!l.paced() && !l.owes_a_read(cx));
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(2));
+
     // 提交、暂存走的通知也算自己的操作
     slow(cx);
     a.write("d.txt", b"1\n");

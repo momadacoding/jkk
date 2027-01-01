@@ -19,7 +19,7 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use jkk_core::engine::conflicts::{read_conflicts, ConflictInfo};
+use jkk_core::engine::conflicts::{read_conflicts, ConflictCase, ConflictInfo};
 use jkk_core::engine::diff::{self, DiffHunk, StatusData};
 use jkk_core::engine::external_tools_config::ExternalToolsConfig;
 use jkk_core::engine::repo;
@@ -390,6 +390,12 @@ impl LocalChanges {
         self._paced.is_some()
     }
 
+    /// 还有变化没扫到。
+    #[cfg(test)]
+    pub fn owes_a_read(&self, cx: &App) -> bool {
+        self.pace.wait(cx.background_executor().now()).is_some()
+    }
+
     /// 当作刚扫了这么久。
     #[cfg(test)]
     pub fn last_read_took(&mut self, took: std::time::Duration, cx: &App) {
@@ -637,9 +643,37 @@ impl LocalChanges {
             _ => None,
         };
         match confirm {
-            Some(confirm) => self.ask(confirm, Action::Move(section, paths), window, cx),
-            None => self.write(Action::Move(section, paths), cx),
+            Some(confirm) => {
+                // 框里列的是留着标记的和没读到的，答应的就是这些
+                let asked = self.conflicted_among(&paths);
+                let action = Action::Move(section, paths, asked);
+                self.ask(confirm, action, window, cx);
+            }
+            None => self.write(Action::Move(section, paths, Vec::new()), cx),
         }
+    }
+
+    /// 这些文件里，列表上是冲突、又不能确定没有标记的。
+    fn conflicted_among(&self, paths: &[String]) -> Vec<String> {
+        let Some(l) = &self.loaded else {
+            return Vec::new();
+        };
+        let picked: HashSet<&String> = paths.iter().collect();
+        let clean: HashSet<&String> = l
+            .conflicts
+            .iter()
+            .flatten()
+            .filter(|c| c.case != ConflictCase::Markers)
+            .map(|c| &c.path)
+            .collect();
+        l.status
+            .unstaged
+            .iter()
+            .filter(|f| f.status == "conflicted")
+            .map(|f| &f.path)
+            .filter(|p| picked.contains(p) && !clean.contains(p))
+            .cloned()
+            .collect()
     }
 
     fn write(&mut self, action: Action, cx: &mut Context<Self>) {

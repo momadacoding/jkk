@@ -3,11 +3,13 @@
 //! 丢弃会删掉用户的改动，撤不回来。所以每条路都先过 [`LocalChanges::discard`] 的确认框，
 //! 真正动手前再算一遍会发生什么：和框里写的不一样，就什么都不做。
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
+use jkk_core::engine::conflicts::{read_conflicts, ConflictCase};
 use jkk_core::engine::diff::DiffHunk;
 use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::ops::{discard_plan, DiscardPlan};
@@ -29,7 +31,8 @@ const CHANGED: &str = "没有丢弃任何文件。这些文件刚刚又变了，
 #[derive(Clone)]
 pub(super) enum Action {
     /// Unstaged 里的暂存，Staged 里的取消暂存
-    Move(Section, Vec<String>),
+    /// 最后一项是问过用户、仍要暂存的冲突文件
+    Move(Section, Vec<String>, Vec<String>),
     /// 同上，但只动一个文件里的一块
     Block(Section, [String; 1], DiffHunk, Sides),
     Discard(Section, Discard),
@@ -40,7 +43,7 @@ pub(super) enum Action {
 impl Action {
     pub(super) fn target(&self) -> (Section, &[String]) {
         match self {
-            Action::Move(section, paths) => (*section, paths),
+            Action::Move(section, paths, _) => (*section, paths),
             Action::Block(section, path, _, _) => (*section, path),
             Action::Discard(section, discard) => (*section, &discard.files),
             Action::Resolve(_, _, files) => (Section::Unstaged, files),
@@ -50,7 +53,12 @@ impl Action {
     /// 在后台线程调用。
     pub(super) fn run(&self, repo: &str) -> Result<(), GitError> {
         match self {
-            Action::Move(section, paths) => write_index(repo, *section, paths),
+            Action::Move(section, paths, asked) => {
+                if *section == Section::Unstaged {
+                    refuse_new_conflicts(repo, paths, asked)?;
+                }
+                write_index(repo, *section, paths)
+            }
             Action::Block(section, [path], hunk, sides) => {
                 write_block(repo, *section, path, hunk, sides)
             }
@@ -61,6 +69,28 @@ impl Action {
             }
         }
     }
+}
+
+/// 暂存冲突文件等于标成已解决。列表可能还没刷新，所以动手前现查：有没问过用户的冲突标记就整批不动。
+fn refuse_new_conflicts(repo: &str, paths: &[String], asked: &[String]) -> Result<(), GitError> {
+    let picked: HashSet<&String> = paths.iter().collect();
+    let new: Vec<String> = read_conflicts(repo)?
+        .into_iter()
+        .filter(|c| c.case == ConflictCase::Markers)
+        .map(|c| c.path)
+        .filter(|p| picked.contains(p) && !asked.contains(p))
+        .collect();
+    let Some(first) = new.first() else {
+        return Ok(());
+    };
+    let what = match new.len() {
+        1 => format!("{first} 里还有冲突标记"),
+        n => format!("{first} 等 {n} 个文件里还有冲突标记"),
+    };
+    Err(GitError::new(
+        "new_conflict",
+        format!("没有暂存任何文件：{what}。列表已经重新读取，确实要暂存就再点一次"),
+    ))
 }
 
 /// 不登记成自己的 index 写入：它还会改工作区，多刷新一次比漏掉变化好。
