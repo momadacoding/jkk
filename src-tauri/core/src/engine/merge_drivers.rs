@@ -142,7 +142,9 @@ fn default_attributes_file() -> Option<PathBuf> {
 /// - `core.attributesFile`（没设时是默认位置）的路径和 mtime。
 ///
 /// 存一次普通文件这些都不变，所以文件监听的每次触发都能命中缓存。
-fn fingerprint(repo_path: &str, raw_cfg: &str) -> Result<u64> {
+///
+/// 跟进沿用重放结果时也用它认「合并的规则变没变」（`svn_follow::reuse_stamp`）。
+pub(crate) fn fingerprint(repo_path: &str, raw_cfg: &str) -> Result<u64> {
     let mut h = DefaultHasher::new();
     raw_cfg.hash(&mut h);
     let repo = Repository::open(repo_path)?;

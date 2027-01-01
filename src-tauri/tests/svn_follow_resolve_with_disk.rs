@@ -14,9 +14,11 @@ mod svn_fixtures;
 use app_lib::engine::git_cli::run_git;
 use app_lib::engine::svn_follow::{
     follow, follow_with_disk, ConflictDetail, DiskVerdict, FollowOutcome, FollowReport,
+    RedrawReason,
 };
 use app_lib::engine::svn_journal;
 use app_lib::engine::svn_lock;
+use app_lib::engine::svn_replay::fault as replay_fault;
 use std::process::Command;
 use std::time::SystemTime;
 use svn_fixtures::{hybrid_with_colleague, svn_cmd, SvnFixture};
@@ -423,4 +425,236 @@ fn another_branch_with_the_same_commit_is_not_moved_with_disk_content() {
         rep.behind_branches
     );
     assert!(!rep.moved_branches.contains(&"other".to_string()));
+}
+
+// —— SVN 在冲突框开着时又前进了；重弹要说明原因 ——
+
+fn redraw(o: &FollowOutcome) -> Option<RedrawReason> {
+    match o {
+        FollowOutcome::NeedsManual { redraw, .. } => *redraw,
+        other => panic!("应当 NeedsManual：{other:?}"),
+    }
+}
+
+#[test]
+fn svn_advancing_elsewhere_while_the_dialog_is_open_does_not_ask_again() {
+    let (fx, _) = conflicted();
+    resolve_in_svn(&fx, Some(&merged()));
+    let first = run(&fx);
+    assert_eq!(redraw(&first), None, "第一次弹框没有「重弹」的原因");
+    let (ready, _, base) = manual(first);
+    assert!(ready);
+
+    // 框开着时同事提交了别的文件，你 update 了它
+    colleague_on(&fx, B, "b from svn\n");
+    svn_cmd(&fx.wc(), &["update", "--non-interactive", "--", B]);
+
+    done(with_disk_on(&fx, &[A], &base));
+    assert_ne!(oid(&fx, "svn/base"), base, "基线跟到了更新的版本");
+    assert_eq!(oid(&fx, "HEAD^"), oid(&fx, "svn/base"));
+    assert_eq!(
+        git(&fx, &["show", &format!("HEAD:{A}")]),
+        merged().trim_end()
+    );
+    assert_eq!(git(&fx, &["show", &format!("HEAD:{B}")]), "b from svn");
+    assert_no_residue(&fx);
+}
+
+#[test]
+fn svn_changing_the_conflicted_file_redraws_and_says_svn_advanced() {
+    let (fx, c) = conflicted();
+    resolve_in_svn(&fx, Some(&merged()));
+    let (ready, _, base) = manual(run(&fx));
+    assert!(ready);
+
+    // 同事又改了 A 的第 5 行；update 把它干净地并进磁盘上的合并结果
+    colleague(
+        &fx,
+        &lines(&[(2, "two-svn"), (5, "five-svn"), (8, "eight-svn")]),
+    );
+    svn_update(&fx);
+    assert!(read(&fx, A).contains("five-svn") && !read(&fx, A).contains("<<<<<<<"));
+
+    let again = with_disk_on(&fx, &[A], &base);
+    assert_eq!(redraw(&again), Some(RedrawReason::SvnAdvanced));
+    let (ready, _, newer) = manual(again);
+    assert!(ready, "照样能用，但对比的左边变了，要人再看一眼");
+    assert_ne!(newer, base);
+    assert_eq!(oid(&fx, "HEAD"), c, "分支没动");
+
+    done(with_disk_on(&fx, &[A], &newer));
+    assert_no_residue(&fx);
+}
+
+#[test]
+fn a_changed_disk_redraws_and_says_so_even_when_svn_advanced_elsewhere() {
+    let (fx, c) = conflicted();
+    resolve_in_svn(&fx, Some(&merged()));
+    let (_, _, base) = manual(run(&fx));
+    let edited = lines(&[(2, "two-mine-and-svn"), (5, "five-later"), (8, "eight-svn")]);
+    write(&fx, A, &edited);
+    assert_eq!(
+        redraw(&with_disk_on(&fx, &[A], &base)),
+        Some(RedrawReason::StateChanged)
+    );
+
+    // SVN 同时前进了，但没碰 A：重弹的原因仍然是磁盘
+    colleague_on(&fx, B, "b from svn\n");
+    svn_cmd(&fx.wc(), &["update", "--non-interactive", "--", B]);
+    assert_eq!(
+        redraw(&with_disk_on(&fx, &[A], &base)),
+        Some(RedrawReason::StateChanged)
+    );
+    assert_eq!(oid(&fx, "HEAD"), c, "分支没动");
+    assert_no_residue(&fx);
+}
+
+// —— 解决一轮冲突之后接着往后重放，不从头再来 ——
+
+const ROUNDS: usize = 3;
+
+fn conflict_files() -> Vec<String> {
+    (0..ROUNDS).map(|i| format!("Code/C{i}.cs")).collect()
+}
+
+/// 分支上「只在 git 里的提交」与冲突提交交替，共 ROUNDS 轮冲突；最后一轮之后还有一个内容已经在 SVN 上的
+/// 提交。分支 `other` 停在第一个冲突之前。冲突都已在 SVN 里解决。返回分支上的提交数。
+fn many_rounds() -> (SvnFixture, usize) {
+    let fx = hybrid_with_colleague();
+    let files = conflict_files();
+    for f in files.iter().map(String::as_str).chain([B]) {
+        colleague_on(&fx, f, &lines(&[]));
+    }
+    svn_cmd(&fx.wc(), &["update", "--non-interactive", "--", "Code"]);
+    assert!(matches!(run(&fx), FollowOutcome::Done { .. }));
+
+    let mut n = 0;
+    let mut commit = |rel: &str, body: &str, msg: &str| {
+        write(&fx, rel, body);
+        git(&fx, &["add", "--", rel]);
+        git(&fx, &["commit", "-qm", msg]);
+        n += 1;
+    };
+    for (i, f) in files.iter().enumerate() {
+        for k in 0..2 {
+            commit(
+                &format!("Code/Mine{i}{k}.cs"),
+                "mine\n",
+                &format!("只在 git {i}{k}"),
+            );
+        }
+        if i == 0 {
+            git(&fx, &["branch", "other"]);
+        }
+        commit(f, &lines(&[(2, "two-mine")]), &format!("冲突 {i}"));
+    }
+    commit(B, &lines(&[(3, "three-both")]), "SVN 上已经有了");
+    commit("Code/Last.cs", "last\n", "最后一个");
+
+    for f in &files {
+        colleague_on(&fx, f, &lines(&[(2, "two-svn")]));
+    }
+    colleague_on(&fx, B, &lines(&[(3, "three-both")]));
+    svn_cmd(&fx.wc(), &["update", "--non-interactive", "--", "Code"]);
+    for f in &files {
+        resolve_file(&fx, f, &lines(&[(2, "two-both")]));
+    }
+    (fx, n)
+}
+
+/// 跑 `f` 期间真正做了多少次合并。
+fn merges<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = replay_fault::session_lines();
+    let out = f();
+    (out, replay_fault::session_lines() - before)
+}
+
+#[test]
+fn rounds_of_conflicts_replay_each_commit_once_and_the_click_reuses_them() {
+    let (fx, commits) = many_rounds();
+    let files = conflict_files();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+
+    let (out, n) = merges(|| run(&fx));
+    let (ready, details, _) = manual(out);
+    assert!(ready, "{details:?}");
+    assert_eq!(details.len(), ROUNDS, "前提：每轮一个冲突文件");
+    assert!(
+        n >= commits && n <= commits + ROUNDS,
+        "{commits} 个提交、{ROUNDS} 轮冲突，合并了 {n} 次"
+    );
+
+    // 基线、分支、磁盘都没变：点按钮只重看每一处冲突，别的用弹框之前的结果
+    let (out, n) = merges(|| with_disk(&fx, &files));
+    let rep = done(out);
+    assert!(n <= ROUNDS, "点按钮又合并了 {n} 次");
+
+    // 与从头重放逐项相同
+    let (fresh, _) = many_rounds();
+    let fresh_rep = {
+        let _g = replay_fault::no_reuse();
+        let (out, n) = merges(|| run(&fresh));
+        assert!(manual(out).0);
+        assert!(
+            n > commits + ROUNDS,
+            "对照：每轮从头重放本来就要 {n} 次，上面的上限才有意义"
+        );
+        done(with_disk(&fresh, &files))
+    };
+    let log = |fx: &SvnFixture| git(fx, &["log", "--format=%s %T", "svn/base..HEAD"]);
+    assert_eq!(log(&fx), log(&fresh), "留下的提交与每个提交的树都相同");
+    assert_eq!(rep.dropped.len(), 1, "内容已在 SVN 上的那个去掉了");
+    assert_eq!(fresh_rep.dropped.len(), 1);
+    let paths = |r: &FollowReport| -> Vec<Vec<String>> {
+        r.disk_resolved.iter().map(|(_, p)| p.clone()).collect()
+    };
+    assert_eq!(paths(&rep), paths(&fresh_rep));
+
+    // 与 `other` 共享的提交只重放一次：OID 相同
+    assert_eq!(
+        git(&fx, &["merge-base", "other", "HEAD"]),
+        oid(&fx, "other")
+    );
+    assert_eq!(oid(&fx, "other~2"), oid(&fx, "svn/base"), "other 也跟上了");
+    assert_no_residue(&fx);
+}
+
+#[test]
+fn a_file_merged_differently_after_the_dialog_is_not_served_from_the_kept_result() {
+    let (fx, _) = many_rounds();
+    let files = conflict_files();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    assert!(manual(run(&fx)).0);
+    let edited = lines(&[(2, "two-edited-later")]);
+    write(&fx, files[1], &edited);
+    done(with_disk(&fx, &files));
+    assert_eq!(
+        git(&fx, &["show", &format!("HEAD:{}", files[1])]),
+        edited.trim_end()
+    );
+    assert_eq!(git(&fx, &["status", "--porcelain", "--", "Code"]), "");
+}
+
+#[test]
+fn a_changed_git_identity_or_merge_attribute_drops_the_kept_results() {
+    // 独立 review：结果跨命令留着，而提交者取自配置、合并看属性与 merge driver，都不在每条记录的输入里
+    let (fx, commits) = many_rounds();
+    let files = conflict_files();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    assert!(manual(run(&fx)).0);
+
+    let info = fx.wc().join(".git/info/attributes");
+    let old = std::fs::read_to_string(&info).unwrap_or_default();
+    std::fs::write(&info, format!("{old}\n*.none merge=binary\n")).unwrap();
+    let (out, n) = merges(|| run(&fx));
+    assert!(manual(out).0);
+    assert!(n >= commits, "属性变了要重新合并，只合并了 {n} 次");
+
+    git(&fx, &["config", "user.email", "new@example.com"]);
+    done(with_disk(&fx, &files));
+    let who = git(&fx, &["log", "--format=%ce", "svn/base..HEAD"]);
+    assert!(
+        who.lines().all(|l| l == "new@example.com"),
+        "提交者要用点按钮时的身份：{who}"
+    );
 }

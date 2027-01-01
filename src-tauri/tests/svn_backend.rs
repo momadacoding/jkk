@@ -989,7 +989,7 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
     use app_lib::engine::git_read::LineStat;
     use app_lib::engine::svn_follow::{
         ConflictDetail, DiskVerdict, DriftRange, Evidence, FollowOutcome, FollowReport, HeldBack,
-        OverlapFile,
+        OverlapFile, RedrawReason,
     };
     use app_lib::engine::svn_follow_index::{ComposeReport, StageDecision};
     use app_lib::engine::svn_leak::{HunkLeak, Leak, LeakVerdict, StageTally};
@@ -1043,6 +1043,7 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
         commit_subjects: [("c".to_string(), "改了 A".to_string())]
             .into_iter()
             .collect(),
+        redraw: Some(RedrawReason::SvnAdvanced),
     })
     .unwrap();
     assert_eq!(
@@ -1080,6 +1081,7 @@ fn follow_outcome_serializes_to_the_exact_names_the_frontend_reads() {
             "base": "b",
             "diskReady": false,
             "commitSubjects": { "c": "改了 A" },
+            "redraw": "svnAdvanced",
         })
     );
     // 能用时前端 `ConflictDetail.disk` 读到 `{ kind: 'usable' }`

@@ -5,7 +5,7 @@ use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::svn_conflict::{ResolveChoice, SvnConflict};
 use jkk_core::engine::svn_follow::{
     AutoConflict, AutoConflictFile, ConflictDetail, DiskVerdict, DriftRange, FollowOutcome,
-    FollowReport, HeldBack, OverlapFile,
+    FollowReport, HeldBack, OverlapFile, RedrawReason,
 };
 use jkk_core::engine::svn_journal::{Flow, Journal, LastError, Phase};
 use jkk_core::engine::svn_sync::{BaseMapSummary, ExternalChange, SyncStatus, SyncVerdict};
@@ -142,7 +142,21 @@ fn needs_manual(disk: DiskVerdict, disk_ready: bool, stale_disk: bool) -> Follow
         base: "base".into(),
         disk_ready,
         commit_subjects: Default::default(),
+        redraw: None,
     }
+}
+
+#[test]
+fn a_redrawn_conflict_says_why_first() {
+    let mut o = needs_manual(DiskVerdict::Usable, true, false);
+    let text = |o: &FollowOutcome| conflict(o).unwrap().sheet.plain();
+    assert!(!text(&o).contains("打开这个框之后"));
+    if let FollowOutcome::NeedsManual { redraw, .. } = &mut o {
+        *redraw = Some(RedrawReason::SvnAdvanced);
+    }
+    assert!(text(&o).starts_with(
+        "打开这个框之后 SVN 又有新提交，已按新版本重新检查。分支还没动，请再点一次。"
+    ));
 }
 
 #[test]

@@ -1437,7 +1437,9 @@ fn follow_conflict_publishes_only_baseline() {
             base,
             disk_ready,
             commit_subjects,
+            redraw,
         } => {
+            assert_eq!(redraw, None, "没点过按钮，没有重弹的原因");
             // 冲突框写出是哪个提交，不只是 hash（计划 2026-12-02-follow-speedup-2.md §3.3）
             assert_eq!(
                 commit_subjects,

@@ -96,8 +96,8 @@ use crate::engine::svn_log::changed_only_by_others;
 use crate::engine::svn_nodes::{compute_map, read_node_status, NodeStatus};
 use crate::engine::svn_preflight::run_preflight_with;
 use crate::engine::svn_replay::{
-    all_committed, commit_without, commits_between, entries_at, no_resolved, replay_onto,
-    ConflictStage, ReplayCommit, ReplayOpts, ReplayOutcome, Resolution, FOLLOW_CODES,
+    all_committed, commit_without, commits_between, entries_at, no_resolved, replay_onto_reusing,
+    ConflictStage, ReplayCommit, ReplayOpts, ReplayOutcome, ReplayReuse, Resolution, FOLLOW_CODES,
 };
 use crate::engine::svn_restore_local_only::{
     local_only_commits, record_pending, restorable_paths, restore_locked, RestoreOutcome,
@@ -127,6 +127,7 @@ use git2::{BranchType, Repository};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 跟进要的最低 git：`merge-file --object-id` 要 2.43（比 `merge-tree --merge-base` 的 2.40
@@ -187,12 +188,24 @@ pub enum FollowOutcome {
         /// `at`、`details` 的 `commit`、`snapshot` 里出现的 commit → 提交说明，同
         /// [`FollowReport::commit_subjects`]。
         commit_subjects: BTreeMap<String, String>,
+        /// 用户点过「用磁盘上的内容跟进」、却又要他看一次冲突框时的原因。第一次弹框时没有。
+        redraw: Option<RedrawReason>,
     },
     /// 什么都没动：前置条件不满足，或者准备阶段失败。
     Refused {
         code: String,
         message: String,
     },
+}
+
+/// 点了「用磁盘上的内容跟进」却没有照做、重画冲突框的原因（[`FollowOutcome::NeedsManual`] 的 `redraw`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RedrawReason {
+    /// SVN 又有新提交，而且牵涉到冲突的文件：用户对比时看的左边已经是旧的。
+    SvnAdvanced,
+    /// 磁盘上的冲突文件（或者分支上的提交）在弹框之后变了，判定与框里写的不同。
+    StateChanged,
 }
 
 /// 外部 git 的版本够不够。解析不了按不够：宁可让用户看一眼版本，也不要发布到一半才失败。
@@ -223,8 +236,8 @@ pub fn follow_with_sync(
 /// 结果直接换成磁盘内容，然后照常发布。**不写工作区**，只动 ref 与索引，与 [`follow`] 相同。
 ///
 /// `files` 是冲突框里列过的文件，`base` 是冲突框给人对比时用的新基线。按此刻的磁盘重跑全部检查；
-/// 不能用、要替换的文件不在 `files` 里、或者新基线已经不是 `base`（点击之前 SVN 又前进了，用户对比
-/// 时看的左边是旧的），什么都不替换，返回新的 `NeedsManual` 让冲突框重画（设计 §11 第 6 条）。
+/// 不能用、要替换的文件不在 `files` 里、或者点击之前 SVN 又前进了而且改了冲突的文件（用户对比时看的左边
+/// 是旧的），什么都不替换，返回新的 `NeedsManual` 让冲突框重画（设计 §11 第 6 条），`redraw` 写明原因。
 ///
 /// `same_as_svn` 是冲突框里标成「磁盘上就是 SVN 的新版本」的文件（[`DiskVerdict::SameAsSvn`]）；此刻
 /// 重探的结论与它不一致时同样重画冲突框（见 [`DiskUse::Apply`]）。
@@ -1320,6 +1333,7 @@ fn needs_manual(m: &ManualNeeded) -> FollowOutcome {
         base: m.base.clone(),
         disk_ready: m.disk_ready,
         commit_subjects: m.commit_subjects.clone(),
+        redraw: m.redraw,
     }
 }
 
@@ -1582,7 +1596,12 @@ fn manual_two_end<'r>(repo: &str, mut rule: BranchRule<'r>) -> BranchRule<'r> {
     if fault::two_end_off() || too_many_for_todo(rule.commits.len()) {
         return rule;
     }
-    if let Err(e) = replay_with_two_end(repo, &mut rule, &mut BTreeMap::new()) {
+    if let Err(e) = replay_with_two_end(
+        repo,
+        &mut rule,
+        &mut BTreeMap::new(),
+        &mut ReplayReuse::default(),
+    ) {
         log::warn!("手动跟进：对象层重放出错，不做两端判定：{}", e.message);
         rule.forget_learned();
     }
@@ -1663,6 +1682,7 @@ struct ManualNeeded {
     base: String,
     disk_ready: bool,
     commit_subjects: BTreeMap<String, String>,
+    redraw: Option<RedrawReason>,
     /// F2 ① 在当前分支上换掉的路径。不进冲突框，存给手动跟进用（[`svn_follow_superseded`]）。
     superseded: Superseded,
 }
@@ -1675,7 +1695,7 @@ enum DiskUse<'a> {
     /// 冲突时探测能不能用，结果只写进冲突框。
     Probe,
     /// 用户点了按钮：能用、而且替换的文件都在这份清单里（冲突框列过的），就带着替换往下走。
-    /// 新基线还得是冲突框里给人对比的那个 `base`。
+    /// 新基线还得是冲突框里给人对比的那个 `base`，或者对这些文件来说与它没有差别（[`accept_disk`]）。
     Apply {
         files: &'a BTreeSet<String>,
         base: &'a str,
@@ -2318,7 +2338,15 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
     let mut memo = BTreeMap::new();
     let commits = commits_between(repo, &scope, &old_head, &FOLLOW_CODES)?;
     let mut rule = attribution.branch(&branch, &scope, &old_head, &commits);
-    let first = replay_with_two_end(repo, &mut rule, &mut memo)?;
+    // 探测每解决一轮冲突、以及点按钮时都要再重放：沿用已经重放好的（输入相同才算数）。自动跟进不探测，
+    // 每次的新基线又都是新建的提交，没有可沿用的
+    let stamp = match disk {
+        DiskUse::Off => None,
+        _ => reuse_stamp(repo),
+    };
+    let mut reuse = stamp.map_or_else(ReplayReuse::default, |s| take_reuse(repo, s));
+    reuse.keep_only(&commits);
+    let first = replay_with_two_end(repo, &mut rule, &mut memo, &mut reuse)?;
     // 冲突框的试重放也要带上两端判定认出来的
     let current = |c: &ReplayCommit| rule.take_svn(c);
     // 设计 2026-11-25-follow-resolve-with-disk：冲突时看磁盘上的内容能不能直接用。替换后的重放
@@ -2336,22 +2364,27 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
             // 试重放会走到第一次重放没走到的提交，那里的意外失败（superseded 碰到目录、merge-tree
             // 异常退出）不能把本来的冲突框变成 Refused、连基线都不发布（独立 review 中 2）
             Some(
-                probe_disk(&branch, &mut memo, &first, &ext)
+                probe_disk(&branch, &mut memo, &mut reuse, &first, &ext)
                     .unwrap_or_else(|e| probe_failed(repo, &first, &ext, &e)),
             )
         }
         _ => None,
     };
+    put_reuse(repo, stamp, reuse);
     let mut disk_used = BTreeMap::new();
+    let mut redraw = None;
     let replayed = match (disk, probe.as_mut()) {
-        (DiskUse::Apply { files, base, same }, Some(p))
-            if p.ready.is_some()
-                && new_base == base
-                && p.used.keys().all(|f| files.contains(f))
-                && p.same == *same =>
-        {
-            disk_used = std::mem::take(&mut p.used);
-            p.ready.take().unwrap_or(first)
+        (DiskUse::Apply { files, base, same }, Some(p)) => {
+            match accept_disk(repo, p, &new_base, files, base, same) {
+                Ok(()) => {
+                    disk_used = std::mem::take(&mut p.used);
+                    p.ready.take().unwrap_or(first)
+                }
+                Err(why) => {
+                    redraw = Some(why);
+                    first
+                }
+            }
         }
         _ => first,
     };
@@ -2391,6 +2424,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                     base: new_base.clone(),
                     disk_ready,
                     commit_subjects,
+                    redraw,
                     superseded: rule.own_all(),
                 }),
                 Vec::new(),
@@ -2414,6 +2448,7 @@ fn prepare(repo: &str, auto: bool, partial: Option<&Partial>, disk: DiskUse) -> 
                     base: new_base.clone(),
                     disk_ready: false,
                     commit_subjects,
+                    redraw: None,
                     superseded: rule.own_all(),
                 }),
                 Vec::new(),
@@ -2557,6 +2592,72 @@ struct DiskProbe {
     same: BTreeSet<String>,
 }
 
+/// 用户在冲突框里确认的，与此刻重新探测的结果是不是一回事；不是就给出重画冲突框的原因。
+///
+/// 冲突框开着时 SVN 又前进了（`new_base != base`）不一定要再问一次：冲突文件在新旧两版基线上内容相同、
+/// 冲突清单和每个文件的判定也没变，用户看过的对比就一个字都没变。
+fn accept_disk(
+    repo: &str,
+    p: &DiskProbe,
+    new_base: &str,
+    files: &BTreeSet<String>,
+    base: &str,
+    same: &BTreeSet<String>,
+) -> std::result::Result<(), RedrawReason> {
+    let listed = p.files.iter().all(|f| files.contains(f));
+    let as_shown = p.ready.is_some() && p.same == *same;
+    if new_base == base {
+        return if listed && as_shown {
+            Ok(())
+        } else {
+            Err(RedrawReason::StateChanged)
+        };
+    }
+    // `base` 读不出来（不是一个还在的提交）按变了算
+    let untouched = matches!(
+        (
+            entries_at(repo, base, files, &FOLLOW_CODES),
+            entries_at(repo, new_base, files, &FOLLOW_CODES),
+        ),
+        (Ok(old), Ok(new)) if old == new
+    );
+    if !untouched || !listed {
+        return Err(RedrawReason::SvnAdvanced);
+    }
+    match (as_shown, p.files.len() == files.len()) {
+        (true, true) => Ok(()),
+        // 判定都对，只是有的文件不再冲突了：是新基线带来的
+        (true, false) => Err(RedrawReason::SvnAdvanced),
+        // SVN 没碰这些文件，判定却变了：变的是磁盘
+        (false, _) => Err(RedrawReason::StateChanged),
+    }
+}
+
+/// 每个仓库上一次探测留下的重放结果。冲突框弹出到用户点按钮之间隔着一次命令调用，只能放在进程里；
+/// 丢了也只是从头再重放。旁边记着 [`reuse_stamp`]，不同就不用。
+static REUSE: Mutex<BTreeMap<String, (u64, ReplayReuse)>> = Mutex::new(BTreeMap::new());
+
+/// [`ReplayReuse`] 逐条核对的输入之外、还会影响结果的东西：整份 git 配置（提交者身份、merge driver、
+/// `merge.*`）与 merge 属性。一次命令之内当它不变，跨命令才要核对。算不出来就不沿用。
+fn reuse_stamp(repo: &str) -> Option<u64> {
+    let cfg = run_git(repo, &["config", "--list", "-z"]).ok()?;
+    crate::engine::merge_drivers::fingerprint(repo, &cfg).ok()
+}
+
+fn take_reuse(repo: &str, stamp: u64) -> ReplayReuse {
+    let mut all = REUSE.lock().unwrap_or_else(PoisonError::into_inner);
+    match all.remove(repo) {
+        Some((s, reuse)) if s == stamp => reuse,
+        _ => ReplayReuse::default(),
+    }
+}
+
+fn put_reuse(repo: &str, stamp: Option<u64>, reuse: ReplayReuse) {
+    let Some(stamp) = stamp else { return };
+    let mut all = REUSE.lock().unwrap_or_else(PoisonError::into_inner);
+    all.insert(repo.to_string(), (stamp, reuse));
+}
+
 /// 试重放的结果里，按「磁盘上就是 SVN 的新版本」用过的文件（[`same_as_svn`]）是不是都还是新基线的样子。
 /// 后面的提交只改了这个文件的别处时重放不冲突，改动会留在分支上，这时为假。
 fn same_kept(repo: &str, new_base: &str, tip: &str, same: &BTreeSet<String>) -> Result<bool> {
@@ -2657,7 +2758,7 @@ fn file_mode_tracked(repo: &str) -> bool {
 }
 
 /// 冲突文件能不能用磁盘内容，能的话带着替换继续试重放（设计 2026-11-25 §11 第 5 条）：
-/// 冲突 → 判这批文件 → 全部能用就加进替换、从头再重放 → 下一个冲突。任何一个不能用就停，
+/// 冲突 → 判这批文件 → 全部能用就加进替换、从这个提交接着重放（`reuse`）→ 下一个冲突。任何一个不能用就停，
 /// 第一版全有或全无（§10 问题 2）。
 ///
 /// `memo` 照常传：冲突之前的 commit 命中第一次重放的结果，OID 与其他分支共用的一致；替换过的
@@ -2665,6 +2766,7 @@ fn file_mode_tracked(repo: &str) -> bool {
 fn probe_disk(
     b: &BranchReplay,
     memo: &mut BTreeMap<String, String>,
+    reuse: &mut ReplayReuse,
     first: &Replayed,
     ext: &External,
 ) -> Result<DiskProbe> {
@@ -2796,7 +2898,7 @@ fn probe_disk(
             superseded,
             resolved: &resolved,
         };
-        match replay_branch(repo, scope, head, new_base, commits, rules, memo)? {
+        match replay_branch(repo, scope, head, new_base, commits, rules, memo, reuse)? {
             Replayed::Moved { ref tip, .. } if !same_kept(repo, new_base, tip, &probe.same)? => {
                 // 冲突框说「这个文件会变成 SVN 的新版本、提交里的改动会去掉」，可后面有提交只改了这个
                 // 文件的别处、重放时没冲突，改动照样留在分支上（独立 review 第 1 条）。说到做不到，不用
@@ -3192,6 +3294,7 @@ fn replay_with_two_end(
     repo: &str,
     rule: &mut BranchRule,
     memo: &mut BTreeMap<String, String>,
+    reuse: &mut ReplayReuse,
 ) -> Result<Replayed> {
     loop {
         let replayed = replay_branch(
@@ -3205,6 +3308,7 @@ fn replay_with_two_end(
                 resolved: &no_resolved,
             },
             memo,
+            reuse,
         )?;
         let Replayed::Conflict { files, .. } = &replayed else {
             return Ok(replayed);
@@ -3228,6 +3332,7 @@ fn add_two_end(report: &mut FollowReport, rule: &BranchRule) {
 }
 
 /// F2：先试「已全部提交」捷径（不要求线性），否则线性检查后逐个重放。
+#[allow(clippy::too_many_arguments)] // 内部函数，每个都是重放本身的输入
 fn replay_branch(
     repo: &str,
     scope: &str,
@@ -3236,6 +3341,7 @@ fn replay_branch(
     commits: &[ReplayCommit],
     rules: Rules,
     memo: &mut BTreeMap<String, String>,
+    reuse: &mut ReplayReuse,
 ) -> Result<Replayed> {
     let Rules {
         superseded,
@@ -3256,31 +3362,33 @@ fn replay_branch(
         resolved,
         codes: FOLLOW_CODES,
     };
-    Ok(match replay_onto(repo, new, commits, &opts, memo)? {
-        ReplayOutcome::Done {
-            tip,
-            dropped,
-            rewritten,
-            resolved,
-            ..
-        } => Replayed::Moved {
-            tip,
-            dropped,
-            rewritten,
-            resolved,
+    Ok(
+        match replay_onto_reusing(repo, new, commits, &opts, memo, reuse)? {
+            ReplayOutcome::Done {
+                tip,
+                dropped,
+                rewritten,
+                resolved,
+                ..
+            } => Replayed::Moved {
+                tip,
+                dropped,
+                rewritten,
+                resolved,
+            },
+            ReplayOutcome::Conflict {
+                at,
+                files,
+                tree,
+                stages,
+            } => Replayed::Conflict {
+                at,
+                files,
+                tree,
+                stages,
+            },
         },
-        ReplayOutcome::Conflict {
-            at,
-            files,
-            tree,
-            stages,
-        } => Replayed::Conflict {
-            at,
-            files,
-            tree,
-            stages,
-        },
-    })
+    )
 }
 
 /// 落后基线的本地分支（分析 §6.11.3）：含更早的基线、不含当前 `svn/base`。分支列表据此打标记，
@@ -3455,7 +3563,7 @@ fn plan_other(
     // 其他分支不用磁盘内容：磁盘只属于当前分支（设计 2026-11-25 §11 第 2 条）。两端判定照样做，
     // 按这条分支自己的基线与顶端算
     let mut rule = ctx.attribution.branch(&b.name, &own, &b.oid, &commits);
-    let replayed = replay_with_two_end(repo, &mut rule, memo);
+    let replayed = replay_with_two_end(repo, &mut rule, memo, &mut ReplayReuse::default());
     match replayed {
         Ok(Replayed::Moved {
             tip,
