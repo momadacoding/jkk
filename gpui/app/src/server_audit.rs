@@ -1,11 +1,17 @@
 //! 定时问一次服务器：白名单里有没有代码文件它有、本地没有。用户不知情，所以不能等人来点。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
+use jkk_core::engine::svn_config::read_config;
+use jkk_core::engine::svn_lock;
 use jkk_core::engine::svn_server_set::{audit_server_set_at_baseline, ServerAudit};
+use jkk_core::engine::svn_sync::SyncVerdict;
+use jkk_core::engine::svn_tombstone::{confirm_absent, server_head_rev};
+use jkk_core::engine::svn_wc::{enumerate_wcs, server_url_at};
 use jkk_core::error::GitError;
-use jkk_view::svn::audit::{missing, wait, Last};
+use jkk_view::svn::audit::{missing, wait, Last, Lost};
 use jkk_view::svn::sheet::Said;
 use jkk_view::svn::Sync;
 
@@ -30,22 +36,53 @@ pub struct Audit {
     later: Option<Task<()>>,
 }
 
-type Found = Result<ServerAudit, GitError>;
+/// 问出来的。没问成时为 None。
+type Found = Option<Option<Lost>>;
+
+/// 在后台线程调用。`verdict`：这时本地和基线差在哪。
+fn audit(repo: &str, verdict: Option<SyncVerdict>) -> Found {
+    let (files, total) = match audit_server_set_at_baseline(repo).ok()? {
+        ServerAudit::Matched => return Some(None),
+        ServerAudit::NotChecked { .. } => return None,
+        ServerAudit::Missing { files, total } => (files, total),
+    };
+    let mut ask: BTreeSet<String> = files.iter().cloned().collect();
+    if let Some(SyncVerdict::ExternallyAdvanced { removed, .. }) = &verdict {
+        ask.extend(removed.iter().cloned());
+    }
+    let exists = at_head(repo, &ask)
+        .inspect_err(|e| log::warn!("没问到缺的文件在最新版本上还在不在：{}", e.message))
+        .ok();
+    Some(Lost::new(files, total, exists, verdict))
+}
+
+/// 上面那份清单是按基线那一版列的。跟进问的是最新版本：同事已经删掉的不挡它。
+fn at_head(repo: &str, files: &BTreeSet<String>) -> Result<BTreeMap<String, bool>, GitError> {
+    let units = {
+        let _read = svn_lock::background_read(repo)?;
+        enumerate_wcs(repo, &read_config(repo)?.whitelist)?
+    };
+    let head = server_head_rev(repo, &units)?;
+    let urls: Option<Vec<_>> = files
+        .iter()
+        .map(|f| Some((f.clone(), server_url_at(&units, f, head)?)))
+        .collect();
+    let urls = urls.ok_or_else(|| GitError::new("svn_outside_units", "有文件不在工作副本里"))?;
+    confirm_absent(repo, &urls)
+}
 
 impl Audit {
-    /// 返回得出的结论。没问成不等于没漏，那时为 None，原来的留着。
-    fn take(&mut self, of: Option<Inputs>, found: Found) -> Option<ServerAudit> {
+    fn take(&mut self, of: Option<Inputs>, found: &Found) {
         self.running = false;
-        let settled = matches!(
-            found,
-            Ok(ServerAudit::Matched | ServerAudit::Missing { .. })
-        );
+        let settled = match found {
+            Some(lost) => lost.as_ref().is_none_or(Lost::settled),
+            None => false,
+        };
         self.last = Some(Asked {
             at: Instant::now(),
             of,
             settled,
         });
-        found.ok().filter(|_| settled)
     }
 }
 
@@ -83,9 +120,11 @@ impl JkkWindow {
         let Some(repo) = self.repo_path() else { return };
         let opened = self.opened;
         self.svn_state.audit.running = true;
+        let status = self.svn_state.facts.status.as_ref();
+        let verdict = status.map(|s| s.verdict.clone());
         let work = cx.background_executor().spawn(async move {
             let of = inputs(&repo);
-            (of, audit_server_set_at_baseline(&repo))
+            (of, audit(&repo, verdict))
         });
         cx.spawn(async move |this, cx| {
             let (of, found) = work.await;
@@ -93,8 +132,10 @@ impl JkkWindow {
                 if this.opened != opened {
                     return;
                 }
-                if let Some(found) = this.svn_state.audit.take(of, found) {
-                    this.svn_state.facts.audit = Some(found);
+                this.svn_state.audit.take(of, &found);
+                // 没问成不等于没漏，原来的留着
+                if let Some(lost) = found {
+                    this.svn_state.facts.lost = lost;
                 }
                 this.plan_audit(cx);
                 cx.notify();

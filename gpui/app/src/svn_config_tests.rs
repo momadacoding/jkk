@@ -301,3 +301,28 @@ fn following_waits_for_the_missing_files(cx: &mut TestAppContext) {
     check(&view, cx);
     assert!(!shown(cx).actions.is_empty());
 }
+
+/// 同事删掉了被排除目录里的文件：本地那份清单看着像缺了，其实跟进就好，按钮要在。
+#[gpui_kit::test]
+fn a_file_deleted_by_a_colleague_can_still_be_followed(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("audit-gone");
+    svn.mate_writes("Code/Deep/D.cs", "deep\n");
+    svn.update();
+    let _config = Config::opened("audit-gone", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    check(&view, cx);
+    auto_follow(false);
+    svn.svn(&["update", "-q", "--set-depth=exclude", "Code/Deep"]);
+    svn.svn(&["rm", "-q", "-m", "gone", "^/Code/Deep/D.cs"]);
+    later(&view, 4, cx);
+    later(&view, 61, cx);
+    assert!(view.read_with(cx, |v, _| v.audit_row().is_none()));
+    assert!(banner(&view, cx).unwrap().contains("新内容"));
+    click("svn-follow", cx);
+    assert_eq!(banner(&view, cx), None, "{:?}", notice(&view, cx));
+    let listed = svn
+        .wc
+        .read_git(&["ls-tree", "-r", "--name-only", BASELINE_BRANCH]);
+    assert!(!listed.contains("D.cs"), "{listed}");
+}
