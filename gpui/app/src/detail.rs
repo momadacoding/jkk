@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -19,6 +20,8 @@ use jiff::tz::TimeZone;
 use jkk_core::engine::diff::{self, DiffData};
 use jkk_core::engine::external_diff::DiffTarget;
 use jkk_core::engine::graph::{self, CommitNode};
+use jkk_core::engine::svn_rev_changes::{svn_rev_changes, SvnRevChanges};
+use jkk_core::engine::tree;
 use jkk_view::commit::detail::{active_file, avatar_letter, diff_scope, rewritten_time};
 use jkk_view::commit::file_tree::{
     build_file_tree, visible_rows, RowKind, TreeEntry, TreeNode, TreeRow,
@@ -35,7 +38,7 @@ use crate::file_menu::{FileAsk, FileMenu, Tools};
 use crate::icons::icon;
 use crate::measure::width_probe;
 use crate::panes::{self, Fixed, Pane};
-use crate::prepare::{prepare, prepare_on_demand, Prepared};
+use crate::prepare::{prepare, prepare_from_server, prepare_on_demand, server_error, Prepared};
 use crate::{text, theme};
 
 /// 文件行高。虚拟列表要求每行一样高
@@ -43,6 +46,12 @@ pub const FILE_ROW_HEIGHT: f32 = 20.;
 
 /// 面板窄于这个宽度，文件和 diff 就上下叠：再左右排，diff 一行放不下几个字
 const STACK_BELOW: f32 = 480.;
+
+/// 从服务器列出来的文件不多于这些时，目录默认展开
+const OPEN_DIRS_UP_TO: usize = 500;
+
+/// 选中一个 revision 后等一会儿再去问服务器：按着方向键一路翻过去时，不该每个都问一遍
+const SERVER_DELAY: Duration = Duration::from_millis(250);
 
 pub enum DetailEvent {
     /// 点了父提交，要在图上选中它
@@ -84,6 +93,49 @@ struct Loaded {
     counts: Vec<[(usize, usize); 2]>,
     /// 路径 → 在 `data.files` 里的下标。文件树按路径找行数
     index: HashMap<String, usize>,
+    /// 这些是从 SVN 服务器读来的
+    server: Option<SvnRevChanges>,
+}
+
+/// 改动从哪里读。
+#[derive(Clone, PartialEq, Eq)]
+enum Source {
+    /// 本机的 git 仓库
+    Scope(String),
+    /// SVN 服务器上的这个 revision
+    Server(u64),
+}
+
+/// 读出改动并排好文件树。在后台跑。
+fn load(repo: &str, source: Source, prefs: &DiffPrefs) -> Result<(Loaded, Vec<TreeNode>), String> {
+    let (data, server) = match source {
+        Source::Scope(scope) => {
+            let read = diff::read_diff_with(repo, scope, &prefs.backend());
+            (read.map_err(|e| e.message)?, None)
+        }
+        Source::Server(rev) => {
+            let changes = svn_rev_changes(repo, rev).map_err(|e| server_error(&e))?;
+            (changes.data.clone(), Some(changes))
+        }
+    };
+    let counts = data
+        .files
+        .iter()
+        .map(|f| [false, true].map(|eol| count_changes(&f.hunks, eol)))
+        .collect();
+    let paths = data.files.iter().enumerate();
+    let index = paths.map(|(ix, f)| (f.path.clone(), ix)).collect();
+    let tree = build_file_tree(data.files.iter().map(|f| TreeEntry {
+        path: &f.path,
+        status: Some(&f.status),
+    }));
+    let loaded = Loaded {
+        data,
+        counts,
+        index,
+        server,
+    };
+    Ok((loaded, tree))
 }
 
 /// 说明下面看什么。换提交后留在原来那页
@@ -109,6 +161,8 @@ pub struct DetailView {
     stash: bool,
     svn: Option<SvnNode>,
     owner: Option<String>,
+    /// 本机算得出改动时，也从服务器读全部文件。点过之后，看别的 revision 也这样
+    all_files: bool,
     /// 完整说明；没读回来时先显示标题
     message: Option<String>,
     changes: Changes,
@@ -183,6 +237,7 @@ impl DetailView {
             stash: false,
             svn: None,
             owner: None,
+            all_files: false,
             message: None,
             changes: Changes::Loading,
             tree: Vec::new(),
@@ -243,8 +298,8 @@ impl DetailView {
         cx.notify();
 
         if self.svn.is_some() {
-            // 说明已经是完整的；改动在本机记过前后两版时才读得到
-            self.read_changes(cx);
+            // 说明已经是完整的，只剩改动要读
+            self.read_changes_after(SERVER_DELAY, cx);
             return;
         }
         self.browser.update(cx, |browser, cx| {
@@ -282,26 +337,45 @@ impl DetailView {
     /// 刷新后还是这个提交，但它的处境可能变了：换了分支、交付了、父提交成了 SVN 节点，
     /// 或者这个 revision 的内容后来在本机记下了，改动从算不出变成能看。
     pub fn renew(&mut self, subject: Subject, cx: &mut Context<Self>) {
-        let before = self.scope();
+        let before = self.source();
         self.commit = Some(subject.commit);
         self.branch = subject.branch;
         self.svn = subject.svn;
         self.owner = subject.owner;
-        if self.scope() != before {
-            self.changes = Changes::Loading;
-            self.active = None;
-            self.pane.update(cx, |pane, cx| pane.clear(cx));
-            self.read_changes(cx);
+        if self.source() != before {
+            self.reload(cx);
         }
         cx.notify();
     }
 
-    /// 改动用哪个 scope 读；算不出时为 None。
-    fn scope(&self) -> Option<String> {
-        match &self.svn {
-            Some(svn) => svn.diff_scope(),
-            None => self.commit.as_ref().and_then(|c| diff_scope(&c.id)),
+    /// 改动从哪里读；不是能看改动的东西时为 None。
+    fn source(&self) -> Option<Source> {
+        let Some(svn) = &self.svn else {
+            let commit = self.commit.as_ref()?;
+            return diff_scope(&commit.id).map(Source::Scope);
+        };
+        // 本机前后两版都记过就不用联网
+        let local = svn.diff_scope().filter(|_| !self.all_files);
+        Some(local.map_or(Source::Server(svn.rev), Source::Scope))
+    }
+
+    /// 在「只看 git 管理的」和「从服务器读全部」之间换。
+    fn show_all_files(&mut self, all: bool, cx: &mut Context<Self>) {
+        self.all_files = all;
+        // 正看着的文件两边都有的话接着看它
+        if self.active.is_some() {
+            self.picked.clone_from(&self.active);
         }
+        self.reload(cx);
+    }
+
+    /// 重新读，先清掉显示着的。
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.changes = Changes::Loading;
+        self.active = None;
+        self.pane.update(cx, |pane, cx| pane.clear(cx));
+        self.read_changes(cx);
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -311,7 +385,12 @@ impl DetailView {
 
     /// 按当前的开关读这个提交的改动。读完之前，已经显示的内容留在原处。
     fn read_changes(&mut self, cx: &mut Context<Self>) {
-        let Some(scope) = self.scope() else {
+        self.read_changes_after(Duration::ZERO, cx);
+    }
+
+    /// 同上；要问服务器的话，先等 `delay`。
+    fn read_changes_after(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let Some(source) = self.source() else {
             self.changes_task = None;
             return;
         };
@@ -319,28 +398,18 @@ impl DetailView {
             self.changes = Changes::Loading;
         }
         let repo = self.repo.clone();
-        let options = self.prefs.backend();
-        let work = cx.background_executor().spawn(async move {
-            let data = diff::read_diff_with(&repo, scope, &options).map_err(|e| e.message)?;
-            let counts = data
-                .files
-                .iter()
-                .map(|f| [false, true].map(|eol| count_changes(&f.hunks, eol)))
-                .collect();
-            let paths = data.files.iter().enumerate();
-            let index = paths.map(|(ix, f)| (f.path.clone(), ix)).collect();
-            let tree = build_file_tree(data.files.iter().map(|f| TreeEntry {
-                path: &f.path,
-                status: Some(&f.status),
-            }));
-            let loaded = Loaded {
-                data,
-                counts,
-                index,
-            };
-            Ok::<_, String>((loaded, tree))
-        });
+        let prefs = self.prefs;
+        let delay = match source {
+            Source::Server(_) => delay,
+            Source::Scope(_) => Duration::ZERO,
+        };
         self.changes_task = Some(cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let work = cx
+                .background_executor()
+                .spawn(async move { load(&repo, source, &prefs) });
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
@@ -360,9 +429,12 @@ impl DetailView {
     /// 开关变了。只有上下文行数和忽略空白要重读，分栏和换行由面板自己换画法，其余重新准备当前文件。
     fn prefs_changed(&mut self, prefs: DiffPrefs, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.prefs, prefs);
-        if old.backend() != prefs.backend() {
+        // 从服务器列的文件和开关无关，只有打开的那个要重读
+        let listed = matches!(&self.changes, Changes::Ready(l) if l.server.is_some());
+        if old.backend() != prefs.backend() && !listed {
             self.read_changes(cx);
-        } else if (old.ignore_eol, old.show_invisibles) != (prefs.ignore_eol, prefs.show_invisibles)
+        } else if (old.backend(), old.ignore_eol, old.show_invisibles)
+            != (prefs.backend(), prefs.ignore_eol, prefs.show_invisibles)
         {
             self.open_file(cx);
         }
@@ -371,7 +443,11 @@ impl DetailView {
 
     /// 只列了文件的大提交，目录默认收起，否则一打开就是几万行
     fn dirs_open_by_default(&self) -> bool {
-        !matches!(&self.changes, Changes::Ready(l) if l.data.summary_only)
+        match &self.changes {
+            Changes::Ready(l) if l.server.is_some() => l.data.files.len() <= OPEN_DIRS_UP_TO,
+            Changes::Ready(l) => !l.data.summary_only,
+            _ => true,
+        }
     }
 
     fn rebuild_rows(&mut self) {
@@ -389,7 +465,8 @@ impl DetailView {
     }
 
     fn pick(&mut self, path: String, cx: &mut Context<Self>) {
-        let changed = self.active.as_deref() != Some(path.as_str());
+        // 没读出来的再点一次就再读一次
+        let changed = self.active.as_deref() != Some(path.as_str()) || self.pane.read(cx).failed;
         // 点的就是正显示的那个也要记住，否则换提交后会跳回更早点过的文件
         self.picked = Some(path);
         if changed {
@@ -410,25 +487,36 @@ impl DetailView {
                 .update(cx, |pane, cx| pane.note("这个提交没有改动", cx));
             return;
         };
+        let listed = active_file(&loaded.data.files, Some(&active));
+        let from = loaded.server.as_ref().zip(listed).and_then(|(_, file)| {
+            let old = file.old_path.as_ref()?;
+            Some(match file.status.as_str() {
+                "renamed" => format!("原来是 {old}"),
+                _ => format!("从 {old} 复制来的"),
+            })
+        });
         let options = Shown {
             // 目录默认收起时，选中的文件多半藏在里面，得在 diff 上方写明是哪个
             header: !self.dirs_open_by_default(),
-            notice: loaded.data.context_narrowed.then_some(
-                "这次的改动文件太多，上下文按默认 3 行显示；「整个文件」和调大的上下文只在文件不多时生效",
-            ),
+            notice: from.map(SharedString::from).or_else(|| loaded.data.context_narrowed.then_some(
+                "这次的改动文件太多，上下文按默认 3 行显示；「整个文件」和调大的上下文只在文件不多时生效".into(),
+            )),
             block: None,
         };
         let loaded = loaded.clone();
         let repo = self.repo.clone();
-        let scope = self.scope();
+        let source = self.source();
         let key = active.clone();
         let read = move |prefs: &DiffPrefs| {
             let Some(file) = active_file(&loaded.data.files, Some(&active)) else {
                 return Ok(Prepared::Note("没有文本改动"));
             };
-            match scope.filter(|_| loaded.data.summary_only) {
-                Some(scope) => prepare_on_demand(&repo, &scope, file, prefs),
-                None => prepare(file, prefs),
+            match (&loaded.server, source) {
+                (Some(changes), _) => prepare_from_server(&repo, changes, file, prefs),
+                (None, Some(Source::Scope(scope))) if loaded.data.summary_only => {
+                    prepare_on_demand(&repo, &scope, file, prefs)
+                }
+                _ => prepare(file, prefs),
             }
         };
         self.pane
@@ -733,6 +821,32 @@ impl DetailView {
         }
     }
 
+    /// 点开一个文件，像用鼠标点它那样。
+    #[cfg(test)]
+    pub fn click_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.pick(path.to_string(), cx);
+    }
+
+    #[cfg(test)]
+    pub fn pane_text(&self, cx: &App) -> String {
+        self.pane.read(cx).text()
+    }
+
+    /// 读改动失败的原因。
+    #[cfg(test)]
+    pub fn failure(&self) -> Option<&str> {
+        match &self.changes {
+            Changes::Failed(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// 右键菜单里文件历史看不看得了。
+    #[cfg(test)]
+    pub fn history_of(&self, path: &str) -> Option<Result<(), &'static str>> {
+        Some(self.menu_for(path)?.history?.map(|_| ()))
+    }
+
     #[cfg(test)]
     pub fn browser(&self) -> Entity<Browser> {
         self.browser.clone()
@@ -791,29 +905,38 @@ impl DetailView {
             Changes::Loading => {
                 return div()
                     .child(diff_pane::toolbar(&self.prefs_store, cx))
-                    .child(note("正在读取这个提交的改动…"))
+                    .child(note(match self.source() {
+                        Some(Source::Server(rev)) => format!("正在问 SVN 服务器 r{rev} 改了什么…"),
+                        _ => "正在读取这个提交的改动…".to_string(),
+                    }))
                     .into_any_element()
             }
             // 工具栏照样在：可能就是开关调成了读不出来的样子，得能在这里调回去
             Changes::Failed(e) => {
+                if matches!(self.source(), Some(Source::Server(_))) {
+                    return self.server_failed(e, cx);
+                }
                 return div()
                     .child(diff_pane::toolbar(&self.prefs_store, cx))
                     .child(note(format!("读取改动失败：{e}")))
-                    .into_any_element()
+                    .into_any_element();
             }
             // 忽略空白时，只改了空白的提交一个文件都没有，同样要能调回去
             Changes::Ready(l) if l.data.files.is_empty() => {
                 return div()
-                    .when(self.prefs.ignore_whitespace, |d| {
+                    .when(self.prefs.ignore_whitespace && l.server.is_none(), |d| {
                         d.child(diff_pane::toolbar(&self.prefs_store, cx))
                     })
-                    .child(note(self.no_files_note()))
+                    .child(note(match &l.server {
+                        Some(changes) => no_server_files_note(changes),
+                        None => self.no_files_note().to_string(),
+                    }))
                     .into_any_element()
             }
             Changes::Ready(_) => {}
         }
         let summary_note = match &self.changes {
-            Changes::Ready(l) if l.data.summary_only => Some(format!(
+            Changes::Ready(l) if l.data.summary_only && l.server.is_none() => Some(format!(
                 "这个提交改了 {} 个文件，太多了，没有一次读出改动，也没有统计增删行数；点开哪个文件就读哪个。",
                 l.data.files.len()
             )),
@@ -863,9 +986,69 @@ impl DetailView {
             .into_any_element()
     }
 
+    /// 问服务器没问到。本机为什么也算不出来，一并说清。
+    fn server_failed(&self, error: &str, cx: &mut Context<Self>) -> AnyElement {
+        let rev = self.svn.as_ref().map_or(0, |s| s.rev);
+        let local = self.commit.as_ref().and_then(|c| self.gap_note(c));
+        div()
+            .child(note(format!(
+                "没能从 SVN 服务器读到 r{rev} 的改动：{error}"
+            )))
+            .children(local.map(note))
+            .child(div().px(px(8.)).child(link(
+                "svn-changes-retry",
+                "再读一次",
+                cx.listener(|this, _, _, cx| this.reload(cx)),
+            )))
+            .into_any_element()
+    }
+
+    /// 改动上面的一行：看的是哪些文件、从哪来，以及换另一种看法。
+    fn svn_line(&self, commit: &CommitNode, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let svn = self.svn.as_ref()?;
+        let (text, switch) = match self.source()? {
+            Source::Scope(_) => {
+                let base = commit.parents.first().map(|p| text::short_hash(p));
+                let base = base.map(|p| format!("相对 {p} 的变化，"));
+                let text = format!("{}只含 git 管理的文件。", base.unwrap_or_default());
+                (text, Some(("看全部文件", true)))
+            }
+            Source::Server(_) => {
+                let local = svn.diff_scope().is_some();
+                let read = match &self.changes {
+                    Changes::Ready(l) => l.server.as_ref().and_then(server_line),
+                    _ => None,
+                };
+                // 正在读、没读到、没有文件时下面另有说明，但回去看本机的那一版不能没有路
+                let text = match read {
+                    Some(text) => text,
+                    None if local => "从 SVN 服务器读全部文件。".to_string(),
+                    None => return None,
+                };
+                (text, local.then_some(("只看 git 管理的", false)))
+            }
+        };
+        let switch = switch.map(|(label, all)| {
+            let go = cx.listener(move |this, _, _, cx| this.show_all_files(all, cx));
+            link("svn-all-files", label, go)
+        });
+        let line = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .gap_x(px(10.))
+            .p(px(8.))
+            .text_color(rgb(theme::META))
+            .child(text)
+            .children(switch);
+        Some(line.into_any_element())
+    }
+
     fn no_files_note(&self) -> &'static str {
         if self.prefs.ignore_whitespace {
             "没有文本改动（忽略空白开着，只改了空白的文件不显示）"
+        } else if self.svn.is_some() {
+            "git 管理的文件没有改动"
         } else {
             "这个提交没有改动"
         }
@@ -935,6 +1118,20 @@ impl DetailView {
         };
         let file = loaded.data.files.get(*loaded.index.get(path)?)?;
         let deleted = file.status == "deleted";
+        if loaded.server.is_some() {
+            let svn = self.svn.as_ref()?;
+            let history = if tree::has_file(&self.repo, "HEAD", path) {
+                Ok(target_for_svn(path, svn, deleted))
+            } else {
+                Err("git 现在没有管这个文件")
+            };
+            // 外部对比要两个 git 版本，这里没有
+            return Some(FileMenu {
+                path: path.to_string(),
+                history: Some(history),
+                tools: Tools::None,
+            });
+        }
         let (file, old_file) = (path.to_string(), file.old_path.clone());
         let (history, target) = match &self.svn {
             Some(svn) => {
@@ -1051,12 +1248,8 @@ impl Render for DetailView {
         let root = root.child(self.header(&commit, cx));
         // SVN 的 revision 不是 git 提交，没有树可看
         if self.svn.is_some() {
-            if let Some(why) = self.gap_note(&commit) {
-                return root.child(note(why));
-            }
-            let base = commit.parents.first().map(|p| text::short_hash(p));
-            let base = base.map(|p| note(format!("相对 {p} 的变化，只含 git 管理的文件。")));
-            return root.children(base).child(self.changes_page(cx));
+            let line = self.svn_line(&commit, cx);
+            return root.children(line).child(self.changes_page(cx));
         }
         let page = match self.tab {
             Tab::Changes => self.changes_page(cx),
@@ -1068,6 +1261,59 @@ impl Render for DetailView {
             }
         };
         root.child(self.tabs(cx)).child(page)
+    }
+}
+
+/// 一行里能点的字。
+fn link(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_none()
+        .text_color(rgb(theme::ACCENT))
+        .cursor_pointer()
+        .hover(|s| s.underline())
+        .child(label)
+        .on_click(on_click)
+        .test_support()
+}
+
+/// 从服务器读来的文件上面那一行。一个文件都没有时不写，下面会说明。
+fn server_line(changes: &SvnRevChanges) -> Option<String> {
+    let files = changes.data.files.len();
+    if files == 0 {
+        return None;
+    }
+    let mut line = format!("从 SVN 服务器读的，改了 {files} 个文件。");
+    if changes.outside > 0 {
+        line.push_str(&format!(
+            "另有 {} 处在 jkk 没有管的目录里。",
+            changes.outside
+        ));
+    }
+    Some(line)
+}
+
+fn no_server_files_note(changes: &SvnRevChanges) -> String {
+    let rev = changes.rev;
+    if changes.hidden {
+        format!("服务器没有说 r{rev} 改了哪些文件，常见原因是你没有读权限。")
+    } else if changes.dirs > 0 {
+        let more = match changes.outside {
+            0 => String::new(),
+            n => format!("另有 {n} 处在 jkk 没有管的目录里。"),
+        };
+        format!("r{rev} 在这里只改了目录本身（新建空目录，或目录的 SVN 属性），没有改文件。{more}")
+    } else if changes.outside > 0 {
+        format!(
+            "r{rev} 改的 {} 处都在 jkk 没有管的目录里。",
+            changes.outside
+        )
+    } else {
+        format!("r{rev} 没有改 jkk 管的目录里的文件。")
     }
 }
 

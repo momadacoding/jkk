@@ -54,7 +54,7 @@ pub fn describe_health(h: &Health) -> Note {
         Health::NotChecked { reason } => Note {
             tone: Tone::Warn,
             title: "基线未经体检".into(),
-            detail: format!("没能连上服务器核对，这不代表基线有问题。原因：{reason}"),
+            detail: format!("没能向服务器核对，这不代表基线有问题。原因：{reason}"),
         },
     }
 }

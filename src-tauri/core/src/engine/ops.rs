@@ -143,8 +143,8 @@ pub struct DiscardPlan {
     pub remove: Vec<String>,
     /// 未跟踪，直接从磁盘删掉
     pub unlink: Vec<String>,
-    /// `restore` 里已经不在暂存区、磁盘上却还有文件的那些：磁盘上的内容会被覆盖，
-    /// 而它们被忽略时不出现在任何变更列表里
+    /// 丢弃 Staged 时，`restore` 里磁盘内容和暂存区不一样的那些（包括已经不在暂存区的）：
+    /// 磁盘上的内容会被覆盖，git 里没有副本
     pub overwritten: Vec<String>,
 }
 
@@ -329,6 +329,31 @@ pub fn discard_plan(path: &str, paths: &[String], staged: bool) -> Result<Discar
         HashSet::new()
     };
 
+    // 暂存之后又改过的。界面上的列表可能还没刷新，不能靠它。不用 `git diff`：它关不掉写回
+    // index（`--no-optional-locks` 对它没用，实测 2027-01-01，git 2.51.2），监听会当成一次变化；
+    // 它还会进子模块，子模块坏了就整条失败
+    let edited = if staged {
+        let probe = [
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=no",
+            "--ignore-submodules=all",
+            "--",
+        ];
+        // 每条是 `XY 路径`，Y 是工作区相对暂存区
+        path_set_batched(path, &probe, &all)?
+            .iter()
+            .filter(|line| line.as_bytes().get(1).is_some_and(|y| *y != b' '))
+            .filter_map(|line| line.get(3..).map(str::to_string))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     let repo = git2::Repository::open(path)?;
     let index = index_files(&repo)?;
     let indexed = |p: &String| {
@@ -343,7 +368,7 @@ pub fn discard_plan(path: &str, paths: &[String], staged: bool) -> Result<Discar
             // 要的是恢复，不是删掉
             // 目录不算：空的没有内容，有内容的要么是子模块，要么下面会拒绝
             let on_disk = std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| !m.is_dir());
-            if entry.is_none() && on_disk {
+            if on_disk && (entry.is_none() || edited.contains(p)) {
                 plan.overwritten.push(p.clone());
             }
             plan.restore.push(p.clone());

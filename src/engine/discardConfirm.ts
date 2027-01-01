@@ -17,7 +17,7 @@ export interface DiscardPlan {
   remove: string[]
   /** 未跟踪，直接删掉 */
   unlink: string[]
-  /** `restore` 里不在暂存区、磁盘上却还有内容的；被忽略时不出现在任何列表里 */
+  /** 丢弃 Staged 时，`restore` 里磁盘内容和暂存区不一样的；列表可能还没刷新，以它为准 */
   overwritten: string[]
 }
 

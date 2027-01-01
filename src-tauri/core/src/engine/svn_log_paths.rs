@@ -133,7 +133,7 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 ///
 /// `url` 和 `repos_root` 都是 `svn info` 给的**编码过的** URL，而 `svn log -v` 的路径是解码后的，
 /// 两边都先解码再比，否则带中文或空格的路径永远对不上（设计 §10 第 3 条）。
-fn unit_prefixes(units: &[WcIdentity], main_uuid: &str) -> Vec<(String, String)> {
+pub(crate) fn unit_prefixes(units: &[WcIdentity], main_uuid: &str) -> Vec<(String, String)> {
     units
         .iter()
         // 跨仓库 external 的 revision 号属于另一个仓库，对不上图上的节点（设计 §2 非目标）
@@ -150,6 +150,31 @@ fn unit_prefixes(units: &[WcIdentity], main_uuid: &str) -> Vec<(String, String)>
         .collect()
 }
 
+/// 一个 `svn log -v` 路径在本地的位置，取最长匹配的单元前缀。单元根本身可能是空串；
+/// 不在任何单元底下为 None。
+pub(crate) fn to_local(prefixes: &[(String, String)], p: &str) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for (prefix, wc_root) in prefixes {
+        let rest = if p.eq_ignore_ascii_case(prefix) {
+            Some("")
+        } else {
+            strip_prefix_ci(p, &format!("{prefix}/"))
+        };
+        let Some(rest) = rest else { continue };
+        if best.as_ref().is_some_and(|(len, _)| *len >= prefix.len()) {
+            continue;
+        }
+        let rest = rest.trim_matches('/');
+        let local = match (wc_root.is_empty(), rest.is_empty()) {
+            (true, _) => rest.to_string(),
+            (false, true) => wc_root.clone(),
+            (false, false) => format!("{wc_root}/{rest}"),
+        };
+        best = Some((prefix.len(), local));
+    }
+    best.map(|(_, local)| local)
+}
+
 /// 把 `svn log -v` 给的仓库根相对路径换成本地仓库根相对路径。
 ///
 /// 取**最长**匹配的单元前缀（嵌套 external 比外层具体）；不落在任何单元下的丢掉——图上本来只有
@@ -162,26 +187,7 @@ pub fn to_repo_paths(
     let prefixes = unit_prefixes(units, main_uuid);
     let mut out = BTreeSet::new();
     for p in svn_paths {
-        let mut best: Option<(usize, String)> = None;
-        for (prefix, wc_root) in &prefixes {
-            let rest = if p.eq_ignore_ascii_case(prefix) {
-                Some("")
-            } else {
-                strip_prefix_ci(p, &format!("{prefix}/"))
-            };
-            let Some(rest) = rest else { continue };
-            if best.as_ref().is_some_and(|(len, _)| *len >= prefix.len()) {
-                continue;
-            }
-            let rest = rest.trim_matches('/');
-            let local = match (wc_root.is_empty(), rest.is_empty()) {
-                (true, _) => rest.to_string(),
-                (false, true) => wc_root.clone(),
-                (false, false) => format!("{wc_root}/{rest}"),
-            };
-            best = Some((prefix.len(), local));
-        }
-        if let Some((_, local)) = best.filter(|(_, l)| !l.is_empty()) {
+        if let Some(local) = to_local(&prefixes, p).filter(|l| !l.is_empty()) {
             out.insert(local);
         }
     }

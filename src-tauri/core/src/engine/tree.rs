@@ -71,6 +71,16 @@ pub struct BlobContent {
     pub truncated: bool,
 }
 
+/// 某个提交里有没有这个文件。读不出来也当没有。
+pub fn has_file(path: &str, rev: &str, file: &str) -> bool {
+    let found = || -> Result<bool> {
+        let repo = Repository::open(path)?;
+        let tree = repo.revparse_single(rev)?.peel_to_tree()?;
+        Ok(tree.get_path(std::path::Path::new(file)).is_ok())
+    };
+    found().unwrap_or(false)
+}
+
 /// 读某个提交下某个文件的内容。
 ///
 /// 走的是 tree 而不是工作区：看历史提交时工作区里的那份可能早就变了，甚至

@@ -62,12 +62,12 @@ enum Pane {
 }
 
 /// 这一个文件怎么显示。
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct Shown {
     /// 在 diff 上方写出文件名
     pub header: bool,
     /// 工具栏下面的一行说明
-    pub notice: Option<&'static str>,
+    pub notice: Option<SharedString>,
     /// 每一块上的按钮写什么；不能分块操作的地方为 None
     pub block: Option<&'static str>,
 }
@@ -91,6 +91,8 @@ pub struct DiffPane {
     busy: bool,
     /// 正在重读，块可能已经不是显示的那样了
     stale: bool,
+    /// 这个文件没读出来，再点一次要重读
+    pub failed: bool,
     /// 换文件时旧任务被替换、随即取消，晚到的旧结果写不回来
     task: Option<Task<()>>,
 }
@@ -116,6 +118,7 @@ impl DiffPane {
             shown: Shown::default(),
             busy: false,
             stale: false,
+            failed: false,
             task: None,
         }
     }
@@ -130,6 +133,16 @@ impl DiffPane {
     #[cfg(test)]
     pub fn set_prefs(&mut self, prefs: DiffPrefs, cx: &mut Context<Self>) {
         self.prefs.update(cx, |store, cx| store.set(prefs, cx));
+    }
+
+    /// 显示着的内容：说明的文字，或者 patch。给测试用。
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        let notice = self.shown.notice.clone().unwrap_or_default();
+        match &self.pane {
+            Pane::Note(n) => format!("{notice}{n}"),
+            Pane::Diff { patch, .. } => format!("{notice}{patch}"),
+        }
     }
 
     /// 正显示的这些块，给测试用。
@@ -172,6 +185,7 @@ impl DiffPane {
         self.pane = Pane::Note(message.into());
         self.key = None;
         self.shown = Shown::default();
+        self.failed = false;
         cx.notify();
     }
 
@@ -185,7 +199,8 @@ impl DiffPane {
         read: impl FnOnce(&DiffPrefs) -> Result<Prepared, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.key.as_ref() != Some(&key) {
+        // 没读出来的再读时，也要看得出正在读
+        if std::mem::take(&mut self.failed) || self.key.as_ref() != Some(&key) {
             self.pane = Pane::Note("正在读取这个文件的改动…".into());
             self.key = Some(key);
         }
@@ -205,6 +220,7 @@ impl DiffPane {
 
     fn install(&mut self, result: Result<Prepared, String>, cx: &mut Context<Self>) {
         self.stale = false;
+        self.failed = result.is_err();
         // 换过文件的话 `pane` 已经是「正在读取」，走到这里的一定是同一个文件
         if let (
             Ok(Prepared::Files {
@@ -345,7 +361,7 @@ impl Render for DiffPane {
             .flex()
             .flex_col()
             .child(toolbar(&self.prefs, cx))
-            .children(self.shown.notice.map(note))
+            .children(self.shown.notice.clone().map(note))
             .child(div().flex_1().min_h_0().child(body))
     }
 }

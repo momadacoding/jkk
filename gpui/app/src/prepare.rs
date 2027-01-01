@@ -3,8 +3,10 @@
 //! 单独一个模块：`gpui_kit::*` 里有个同名的 `test` 宏，和它放在一起时 `#[test]` 会展开失败。
 
 use gpui_kit::component::diff::DiffFile;
-use jkk_core::engine::diff::{self, FileDiff};
+use jkk_core::engine::diff::{self, DiffData, FileDiff};
 use jkk_core::engine::stage_block::Sides;
+use jkk_core::engine::svn_rev_changes::{svn_rev_change_diff, SvnFileChange, SvnRevChanges};
+use jkk_core::error::GitError;
 use jkk_view::commit::detail::file_note;
 use jkk_view::commit::patch::patch_text;
 use jkk_view::diff::blocks::{blocks, Block};
@@ -70,11 +72,47 @@ pub fn prepare_on_demand(
         &prefs.backend(),
     )
     .map_err(|e| e.message)?;
+    prepare_read(&data, file, prefs)
+}
+
+/// 问 SVN 服务器没问到，为什么。svn 自己的说法是英文的，留在后面给会看的人。
+pub fn server_error(e: &GitError) -> String {
+    let why = match e.code.as_str() {
+        "svn_unreachable" => "连不上 SVN 服务器",
+        "svn_auth" => "SVN 账号没有通过，或者没有读权限",
+        "svn_path_missing" => "SVN 服务器上找不到",
+        _ => return format!("{}。", e.message.trim_end_matches('。')),
+    };
+    format!("{why}（{}）。", e.message.trim())
+}
+
+/// 从 SVN 服务器读来的一个文件。
+pub fn prepare_from_server(
+    repo: &str,
+    changes: &SvnRevChanges,
+    file: &FileDiff,
+    prefs: &DiffPrefs,
+) -> Result<Prepared, String> {
+    let read = svn_rev_change_diff(repo, changes, &file.path, &prefs.backend());
+    let again = |e| format!("{}点一下这个文件再读一次。", server_error(&e));
+    match read.map_err(again)? {
+        SvnFileChange::Diff(data) => prepare_read(&data, file, prefs),
+        SvnFileChange::SameText => Ok(Prepared::Note(match file.status.as_str() {
+            "renamed" => "只改了名字或位置，内容没变",
+            "copied" => "原样复制来的，内容没变",
+            _ => "只改了 SVN 属性，内容没变",
+        })),
+        SvnFileChange::TooLarge(_) => Ok(Prepared::Note("文件超过 20 MB，没有下载")),
+    }
+}
+
+/// 单独读来的一个文件；`listed` 是文件列表里的那一项。
+fn prepare_read(data: &DiffData, listed: &FileDiff, prefs: &DiffPrefs) -> Result<Prepared, String> {
     match data.files.first() {
         Some(file) => prepare(file, prefs),
         // 忽略空白开着时，只改了空白的文件连这一项都没有
         None => Ok(Prepared::Note(
-            file_note(file, &[], false, prefs.ignore_whitespace).unwrap_or("没有文本改动"),
+            file_note(listed, &[], false, prefs.ignore_whitespace).unwrap_or("没有文本改动"),
         )),
     }
 }
