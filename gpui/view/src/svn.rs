@@ -191,6 +191,11 @@ pub fn banner(facts: &Facts, now: u64) -> Option<Banner> {
             if held == Some(Held::All) {
                 return None;
             }
+            let status = if held.is_some() {
+                &audit::without_missing(facts, status)
+            } else {
+                status
+            };
             let mut b = out_of_step(status, facts.skip.as_ref())?;
             if held.is_some() {
                 b.todo = "先把缺的文件更新回来，才能跟进".to_string();

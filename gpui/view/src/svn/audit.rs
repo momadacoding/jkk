@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use jkk_core::engine::svn_server_set::ServerAudit;
-use jkk_core::engine::svn_sync::SyncVerdict;
+use jkk_core::engine::svn_sync::{SyncStatus, SyncVerdict};
 
 use super::sheet::{Said, Sheet, Style};
 use super::Facts;
@@ -72,6 +72,19 @@ pub fn held(facts: &Facts) -> Option<Held> {
     Some(if all { Held::All } else { Held::Part })
 }
 
+/// 去掉缺的那些，剩下的才是新内容：不然同一个文件在两条里各数一遍。
+pub fn without_missing(facts: &Facts, status: &SyncStatus) -> SyncStatus {
+    let mut left = status.clone();
+    if let (
+        Some(ServerAudit::Missing { files, .. }),
+        SyncVerdict::ExternallyAdvanced { removed, .. },
+    ) = (&facts.audit, &mut left.verdict)
+    {
+        removed.retain(|p| !files.contains(p));
+    }
+    left
+}
+
 /// 缺着文件时，别的操作为什么做不了。
 pub const HELD: &str = "服务器上有代码文件不在本地，先按顶部的提醒把它们更新回来";
 
@@ -120,7 +133,7 @@ mod tests {
     use super::super::extensions::extend_blocked;
     use super::super::{banner, Action};
     use super::*;
-    use jkk_core::engine::svn_sync::{BaseMapSummary, ExternalChange, SyncStatus};
+    use jkk_core::engine::svn_sync::{BaseMapSummary, ExternalChange};
 
     fn last(minutes: u64, settled: bool, same: bool) -> Option<Last> {
         let age = Duration::from_mins(minutes);
@@ -227,6 +240,8 @@ mod tests {
         assert_eq!(b(lost(&["d"], 1), gone(&["d"], false)), None);
         let part = b(lost(&["d"], 1), gone(&["d"], true)).unwrap();
         assert!(part.actions.is_empty() && part.todo.contains("更新回来"));
+        // 缺的那个不算新内容
+        assert!(part.title.contains("1 个") && part.files.len() == 1);
         // 还没问到服务器：照旧
         let unknown = b(None, gone(&["d"], false)).unwrap();
         assert_eq!(unknown.actions[0].0, Action::Follow);
