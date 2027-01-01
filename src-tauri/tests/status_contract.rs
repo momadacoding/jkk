@@ -261,6 +261,40 @@ fn a_file_replaced_by_a_directory_matches_the_original_listing() {
     );
 }
 
+/// 被忽略的目录里有已跟踪的文件时，libgit2 会走进去，把旁边没跟踪的也报出来：`!/A/**/` 在它那里能把
+/// `/A/B-*/` 里面的内容放回来，git 不能。监听按 git 的规则不为它们刷新，列出来就会一直是旧的。
+#[test]
+fn untracked_files_under_an_ignored_parent_are_not_listed() {
+    let dir = init_repo();
+    let d = dir.path();
+    write(d, ".git/info/exclude", "!/A/**/\n/A/B-*/\n");
+    write(d, "A/B-1/log/kept", "1\n");
+    write(d, "A/B-1/log/planned", "1\n");
+    write(d, "A/C/new", "1\n");
+    run_git(d, &["add", "-f", "A/B-1/log/kept"]);
+    run_git(d, &["commit", "-qm", "base"]);
+    // `add -N` 登记过的是已跟踪的，照常列
+    run_git(d, &["add", "-fN", "A/B-1/log/planned"]);
+    write(d, "A/B-1/log/kept", "2\n");
+    write(d, "A/B-1/log/noise", "1\n");
+
+    let (_, unstaged) = read(d);
+    assert_eq!(
+        unstaged,
+        [
+            "modified A/B-1/log/kept +1 -1",
+            "modified A/B-1/log/planned +1 -0",
+            "added A/C/new +1 -0",
+        ]
+    );
+    let others = Command::new("git")
+        .current_dir(d)
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&others.stdout), "A/C/new\n");
+}
+
 /// 忽略目录下的 Windows junction（pnpm 在多包仓库里就是这么链依赖的）不能当成
 /// 未跟踪项列出来。libgit2 的 diff 把它当成一个未跟踪的链接项报成 `added`，而
 /// git CLI 的 `ls-files --others --exclude-standard` 按 `node_modules/` 把它当目录

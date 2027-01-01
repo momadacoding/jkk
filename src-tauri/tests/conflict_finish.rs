@@ -1084,6 +1084,27 @@ fn rebase_abort_plan_lists_ignored_files_in_the_way() {
     assert_eq!(fs::read(d.join("local.cfg")).unwrap(), b"tracked");
 }
 
+/// 被忽略的目录里、又被更深的 `!` 规则匹配到的文件：git 仍算它被忽略，照样会盖掉，也要列出来。
+#[test]
+fn rebase_abort_plan_lists_files_under_an_ignored_parent() {
+    let dir = repo_dir();
+    let d = dir.path();
+    let home = diverge(d, "img.bin", BASE, MAIN, FEAT);
+    git(d, &["checkout", "-q", "feat"]);
+    fs::create_dir_all(d.join("A/B-1/sub")).unwrap();
+    write(d, "A/B-1/sub/local.cfg", b"tracked");
+    commit_all(d, "later");
+    assert!(!git_out(d, &["rebase", &home]).status.success());
+    fs::write(d.join(".git/info/exclude"), "!/A/**/\n/A/B-*/\n").unwrap();
+    fs::create_dir_all(d.join("A/B-1/sub")).unwrap();
+    write(d, "A/B-1/sub/local.cfg", b"mine");
+    let plan = abort_plan(p(d), "rebase").unwrap();
+    // 先看 git 真的会不会盖掉，再核对预告
+    git(d, &["rebase", "--abort"]);
+    assert_eq!(fs::read(d.join("A/B-1/sub/local.cfg")).unwrap(), b"tracked");
+    assert_eq!(plan.lost, ["A/B-1/sub/local.cfg"]);
+}
+
 /// rebase 停在 edit：提交已经在分支上，暂存着的只是要追加的改动，stash 不会弄丢提交。
 #[test]
 fn stashing_at_a_rebase_edit_stop_is_allowed() {
