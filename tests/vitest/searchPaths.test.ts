@@ -63,7 +63,12 @@ describe('shortPathError', () => {
       message: "svn: E170013: Unable to connect to a repository at URL 'file:///x'\r\nsvn: E180001: Unable to open repository\r\n",
     }
     expect(shortPathError(offline)).toBe('连不上 SVN 服务器')
-    expect(shortPathError({ code: 'svn_cli', message: 'svn: E170001: Authorization failed' })).toBe('没有权限读 SVN 历史')
+    expect(shortPathError({ code: 'svn_cli', message: 'svn: E170001: Authorization failed' })).toBe('SVN 账号没登录成功，或没有读权限')
+    // http 拒绝、svnserve 登录失败都先报一行 E170013
+    for (const code of ['E175013', 'E170001', 'E215004']) {
+      const message = `svn: E170013: Unable to connect to a repository at URL 'https://x/svn'\nsvn: ${code}: x`
+      expect(shortPathError({ code: 'svn_cli', message })).toBe('SVN 账号没登录成功，或没有读权限')
+    }
   })
 
   it('其余的取第一行、去掉 code 前缀，过长截断', () => {

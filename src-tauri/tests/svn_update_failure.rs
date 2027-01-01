@@ -36,7 +36,7 @@ fn the_incident_lock_timeout_is_a_busy_database_not_the_network() {
 }
 
 #[test]
-fn svnserve_tells_a_missing_permission_from_a_failed_login_only_by_the_connect_line() {
+fn svnserve_tells_a_missing_permission_from_a_failed_login_only_by_its_words() {
     // 两种都是 E170001（2027-01-01 用带 password-db 的 svnserve 实测）
     assert_eq!(
         UpdateFailure::classify("svn: E170001: Authorization failed\n"),
@@ -47,6 +47,11 @@ fn svnserve_tells_a_missing_permission_from_a_failed_login_only_by_the_connect_l
             "svn: E170013: Unable to connect to a repository at URL 'svn://x/P'\n\
              svn: E170001: Authentication error from server: Password incorrect\n"
         ),
+        UpdateFailure::Auth
+    );
+    // 允许匿名读的服务器：会话已经打开，没有 E170013 那行
+    assert_eq!(
+        UpdateFailure::classify("svn: E170001: Can't get username or password\n"),
         UpdateFailure::Auth
     );
 }

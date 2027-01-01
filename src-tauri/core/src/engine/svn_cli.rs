@@ -381,8 +381,8 @@ fn wait_svn_deadline(
 /// 也会先报一行「连不上」（E170013），所以先认认证，再认路径，最后才认连接。
 pub fn classify_svn_error(stderr: &str) -> &'static str {
     let has = |codes: &[&str]| codes.iter().any(|c| stderr.contains(c));
-    // 认证：未实测（fixture 造不出认证失败），按 svn 的错误码表
-    if has(&["E170001", "E215004"]) {
+    // E175013：http 服务器拒绝读取，前面也有一行 E170013
+    if has(&["E170001", "E215004", "E175013"]) {
         return "svn_auth";
     }
     // E195012：peg 处有这个节点、但往回追到的那个 revision 里还没有它（`svn cat -r <创建版 - 1>`、

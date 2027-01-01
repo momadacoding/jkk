@@ -80,8 +80,9 @@ pub(crate) fn server_head_rev_with(
 /// 是不是账号没有读权限。`text` 是 svn 的原话，或者带着原话的一句说明。
 ///
 /// http 服务器拒绝时先报一行「连不上」（E170013），下一行才是 E175013，所以要在认「连不上」之前问。
-/// svnserve 只报 E170001。登录失败也带它，但那时还有一行 E170013（没有保存密码、密码不对、没有这个用户，
-/// 2027-01-01 实测），或者 E215004。
+/// svnserve 没有权限和登录失败都报 E170001。登录失败多半还有一行 E170013，但服务器允许匿名读时没有
+/// （会话先以匿名打开，2027-01-01 实测），错误码分不开，只能认原话。原话跟着 svn 的语言走，别的语言里
+/// 认不出来，按 [`login_failed`] 处理，那边的提示两种都说到。
 pub(crate) fn read_denied(text: &str) -> bool {
     let codes = error_codes(text);
     let has = |c: &str| codes.iter().any(|x| x == c);
@@ -89,25 +90,30 @@ pub(crate) fn read_denied(text: &str) -> bool {
         || has("E220000")
         || has("E220001")
         || has("E220004")
-        || (has("E170001") && !has("E215004") && !has("E170013"))
+        || (has("E170001") && !has("E215004") && text.contains("Authorization failed"))
 }
 
 /// 向服务器问不成时，用户该做什么。`text` 同 [`read_denied`]。服务器答了话的失败不能叫人去查网络。
 pub(crate) fn next_step(text: &str) -> &'static str {
+    // 前面照样有一行 E170013，但服务器答了话：证书不受信任、没有这个仓库、没有这个路径
+    const ANSWERED: [&str; 3] = ["E230001", "E210005", "E160013"];
     if read_denied(text) {
         return "请联系 SVN 管理员给这个账号开通读权限后再试一次";
     }
     if login_failed(text) {
-        return "SVN 服务器不接受你的账号（凭据过期或没保存）。请在 TortoiseSVN 里对工作副本打开 \
-                Repo-browser（只看、不改文件），按提示重新输入账号密码并勾选保存，再试一次";
+        return "SVN 服务器不接受你的账号（凭据过期、没保存，或没有读权限）。请在 TortoiseSVN 里对工作副本打开 \
+                Repo-browser（只看、不改文件），按提示重新输入账号密码并勾选保存，再试一次；还是不行就请 SVN 管理员确认读权限";
     }
-    if server_unreachable(text) {
+    let answered = error_codes(text)
+        .iter()
+        .any(|c| ANSWERED.contains(&c.as_str()));
+    if !answered && server_unreachable(text) {
         return "请确认能连上 SVN 服务器后再试一次";
     }
     "请按 svn 的原话处理好之后再试一次"
 }
 
-/// 登录没成功。先排除 [`read_denied`]：那是登上了、没有权限。
+/// 账号被拒、又不能确定是没有权限：登录没成功，或者 svn 的原话是别的语言、认不出是哪一种。
 pub(crate) fn login_failed(text: &str) -> bool {
     !read_denied(text)
         && error_codes(text)
@@ -475,7 +481,7 @@ mod tests {
     }
 
     /// svnserve 登录失败的原话（2027-01-01 用带 password-db 的 svnserve 实测）：没有保存密码、密码不对、
-    /// 没有这个用户。三种都不带 E215004，与没有权限的区别是多一行 E170013。
+    /// 没有这个用户。三种都不带 E215004。服务器允许匿名读时会话已经打开，连 E170013 那行也没有。
     const LOGIN_FAILED: [&str; 3] = [
         "Can't get username or password",
         "Authentication error from server: Password incorrect",
@@ -491,7 +497,16 @@ mod tests {
             );
             assert!(!read_denied(&raw), "{why}");
             assert!(next_step(&raw).contains("重新输入账号密码"), "{why}");
+            let alone = format!("svn: E170001: {why}\n");
+            assert!(!read_denied(&alone), "{why}");
+            assert!(next_step(&alone).contains("重新输入账号密码"), "{why}");
         }
+        // 别的语言里认不出是哪一种：两种都要说到
+        let other = next_step("svn: E170001: 某种语言的说法\n");
+        assert!(
+            other.contains("重新输入账号密码") && other.contains("读权限"),
+            "{other}"
+        );
         assert!(next_step("svn: E170001: Authorization failed\n").contains("开通读权限"));
     }
 
@@ -511,6 +526,14 @@ mod tests {
         // 服务器答了话：地址在 HEAD 上已经没有了
         let gone = next_step("svn: warning: W170000: URL 'x' non-existent\nsvn: E200009: x\n");
         assert!(!gone.contains("能连上") && !gone.contains("密码"), "{gone}");
+        // 第一行仍是 E170013，但服务器答了话：证书不受信任、没有这个仓库、没有这个路径
+        for code in ["E230001", "E210005", "E160013"] {
+            let s = next_step(&format!(
+                "svn: E170013: Unable to connect to a repository at URL 'https://x/P'\nsvn: {code}: x\n"
+            ))
+            .to_string();
+            assert!(!s.contains("能连上"), "{code}: {s}");
+        }
     }
 
     #[test]

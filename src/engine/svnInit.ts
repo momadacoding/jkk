@@ -324,7 +324,7 @@ export function describeHealth(h: Health): Notice {
         tone: 'warn',
         // 这句文案是 spec §6.8.6 第三行的直接体现：不阻断，但必须如实显示
         title: '基线未经体检',
-        detail: `没能连上服务器核对，这不代表基线有问题。原因：${h.reason}`,
+        detail: `没能向服务器核对，这不代表基线有问题。原因：${h.reason}`,
         blocking: false,
       }
   }
@@ -568,7 +568,7 @@ export function wizardErrorHint(code: string, message = ''): string {
     svn_baseline_unconfirmed:
       '有些文件在基线的 revision 上存在、工作副本里却没有，要问过 SVN 服务器才知道是删了' +
       '还是被排除了，这一步没做成。不确认就录，它们会悄悄从基线里消失。' +
-      '确认能连上 SVN 服务器、账号也有读权限，然后重试。',
+      '按错误里的原因处理好（连上服务器、重新登录，或开通读权限），然后重试。',
     svn_preflight_operation_in_progress:
       '上一次 svn 操作没跑完。先跑 Cleanup 释放写锁；' +
       '只跑 Cleanup 往往不够，还要再跑一次完整的 svn update 把没更新完的节点补齐。',

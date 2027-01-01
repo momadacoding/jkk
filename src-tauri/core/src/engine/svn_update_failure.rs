@@ -36,7 +36,7 @@ impl UpdateFailure {
     pub fn classify(stderr: &str) -> Self {
         let codes = error_codes(stderr);
         let has = |set: &[&str]| codes.iter().any(|c| set.contains(&c.as_str()));
-        // 登上了、没有权限。http 会先报一行 E170013「连不上」，svnserve 只报 E170001，与登录失败的区别
+        // 登上了、没有权限。http 会先报一行 E170013「连不上」，svnserve 报 E170001，与登录失败的区别
         // 见 `read_denied`
         if crate::engine::svn_tombstone::read_denied(stderr) {
             return Self::Forbidden;
@@ -65,7 +65,7 @@ impl UpdateFailure {
     /// 接在「svn update 失败了」后面的原因，认不出来时为 `None`。
     pub fn cause(self) -> Option<&'static str> {
         Some(match self {
-            Self::Auth => "SVN 服务器不接受你的账号（凭据过期或没保存）",
+            Self::Auth => "SVN 服务器不接受你的账号（凭据过期、没保存，或没有读权限）",
             Self::FileInUse => {
                 "svn 写不进某个文件：被别的程序占着（多半是 Unity，也可能是 IDE 或杀毒软件），\
                  或者文件是只读的、没有写权限"

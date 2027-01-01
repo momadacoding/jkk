@@ -107,11 +107,17 @@ fn a_failed_login_is_reported_as_a_login_problem() {
     };
     write(&fx, "Code/A.cs", "a2\n");
     git(&fx, &["commit", "-qam", "work"]);
-    serve.require_login();
-    let e = preview_sync_out(&fx.wc_str()).unwrap_err();
-    assert!(e.message.contains("重新输入账号密码"), "{}", e.message);
-    assert!(!e.message.contains("权限"), "{}", e.message);
-    assert!(!e.message.contains("请确认能连上"), "{}", e.message);
+    for anon in ["none", "read"] {
+        serve.require_login(anon);
+        let e = preview_sync_out(&fx.wc_str()).unwrap_err();
+        assert!(
+            e.message.contains("重新输入账号密码"),
+            "{anon}: {}",
+            e.message
+        );
+        assert!(!e.message.contains("账号没有权限"), "{anon}: {}", e.message);
+        assert!(!e.message.contains("请确认能连上"), "{anon}: {}", e.message);
+    }
 }
 
 #[test]

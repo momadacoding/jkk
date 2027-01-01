@@ -84,7 +84,7 @@ export const IDLE_SEARCH_PATHS: SearchPathStatus = {
 
 /** svn 报「连不上」的错误码：连接被拒、解析不了主机、超时、file:// 打不开。 */
 const SVN_OFFLINE = /\bE(170013|175002|670002|731001|731004|120108|120171|170000)\b/
-/** svn 报「没权限」的错误码。 */
+/** svn 报账号被拒的错误码：没登录成功，或没有权限。 */
 const SVN_FORBIDDEN = /\bE(170001|215004|175013|220001)\b/
 const MAX_ERROR_CHARS = 80
 
@@ -99,8 +99,9 @@ export function shortPathError(err: unknown): string {
   } else {
     msg = String(err)
   }
+  // 账号被拒时 svn 也会先报一行「连不上」，所以先认它
+  if (SVN_FORBIDDEN.test(msg)) return 'SVN 账号没登录成功，或没有读权限'
   if (SVN_OFFLINE.test(msg)) return '连不上 SVN 服务器'
-  if (SVN_FORBIDDEN.test(msg)) return '没有权限读 SVN 历史'
   const first = msg.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ?? msg
   return first.length > MAX_ERROR_CHARS ? `${first.slice(0, MAX_ERROR_CHARS)}…` : first
 }

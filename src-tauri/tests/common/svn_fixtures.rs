@@ -1449,12 +1449,15 @@ impl Serve {
     }
 
     /// 改成必须登录，下一次连接起生效。本机没有存过这个服务器的密码，之后的 svn 命令都登录失败。
-    pub fn require_login(&self) {
+    ///
+    /// `anon`：匿名能做什么（`none` / `read`）。`read` 时会话先以匿名打开，访问到要权限的目录才要求登录。
+    pub fn require_login(&self, anon: &str) {
         std::fs::write(
             self.conf.join("svnserve.conf"),
-            "[general]\nanon-access = none\npassword-db = passwd\nauthz-db = authz\n",
+            format!("[general]\nanon-access = {anon}\npassword-db = passwd\nauthz-db = authz\n"),
         )
         .unwrap();
+        self.set_authz("[/]\n* =\n[/P]\nalice = rw\n");
         std::fs::write(self.conf.join("passwd"), "[users]\nalice = x\n").unwrap();
     }
 }

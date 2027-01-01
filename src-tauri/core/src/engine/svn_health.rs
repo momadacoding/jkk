@@ -1129,7 +1129,7 @@ fn check_probes(
                 let why = if read_denied(&e.message) {
                     format!("账号没有权限读取这个地址（{}）", targets.join("、"))
                 } else if login_failed(&e.message) {
-                    "登录 SVN 服务器没成功".to_string()
+                    "SVN 服务器不接受这个账号（没登录成功，或没有读权限）".to_string()
                 } else {
                     "连不上服务器".to_string()
                 };
