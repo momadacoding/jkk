@@ -13,6 +13,8 @@ use jkk_core::engine::repo_watch::{RepoWatch, WatchEvent};
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Batch {
     pub changed: bool,
+    /// 里面有自己改的：不等扫描的间隔
+    pub nudged: bool,
     /// 监听出的问题，直接显示给用户
     pub problem: Option<String>,
 }
@@ -29,6 +31,17 @@ pub struct Nudge(Arc<Mutex<Inbox>>);
 
 impl Nudge {
     pub fn changed(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .batch
+            .nudged = true;
+        put(&self.0, WatchEvent::Changed);
+    }
+
+    /// 当作监听报告的变化。
+    #[cfg(test)]
+    pub fn watched(&self) {
         put(&self.0, WatchEvent::Changed);
     }
 }
@@ -146,8 +159,10 @@ mod tests {
         let changes = quiet();
         changes.nudge().changed();
         let batch = wait(&changes);
-        assert!(batch.changed);
+        assert!(batch.changed && batch.nudged);
         assert_eq!(batch.problem, None);
+        changes.nudge().watched();
+        assert!(!wait(&changes).nudged, "监听报告的不算自己改的");
     }
 
     /// 把 future 跑到底；真的靠 waker 叫醒，不轮询。
@@ -226,6 +241,7 @@ mod tests {
             next,
             Poll::Ready(Batch {
                 changed: true,
+                nudged: false,
                 problem: None
             })
         );

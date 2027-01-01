@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // 测试里 unwrap / panic 即断言
 
 // 不用 `super::*`：它带进来的 gpui `test` 宏会让 `#[test]` 展开失败
-use super::commit_box::{ask_first, commit, mark_local, svn_head};
+use super::commit_box::{ask_first, commit, mark_local, staged_now, svn_head};
 use super::conflicts::Asked;
 use super::file_actions::discard_files;
 use super::{index, read, write_index, Loaded, Section};
@@ -48,6 +48,17 @@ fn staging_moves_only_the_named_files() {
     write_index(repo.path(), Section::Staged, &paths(&["a[1].txt"])).unwrap();
     let l = read(repo.path()).unwrap();
     assert_eq!(files(&l, Section::Staged), ["中文 名.txt"]);
+}
+
+#[test]
+fn the_check_before_a_commit_sees_what_was_just_staged_elsewhere() {
+    let svn = SvnRepo::new("staged-now");
+    svn.wc.write("zz-new.txt", b"1\n");
+    svn.wc.git(&["add", "-f", "zz-new.txt"]);
+    assert_eq!(staged_now(svn.wc.path(), Vec::new()), ["zz-new.txt"]);
+    // 不是 SVN 混合仓库的不核对，也就不读
+    let plain = Repo::new("staged-now-git");
+    assert_eq!(staged_now(plain.path(), paths(&["x"])), ["x"]);
 }
 
 #[test]

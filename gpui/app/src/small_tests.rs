@@ -58,6 +58,57 @@ fn a_tab_never_looked_at_is_fetched_and_shows_how_far_behind(cx: &mut TestAppCon
     assert!(unread);
 }
 
+/// 扫得慢的仓库：文件变化等间隔，自己的操作不等，最后一次变化不会漏。
+#[gpui_kit::test]
+fn slow_scans_are_spaced_out_but_not_for_my_own_actions(cx: &mut TestAppContext) {
+    let a = repo("pace");
+    let _config = Config::opened("pace", &[&a]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let local = view.read_with(cx, |v, _| v.local.clone());
+    let nudge = view.read_with(cx, |v, _| v.nudge.clone()).unwrap();
+    let count = |cx: &gpui_kit::VisualTestContext| local.read_with(cx, |l, _| l.count());
+    assert_eq!(count(cx), Some(0));
+    let slow = |cx: &mut gpui_kit::VisualTestContext| {
+        local.update(cx, |l, cx| l.last_read_took(Duration::from_secs(8), cx));
+    };
+
+    // 间隔里来的变化先不扫，到点扫一遍
+    slow(cx);
+    a.write("b.txt", b"1\n");
+    nudge.watched();
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(0));
+    cx.executor().advance_clock(Duration::from_secs(7));
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(0));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(1));
+
+    // 自己的操作立刻扫，之前等着的那次跟着取消
+    slow(cx);
+    a.write("c.txt", b"1\n");
+    nudge.watched();
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(1));
+    assert!(local.read_with(cx, |l, _| l.paced()));
+    // 扫描一开始就取消：留着的话会在扫描中途到点，扫完马上又来一遍
+    local.update(cx, |l, cx| {
+        l.refresh(cx);
+        assert!(!l.paced());
+    });
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(2));
+
+    // 提交、暂存走的通知也算自己的操作
+    slow(cx);
+    a.write("d.txt", b"1\n");
+    nudge.changed();
+    cx.run_until_parked();
+    assert_eq!(count(cx), Some(3));
+}
+
 #[gpui_kit::test]
 fn copying_says_so_for_a_moment(cx: &mut TestAppContext) {
     let _config = Config::new("copied");

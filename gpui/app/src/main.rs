@@ -520,7 +520,10 @@ impl JkkWindow {
                     if batch.changed {
                         // 不等它：大工作副本上读状态要一秒多，图不该跟着慢
                         let asked = this.update(cx, |this, cx| {
-                            this.local.update(cx, |local, cx| local.refresh(cx));
+                            this.local.update(cx, |local, cx| match batch.nudged {
+                                true => local.refresh(cx),
+                                false => local.files_changed(cx),
+                            });
                             this.sidebar.update(cx, |sidebar, cx| sidebar.refresh(cx));
                             if let Some(history) = &this.history {
                                 history.update(cx, |history, cx| history.changed(false, cx));

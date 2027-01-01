@@ -78,6 +78,10 @@ impl Sync {
                 .is_some_and(|repo| self.writing.iter().any(|w| same_repo(w, repo)))
     }
 
+    pub fn reading(&self) -> bool {
+        self.reading
+    }
+
     /// 要读了。正在读时返回 None，读完会再补一次。
     pub fn begin_read(&mut self) -> Option<Read> {
         self.repo.as_ref()?;

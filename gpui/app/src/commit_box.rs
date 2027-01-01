@@ -13,6 +13,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::*;
+use jkk_core::engine::diff;
 use jkk_core::engine::git_read;
 use jkk_core::engine::path::normalize;
 use jkk_core::engine::svn_config::BASELINE_BRANCH;
@@ -220,6 +221,18 @@ pub(super) fn ask_first(
     before_commit(staged, &status)
 }
 
+/// 现在暂存着哪些文件，核对 SVN 用。列表可能还等着重读（文件变化引起的扫描有间隔），终端里刚 `git add` 的
+/// 不在里面。只比 HEAD 和 index，不碰工作区；读不出来就用列表里的。
+pub(super) fn staged_now(repo: &str, listed: Vec<String>) -> Vec<String> {
+    if vcs::detect_repo_kind(repo) != RepoKind::SvnHybrid {
+        return listed;
+    }
+    match diff::read_status_paths(repo, &[]) {
+        Ok(now) => now.staged.into_iter().map(|f| f.path).collect(),
+        Err(_) => listed,
+    }
+}
+
 /// 提交这件事走到了哪一步。
 enum Outcome {
     /// 问什么，问的时候暂存着哪些文件
@@ -294,6 +307,7 @@ impl LocalChanges {
             let staged = staged.into_iter().flatten().map(|f| f.path.clone());
             let staged: Vec<String> = staged.collect();
             async move {
+                let staged = staged_now(&repo, staged);
                 match ask_first(&repo, &staged, &asked, known) {
                     Some(confirm) => Outcome::Ask(confirm, staged),
                     None => {
