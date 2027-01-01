@@ -153,6 +153,22 @@ describe('文件事件引起的状态扫描', () => {
     expect(scans('read_diff unstaged:big')).toBe(before)
   })
 
+  it('等着的 diff 因为点了目录被丢掉：再点回那个文件会重读', async () => {
+    diffMs['unstaged:big'] = 5000
+    const view = mount('unstaged:big')
+    await wait(5000)
+    await emit('repo-changed')
+    await wait(6000)
+    await emit('repo-changed')
+    // 点目录时右侧没有要显示的文件
+    view.rerender({ path: 'C:/r', scope: null })
+    await wait(60_000)
+    const before = scans('read_diff unstaged:big')
+    view.rerender({ path: 'C:/r', scope: 'unstaged:big' })
+    await wait(0)
+    expect(scans('read_diff unstaged:big')).toBe(before + 1)
+  })
+
   it('别的仓库的 repo-settled 不算', async () => {
     mount()
     await emit('repo-changed')

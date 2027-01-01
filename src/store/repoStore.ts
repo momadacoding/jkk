@@ -2016,7 +2016,9 @@ export function useRepoEffects(
       const scope = refreshers.wantedDiffScope.current
       if (scope) {
         pacer.request(`diff:${scope}`, async () => {
-          if (refreshers.wantedDiffScope.current === scope) await refreshDiff(path, scope)
+          if (refreshers.wantedDiffScope.current === scope) return refreshDiff(path, scope)
+          // 点了目录（scope 为 null）再点回来时，那个 effect 会以为这一份刚读过
+          lastDiffRead.current = null
         })
       }
       // §6.6.3 的**分层**：高频通道上只跑第一档（比 wc.db 戳，戳没变时后端只有几次 `stat`），
