@@ -14,6 +14,9 @@ use crate::svn_flow::SvnOp;
 use crate::test_repo::SvnRepo;
 use crate::{prefs_file, JkkWindow};
 
+#[path = "baseline_tests.rs"]
+mod baseline;
+
 #[path = "svn_group_tests.rs"]
 mod group;
 

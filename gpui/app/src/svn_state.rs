@@ -26,6 +26,7 @@ use jkk_view::svn::local_only::missing;
 use jkk_view::svn::sheet::Said;
 use jkk_view::svn::{banner, Action, Banner, Facts, Stranded, Sync, Tone};
 
+use crate::baseline_check::Check;
 use crate::group_dialog::GroupDialog;
 use crate::icons::icon;
 use crate::ops::Op;
@@ -40,16 +41,16 @@ const LISTED: usize = 200;
 
 /// 核对结果由这些决定。
 #[derive(Debug, Clone, PartialEq)]
-struct Inputs {
+pub struct Inputs {
     wc_dbs: Vec<WcDbStamp>,
     branch: Option<String>,
     /// 当前分支从基线的哪里分出来。不用 HEAD：普通提交不影响结论，不该重跑
     fork: Option<String>,
-    base: Option<String>,
+    pub base: Option<String>,
     config: Option<Vec<u8>>,
 }
 
-fn inputs(repo: &str) -> Option<Inputs> {
+pub fn inputs(repo: &str) -> Option<Inputs> {
     let base = format!("refs/heads/{BASELINE_BRANCH}");
     Some(Inputs {
         // 读不出来就没有依据说没变
@@ -358,6 +359,16 @@ pub struct SvnState {
     pub missing: Vec<PendingRestore>,
     /// 更新留下的 SVN 冲突
     pub conflicts: Vec<SvnConflict>,
+    /// 正在跑、或者还没看过结果的体检
+    pub check: Option<Check>,
+    /// 在哪条基线上、哪组文件体检过没问题，不再为它们提醒
+    pub cleared: Option<(Option<String>, Vec<String>)>,
+    /// 等改动停下来，去查 git 和 SVN 说法不一的文件
+    pub comparing: Option<Task<()>>,
+    /// 正在查
+    pub finding: bool,
+    /// 查的时候又有变化
+    pub find_again: bool,
     known: Option<Arc<Known>>,
     disk: Option<DiskState>,
     reading_disk: Option<Task<()>>,
@@ -397,6 +408,11 @@ impl SvnState {
         let wcs = &known.inputs.as_ref()?.wc_dbs;
         let settled = matches!(&self.disk, Some(d) if d.of == *wcs && d.settled());
         (!settled).then(|| wcs.clone())
+    }
+
+    /// 最近一次核对时的基线。
+    pub fn base(&self) -> Option<&String> {
+        self.known.as_ref()?.inputs.as_ref()?.base.as_ref()
     }
 
     pub fn unfinished(&self) -> bool {
@@ -467,11 +483,16 @@ impl JkkWindow {
         // 有人占着时一直看到它结束；否则看到没有新变化为止
         let busy = matches!(checked.facts.sync, Sync::Running(_))
             || matches!(&checked.facts.status, Some(s) if matches!(s.verdict, SyncVerdict::WcLocked { .. }));
-        let later = busy || checked.fresh || !trailing;
+        let moved = checked.fresh || !trailing;
+        let later = busy || moved;
         if state.facts.sync != checked.facts.sync {
             state.open = None;
         }
-        state.facts = checked.facts;
+        let mismatch = state.facts.mismatch.take();
+        state.facts = Facts {
+            mismatch,
+            ..checked.facts
+        };
         state.head = checked.head;
         if let Some(missing) = checked.missing {
             state.missing = missing;
@@ -487,6 +508,10 @@ impl JkkWindow {
             self.list_svn_conflicts(false, cx);
         }
         let later = (!again && self.auto_follow(cx)) || later;
+        self.drop_outdated_check();
+        if moved {
+            self.look_for_mismatch(cx);
+        }
         self.read_disk(cx);
         if again {
             self.check_svn(false, cx);
@@ -604,6 +629,9 @@ impl JkkWindow {
                     Action::Continue => "svn-continue",
                     Action::Abort => "svn-abort",
                     Action::OpenConflicts => "svn-open-conflicts",
+                    Action::Check => "svn-check",
+                    Action::Rebuild => "svn-rebuild",
+                    Action::MigrateEol => "svn-migrate",
                 })
                 .flex_none()
                 .px(px(10.))
@@ -709,6 +737,24 @@ impl JkkWindow {
                     ),
                 ),
             );
+        }
+        if let Some((title, warn, running)) = self.check_row() {
+            let (summary, open) = if running {
+                ("在后台和 SVN 服务器核对，可以接着做别的", "打开")
+            } else {
+                ("", "查看")
+            };
+            let line =
+                row(warn, title, summary.to_string())
+                    .child(button("check-open".into(), open).on_click(
+                        cx.listener(|this, _, window, cx| this.reopen_check(window, cx)),
+                    ));
+            let close =
+                button("check-dismiss".into(), "关闭").on_click(cx.listener(|this, _, _, cx| {
+                    this.drop_old_check();
+                    cx.notify();
+                }));
+            rows.push(line.children((!running).then_some(close)));
         }
         if let Some(said) = missing(&state.missing) {
             let files: Vec<String> = state.missing.iter().map(|p| p.path.clone()).collect();

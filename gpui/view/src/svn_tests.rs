@@ -3,7 +3,7 @@
 use super::*;
 use jkk_core::engine::svn_sync::BaseMapSummary;
 
-fn status(verdict: SyncVerdict) -> SyncStatus {
+pub(super) fn status(verdict: SyncVerdict) -> SyncStatus {
     SyncStatus {
         baseline_rev: 3,
         node_revs: vec![3],

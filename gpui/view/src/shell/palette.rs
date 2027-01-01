@@ -59,6 +59,7 @@ pub enum Act {
     NewBranch,
     SvnUpdate,
     SvnGroupCommit,
+    SvnCheck,
     /// 先选一个文件，再看它的历史或 Blame
     PickFile(Tab),
     File(Tab, String),
@@ -151,6 +152,8 @@ pub struct Scope<'a> {
     pub busy: bool,
     /// SVN 混合仓库才有：现在能不能更新
     pub svn: Option<bool>,
+    /// 现在不该体检基线的原因
+    pub svn_check: Option<&'static str>,
     /// 还没有提交
     pub unborn: bool,
     pub commands: &'a [CustomCommand],
@@ -202,6 +205,14 @@ pub fn scope_entries(s: &Scope) -> Vec<Entry> {
             e.blocked = (!ready).then_some("正在执行别的操作，或上一次 SVN 操作还没收尾");
             out.push(e);
         }
+        let mut e = Entry::command(
+            "svn-check",
+            "体检 SVN 基线",
+            "svn check baseline",
+            Act::SvnCheck,
+        );
+        e.blocked = s.svn_check;
+        out.push(e);
     }
     for action in visible(&s.caps) {
         for ctrl in [false, true] {
@@ -531,6 +542,7 @@ mod tests {
             caps,
             busy,
             svn,
+            svn_check: None,
             unborn: false,
             commands: &[command.clone(), command],
         })
@@ -579,6 +591,12 @@ mod tests {
         assert!(svn(None).is_empty());
         assert_eq!(svn(Some(true)), [false, false]);
         assert_eq!(svn(Some(false)), [true, true]);
+        let list = entries_with(Capabilities::all(), false, Some(false));
+        // 它另有自己的原因，不跟着更新一起置灰
+        let check = list.iter().find(|e| e.act == Act::SvnCheck).unwrap();
+        assert_eq!(check.blocked, None);
+        let list = entries_with(Capabilities::all(), false, None);
+        assert!(!list.iter().any(|e| e.act == Act::SvnCheck));
     }
 
     #[test]
@@ -628,6 +646,7 @@ mod tests {
                 caps: Capabilities::all(),
                 busy: false,
                 svn: None,
+                svn_check: None,
                 unborn,
                 commands: &[],
             });

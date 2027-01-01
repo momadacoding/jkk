@@ -1,8 +1,9 @@
 //! SVN 混合仓库的状态：顶部横幅说什么、提交前要不要提醒。
 //! 移植自 `src/engine/svnSync.ts`、`svnJournal.ts`、`svnCommitGuard.ts`、`syncRecovery.ts`，
-//! 每条规则的来历写在那边。没收尾的交付、重建基线让用户到正式版里处理。
+//! 每条规则的来历写在那边。没收尾的交付让用户到正式版里处理。
 
 pub mod auto;
+pub mod baseline;
 pub mod conflicts;
 #[cfg(test)]
 mod flow_tests;
@@ -19,6 +20,7 @@ use std::collections::HashSet;
 use jkk_core::engine::svn_conflict::SvnConflict;
 use jkk_core::engine::svn_journal::{Flow, Journal, Phase};
 use jkk_core::engine::svn_lock::{describe_age, LockHolder};
+use jkk_core::engine::svn_mismatch::BaselineMismatch;
 use jkk_core::engine::svn_sync::{ExternalChange, SyncStatus, SyncVerdict};
 use jkk_core::engine::svn_sync_in::WipWhere;
 
@@ -52,6 +54,8 @@ pub struct Facts {
     pub stranded: Option<Stranded>,
     /// 没有自动跟进的原因
     pub skip: Option<auto::Skip>,
+    /// jkk 说改了、SVN 说没改的文件。基线可能记错了
+    pub mismatch: Option<BaselineMismatch>,
 }
 
 /// 工作区停在服务器原版上：用户看不到自己的改动，会以为丢了。
@@ -73,6 +77,11 @@ pub enum Action {
     Abort,
     /// 打开「本地改动」里的第一个冲突文件
     OpenConflicts,
+    /// 拿基线和服务器核对
+    Check,
+    Rebuild,
+    /// 对齐行尾，也是一次重建
+    MigrateEol,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +130,7 @@ impl Banner {
 }
 
 const FINISH: &str = "到正式版里打开这个仓库，用顶部横幅上的按钮收尾";
-const REBUILD: &str = "到正式版里重建基线";
+const REBUILD: &str = "点「重建基线」重新录一条";
 
 /// 同时有几种情况时只说最要紧的一条：停在半路时，其余判断都是拿半成品比出来的。
 pub fn banner(facts: &Facts, now: u64) -> Option<Banner> {
@@ -149,21 +158,23 @@ pub fn banner(facts: &Facts, now: u64) -> Option<Banner> {
             Tone::Danger,
             "基线分支 svn/base 不见了",
             REBUILD,
-            "更新、跟进和交付都以它为参照，现在都做不了。重建基线不会修改工作目录里的文件，也不会推进你的工作分支。",
-        ));
+            "更新、跟进和提交到 SVN 都以它为参照，现在都做不了。重建会按工作副本现在所在的版本、照服务器上的内容重新录一条，接在你当前分支历史里最近的那条基线之后。工作目录里的文件和你的分支都不动。",
+        )
+        .with(Action::Rebuild, "重建基线…"));
     }
-    // 被钉回旧 revision 时不能重建基线：会把旧内容录成新的
-    let pinned = facts
-        .status
-        .as_ref()
-        .is_some_and(|s| matches!(s.verdict, SyncVerdict::PinnedReset { .. }));
-    if facts.old_eol && !pinned {
+    if baseline::eol_comes_first(facts) {
         return Some(Banner::new(
             Tone::Danger,
             "基线是在旧的行尾设置下录的",
             REBUILD,
             "基线里记的内容与磁盘上的字节对不上，文件会在被编辑或更新之后一个一个地无故显示成「已修改」。重建一次就能对齐，工作目录里的文件不会动。",
-        ));
+        )
+        .with(Action::MigrateEol, "重建基线…"));
+    }
+    if let Some(m) = &facts.mismatch {
+        if baseline::mismatch_applies(facts) {
+            return Some(baseline::mismatch_banner(m));
+        }
     }
     match (&facts.status, &facts.problem) {
         (Some(status), _) => out_of_step(status, facts.skip.as_ref()),
@@ -465,7 +476,8 @@ fn out_of_step(status: &SyncStatus, skip: Option<&auto::Skip>) -> Option<Banner>
                 "白名单被拽回了 external 的固定 revision",
                 "复制命令，在工作副本根目录运行",
                 format!("`{external}` 被 svn:externals 钉在 r{node_rev}，而基线记的是 r{baseline_rev}。最常见的成因是在项目根跑了一次递归 svn update。不需要重建基线，把那个目录单独更新回来即可。"),
-            );
+            )
+            .with(Action::Check, "体检");
             // 路径里可能有空格
             b.command = Some(format!("svn update \"{external}\""));
             b
@@ -476,9 +488,11 @@ fn out_of_step(status: &SyncStatus, skip: Option<&auto::Skip>) -> Option<Banner>
         } => Banner::new(
             Tone::Danger,
             "工作副本被回退到了基线之前",
-            "用 TortoiseSVN 更新回来，或到正式版里重建基线",
-            format!("有文件被回退到了 r{node_rev}，而基线记着它在 r{baseline_rev}。基线比磁盘还新，任何基于它的比较都不成立。"),
-        ),
+            "用 TortoiseSVN 更新回来，或者重建基线",
+            format!("有文件被回退到了 r{node_rev}，而基线记着它在 r{baseline_rev}。基线比磁盘还新，任何基于它的比较都不成立。重建会按磁盘现在所在的版本录一条新基线，工作目录里的文件和你的分支都不动。"),
+        )
+        .with(Action::Rebuild, "重建基线…")
+        .with(Action::Check, "体检"),
     })
 }
 
