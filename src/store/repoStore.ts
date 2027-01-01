@@ -42,6 +42,7 @@ import {
 
 import { toErrorCode, toErrorMessage } from '../engine/errors'
 import { createLatestGate } from '@/engine/latestGate'
+import { createRefreshPacer } from '@/engine/refreshPacer'
 import { createSingleFlight } from '@/engine/singleFlight'
 import { createSvnCheckQueue } from '@/engine/svnCheckQueue'
 import type { LocalOnlyEditOutcome } from '@/engine/localOnlyEdit'
@@ -1917,6 +1918,8 @@ export interface RepoRefreshers {
  *   `unstaged:<路径>`（暂存区对比工作区），在 Staged 是 `staged:<路径>`（HEAD 对比暂存区），见第 65 条；
  *   没有文件可显示时为 null
  * @param active 这个标签是不是当前显示的那个。所有标签都挂载着，焦点事件每个标签都收得到
+ * @returns `releaseRefresh`：用户点的 git 操作失败之后调。冲突的 cherry-pick 之类也算失败、仓库却已经变了，
+ *   而失败时不直接刷新、只靠随后的 `repo-changed`；调了它，那一次刷新不等间隔
  */
 export function useRepoEffects(
   state: RepoState,
@@ -1924,7 +1927,7 @@ export function useRepoEffects(
   viewMode: string,
   changesScope: string | null,
   active: boolean,
-) {
+): { releaseRefresh: () => void } {
   const { refreshHeadInfo, refreshGraph, refreshStatus, refreshWorktrees, refreshMergeDrivers, refreshDiff, refreshUpstream, refreshStashes, checkSvnSyncIfChanged, checkSvnSyncIfHeadMoved, checkSvnSyncOnFocus, markSvnFollowOnBlur, refreshSvnSyncState, refreshSvnBranchesBehind, auditSvnIfDue, noteRepoChanged, reportError } = refreshers
   // svn 节点有两版本地基线时读两版之差（`range:`）；不在图上的选中（stash）照旧按 oid 读
   const diffScope = viewMode === 'changes'
@@ -1950,6 +1953,28 @@ export function useRepoEffects(
     // 只要这一份数据：已经在读同一个 scope 就复用那一轮（Stage 之后写操作的刷新多半刚发出它）
     refreshDiff(state.path, diffScope, 0).catch(reportError)
   }, [state.selectedId, state.path, diffScope, diffOptions, active])
+
+  // 放 ref、按仓库路径清：下面的监听会因为 `vcs` 变了重新注册，等着的那次刷新不能跟着丢
+  const pacer = useRef(createRefreshPacer()).current
+  useEffect(() => () => pacer.clear(), [state.path])
+
+  // 后端跑完一次用户点的同步，紧接着会补发 `repo-changed`：那一次刷新不等间隔
+  useEffect(() => {
+    if (!state.path) return
+    const path = state.path
+    let unlisten: (() => void) | undefined
+    let disposed = false
+    listen<string>('repo-settled', (event) => {
+      if (samePath(event.payload, path)) pacer.release()
+    }).then((fn) => {
+      if (disposed) fn()
+      else unlisten = fn
+    })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [state.path])
 
   useEffect(() => {
     if (!state.path) return
@@ -1977,16 +2002,25 @@ export function useRepoEffects(
         })
         .catch(ignore)
       void refreshGraph(path).catch(ignore)
-      void refreshStatus(path).catch(ignore)
+      // 扫工作区的两项按上一轮的耗时隔开（`createRefreshPacer`）。其余几项只读 refs / 元数据，照常立刻读
+      pacer.request('status', () => refreshStatus(path))
       void refreshWorktrees(path).catch(ignore)
       // 外部 push/fetch 会改变领先落后数，命令行 stash 也要反映到面板上
       void refreshUpstream(path).catch(ignore)
       void refreshStashes(path).catch(ignore)
       void refreshMergeDrivers(path).catch(ignore)
       // 按事件到达时当前视图要的那份读，不按注册时的 diffScope：Stage 之后选中的文件
-      // 可能已经换了区，旧区那一份读回来只会被丢掉
+      // 可能已经换了区，旧区那一份读回来只会被丢掉。
+      // 每个 scope 各算各的间隔：刚看过的大提交读了 20 秒，不能让现在看的小文件跟着等 20 秒。
+      // 到点时已经切走的不读，切过去的那份由按选中刷新的 effect 读
       const scope = refreshers.wantedDiffScope.current
-      if (scope) void refreshDiff(path, scope).catch(ignore)
+      if (scope) {
+        pacer.request(`diff:${scope}`, async () => {
+          if (refreshers.wantedDiffScope.current === scope) return refreshDiff(path, scope)
+          // 点了目录（scope 为 null）再点回来时，那个 effect 会以为这一份刚读过
+          lastDiffRead.current = null
+        })
+      }
       // §6.6.3 的**分层**：高频通道上只跑第一档（比 wc.db 戳，戳没变时后端只有几次 `stat`），
       // 变了才跑第二档。
       //
@@ -2139,6 +2173,22 @@ export function useRepoEffects(
       void markSvnFollowOnBlur(state.path, 'tab')
     }
   }, [active])
+
+  return { releaseRefresh: pacer.release }
+}
+
+/**
+ * 提交前核对用的 Staged 清单，现读：列表里的那份可能还等着刷新（文件事件的刷新有间隔），外部 `git add` 的
+ * 文件不在里面。空的路径列表只读 Staged，不碰工作区，便宜。读不出来就用列表里的 `listed`。
+ */
+export async function readStagedPaths(path: string, listed: string[]): Promise<string[]> {
+  try {
+    const { staged } = await invoke<StatusPatch>('read_status_paths', { path, paths: [] })
+    return staged.map((f) => f.path)
+  } catch (err) {
+    console.warn('提交前重读 Staged 失败，按列表里的核对：', err)
+    return listed
+  }
 }
 
 /** 命令面板选文件：HEAD 里的全部文件（上限 20 万，超出置 `truncated`）。只读。 */

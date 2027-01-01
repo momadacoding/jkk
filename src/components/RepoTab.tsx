@@ -58,6 +58,7 @@ import {
   tsvnHooksStatus,
   tsvnHooksUnregister,
   listHeadFiles,
+  readStagedPaths,
 } from '../store/repoStore'
 import { useSvnConflictsDialog } from './SvnConflictsDialog'
 import type { SvnConflict } from '../engine/svnConflicts'
@@ -458,7 +459,7 @@ export function RepoTab({
     }
   }, [state.path, refreshMergeDrivers, confirm, reportError])
 
-  useRepoEffects(
+  const { releaseRefresh } = useRepoEffects(
     state,
     { refreshHeadInfo, refreshGraph, refreshStatus, refreshWorktrees, refreshMergeDrivers, refreshDiff, refreshUpstream, refreshStashes, checkSvnSyncIfChanged, checkSvnSyncIfHeadMoved, checkSvnSyncOnFocus, markSvnFollowOnBlur, refreshSvnSyncState, refreshSvnBranchesBehind, auditSvnIfDue, noteRepoChanged, wantedDiffScope, reportError },
     // 文件历史视图自己读数据；这里按要回去的那个视图读，返回时不用再等一次
@@ -466,6 +467,11 @@ export function RepoTab({
     changesScope,
     active,
   )
+  /** 用户点的写操作失败：报错，并让随后那次刷新不等间隔（仓库可能已经变了，比如停在冲突上）。 */
+  const reportOpError = useCallback((err: unknown) => {
+    reportError(err)
+    releaseRefresh()
+  }, [reportError, releaseRefresh])
 
   /**
    * 自动跟进用的 merge driver 检查：与 `guardMerge` 同一个判据，但不弹框，有风险就返回原因。
@@ -567,7 +573,7 @@ export function RepoTab({
       // 事故分析 6.6：SVN 带进来的内容还没跟进就提交，会被记成「你的提交」（11-05 的快照提交）。
       // 结论先刷一次：TortoiseSVN 刚更新完时 state 里的可能还是旧的（review 第 4 条）
       if (state.capabilities.vcs === 'svn') {
-        const staged = (state.status?.staged ?? []).map((f) => f.path)
+        const staged = await readStagedPaths(path, (state.status?.staged ?? []).map((f) => f.path))
         if (staged.length > 0) {
           const warning = commitBeforeFollowWarning(staged, await perfSpan('commit.freshSvnSync', () => freshSvnSync(path)))
           // 等用户回答的时间单独一段，免得把整段 commit 的耗时撑大还看不出来
@@ -577,7 +583,7 @@ export function RepoTab({
       try {
         await perfSpan('commit.invoke', () => invoke('commit', { path, message: msg, amend }))
       } catch (err) {
-        reportError(err)
+        reportOpError(err)
         // 没提交上（hook 拒绝、同步进行中……）：写好的说明留着（review 第 6 条）
         return false
       }
@@ -606,15 +612,15 @@ export function RepoTab({
       committing.current = false
       setAutoNudge((n) => n + 1)
     }
-  }, { staged: state.status?.staged.length ?? 0, amend }, (committed) => committed), [state.path, state.capabilities.vcs, state.status, following, freshSvnSync, noteOwnCommit, confirm, refreshGraph, refreshChanges, reportError, repoState])
+  }, { staged: state.status?.staged.length ?? 0, amend }, (committed) => committed), [state.path, state.capabilities.vcs, state.status, following, freshSvnSync, noteOwnCommit, confirm, refreshGraph, refreshChanges, reportError, reportOpError, repoState])
 
   /** 返回命令成没成（`runGitOp`）；没跑（没打开仓库、合并前确认没过）也是 false。 */
   const runAndRefresh = useCallback(async (cmd: string, args: Record<string, unknown>, refresh: () => Promise<void>): Promise<boolean> => {
     if (!state.path) return false
     // stash apply / pop 也会调用 merge driver（Task 10 实测）
     if (triggersMerge(cmd) && !(await guardMerge())) return false
-    return runGitOp({ invoke, clearError, reportError }, cmd, { path: state.path, ...args }, refresh)
-  }, [state.path, clearError, reportError, guardMerge])
+    return runGitOp({ invoke, clearError, reportError: reportOpError }, cmd, { path: state.path, ...args }, refresh)
+  }, [state.path, clearError, reportOpError, guardMerge])
 
   /**
    * Stage / Unstage。不走 `runAndRefresh`：它在命令失败时不刷新，原来有文件监听兜底，而本应用自己写的
@@ -646,7 +652,7 @@ export function RepoTab({
     if (!path) return false
     const before = state.headHash
     if (!guarded && triggersMerge(command) && !(await guardMerge())) return false
-    return runGitOp({ invoke, clearError, reportError }, command, { path, ...args }, async () => {
+    return runGitOp({ invoke, clearError, reportError: reportOpError }, command, { path, ...args }, async () => {
       // fetch/pull/push/stash 会同时影响图、状态、上游计数和 stash 列表
       const after = await refreshHead(path)
       // HEAD 动了才把选中挪过去：pull 会动，fetch/push/stash 不会，
@@ -663,7 +669,7 @@ export function RepoTab({
         void refreshPullRequests(path)
       }
     })
-  }, [state.path, state.headHash, refreshHead, refreshGraph, refreshStatus, refreshUpstream, refreshStashes, refreshPullRequests, clearError, reportError, guardMerge])
+  }, [state.path, state.headHash, refreshHead, refreshGraph, refreshStatus, refreshUpstream, refreshStashes, refreshPullRequests, clearError, reportOpError, guardMerge])
 
   /**
    * 二进制冲突整个取一边（第 51 条）。不走 `runAndRefresh`：失败也要刷新——`checkout` 成功、紧接着的
@@ -891,9 +897,9 @@ export function RepoTab({
       await invoke('discard', { path, paths, staged })
       await refreshChanges(path)
     } catch (err) {
-      reportError(err)
+      reportOpError(err)
     }
-  }, [state.path, state.status.unstaged, confirm, refreshChanges, reportError])
+  }, [state.path, state.status.unstaged, confirm, refreshChanges, reportError, reportOpError])
 
   /**
    * 删除分支，可选连远程和 worktree 一起删。确认在 `DeleteBranchDialog` 里做过了。
@@ -963,9 +969,9 @@ export function RepoTab({
       await refreshStatus(path)
       await refreshUpstream(path)
     } catch (err) {
-      reportError(err)
+      reportOpError(err)
     }
-  }, [state.path, state.headHash, refreshHead, refreshGraph, refreshStatus, refreshUpstream, reportError])
+  }, [state.path, state.headHash, refreshHead, refreshGraph, refreshStatus, refreshUpstream, reportOpError])
 
   /**
    * 删除远程分支。确认在 `BranchView` 的确认框里做过了。
