@@ -11,14 +11,20 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use jiff::tz::TimeZone;
-use jkk_core::engine::file_history::{blame_file, BlameData, FileHistoryEntry};
+use jiff::{tz::TimeZone, Timestamp};
+use jkk_core::engine::file_history::{blame_file, BlameData, BlameLine, FileHistoryEntry};
+use jkk_core::engine::svn_file_history::{
+    svn_blame_overlay, OverlayResult, OverlayTarget, SvnFetchError,
+};
+use jkk_core::engine::svn_xml::BlameRevAuthor;
 use jkk_view::history::{
     block_starts, delivered_label, describe, heat, is_uncommitted, previous, BlameRev,
 };
 
+use jkk_view::svn::file_log::{apply_overlay, overlay_targets, Overlay, Source};
+
 use crate::detail::note;
-use crate::file_history::{button, day};
+use crate::file_history::{button, day, svn_error};
 use crate::{text, theme};
 
 const LINE_HEIGHT: f32 = 18.;
@@ -29,17 +35,70 @@ pub enum BlameEvent {
     /// 点了一段：看这个提交的改动
     Commit(String),
     Reveal(String),
+    /// 点了一段从 SVN 来的。`baseline`：这些行在 git 里归的基线
+    Revision {
+        rev: u64,
+        baseline: String,
+    },
+    RevealRevision {
+        rev: u64,
+        baseline: String,
+    },
 }
 
 struct Blamed {
-    data: BlameData,
+    data: Rc<BlameData>,
+    /// 基线带进来的行真正的出处。还没查到、没有基线的行时为 None
+    svn: Option<Overlay>,
     /// 与行一一对应：是不是一段的开头
     starts: Vec<bool>,
-    heat: HashMap<String, f32>,
+    /// 与行一一对应：有多新
+    heat: Vec<f32>,
     /// 制表符换成空格后的每一行，画的是它
-    shown: Vec<SharedString>,
+    shown: Rc<Vec<SharedString>>,
     /// 最宽的一行占几个半角字宽
     columns: usize,
+}
+
+impl Blamed {
+    fn new(
+        data: Rc<BlameData>,
+        svn: Option<Overlay>,
+        shown: Rc<Vec<SharedString>>,
+        columns: usize,
+    ) -> Self {
+        let who = |ix: usize| source(svn.as_ref(), ix);
+        let origins = data.lines.iter().enumerate().map(|(ix, l)| match who(ix) {
+            Some(who) => (who.rev, ""),
+            None => (0, l.commit.as_str()),
+        });
+        let starts = block_starts(origins);
+        let time = |(ix, l): (usize, &BlameLine)| {
+            if is_uncommitted(&l.commit) {
+                return None;
+            }
+            // 按 SVN 提交的时间算：一条基线能带进来好几年的改动，不能都算它那一天的
+            let svn = who(ix).and_then(|w| w.date.parse::<Timestamp>().ok());
+            let git = || data.commits.get(&l.commit).map_or(0, |c| c.time);
+            Some(svn.map_or_else(git, |t| t.as_second()))
+        };
+        let times: Vec<_> = data.lines.iter().enumerate().map(time).collect();
+        Blamed {
+            starts,
+            heat: heat(&times),
+            data,
+            svn,
+            shown,
+            columns,
+        }
+    }
+}
+
+fn source(svn: Option<&Overlay>, ix: usize) -> Option<&BlameRevAuthor> {
+    match svn?.lines.get(ix)? {
+        Source::Svn(who) => Some(who),
+        _ => None,
+    }
 }
 
 enum Read {
@@ -55,13 +114,19 @@ pub struct BlamePane {
     rev: BlameRev,
     tz: TimeZone,
     pub entries: Rc<Vec<FileHistoryEntry>>,
+    /// 已经加载的 SVN 提交说明，提示里用
+    pub messages: Rc<HashMap<u64, String>>,
     /// 还没切到这一页时不读：大文件的 Blame 要好几秒
     wanted: bool,
     read: Read,
     scroll: UniformListScrollHandle,
     /// 代码那一栏的左右滚动
     side: ScrollHandle,
+    /// 上一次查 SVN 出处查了哪些、查到什么
+    looked_up: Option<(Vec<OverlayTarget>, Vec<OverlayResult>)>,
     task: Option<Task<()>>,
+    /// 正在查 SVN 出处
+    svn_task: Option<Task<()>>,
 }
 
 impl EventEmitter<BlameEvent> for BlamePane {}
@@ -74,11 +139,14 @@ impl BlamePane {
             rev,
             tz,
             entries: Rc::default(),
+            messages: Rc::default(),
             wanted: false,
             read: Read::Loading,
             scroll: UniformListScrollHandle::new(),
             side: ScrollHandle::new(),
+            looked_up: None,
             task: None,
+            svn_task: None,
         }
     }
 
@@ -96,6 +164,24 @@ impl BlamePane {
         }
     }
 
+    /// 每行左边该写谁，给测试看。
+    #[cfg(test)]
+    pub fn who(&self) -> Vec<String> {
+        let Read::Ready(b) = &self.read else {
+            return Vec::new();
+        };
+        let who = |(ix, l): (usize, &BlameLine)| match source(b.svn.as_ref(), ix) {
+            Some(who) => format!("r{}", who.rev),
+            None => l.commit.clone(),
+        };
+        b.data.lines.iter().enumerate().map(who).collect()
+    }
+
+    #[cfg(test)]
+    pub fn notes(&self) -> Vec<String> {
+        self.svn_notes()
+    }
+
     pub fn show(&mut self, cx: &mut Context<Self>) {
         if !std::mem::replace(&mut self.wanted, true) {
             self.load(cx);
@@ -110,6 +196,7 @@ impl BlamePane {
         self.rev = rev;
         // 不能把别的版本当成这一版显示
         self.read = Read::Loading;
+        self.svn_task = None;
         self.scroll = UniformListScrollHandle::new();
         self.side = ScrollHandle::new();
         self.load(cx);
@@ -131,25 +218,93 @@ impl BlamePane {
         let work = cx.background_executor().spawn(async move {
             let data = blame_file(&repo, &rev.path, rev.rev.as_deref()).map_err(|e| e.message)?;
             let shown: Vec<_> = data.lines.iter().map(|l| expand_tabs(&l.content)).collect();
-            Ok::<_, String>(Blamed {
-                starts: block_starts(&data.lines),
-                heat: heat(&data.commits),
-                columns: shown.iter().map(|l| columns(l)).max().unwrap_or(0),
-                shown: shown.into_iter().map(Into::into).collect(),
-                data,
-            })
+            let columns = shown.iter().map(|l| columns(l)).max().unwrap_or(0);
+            let shown: Vec<SharedString> = shown.into_iter().map(Into::into).collect();
+            Ok::<_, String>((data, shown, columns))
         });
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.read = match result {
-                    Ok(b) => Read::Ready(Rc::new(b)),
-                    Err(e) => Read::Failed(e),
-                };
+                // 上一次的出处按上一次的行算，不能接着查完写到新的上面
+                this.svn_task = None;
+                match result {
+                    Ok((data, shown, columns)) => {
+                        this.took(Rc::new(data), Rc::new(shown), columns, cx);
+                    }
+                    Err(e) => this.read = Read::Failed(e),
+                }
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    fn took(
+        &mut self,
+        data: Rc<BlameData>,
+        shown: Rc<Vec<SharedString>>,
+        columns: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = overlay_targets(&data);
+        // 看着工作区时每存一次都会重读，基线那些行的出处不会变：直接套上，不闪回基线
+        let known = self
+            .looked_up
+            .as_ref()
+            .filter(|(asked, _)| *asked == targets);
+        let svn = known.map(|(_, found)| apply_overlay(&data, &targets, found));
+        let done = targets.is_empty() || svn.as_ref().is_some_and(|svn| svn.failure.is_none());
+        let svn = svn.filter(|_| !targets.is_empty());
+        self.read = Read::Ready(Rc::new(Blamed::new(data, svn, shown, columns)));
+        if !done {
+            self.look_up(targets, cx);
+        }
+    }
+
+    /// 基线带进来的行，去 SVN 查真正的提交和作者。长历史的文件要几十秒，先按基线显示着。
+    fn look_up(&mut self, targets: Vec<OverlayTarget>, cx: &mut Context<Self>) {
+        let (repo, asked) = (self.repo.clone(), targets.clone());
+        let work = cx
+            .background_executor()
+            .spawn(async move { svn_blame_overlay(&repo, &asked) });
+        self.svn_task = Some(cx.spawn(async move |this, cx| {
+            let found = work.await.unwrap_or_else(|e| {
+                let error = SvnFetchError::from(e);
+                let failed = |_: &OverlayTarget| OverlayResult::Failed {
+                    error: error.clone(),
+                };
+                targets.iter().map(failed).collect()
+            });
+            let _ = this.update(cx, |this, cx| {
+                this.svn_task = None;
+                if let Read::Ready(b) = &this.read {
+                    let svn = apply_overlay(&b.data, &targets, &found);
+                    let (data, shown) = (b.data.clone(), b.shown.clone());
+                    let b = Blamed::new(data, Some(svn), shown, b.columns);
+                    this.read = Read::Ready(Rc::new(b));
+                }
+                this.looked_up = Some((targets, found));
+                cx.notify();
+            });
+        }));
+    }
+
+    /// SVN 出处没查全时说明白。
+    fn svn_notes(&self) -> Vec<String> {
+        let Read::Ready(b) = &self.read else {
+            return Vec::new();
+        };
+        if self.svn_task.is_some() {
+            return vec!["正在查 SVN 出处，基线带进来的行先写基线…".to_string()];
+        }
+        let Some(svn) = &b.svn else { return Vec::new() };
+        let failed = svn.failure.as_ref().map(|e| {
+            let why = svn_error(e);
+            format!("没查到 SVN 出处：{why}这些行仍写基线。")
+        });
+        let unmapped =
+            (svn.unmapped > 0).then(|| format!("有 {} 行没对上 SVN 版本，仍写基线", svn.unmapped));
+        failed.into_iter().chain(unmapped).collect()
     }
 
     fn row(&self, b: &Rc<Blamed>, ix: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -157,8 +312,27 @@ impl BlamePane {
         let start = *b.starts.get(ix)?;
         let info = b.data.commits.get(&line.commit);
         let pending = is_uncommitted(&line.commit);
-        let time = info.map(|i| text::time_text(i.time, &self.tz));
+        let svn = source(b.svn.as_ref(), ix);
+        let time = match svn {
+            Some(who) => Some(text::svn_time_text(&who.date, &self.tz)),
+            None => info.map(|i| text::time_text(i.time, &self.tz)),
+        };
+        let author = match svn {
+            Some(who) => Some(text::svn_author(&who.author)),
+            None => info.map(|i| i.author.clone()),
+        };
+        let name = match svn {
+            Some(who) => format!("r{}", who.rev),
+            None => text::short_hash(&line.commit),
+        };
         let tip: SharedString = match (pending, info, &time) {
+            (_, _, Some(time)) if svn.is_some() => {
+                let message = svn.and_then(|who| self.messages.get(&who.rev));
+                let message = message.map_or("（说明还没加载）", |m| m.trim());
+                let who = author.as_deref().unwrap_or_default();
+                let base = text::short_hash(&line.commit);
+                format!("{name} {message}\n{who} · {time}\n随基线 {base} 进来").into()
+            }
             (true, ..) => "还没提交的改动".into(),
             (_, Some(i), Some(time)) => {
                 let hash = text::short_hash(&line.commit);
@@ -170,7 +344,7 @@ impl BlamePane {
             }
             _ => line.commit.clone().into(),
         };
-        let heat = b.heat.get(&line.commit).copied().unwrap_or(0.);
+        let heat = b.heat.get(ix).copied().unwrap_or(0.);
         let label = |color| div().flex_none().text_color(rgb(color));
         let who = div()
             .id(("who", ix))
@@ -198,26 +372,30 @@ impl BlamePane {
                     label(theme::ACCENT)
                         .w(px(54.))
                         .font_family(theme::MONO_FONT)
-                        .child(text::short_hash(&line.commit)),
+                        .child(name),
                 )
-                .children(info.map(|i| {
+                .children(author.map(|author| {
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_color(rgb(theme::MID))
-                        .child(i.author.clone())
+                        .child(author)
                 }))
                 .children(time.map(|t| label(theme::META).child(day(&t))))
             })
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .when(!pending, |d| {
-                let id = line.commit.clone();
+                let (id, rev) = (line.commit.clone(), svn.map(|who| who.rev));
                 d.cursor_pointer()
                     .hover(|s| s.bg(rgba(theme::HOVER_BG)))
-                    .on_click(
-                        cx.listener(move |_, _, _, cx| cx.emit(BlameEvent::Commit(id.clone()))),
-                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let id = id.clone();
+                        cx.emit(match rev {
+                            Some(rev) => BlameEvent::Revision { rev, baseline: id },
+                            None => BlameEvent::Commit(id),
+                        });
+                    }))
             });
         let code = div()
             .flex_1()
@@ -310,6 +488,27 @@ impl BlamePane {
                 }
             };
             let this = this.clone();
+            if let Some(who) = source(b.svn.as_ref(), ix) {
+                let rev = who.rev;
+                let send = |event: fn(u64, String) -> BlameEvent| {
+                    let (this, id) = (this.clone(), id.clone());
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |_, cx| cx.emit(event(rev, id.clone())));
+                    }
+                };
+                let see = |rev, baseline| BlameEvent::Revision { rev, baseline };
+                let reveal = |rev, baseline| BlameEvent::RevealRevision { rev, baseline };
+                let line = copy("这一行", line.content.clone());
+                return menu
+                    .item(PopupMenuItem::new("查看这个提交里的改动").on_click(send(see)))
+                    .item(PopupMenuItem::new("在提交图中定位").on_click(send(reveal)))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("复制版本号")
+                            .on_click(copy("版本号", format!("r{rev}"))),
+                    )
+                    .item(PopupMenuItem::new("复制这一行").on_click(line));
+            }
             menu.item(
                 PopupMenuItem::new("查看这个提交里的改动")
                     .disabled(!listed)
@@ -454,11 +653,13 @@ fn columns(line: &str) -> usize {
 impl Render for BlamePane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = self.body(window, cx);
+        let notes = self.svn_notes().into_iter().map(note);
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(self.header(cx))
+            .children(notes)
             .child(div().flex_1().min_h_0().child(body))
     }
 }

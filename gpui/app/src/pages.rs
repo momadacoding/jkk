@@ -47,6 +47,12 @@ impl JkkWindow {
         cx.subscribe(&view, |this, _, event, cx| match event {
             HistoryEvent::Close => this.go_to(this.history_from, cx),
             HistoryEvent::Reveal(id) => this.reveal_or_say(id, "这个提交", cx),
+            HistoryEvent::RevealRevision { rev, baseline } => {
+                if this.reveal(&format!("svn:{rev}"), cx) {
+                    return;
+                }
+                this.reveal_or_say(baseline, &format!("r{rev} 和收着它的基线"), cx);
+            }
         })
         .detach();
         self.history = Some(view);

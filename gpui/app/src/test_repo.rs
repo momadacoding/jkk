@@ -72,15 +72,20 @@ pub struct SvnRepo {
 impl SvnRepo {
     pub fn new(name: &str) -> Self {
         let svn = Self::raw(name);
+        svn.init();
+        svn
+    }
+
+    /// 把工作副本初始化成混合仓库，现在的版本成为头一条基线。
+    pub fn init(&self) {
         jkk_core::engine::svn_init::init_hybrid(&jkk_core::engine::svn_init::InitRequest {
-            repo_root: svn.wc.path().to_string(),
+            repo_root: self.wc.path().to_string(),
             whitelist: vec!["Code/".into()],
             extensions: vec![".cs".into()],
         })
         .unwrap();
-        svn.wc.git(&["config", "user.name", "Test"]);
-        svn.wc.git(&["config", "user.email", "test@test.com"]);
-        svn
+        self.wc.git(&["config", "user.name", "Test"]);
+        self.wc.git(&["config", "user.email", "test@test.com"]);
     }
 
     /// 刚从 SVN 签出来，还没有初始化。

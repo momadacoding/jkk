@@ -34,6 +34,8 @@ mod block;
 mod desktop_tests;
 #[path = "small_tests.rs"]
 mod small;
+#[path = "svn_file_tests.rs"]
+mod svn_file_tests;
 #[path = "svn_flow_tests.rs"]
 mod svn_flow;
 #[path = "svn_rev_tests.rs"]
