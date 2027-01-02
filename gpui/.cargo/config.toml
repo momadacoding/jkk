@@ -1,0 +1,5 @@
+# VC++ 运行库静态编进 exe。绿色版解压即用，没装 VC++ 运行库的机器上，
+# 动态链接的 exe 双击会报缺 VCRUNTIME140.dll。Tauri 版由 tauri-build 做了同样的事。
+# 只在 gpui/ 下运行的 cargo 读这个文件，不影响 src-tauri/。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

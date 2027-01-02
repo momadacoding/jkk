@@ -21,7 +21,8 @@
   只改发版提交例外允许的内容（AGENTS.md §4.1）：三个清单与 Cargo.lock 各恰好一行版本号，
   外加重新生成的 THIRD_PARTY_NOTICES.md；按 numstat 校验，多出任何改动直接失败。
 
-  全程约 45 分钟：预检约 40 分钟；正式构建查到同一提交的预检成功了就跳过测试、只打包，约 6 分钟
+  发的是 GPUI 版。只发 Tauri 版的最后一次（0.12.0）预检 62 分钟；加上 GPUI 的检查和编译后
+  会更久，第一次发版后按实际改这里。正式构建查到同一提交的预检成功了就跳过测试、只打包
   （release.yml 的 Check preflight）。需要 gh 已登录。
   用 `pwsh -NoProfile -File scripts/release.ps1 ...` 运行，避免 profile 改了原生命令的错误处理。
 .PARAMETER Version
@@ -262,7 +263,7 @@ if ($DryRun -and $behind -gt 0) {
     Write-Host "[DryRun] 本地落后 origin，下面按本地的 $current 推算；实际运行时以快进后的版本为准" -ForegroundColor Yellow
 }
 # 本地 tag 打在 HEAD 上、版本号却还要 bump：bump 会产生新提交，tag 必然对不上。
-# 在这里就停，别等 40 分钟预检跑完才发现
+# 在这里就停，别等预检跑完才发现
 if ($localTagSha -and $current -ne $Version) {
     throw "本地已有 $tag（指向 $localTagSha），但版本号还是 $current。确认后删掉本地 tag 再重跑"
 }
@@ -298,6 +299,12 @@ if ($current -eq $Version) {
             Invoke-Checked 'cargo fmt --check' { cargo fmt --all --check }
             Invoke-Checked 'cargo clippy' { cargo clippy --all-targets -- -D warnings }
         } finally { Pop-Location }
+        # 换目录就换了工具链（gpui/rust-toolchain.toml）
+        Push-Location gpui
+        try {
+            Invoke-Checked 'cargo fmt --check（gpui）' { cargo fmt --all --check }
+            Invoke-Checked 'cargo clippy（gpui）' { cargo clippy --locked --all-targets -- -D warnings }
+        } finally { Pop-Location }
 
         Step '提交版本号'
         Invoke-Checked 'git add' { git add -- $script:versionFiles $script:notices }
@@ -324,7 +331,7 @@ $sha = Invoke-Checked '读取 HEAD' { git rev-parse HEAD }
 
 # 重跑时 master 可能已经越过发版提交（上次预检途中脚本被停、期间又合了别的 PR）。
 # 发版提交上已有成功或进行中的预检，就沿用它、tag 也打在它上面：拿 HEAD 会对同一个版本白跑
-# 一轮约 40 分钟的预检，还会把发版之后的无关改动带进这个版本。只有它的预检失败过（之后合了修复）
+# 一轮预检，还会把发版之后的无关改动带进这个版本。只有它的预检失败过（之后合了修复）
 # 或从没跑过时，才对当前 master 重新预检
 if ($releaseSha -and $releaseSha -ne $sha) {
     $prior = @(Get-Runs 'workflow_dispatch' $releaseSha 'master') |
@@ -338,7 +345,7 @@ if ($releaseSha -and $releaseSha -ne $sha) {
         Write-Host "发版提交 $($releaseSha.Substring(0, 8)) 上没有成功或进行中的预检，对当前 master 重新预检" -ForegroundColor Yellow
     }
 }
-# 本地 tag 只能打在最终要发的提交上；在这里就停，别等 40 分钟预检跑完才在打 tag 时发现
+# 本地 tag 只能打在最终要发的提交上；在这里就停，别等预检跑完才在打 tag 时发现
 if ($localTagSha -and $localTagSha -ne $sha) {
     throw "本地 $tag 指向 $localTagSha，而这次要预检和打 tag 的是 $sha。确认后删掉本地 tag 再重跑"
 }

@@ -26,11 +26,11 @@ The terms above apply to this project's own source code and assets only. This
 software links against third-party open-source components, each of which
 remains under its own license.
 
-THIRD_PARTY_NOTICES.md, distributed alongside this file and installed with the
-application, is the authoritative inventory. It is generated from the lockfiles
-by `scripts/gen-notices.mjs` and lists every component that is actually
-compiled into the distributed binary, together with the license texts and
-copyright notices those licenses require to be preserved on distribution.
+THIRD_PARTY_NOTICES.md, distributed alongside this file, is the authoritative
+inventory. It is generated from the lockfiles by `scripts/gen-notices.mjs` and
+lists every component that is actually compiled into the distributed binary,
+together with the license texts and copyright notices those licenses require
+to be preserved on distribution.
 
 Some upstream packages ship no license file of their own and declare only an
 SPDX identifier. For those, the notices file reproduces the standard text of
@@ -40,8 +40,8 @@ listed explicitly in that file. The generator fails rather than emitting a
 notices file with a component it cannot cover, so a component silently missing
 its license text cannot reach a release.
 
-Two entries there are worth calling out because they shape the distribution
-terms above:
+One entry there is worth calling out because it shapes the distribution terms
+above:
 
   - libgit2, the C library vendored by the libgit2-sys crate, is under
     GPL-2.0 WITH a linking exception. The exception grants "unlimited
@@ -51,6 +51,3 @@ terms above:
     under the proprietary terms above. Note that the git2 and libgit2-sys
     crates declare MIT OR Apache-2.0 in their own manifests; that covers the
     Rust bindings, not the vendored C library.
-
-  - tao is Apache-2.0 only, not the MIT OR Apache-2.0 dual license used by
-    most of the surrounding Tauri crates.

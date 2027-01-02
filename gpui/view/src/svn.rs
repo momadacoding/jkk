@@ -137,7 +137,10 @@ impl Banner {
     }
 }
 
-const FINISH: &str = "到正式版里打开这个仓库，用顶部横幅上的按钮收尾";
+/// 这一版不做「交付」（改成了按组提交），停在半路的只可能是旧版留下的，也只有旧版会收尾。
+const FINISH: &str = "用 0.12.0 版打开这个仓库，点顶部横幅上的按钮收尾";
+/// 步骤名对不上，说明记录是另一版写的，通常更新。
+const NEWER: &str = "换成写下这条记录的那一版 jkk，打开这个仓库收尾";
 const REBUILD: &str = "点「重建基线」重新录一条";
 
 /// 同时有几种情况时只说最要紧的一条：停在半路时，其余判断都是拿半成品比出来的。
@@ -263,7 +266,7 @@ fn unfinished(j: &Journal) -> Banner {
     };
     let title = format!("上次{what}没有正常结束");
     let Some(detail) = detail else {
-        return Banner::new(Tone::Danger, title, FINISH, unknown_phase(j));
+        return Banner::new(Tone::Danger, title, NEWER, unknown_phase(j));
     };
     match j.flow {
         Flow::Follow => Banner::new(Tone::Danger, title, "点「继续」把它走完", detail)

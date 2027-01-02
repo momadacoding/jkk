@@ -95,7 +95,7 @@ impl Desktop {
         }
         self.native.register(text).map_err(|e| {
             format!(
-                "快捷键「{text}」注册失败，可能被别的程序占用了（正式版 jkk 开着时也会这样）：{e}"
+                "快捷键「{text}」注册失败，可能被别的程序占用了（旧版 jkk 开着时也会这样）：{e}"
             )
         })
     }
