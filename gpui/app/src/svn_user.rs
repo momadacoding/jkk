@@ -12,6 +12,8 @@ use crate::theme;
 
 pub struct SvnUser {
     repo: String,
+    /// 整行的，用来看焦点在不在里面
+    row: FocusHandle,
     /// 查完、而且该问时才有
     name: Option<Entity<InputState>>,
     /// 配置里已经有一个，空着保存才有东西可清
@@ -44,6 +46,7 @@ impl SvnUser {
         .detach();
         SvnUser {
             repo,
+            row: cx.focus_handle(),
             name: None,
             configured: false,
             saving: false,
@@ -70,10 +73,17 @@ impl SvnUser {
         cx.notify();
     }
 
-    /// 正在这里打字：这时的回车是保存，不是关框。
-    pub fn typing(&self, window: &Window, cx: &App) -> bool {
-        let name = self.name.as_ref();
-        name.is_some_and(|n| n.focus_handle(cx).is_focused(window))
+    /// 弹框收到了回车。焦点在这一行里时是要保存，返回 true，不关框。
+    pub fn took_enter(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.row.contains_focused(window, cx) {
+            return false;
+        }
+        // 在输入框里时它自己会来存；焦点在按钮上时，弹框把回车截走了，按钮收不到
+        let typing = self.name.as_ref();
+        if !typing.is_some_and(|n| n.focus_handle(cx).is_focused(window)) {
+            self.save(cx);
+        }
+        true
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -132,6 +142,7 @@ impl Render for SvnUser {
             .on_click(cx.listener(|this, _, _, cx| this.save(cx)));
         div()
             // 弹框打开时焦点落在第一个能聚焦的上：整行排到按钮后面，免得随手一个回车就存了
+            .track_focus(&self.row)
             .tab_group()
             .tab_index(1)
             .mt(px(12.))

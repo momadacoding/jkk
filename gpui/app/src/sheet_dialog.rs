@@ -167,7 +167,10 @@ pub fn open(
             .children(user.clone())
             .on_ok({
                 let user = user.clone();
-                move |_, window, cx| !user.as_ref().is_some_and(|u| u.read(cx).typing(window, cx))
+                move |_, window, cx| {
+                    let took = |u: &Entity<SvnUser>| u.update(cx, |u, cx| u.took_enter(window, cx));
+                    !user.as_ref().is_some_and(took)
+                }
             })
             .footer(
                 DialogFooter::new()

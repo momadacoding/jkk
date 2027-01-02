@@ -382,6 +382,13 @@ fn the_follow_report_takes_my_svn_user_name(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(user().as_deref(), Some("alice"));
     assert!(dialog_open(cx));
+
+    // 走到「保存」上按回车也是
+    cx.simulate_input("2");
+    cx.simulate_keystrokes("tab enter");
+    cx.run_until_parked();
+    assert_eq!(user().as_deref(), Some("alice2"));
+    assert!(dialog_open(cx));
 }
 
 /// 被钉住的目录一直有提醒；真被拽回去了由侧栏的横幅说，两处不重复。
