@@ -1,14 +1,14 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-  给单个文件做 Authenticode 签名（release.yml 的 tauri signCommand 调用）。
+  给单个文件做 Authenticode 签名（scripts/pack-portable.ps1 调用）。
 .DESCRIPTION
   证书预先由 CI 导入 CurrentUser\My（pfx 即导即删，不落盘），本脚本只从
   环境变量 CERT_THUMB 读指纹——密码/指纹/证书路径都不进命令行
-  （signtool 的 /p 会暴露在进程列表里），signCommand 配置因此可以完全静态。
+  （signtool 的 /p 会暴露在进程列表里）。
   时间戳不可省：没有它，证书过期后签名一起作废。
 .PARAMETER Target
-  待签文件路径（tauri 把 %1 替换成它；exe 与安装包各调一次）。
+  待签文件路径。
 .PARAMETER SkipVerify
   仅本地自签机制验证用：自签证书不在受信根里，verify /pa 必然失败。
   CI 永远不传这个开关。
@@ -41,7 +41,7 @@ if (-not $signtool) {
 # 在部分版本默认为 $true，非零退出会直接抛异常，下面的重试循环就形同虚设
 $PSNativeCommandUseErrorActionPreference = $false
 
-# 时间戳服务器会限流、也会瞬时超时。一次失败就让 bundler 失败、进而毁掉整个 tag
+# 时间戳服务器会限流、也会瞬时超时。一次失败就毁掉整个 tag
 # 构建，而 publish 只在 v* tag 上跑，恢复要重跑那个 tag——所以必须重试 + 备用 TSA。
 $tsaList = @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com')
 $signed = $false

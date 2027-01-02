@@ -92,24 +92,27 @@ pnpm tauri dev
 
 ## 构建
 
-```bash
-pnpm tauri build
+发布的是 GPUI 版。在仓库根目录：
+
+```powershell
+pwsh -NoProfile -File scripts/pack-portable.ps1
 ```
 
-产物在 `src-tauri/target/release/bundle/`。
+产物在 `gpui/target/portable/`：`jkk/jkk.exe` 可以直接运行，旁边的 zip 就是发布的绿色版。
+它是 release 构建，读写的是**正式的**配置目录，会打开你平时开着的仓库。
 
 ## 发布
 
 打 `v*` tag 会触发 `.github/workflows/release.yml`：在 `windows-latest` 上跑一遍
-测试与 lint 门槛、`pnpm tauri build`，然后把安装包传上去建一个 **draft** Release，
+测试与 lint 门槛、`scripts/pack-portable.ps1`，然后把绿色版 zip 传上去建一个 **draft** Release，
 由人过目后再点发布。
 
 同一提交在 master 上已经有**成功的**预检（workflow_dispatch）时，tag 构建跳过测试与 lint、
-只打包（约 6 分钟）；查不到就照常全跑。门槛只是挪到了预检，同一提交、同一份 workflow
-再跑一遍结论不会变，而私有仓库的 Windows runner 按 2 倍计费。`tauri build` 失败时会等 30 秒
-重试一次，挡掉打包时从 GitHub 下载 WiX 工具碰上的偶发 5xx。
+只打包；查不到就照常全跑。门槛只是挪到了预检，同一提交、同一份 workflow
+再跑一遍结论不会变，而私有仓库的 Windows runner 按 2 倍计费。
 
-产物是 MSI 安装包和绿色版 zip，从 0.7.4 起不再出 NSIS 的 `setup.exe`。
+产物只有 GPUI 版的绿色版 zip。Tauri 版（`src/`、`src-tauri/src/`）不再打包，0.12.0 是它的最后一版，
+也是最后一个带 MSI 的版本。引擎 `src-tauri/core` 仍是两边共用，所以 `src-tauri` 的测试照跑。
 
 发版走脚本，在 master 的主工作区里执行（需要 `gh` 已登录）。不要手工打 tag 或手动触发 workflow：
 那样测试会跑在 tag 构建里，CI 分钟数翻倍。Claude Code 里这类命令会被 `scripts/ci-guard.mjs`
@@ -123,8 +126,9 @@ pwsh -NoProfile -File scripts/release.ps1 -Version 0.7.3 -DryRun    # 只检查�
 
 脚本依次：检查在 master、工作区干净、与 origin 同步、tag 不存在 → 改四处版本号
 （三个清单 + `Cargo.lock` 里 app 那一条）并重新生成许可清单 → 本地 `cargo fmt --check` /
-`clippy` → 提交并推 master → **对这个提交手动触发一次 release workflow 预检** → 预检绿了
-才把 tag 打在**这个提交**上 → 等正式构建。全程约 45 分钟（预检约 40 分钟，正式构建约 6 分钟）。
+`clippy`（`src-tauri` 和 `gpui` 两边）→ 提交并推 master → **对这个提交手动触发一次 release workflow 预检** → 预检绿了
+才把 tag 打在**这个提交**上 → 等正式构建。只发 Tauri 版的最后一次（0.12.0）预检 62 分钟、正式构建 6 分钟；
+加上 GPUI 的检查和编译后还没有实测值，第一次发版后更新这里。
 
 发版提交按 numstat 校验：四个版本文件必须恰好各改一行，许可清单可以随依赖变化，
 其它任何改动都会让脚本停下（范围见 AGENTS.md「发版提交例外」）。
@@ -144,11 +148,11 @@ SlikSvn 版本等）本地复现不了，以前只能打了 tag 才发现，挂�
 | 版本号提交没推上去，而 origin/master 已前进 | 停下说明，需要先手工把本地 master 对齐 origin |
 
 脚本从不删 tag、不 reset。tag 构建真的失败时，按 AGENTS.md「发版提交例外」的规则改发下一个补丁版本。
-偶发的网络或 API 错误（例如 `Check preflight` 查预检、下载打包工具时 GitHub 返回 5xx）不算真的失败：
+偶发的网络或 API 错误（例如 `Check preflight` 查预检、下载依赖时返回 5xx）不算真的失败：
 在 Actions 页面对那次 run 点 re-run，再用同一个版本号重跑脚本即可，不用废版本号。
 
-Rust 版本由仓库根的 `rust-toolchain.toml` 钉死，本地 rustup 与 CI 用的是同一个，
-新版 clippy 的 lint 不会再在发版那天才冒出来。升级 Rust 就是改那一行，走 PR。
+Rust 版本由仓库根和 `gpui/` 下的 `rust-toolchain.toml` 分别钉死，本地 rustup 与 CI 用的是同一个，
+新版 clippy 的 lint 不会再在发版那天才冒出来。升级 Rust 就是改对应的那一行，走 PR。
 
 Release 说明开头的「新功能 / 修复」由 `scripts/release-notes.sh` 自动生成：取上一个正式版
 tag 以来的提交标题，`feat` 进新功能、`fix` 进修复，其余类型不列。所以提交标题就是更新日志，
@@ -185,7 +189,7 @@ workflow 会在构建前自行校验三件事，任何一项不过都在几秒�
 
 ### 从窗口标题认出是哪个构建
 
-窗口标题由 `src-tauri/build.rs` 在编译期执行
+窗口标题由 `gpui/app/build.rs` 在编译期执行
 `git describe --tags --always --match 'v[0-9]*'` 得出，同时开着几个 jkk 时靠它区分：
 
 | 标题 | 含义 |
@@ -193,34 +197,35 @@ workflow 会在构建前自行校验三件事，任何一项不过都在几秒�
 | `jkk 0.5.0` | release 构建，且正好在 `v0.5.0` 这个 tag 上（正式版） |
 | `jkk 0.5.0 (v0.5.0-3-g610fdb0)` | release 构建，在 `v0.5.0` 之后第 3 个提交 `610fdb0` |
 | `jkk 0.5.0 (610fdb0)` | 仓库里没有任何 `v*` tag（如 `workflow_dispatch` 的浅克隆） |
-| `jkk 0.5.0 (v0.5.0-3-g610fdb0) [dev · <目录名>]` | `pnpm tauri dev` 等 debug 构建，带上所在 checkout / worktree 的目录名 |
+| `jkk 0.5.0 (v0.5.0-3-g610fdb0) [dev · <目录名>]` | debug 构建（`gpui/` 下的 `cargo run`、`pnpm tauri dev`），带上所在 checkout / worktree 的目录名 |
 | `jkk 0.5.0 (未知提交)` | 编译时取不到 git 信息（没装 git / 不在仓库里） |
 
 几点限制：
 
 - 标题**不带** `-dirty`：build.rs 只在 HEAD、当前分支、tag 变化时重跑，盯不住工作区改动，
-  标出来反而会过时。所以在 tag 上带着未提交改动本地 `pnpm tauri build`，标题同样是
-  `jkk 0.5.0`——正式版只认 Release 页面上的安装包。
-- 同一个 Release 的安装版和绿色版是同一个二进制，标题相同。
+  标出来反而会过时。所以在 tag 上带着未提交改动本地打包，标题同样是
+  `jkk 0.5.0`——正式版只认 Release 页面上的那一份。
 - release.yml 设了 `JKK_REQUIRE_GIT_DESCRIBE=1`，CI 上取不到 describe 会直接构建失败。
 
 ### 绿色版（免安装）
 
 每个 Release 另附 `jkk_<版本>_x64-portable.zip`：解压即用，不走安装流程。
-两点注意：
 
-- 未签名时首次运行同样会弹 SmartScreen（见下节）；
-- 绿色版不会像安装包那样自动补装 WebView2 运行时——Win11 和保持更新的
-  Win10 都自带；干净的旧系统双击无反应的话，装一下
-  [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
+- 未签名时首次运行会弹 SmartScreen（见下节）。
+- VC++ 运行库静态编进了 exe（`gpui/.cargo/config.toml`），不用另外装；也不需要 WebView2。
+- 设置、外部工具、自定义命令和 0.12.0 共用一个目录，第一次启动会接上原来开着的仓库；
+  窗口布局不带过来。
+- 用 MSI 装过旧版的不会自动升级：先运行新版确认设置都在，挂过 TortoiseSVN 钩子的在新版里
+  重新注册一次，再到「设置 → 应用」卸载旧版。
+- 从 0.12.0 换过来之前，没收尾的「交付」要先在 0.12.0 里收尾：新版没有这个流程。
 
 ### 代码签名：流水线已就位，证书未采购
 
 流水线支持「有证书就签」：secrets 配好 `SIGNING_CERT_PFX_BASE64` 和
-`SIGNING_CERT_PASSWORD` 后，构建会自动用 signtool 给 exe 和安装包签名
+`SIGNING_CERT_PASSWORD` 后，构建会自动用 signtool 给 exe 签名
 （脚本：`scripts/sign-windows.ps1`）；没配就发未签名包。
 
-签名之前，Windows 会对安装包和绿色版弹 SmartScreen「未知发布者」警告，
+签名之前，Windows 会对 exe 弹 SmartScreen「未知发布者」警告，
 点「更多信息」→「仍要运行」即可。
 
 ### 应用图标
@@ -757,7 +762,7 @@ node scripts/perf-summary.mjs <文件> --json           # 同上，JSON 输出
 专有软件，保留所有权利。详见 [LICENSE](LICENSE)。
 
 第三方组件的完整清单与许可正文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，
-由锁文件生成，随安装包一起分发（MIT / Apache-2.0 都要求分发物保留这些声明）：
+由 `gpui/Cargo.lock` 生成，随绿色版一起分发（MIT / Apache-2.0 都要求分发物保留这些声明）：
 
 ```bash
 node scripts/gen-notices.mjs          # 依赖变动后重新生成

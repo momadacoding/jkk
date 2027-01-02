@@ -1,16 +1,15 @@
 // 顶部不写 shebang：这个文件同时被 vitest 从 .ts 测试导入，shebang 会让 Vite 解析报错。
 /**
- * 生成 THIRD_PARTY_NOTICES.md —— 随安装包分发的第三方许可声明。
+ * 生成 THIRD_PARTY_NOTICES.md —— 随绿色版 zip 分发的第三方许可声明。
  *
  * 为什么必须有：MIT 要求「在所有副本或实质性部分中包含上述版权声明和许可声明」，
  * Apache-2.0 §4 要求向接收者提供许可副本并保留声明。我们分发的是把这些依赖
- * 编译进去的 .msi / .exe，接收者拿不到 node_modules 和 Cargo.toml，
+ * 编译进去的 exe，接收者拿不到 Cargo.toml，
  * 所以声明必须随包走，不能只留一句「自己去锁文件里查」。
  *
- * 只收**真正进入二进制**的依赖：
- *   - Rust：从 root package 出发，只跟 normal 依赖，按目标平台过滤；
- *           dev-dependencies（测试用）和 build-dependencies（只在构建期跑）不分发。
- *   - npm： `pnpm list --prod`，devDependencies（vite / vitest / typescript）不进产物。
+ * 只收**真正进入二进制**的依赖：发布的是 GPUI 版（gpui/app），从它出发只跟 normal 依赖，
+ * 按目标平台过滤；dev-dependencies（测试用）和 build-dependencies（只在构建期跑）不分发。
+ * Tauri 版（src-tauri 与 npm 依赖）已经不发布，不在清单里。
  *
  * 用法：
  *   node scripts/gen-notices.mjs           写入 THIRD_PARTY_NOTICES.md
@@ -27,7 +26,7 @@ const textsDir = path.join(repoRoot, 'scripts', 'license-texts')
 const checkOnly = process.argv.includes('--check')
 
 /**
- * 有些包（含 tauri 本身）在发布到 crates.io / npm 时**根本不带许可正文文件**，
+ * 有些包在发布到 crates.io 时**根本不带许可正文文件**，
  * 只在清单里写一个 SPDX 标识。MIT / BSD 要求分发时保留版权与许可声明，
  * 光有一个标识不满足要求。
  *
@@ -153,49 +152,55 @@ function readLicenseTexts(dir) {
 
 // ---------------------------------------------------------------- Rust
 
+/** 发布的程序。 */
+const SHIPPED = 'jkk-gpui'
+
 function rustPackages() {
+  const gpui = path.join(repoRoot, 'gpui')
   const raw = execFileSync(
     'cargo',
     [
       'metadata',
       '--format-version',
       '1',
-      '--manifest-path',
-      path.join(repoRoot, 'src-tauri', 'Cargo.toml'),
+      // 锁文件过期时直接失败，不要悄悄改写它
+      '--locked',
       // 平台相关依赖（比如各平台的 winapi / objc）只保留本目标用得上的那些
       '--filter-platform',
       'x86_64-pc-windows-msvc',
     ],
-    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    // 在 gpui/ 下跑：rustup 按当前目录选工具链，它用的是自己的 rust-toolchain.toml
+    { cwd: gpui, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
   )
-  const meta = JSON.parse(raw)
+  return collectRust(JSON.parse(raw), SHIPPED)
+}
+
+/** 从 `cargo metadata` 的结果里，收集编进 `root` 这个程序的第三方 crate。 */
+export function collectRust(meta, root) {
   const byId = new Map(meta.packages.map((p) => [p.id, p]))
   const nodes = new Map(meta.resolve.nodes.map((n) => [n.id, n]))
-  const rootId = meta.resolve.root ?? meta.workspace_members[0]
+  const start = meta.packages.find((p) => p.name === root && p.source === null)
+  if (!start) throw new Error(`cargo metadata 里没有 ${root}`)
 
   // 只跟 normal 依赖。dep_kinds 里 kind 为 null 表示 normal；
   // "dev" 只在测试时链接，"build" 只在构建期跑，两者都不进分发的二进制。
   const seen = new Set()
-  const queue = [rootId]
+  const queue = [start.id]
   while (queue.length) {
     const id = queue.shift()
     if (seen.has(id)) continue
     seen.add(id)
-    const node = nodes.get(id)
-    if (!node) continue
-    for (const dep of node.deps) {
+    for (const dep of nodes.get(id)?.deps ?? []) {
       const isNormal = dep.dep_kinds.some((k) => k.kind === null || k.kind === undefined)
       if (isNormal) queue.push(dep.pkg)
     }
   }
-  seen.delete(rootId)
-  // workspace 里的其他成员（src-tauri/core 的 jkk-core）是我们自己的代码，不是第三方组件；
-  // 不排除的话它会以 license UNKNOWN 出现，让 render 直接报错
-  for (const id of meta.workspace_members) seen.delete(id)
 
   return [...seen]
     .map((id) => byId.get(id))
-    .filter(Boolean)
+    // source 为 null 的是 path 依赖，即我们自己的代码。不能按 workspace 成员判断：
+    // jkk-core 在 src-tauri/core，不是 gpui 这个 workspace 的成员
+    .filter((p) => p && p.source !== null)
     .map((p) => ({
       ecosystem: 'cargo',
       name: p.name,
@@ -206,71 +211,6 @@ function rustPackages() {
       // manifest_path 指向 Cargo.toml，许可正文在它旁边
       dir: p.manifest_path ? path.dirname(p.manifest_path) : null,
     }))
-}
-
-// ---------------------------------------------------------------- npm
-
-function npmPackages() {
-  const raw = execFileSync(
-    'pnpm',
-    ['list', '--prod', '--depth', 'Infinity', '--json'],
-    { cwd: repoRoot, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: process.platform === 'win32' },
-  )
-  return collectNpm(JSON.parse(raw))
-}
-
-/**
- * 从 `pnpm list --json` 的解析结果里收集全部 production 依赖。
- *
- * 单独导出是为了能单测——这里踩过一个只在特定树形下才暴露的坑，见 walk 内的注释。
- */
-export function collectNpm(roots) {
-  const found = new Map()
-
-  const walk = (deps) => {
-    for (const [name, info] of Object.entries(deps ?? {})) {
-      if (!info || typeof info !== 'object') continue
-      const key = `${name}@${info.version}`
-      if (!found.has(key)) {
-        let license = 'UNKNOWN'
-        let repository = null
-        let authors = []
-        const dir = info.path ?? null
-        if (dir && existsSync(path.join(dir, 'package.json'))) {
-          try {
-            const pj = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'))
-            license =
-              typeof pj.license === 'string'
-                ? pj.license
-                : pj.license?.type ?? (Array.isArray(pj.licenses) ? pj.licenses.map((l) => l.type).join(' OR ') : 'UNKNOWN')
-            repository = typeof pj.repository === 'string' ? pj.repository : pj.repository?.url ?? null
-            const one = (a) => (typeof a === 'string' ? a : a?.name ? `${a.name}${a.email ? ` <${a.email}>` : ''}` : null)
-            authors = [one(pj.author), ...(pj.contributors ?? []).map(one)].filter(Boolean)
-          } catch {}
-        }
-        found.set(key, { ecosystem: 'npm', name, version: info.version, license, repository, authors, dir })
-      }
-      // 递归**必须**留在 if 外面。
-      //
-      // pnpm 的 list JSON 会对重复出现的子树去重：同一个包在树里出现多次时，
-      // 可能一次带着完整的 dependencies、另一次只有一个壳。把递归写进
-      // `if (!found.has(key))` 里的话，先撞上没壳的那次就把这个包记下了，
-      // 之后带完整子树的那次会被 found.has 挡掉，整棵子树永久丢失。
-      //
-      // 这不是假想：同一份代码在本地收到 257 个组件、在 CI 上只收到 254 个，
-      // 差的正是 react / react-dom 底下的 loose-envify、js-tokens、scheduler。
-      // 两边 pnpm list 的输出都是全的，差别只在子树在哪个位置展开。
-      //
-      // 无条件递归不会打转：JSON 解析出来的是树，不可能有环。
-      walk(info.dependencies)
-      walk(info.optionalDependencies)
-    }
-  }
-  for (const r of roots) {
-    walk(r.dependencies)
-    walk(r.optionalDependencies)
-  }
-  return [...found.values()]
 }
 
 // ---------------------------------------------------------------- render
@@ -290,9 +230,8 @@ function render(packages) {
   lines.push('相关版权声明与许可正文一并附于本文件，以满足 MIT / Apache-2.0 等许可')
   lines.push('对分发物保留声明的要求。')
   lines.push('')
-  lines.push('收录范围仅限**实际进入二进制**的依赖：Rust 侧为 normal 依赖（不含')
-  lines.push('dev-dependencies 与 build-dependencies），npm 侧为 production 依赖')
-  lines.push('（不含 devDependencies）。')
+  lines.push('收录范围仅限**实际进入二进制**的依赖：normal 依赖，不含')
+  lines.push('dev-dependencies 与 build-dependencies。')
   lines.push('')
 
   // 汇总表
@@ -370,7 +309,7 @@ function render(packages) {
     lines.push('')
     lines.push('下列组件在其发布包中**没有附带**许可正文文件，只在清单里声明了 SPDX 标识。')
     lines.push('上面收录的是该 SPDX 许可的标准正文（存放于 `scripts/license-texts/`），')
-    lines.push('版权归属行取自各自的包元数据（Cargo.toml 的 `authors` / package.json 的 `author`）。')
+    lines.push('版权归属行取自各自的包元数据（Cargo.toml 的 `authors`）。')
     lines.push('对 `A OR B` 形式的双许可，按 Apache-2.0 → MIT → BSD-3-Clause → MPL-2.0 的顺序择一。')
     lines.push('')
     for (const p of fallback) {
@@ -384,12 +323,11 @@ function render(packages) {
 
 // ---------------------------------------------------------------- main
 
-// 只在被直接执行时跑主流程。单测要 import collectNpm，那时不能顺带去调
-// cargo / pnpm——那既慢又会让测试依赖机器上的依赖安装状态。
+// 只在被直接执行时跑主流程。单测要 import collectRust，那时不能顺带去调 cargo。
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 
 if (isMain) {
-const packages = [...rustPackages(), ...npmPackages()]
+const packages = rustPackages()
 const content = render(packages)
 
 if (checkOnly) {

@@ -237,10 +237,10 @@ Commit message 格式：
 
 本仓库是私有仓库，GitHub Actions 按分钟计费，`windows-latest` runner 按 **2 倍**计（README「发布」）。CI 时间就是钱，能在本地验证的不上 CI。
 
-- MUST：**发版只走 `pwsh -NoProfile -File scripts/release.ps1 -Version X.Y.Z -Publish`**。它先对发版提交跑一次预检，绿了才打 tag，tag 构建查到同一提交的成功预检就跳过测试，全程约 45 分钟。手工 commit 版本号、手工 `git tag` + `git push` 会让全量测试跑在 tag 构建里：2026-12-07 的 v0.10.7 就这样跑了约 100 分钟（约 200 计费分钟），正常约 45 分钟。
+- MUST：**发版只走 `pwsh -NoProfile -File scripts/release.ps1 -Version X.Y.Z -Publish`**。它先对发版提交跑一次预检，绿了才打 tag，tag 构建查到同一提交的成功预检就跳过测试。手工 commit 版本号、手工 `git tag` + `git push` 会让全量测试跑在 tag 构建里：2026-12-07 的 v0.10.7 就这样跑了约 100 分钟（约 200 计费分钟），当时正常约 45 分钟。改发 GPUI 版之后多了 `gpui/` 的检查和编译，耗时以第一次发版的实际结果为准。
 - MUST：agent 不得自己执行会额外触发或重跑 workflow 的命令：建 `v*` tag（`git tag v…`）、推 tag（`git push` 带 `--tags` / `--follow-tags` / `--mirror`，或 refspec 里有 `v…` / `refs/tags/`）、`gh workflow run`、`gh run rerun`、`gh release create`、`gh api` 打 `/dispatches` 或 `/rerun*`。`release.ps1` 内部发出的这些命令不受此限。
 - MUST：确实要绕开脚本（脚本本身坏了、要补跑某一步）时，说明原因，交给用户自己在输入框用 `!` 运行，不由 agent 执行。
-- MUST：CI 失败时先看日志、在本地复现并修复，**不要为「再试一次」re-run**；同一提交、同一 workflow 再跑一遍结论不会变（README「发布」）。例外只有 GitHub 侧的偶发网络 / API 错误（`Check preflight` 查预检、下载打包工具时的 5xx，打包那一步 workflow 已自带一次重试）：这时由**用户**在 Actions 页面点 re-run（README「发布」），agent 只负责指出是哪一种、为什么不是真失败。
+- MUST：CI 失败时先看日志、在本地复现并修复，**不要为「再试一次」re-run**；同一提交、同一 workflow 再跑一遍结论不会变（README「发布」）。例外只有 GitHub 侧的偶发网络 / API 错误（`Check preflight` 查预检、下载依赖时的 5xx）：这时由**用户**在 Actions 页面点 re-run（README「发布」），agent 只负责指出是哪一种、为什么不是真失败。
 - MUST：报告 CI 耗时时同时给出计费分钟数（Windows 按实际分钟 × 2）。
 - 强制方式：受版本控制的 `.claude/settings.json` 挂了 PreToolUse hook `scripts/ci-guard.mjs`，Claude Code 在 Bash / PowerShell 工具里执行上述命令会被直接拒绝；规则与用例见 `tests/vitest/ciGuard.test.ts`。其他 agent 没有这层 hook，按本节自觉执行。改动这份拦截清单时同步改本节。hook 用的是**会话启动目录**（`$CLAUDE_PROJECT_DIR`）里的脚本与配置：从主工作区启动、再 `EnterWorktree` 的会话跑的是主工作区那份，所以主工作区要保持在最新的 `master`；脚本缺失时 hook 报错但**不拦**（Claude Code 把非 0 退出当非阻断错误）。
 

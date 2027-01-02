@@ -803,12 +803,8 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title(&match self.tabs.active() {
-            Some(tab) => format!(
-                "{}（GPUI 预览） — {}",
-                startup::title(),
-                basename(&tab.path)
-            ),
-            None => format!("{}（GPUI 预览）", startup::title()),
+            Some(tab) => format!("{} — {}", startup::title(), basename(&tab.path)),
+            None => startup::title(),
         });
         let body = match self.view() {
             Some(view) => div()

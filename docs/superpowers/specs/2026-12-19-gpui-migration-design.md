@@ -14,7 +14,7 @@
 | `src/store/` | 10 个 store | 改成 GPUI 的 `Entity` 状态 |
 | `src/components/` | 40 个组件（前端合计约 2.55 万行） | 用 GPUI + gpui-component 重写 |
 | Tauri 插件 | log、dialog、global-shortcut、single-instance | 换成普通 crate（见第 4 节），**新增依赖需逐个确认** |
-| 打包 | Tauri 打 MSI | 自己打 MSI（见第 5 节） |
+| 打包 | Tauri 打 MSI | 只出绿色版 zip（2027-01-02 定，见第 5 节） |
 
 结论：真正要重写的是前端那 2.55 万行和 commands 胶水层，引擎不用动。
 
@@ -56,10 +56,10 @@
 
 ## 5. 兼容性约束（切换发布时必须满足）
 
-1. **MSI 原地升级**：新安装包必须沿用现有 MSI 的 UpgradeCode，否则用户机器上会装出两个 jkk。现在的 UpgradeCode 由 Tauri 按 `identifier` 生成，阶段 5 先从已发布的 MSI 里读出实际值（未核实，读出后写进计划）。
+1. **MSI 原地升级**：新安装包必须沿用现有 MSI 的 UpgradeCode，否则用户机器上会装出两个 jkk。现在的 UpgradeCode 由 Tauri 按 `identifier` 生成，阶段 5 先从已发布的 MSI 里读出实际值（未核实，读出后写进计划）。**2026-12-30 用户决定先不做 MSI**，只发绿色版；以后要做时 UpgradeCode 见 `plans/2026-12-30-gpui-desktop-decisions.md`。
 2. **配置文件位置不变**：现在用 `app_config_dir()` = `config_dir()/com.momadacoding.jkk`（`src-tauri/src/commands/custom.rs` 的注释）。GPUI 版用同一个目录、同样的文件名和格式。
 3. **会话与布局记忆**：`localStorage` 里的状态（布局、会话等）迁不过去，这部分要么接受重置，要么在旧版最后一个版本里先导出到配置目录。阶段 5 计划里定。
-4. **发版流程**：`release.yml` 和 `scripts/release.ps1` 里所有 Tauri 打包步骤都要改，改动前单独评估 CI 计费分钟（AGENTS.md §4.6）。
+4. **发版流程**：`release.yml` 和 `scripts/release.ps1` 里所有 Tauri 打包步骤都要改，改动前单独评估 CI 计费分钟（AGENTS.md §4.6）。已改，见 `plans/2027-01-02-gpui-release-decisions.md`。
 
 ## 6. 风险
 

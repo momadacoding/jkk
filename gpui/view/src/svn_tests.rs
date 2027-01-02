@@ -252,6 +252,9 @@ fn a_phase_of_another_flow_is_named_instead_of_left_blank() {
 #[test]
 fn a_stopped_delivery_says_whether_it_went_through() {
     let title = |phase| unfinished_banner(stopped(Flow::SyncOut, phase)).title;
+    // 只有旧版会收尾，要说清是哪一版
+    let b = unfinished_banner(stopped(Flow::SyncOut, Phase::PostCommit));
+    assert!(b.todo.contains("0.12.0"), "{}", b.todo);
     for phase in [Phase::Prepare, Phase::CheckedOut, Phase::SvnStaged] {
         assert!(title(phase).contains("还没提交"));
     }
