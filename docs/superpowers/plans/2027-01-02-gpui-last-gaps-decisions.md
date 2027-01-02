@@ -6,10 +6,10 @@
 
 | Task | 状态 | 产出 | 验证 |
 |---|---|---|---|
-| 1 跟进报告里的「我的 SVN 用户名」 | 待验收 | `app/src/svn_user.rs`、`sheet_dialog.rs`、`view/src/svn/sheet.rs` | 规则测试、窗口测试 |
-| 2 有目录被 `svn:externals` 钉在旧版本的常驻说明 | 待验收 | `app/src/driver_bar.rs`、`view/src/svn/baseline.rs` | 窗口测试（真的 external） |
-| 3 启动时清理删 worktree 留下的残留 | 待验收 | `app/src/shell.rs` | 引擎那边有测试；启动时调它这一步没有 |
-| 4 开发版头一次启动时从安装版带配置 | 待验收 | `app/src/dev_profile.rs` | 单元测试 |
+| 1 跟进报告里的「我的 SVN 用户名」 | 用户已验收 | `app/src/svn_user.rs`、`sheet_dialog.rs`、`view/src/svn/sheet.rs` | 规则测试、窗口测试 |
+| 2 有目录被 `svn:externals` 钉在旧版本的常驻说明 | 用户已验收 | `app/src/driver_bar.rs`、`view/src/svn/baseline.rs` | 窗口测试（真的 external） |
+| 3 启动时清理删 worktree 留下的残留 | 完成，界面上看不到 | `app/src/shell.rs` | 引擎那边有测试；启动时调它这一步没有 |
+| 4 开发版头一次启动时从安装版带配置 | 完成，界面上看不到 | `app/src/dev_profile.rs` | 单元测试 |
 
 规则照搬 Tauri 版的 `svnFollow.ts`、`svnInit.ts`、`session.rs`、`dev_profile.rs`。引擎没有改动。
 
