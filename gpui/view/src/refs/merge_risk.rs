@@ -5,7 +5,7 @@ use jkk_core::engine::merge_drivers::{DriverReport, DriverState};
 
 use crate::changes::confirm::Confirm;
 
-/// 横幅上的一条。
+/// 图上面那条横幅里的一条。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverNote {
     /// 收起时看到的一句

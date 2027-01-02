@@ -343,3 +343,80 @@ fn an_svn_conflict_outside_git_is_resolved_here(cx: &mut TestAppContext) {
     assert_eq!(left(cx), 0);
     assert_eq!(disk(&svn, "Art/note.txt"), "mine\n");
 }
+
+/// 认不出是谁时，跟进报告里能填上自己的 SVN 用户名。
+#[gpui_kit::test]
+fn the_follow_report_takes_my_svn_user_name(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("flow-user");
+    svn.work("mine\n", "mine");
+    let _config = Config::opened("flow-user", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    svn.mate_commits("theirs");
+    svn.update();
+    check(&view, cx);
+    let open = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |v, window, cx| {
+            let said = v.svn_state.said.last().cloned().unwrap();
+            v.show_said(&said, window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    };
+    let user = || {
+        let config = jkk_core::engine::svn_config::read_config(svn.wc.path());
+        config.unwrap().svn_user
+    };
+    open(cx);
+    // 焦点不在输入框里，随手一个回车只关框
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!dialog_open(cx));
+    assert_eq!(user(), None);
+
+    // 在输入框里，回车是保存
+    open(cx);
+    click("svn-user-name", cx);
+    cx.simulate_input("alice");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(user().as_deref(), Some("alice"));
+    assert!(dialog_open(cx));
+
+    // 走到「保存」上按回车也是
+    cx.simulate_input("2");
+    cx.simulate_keystrokes("tab enter");
+    cx.run_until_parked();
+    assert_eq!(user().as_deref(), Some("alice2"));
+    assert!(dialog_open(cx));
+}
+
+/// 被钉住的目录一直有提醒；真被拽回去了由侧栏的横幅说，两处不重复。
+#[gpui_kit::test]
+fn a_pinned_external_stays_mentioned(cx: &mut TestAppContext) {
+    let svn = SvnRepo::raw("flow-pinned");
+    svn.svn(&["propset", "-q", "svn:externals", "^/Code@1 lib", "Code"]);
+    svn.svn(&["commit", "-q", "-m", "pin"]);
+    svn.update();
+    svn.init();
+    let _config = Config::opened("flow-pinned", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    let notes = view.read_with(cx, |v, _| v.top_notes());
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].title.contains("Code/lib") && notes[0].detail.contains("r1"));
+
+    // 说的是真的：引擎不肯更新这种仓库
+    let refused = jkk_core::engine::svn_sync_check::preview_sync_in(svn.wc.path()).unwrap_err();
+    assert_eq!(refused.code, "sync_in_pinned_unsupported");
+
+    view.update(cx, |v, _| {
+        let status = v.svn_state.facts.status.as_mut().unwrap();
+        status.verdict = jkk_core::engine::svn_sync::SyncVerdict::PinnedReset {
+            external: "Code/lib".into(),
+            node_rev: 1,
+            baseline_rev: 2,
+        };
+    });
+    assert!(view.read_with(cx, |v, _| v.top_notes()).is_empty());
+}

@@ -11,6 +11,7 @@ use jkk_view::changes::merge_tool::{tools_for, Job};
 use jkk_view::svn::sheet::{Line, Pick, Sheet, Style};
 
 use crate::file_menu::FileAsk;
+use crate::svn_user::SvnUser;
 use crate::{external, theme, JkkWindow};
 
 type Run = Rc<dyn Fn(&mut JkkWindow, &mut Window, &mut Context<JkkWindow>)>;
@@ -85,7 +86,13 @@ pub fn open(
     let (this, opened) = (cx.weak_entity(), owner.opened);
     // 里面有要照着敲的命令和备份编号
     let copy = format!("{}\n{}", sheet.title, sheet.plain());
-    let Sheet { title, lines } = sheet;
+    let Sheet {
+        title,
+        lines,
+        ask_user,
+    } = sheet;
+    let user = ask_user.zip(owner.repo_path());
+    let user = user.map(|(ask, repo)| cx.new(|cx| SvnUser::new(repo, ask, window, cx)));
     let lines = Rc::new(lines);
     // 报告可能有几百行，只画看得见的
     let state = ListState::new(lines.len(), ListAlignment::Top, px(200.));
@@ -157,6 +164,14 @@ pub fn open(
             .title(title.clone())
             .overlay_closable(false)
             .child(body)
+            .children(user.clone())
+            .on_ok({
+                let user = user.clone();
+                move |_, window, cx| {
+                    let took = |u: &Entity<SvnUser>| u.update(cx, |u, cx| u.took_enter(window, cx));
+                    !user.as_ref().is_some_and(took)
+                }
+            })
             .footer(
                 DialogFooter::new()
                     .children(

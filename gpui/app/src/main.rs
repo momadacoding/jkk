@@ -23,6 +23,7 @@ mod delete_branch;
 mod delete_worktree;
 mod desktop;
 mod detail;
+mod dev_profile;
 mod diff_pane;
 mod driver_bar;
 mod extend_dialog;
@@ -60,6 +61,7 @@ mod startup;
 mod svn_flow;
 mod svn_history;
 mod svn_state;
+mod svn_user;
 #[cfg(test)]
 mod test_repo;
 mod text;
@@ -1455,6 +1457,7 @@ fn main() {
         std::process::exit(code);
     }
     let args = startup::parse(&args);
+    let seeded = prefs_file::seed_dev();
     let (sender, events) = desktop::channel();
     listen_for_later_starts(&args, &sender);
     let logs = prefs_file::logs();
@@ -1468,6 +1471,11 @@ fn main() {
         }
     }
     log::info!("{} 启动", startup::title());
+    match seeded {
+        Ok(0) => {}
+        Ok(n) => log::info!("从安装版带过来 {n} 份配置"),
+        Err(e) => log::warn!("没能从安装版带过来配置：{e}"),
+    }
     let repo = args.repo;
     application().with_assets(icons::AppAssets).run(move |cx| {
         gpui_kit::init(cx);

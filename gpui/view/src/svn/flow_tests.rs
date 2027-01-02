@@ -428,3 +428,14 @@ fn taking_one_side_of_an_svn_conflict_is_asked_about() {
     assert!(sheet.plain().contains("TortoiseSVN"));
     assert!(sheet.lines.iter().all(|l| l.picks.is_empty()));
 }
+
+#[test]
+fn my_svn_user_is_asked_when_unknown_or_when_a_stage_is_in_doubt() {
+    let ask = |r: &FollowReport| report(r, false).sheet.unwrap().ask_user.unwrap();
+    let plain = ask(&verified());
+    assert!(plain.needed(None) && !plain.needed(Some("alice")));
+
+    let mut doubt = verified();
+    doubt.stage.uncertain = vec!["Code/A.cs".into()];
+    assert!(ask(&doubt).needed(Some("alice")));
+}

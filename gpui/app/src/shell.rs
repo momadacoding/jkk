@@ -12,6 +12,7 @@ use gpui_kit::*;
 use jiff::tz::TimeZone;
 use jkk_core::engine::path::normalize;
 use jkk_core::engine::session::RecentRepo;
+use jkk_core::engine::worktree_ops::prune_trash_background;
 use jkk_view::changes::commit::Draft;
 use jkk_view::remote::auto_fetch::tab_tooltip;
 use jkk_view::shell::palette::{app_entries, basename, repo_entries, touch, Act};
@@ -119,9 +120,14 @@ impl Shell {
 
     /// `asked`：启动时点名要开的，还原完再打开，排在最后并显示它。
     fn restore(&mut self, asked: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let work = cx
-            .background_executor()
-            .spawn(async { session_file::load() });
+        let work = cx.background_executor().spawn(async {
+            let view = session_file::load();
+            // 删 worktree 之后的清理在后台跑，上次退出时可能没跑完
+            if !cfg!(test) {
+                prune_trash_background(view.recent.iter().map(|r| r.path.clone()).collect());
+            }
+            view
+        });
         cx.spawn_in(window, async move |this, cx| {
             let view = work.await;
             let _ = this.update_in(cx, |this, window, cx| {

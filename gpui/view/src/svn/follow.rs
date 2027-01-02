@@ -10,7 +10,7 @@ use jkk_core::engine::svn_follow::{
 use jkk_core::engine::svn_follow_index::StageDecision;
 use jkk_core::engine::svn_leak::{Leak, LeakVerdict};
 
-use super::sheet::{listed, short, Pick, Said, Sheet, Style};
+use super::sheet::{listed, short, AskUser, Pick, Said, Sheet, Style};
 use super::update::MANUAL_WARNING;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -451,6 +451,11 @@ pub fn report(r: &FollowReport, auto: bool) -> Said {
             Evidence::Heuristic => "判定依据：作者和离开窗口时的快照",
         },
     );
+    sheet.ask_user = Some(if r.stage.uncertain.is_empty() {
+        AskUser::IfUnknown
+    } else {
+        AskUser::Always
+    });
     Said {
         attention: todo > 0,
         title,

@@ -182,17 +182,22 @@ fn pinned(pinned: &[PinnedExternal]) -> Option<Note> {
     if pinned.is_empty() {
         return None;
     }
+    Some(Note {
+        tone: Tone::Warn,
+        title: format!("选中的目录里有 {} 个钉死版本的 external", pinned.len()),
+        detail: pinned_risk(pinned),
+    })
+}
+
+/// 哪些目录、钉在哪、有什么要当心的。
+pub(super) fn pinned_risk(pinned: &[PinnedExternal]) -> String {
     let mut lines: Vec<String> = pinned
         .iter()
         .map(|p| format!("{} → r{}", p.local_path, p.pinned_rev))
         .collect();
     lines.push(String::new());
-    lines.push("在 jkk 里更新会分别处理它们，不受影响。用 TortoiseSVN 或命令行在根目录递归 update，会把这些目录退回钉住的 revision，看起来却是干净的。那时 jkk 会提醒，再更新一次就能拉回来。".into());
-    Some(Note {
-        tone: Tone::Warn,
-        title: format!("选中的目录里有 {} 个钉死版本的 external", pinned.len()),
-        detail: lines.join("\n"),
-    })
+    lines.push("jkk 还不能更新这种仓库，请用 TortoiseSVN 更新，jkk 会接着跟进。在根目录更新时，SVN 会把上面这些目录退回钉住的 revision；要它们的新内容，再对那个目录单独更新一次。".into());
+    lines.join("\n")
 }
 
 fn timings(timings: &[PhaseTiming]) -> Option<Note> {
