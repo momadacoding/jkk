@@ -106,7 +106,7 @@ impl JkkWindow {
             },
         );
         let work = cx.background_executor().spawn(async move {
-            launcher::spawn_detached(&plan.program, &plan.args, plan.cwd.as_deref())
+            launcher::run_command(&plan.program, &plan.args, plan.cwd.as_deref())
         });
         cx.spawn(async move |this, cx| {
             let Err(e) = work.await else { return };
