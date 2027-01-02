@@ -1,7 +1,7 @@
 //! 在图上搜提交：命中的标亮、能跳过去，不拿掉别的行（拿掉就断了父子关系，线没法画）。
 //! 移植自 `src/engine/commitSearch.ts`（测试对应 `tests/vitest/commitSearch.test.ts`）。
 //!
-//! 只搜读进图里的提交，说明也只有标题。SVN revision 改过哪些文件还搜不到（PR 5 接）。
+//! 只搜读进图里的提交，说明也只有标题。
 
 use std::collections::HashMap;
 
@@ -33,12 +33,13 @@ pub fn terms(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// `paths`：提交 → 它改过的文件。收进 SVN 节点的本地提交不在图上，搜到它们就是搜到那个节点。
+/// `paths`：提交 → 它改过的文件；`rev_paths`：SVN revision → 它改过的文件。收进 SVN 节点的本地提交不在图上，搜到它们就是搜到那个节点。
 pub fn index(
     commits: &[CommitNode],
     refs: &[RefPointer],
     svn: &HashMap<String, SvnNode>,
     paths: &HashMap<String, Vec<String>>,
+    rev_paths: &HashMap<u64, Vec<String>>,
 ) -> Vec<Entry> {
     let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
     for r in refs {
@@ -63,7 +64,10 @@ pub fn index(
         }
         let own = node.is_none().then_some(c);
         let commits = || own.into_iter().chain(folded);
-        let files = commits().filter_map(|c| paths.get(&c.id)).flatten();
+        let files = commits().filter_map(|c| paths.get(&c.id));
+        let files = files
+            .chain(node.and_then(|n| rev_paths.get(&n.rev)))
+            .flatten();
         let files: Vec<&str> = files.map(String::as_str).collect();
         Entry {
             text: parts.join("\n").to_lowercase(),
@@ -73,6 +77,28 @@ pub fn index(
         }
     };
     commits.iter().map(entry).collect()
+}
+
+/// 读 SVN 改动文件失败时的一句话。svn 的原文好几行、带完整地址，一行里放不下。
+pub fn path_problem(message: &str) -> String {
+    // 账号被拒时 svn 也会先报一行「连不上」，所以先认它
+    const FORBIDDEN: [&str; 4] = ["E170001", "E215004", "E175013", "E220001"];
+    const OFFLINE: [&str; 8] = [
+        "E170013", "E175002", "E670002", "E731001", "E731004", "E120108", "E120171", "E170000",
+    ];
+    let has = |codes: &[&str]| codes.iter().any(|c| message.contains(c));
+    if has(&FORBIDDEN) {
+        return "SVN 账号没登录成功，或没有读权限".to_string();
+    }
+    if has(&OFFLINE) {
+        return "连不上 SVN 服务器".to_string();
+    }
+    let mut lines = message.lines().map(str::trim);
+    let first = lines.find(|l| !l.is_empty()).unwrap_or(message);
+    match first.char_indices().nth(80) {
+        Some((at, _)) => format!("{}…", &first[..at]),
+        None => first.to_string(),
+    }
 }
 
 /// 每个词都命中的行，按先后。
@@ -138,6 +164,7 @@ mod tests {
                 &refs,
                 &HashMap::new(),
                 &paths,
+                &HashMap::new(),
             ),
             &terms(query),
         )
@@ -159,7 +186,8 @@ mod tests {
             message: "合并".into(),
             ..commit("svn:1234", 1)
         };
-        let index = index(&[row], &[], &svn, &paths);
+        let files = HashMap::from([(1234, vec!["Code/图 1.prefab".to_string()])]);
+        let index = index(&[row], &[], &svn, &paths, &files);
         for (query, hit) in [
             ("1234", true),
             ("R1234", true),
@@ -168,6 +196,8 @@ mod tests {
             ("修登录", true),
             ("aaaa", true),
             ("login.ts", true),
+            // 不归 git 管的文件也搜得到
+            ("code\\图", true),
         ] {
             assert_eq!(!matches(&index, &terms(query)).is_empty(), hit, "{query}");
         }
@@ -189,6 +219,16 @@ mod tests {
         ] {
             assert_eq!(found(query), want, "{query}");
         }
+    }
+
+    #[test]
+    fn a_failure_to_read_files_is_one_short_line() {
+        let offline = "svn: E170013: Unable to connect\nsvn: E731001: No such host";
+        assert_eq!(path_problem(offline), "连不上 SVN 服务器");
+        let refused = "svn: E170013: Unable to connect\nsvn: E170001: Authorization failed";
+        assert!(path_problem(refused).starts_with("SVN 账号"));
+        assert_eq!(path_problem("\n  别的\n更多"), "别的");
+        assert_eq!(path_problem(&"长".repeat(200)).chars().count(), 81);
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod auto;
 pub mod baseline;
 pub mod conflicts;
 pub mod extensions;
+pub mod file_log;
 #[cfg(test)]
 mod flow_tests;
 pub mod follow;

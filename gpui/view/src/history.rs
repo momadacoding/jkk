@@ -1,14 +1,12 @@
 //! 文件历史与 Blame 的纯逻辑。移植自 `src/engine/fileHistory.ts`（测试对应 `tests/vitest/fileHistory.test.ts`）。
 //!
-//! SVN 的部分没有移植：基线下面逐条的 SVN 提交、Blame 里的 SVN 出处，都等阶段 4。
-
-use std::collections::{HashMap, HashSet};
+//! 基线下面逐条的 SVN 提交、Blame 里的 SVN 出处在 `crate::svn::file_log`。
 
 use crate::graph::svn::SvnNode;
 
 use jkk_core::engine::conflicts::ConflictInfo;
 use jkk_core::engine::diff::StatusData;
-use jkk_core::engine::file_history::{BlameCommit, BlameLine, DeliveredState, FileHistoryEntry};
+use jkk_core::engine::file_history::{BlameCommit, DeliveredState, FileHistoryEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -168,37 +166,25 @@ pub fn previous(info: Option<&BlameCommit>) -> Option<BlameRev> {
     })
 }
 
-/// 每一行是不是一段的开头：同一个提交连着的行是一段，只在第一行写是谁改的。
-pub fn block_starts(lines: &[BlameLine]) -> Vec<bool> {
+/// 每一行是不是一段的开头：同一个来历连着的行是一段，只在第一行写是谁改的。
+pub fn block_starts<K: PartialEq + Copy>(origins: impl Iterator<Item = K>) -> Vec<bool> {
     let mut last = None;
-    lines
-        .iter()
-        .map(|line| last.replace(&line.commit) != Some(&line.commit))
-        .collect()
+    origins.map(|o| last.replace(o) != Some(o)).collect()
 }
 
-/// 每个提交有多新，0 最旧，1 最新，左边的色条按它深浅。
+/// 每一行有多新，0 最旧，1 最新，左边的色条按它深浅。`times` 里没有时间的是还没提交的行。
 ///
 /// 按先后排名，不按时间长短：十年的仓库按时间算，近两年的全挤成一个颜色。没提交的算最新。
-pub fn heat(commits: &HashMap<String, BlameCommit>) -> HashMap<String, f32> {
-    let done = || commits.iter().filter(|(id, _)| !is_uncommitted(id));
-    let mut times: Vec<i64> = done()
-        .map(|(_, c)| c.time)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    times.sort_unstable();
-    let ranks = times.len() + usize::from(done().count() < commits.len());
-    commits
-        .iter()
-        .map(|(id, c)| {
-            let rank = match times.binary_search(&c.time) {
-                Ok(rank) if !is_uncommitted(id) && ranks > 1 => rank as f32 / (ranks - 1) as f32,
-                _ => 1.,
-            };
-            (id.clone(), rank)
-        })
-        .collect()
+pub fn heat(times: &[Option<i64>]) -> Vec<f32> {
+    let mut order: Vec<i64> = times.iter().copied().flatten().collect();
+    order.sort_unstable();
+    order.dedup();
+    let ranks = order.len() + usize::from(times.contains(&None));
+    let rank = |time: &Option<i64>| match time.map(|t| order.binary_search(&t)) {
+        Some(Ok(rank)) if ranks > 1 => rank as f32 / (ranks - 1) as f32,
+        _ => 1.,
+    };
+    times.iter().map(rank).collect()
 }
 
 /// 现在 Blame 的是哪一版。
@@ -354,33 +340,19 @@ mod tests {
 
     #[test]
     fn neighbouring_lines_of_one_commit_are_one_block() {
-        let line = |commit: &str| BlameLine {
-            commit: commit.into(),
-            orig_line: 1,
-            final_line: 1,
-            orig_path: "a".into(),
-            content: String::new(),
-        };
-        let lines = [line(A), line(A), line(B), line(A)];
-        assert_eq!(block_starts(&lines), [true, false, true, true]);
+        let lines = [A, A, B, A];
+        let starts = block_starts(lines.into_iter());
+        assert_eq!(starts, [true, false, true, true]);
     }
 
     #[test]
     fn heat_goes_by_order_not_by_distance() {
-        let c = "cccccccccccccccccccccccccccccccccccccccc";
-        let of = |list: &[(&str, i64)]| {
-            heat(
-                &list
-                    .iter()
-                    .map(|(id, t)| (id.to_string(), commit(*t)))
-                    .collect(),
-            )
-        };
-        let h = of(&[(A, 1), (B, 1_000_000), (c, 1_000_001)]);
-        assert_eq!((h[A], h[B], h[c]), (0., 0.5, 1.));
-        let h = of(&[(A, 5), (NONE, 0)]);
-        assert_eq!((h[A], h[NONE]), (0., 1.));
-        assert_eq!(of(&[(A, 5)])[A], 1.);
+        let times = [Some(1), Some(1_000_001), Some(1_000_000), Some(1)];
+        assert_eq!(heat(&times), [0., 1., 0.5, 0.]);
+        // 没提交的算最新
+        assert_eq!(heat(&[Some(5), None]), [0., 1.]);
+        assert_eq!(heat(&[Some(5)]), [1.]);
+        assert!(heat(&[]).is_empty());
     }
 
     #[test]

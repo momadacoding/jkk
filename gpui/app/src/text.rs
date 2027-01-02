@@ -54,10 +54,27 @@ pub fn svn_date_text(c: &CommitNode, svn: &SvnNode, tz: &TimeZone) -> String {
     }
 }
 
+/// SVN 给的 ISO8601 时间 → 本地时间文字，认不出来的原样显示。
+pub fn svn_time_text(date: &str, tz: &TimeZone) -> String {
+    match date.parse::<Timestamp>() {
+        Ok(ts) => time_text(ts.as_second(), tz),
+        Err(_) if date.is_empty() => "时间未知".to_string(),
+        Err(_) => date.to_string(),
+    }
+}
+
+pub fn svn_author(author: &str) -> String {
+    if author.is_empty() {
+        "SVN 未返回".to_string()
+    } else {
+        author.to_string()
+    }
+}
+
 /// SVN 没返回作者时写明，留一块空白会让人以为是匿名提交。
 pub fn author_text(c: &CommitNode) -> String {
-    if c.author.is_empty() && c.id.starts_with("svn:") {
-        "SVN 未返回".to_string()
+    if c.id.starts_with("svn:") {
+        svn_author(&c.author)
     } else {
         c.author.clone()
     }
@@ -102,6 +119,14 @@ mod tests {
         // 2026-01-05 08:03:07 UTC
         let c = commit(0, Some(1_767_600_187));
         assert_eq!(commit_date_text(&c, &TimeZone::UTC), "2026/1/5 08:03:07");
+    }
+
+    #[test]
+    fn svn_times_are_shown_like_git_ones() {
+        let show = |date| svn_time_text(date, &TimeZone::UTC);
+        assert_eq!(show("2026-01-05T08:03:07.123456Z"), "2026/1/5 08:03:07");
+        assert_eq!(show("gibberish"), "gibberish");
+        assert_eq!(show(""), "时间未知");
     }
 
     #[test]

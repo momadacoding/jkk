@@ -460,6 +460,7 @@ impl JkkWindow {
         self.auto_fetch = None;
         self._auto_fetch = None;
         self.svn = svn_history::SvnHistory::default();
+        self.search.forget_repo();
         self.svn_state = svn_state::SvnState::default();
         self.drivers = driver_bar::Drivers::default();
         self.opened += 1;

@@ -9,16 +9,27 @@ use super::GraphCommit;
 /// 停在最上面时留在最上面，好看到新来的提交。顶上那个提交没了（amend、删分支）就按它下面
 /// 最近的、还在的那个算；一个都不在时保持原值，由列表自己收到合法范围里。
 pub fn kept_scroll<C: GraphCommit>(old: &[C], new: &[C], scroll_top: f32, row_height: f32) -> f32 {
+    let ids = |list: &[C]| -> Vec<String> { list.iter().map(|c| c.id().to_string()).collect() };
+    kept_scroll_of(&ids(old), &ids(new), scroll_top, row_height)
+}
+
+/// 同 [`kept_scroll`]，给别的列表用：每行给一个认得出它的键。
+pub fn kept_scroll_of<K: Eq + std::hash::Hash>(
+    old: &[K],
+    new: &[K],
+    scroll_top: f32,
+    row_height: f32,
+) -> f32 {
     if scroll_top <= 0. {
         return 0.;
     }
     let top = (scroll_top / row_height) as usize;
-    let rows: std::collections::HashMap<&str, usize> =
-        new.iter().enumerate().map(|(ix, c)| (c.id(), ix)).collect();
+    let rows: std::collections::HashMap<&K, usize> =
+        new.iter().enumerate().map(|(ix, k)| (k, ix)).collect();
     old.iter()
         .enumerate()
         .skip(top)
-        .find_map(|(ix, c)| rows.get(c.id()).map(|&now| (ix, now)))
+        .find_map(|(ix, k)| rows.get(k).map(|&now| (ix, now)))
         .map_or(scroll_top, |(before, now)| {
             (scroll_top + (now as f32 - before as f32) * row_height).max(0.)
         })
