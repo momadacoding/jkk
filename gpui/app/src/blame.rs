@@ -125,8 +125,10 @@ pub struct BlamePane {
     /// 上一次查 SVN 出处查了哪些、查到什么
     looked_up: Option<(Vec<OverlayTarget>, Vec<OverlayResult>)>,
     task: Option<Task<()>>,
-    /// 正在查 SVN 出处
-    svn_task: Option<Task<()>>,
+    /// 正在查哪些的 SVN 出处
+    svn_task: Option<(Vec<OverlayTarget>, Task<()>)>,
+    #[cfg(test)]
+    pub lookups: usize,
 }
 
 impl EventEmitter<BlameEvent> for BlamePane {}
@@ -147,6 +149,8 @@ impl BlamePane {
             looked_up: None,
             task: None,
             svn_task: None,
+            #[cfg(test)]
+            lookups: 0,
         }
     }
 
@@ -225,13 +229,14 @@ impl BlamePane {
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                // 上一次的出处按上一次的行算，不能接着查完写到新的上面
-                this.svn_task = None;
                 match result {
                     Ok((data, shown, columns)) => {
                         this.took(Rc::new(data), Rc::new(shown), columns, cx);
                     }
-                    Err(e) => this.read = Read::Failed(e),
+                    Err(e) => {
+                        this.read = Read::Failed(e);
+                        this.svn_task = None;
+                    }
                 }
                 cx.notify();
             });
@@ -256,18 +261,26 @@ impl BlamePane {
         let done = targets.is_empty() || svn.as_ref().is_some_and(|svn| svn.failure.is_none());
         let svn = svn.filter(|_| !targets.is_empty());
         self.read = Read::Ready(Rc::new(Blamed::new(data, svn, shown, columns)));
-        if !done {
+        if done {
+            self.svn_task = None;
+        } else if self.svn_task.as_ref().is_none_or(|(t, _)| *t != targets) {
+            // 问的一样就等着，查回来会套到最新的行上：丢掉任务并不会停下已经在跑的 svn
             self.look_up(targets, cx);
         }
     }
 
     /// 基线带进来的行，去 SVN 查真正的提交和作者。长历史的文件要几十秒，先按基线显示着。
     fn look_up(&mut self, targets: Vec<OverlayTarget>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.lookups += 1;
+        }
         let (repo, asked) = (self.repo.clone(), targets.clone());
+        let asking = targets.clone();
         let work = cx
             .background_executor()
             .spawn(async move { svn_blame_overlay(&repo, &asked) });
-        self.svn_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let found = work.await.unwrap_or_else(|e| {
                 let error = SvnFetchError::from(e);
                 let failed = |_: &OverlayTarget| OverlayResult::Failed {
@@ -286,7 +299,8 @@ impl BlamePane {
                 this.looked_up = Some((targets, found));
                 cx.notify();
             });
-        }));
+        });
+        self.svn_task = Some((asking, task));
     }
 
     /// SVN 出处没查全时说明白。

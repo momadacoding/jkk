@@ -41,6 +41,8 @@ pub struct SvnLog {
     hidden: Vec<u64>,
     /// 与 `groups` 一一对应，从新到旧
     loaded: Vec<Vec<SvnRevEntry>>,
+    /// 与 `groups` 一一对应：从上一份接过来时已经查完的，不用再查
+    done: Vec<bool>,
     /// 下一页从哪查，None 是全部查完
     cursor: Option<Cursor>,
     pub error: Option<SvnFetchError>,
@@ -75,6 +77,7 @@ impl SvnLog {
         log.hidden.sort_unstable();
         log.hidden.dedup();
         log.loaded = vec![Vec::new(); log.groups.len()];
+        log.done = vec![false; log.groups.len()];
         // 一开始就带上起点：空的游标是「全部查完」，还没查就会写成一条都没有
         log.cursor = start_cursor(&log.groups);
         log
@@ -83,6 +86,52 @@ impl SvnLog {
     /// 问的是不是同一批东西。revision 的内容不会变，是的话已经加载的可以接着用。
     pub fn same_question(&self, other: &SvnLog) -> bool {
         self.groups == other.groups && self.hidden == other.hidden
+    }
+
+    /// 一组含哪些 revision，由它自己和更早那条基线的位置定。
+    fn span(&self, g: usize) -> Option<(&GroupSpec, u64)> {
+        let low = self.groups.get(g + 1).map_or(0, |older| older.file_rev);
+        Some((self.groups.get(g)?, low))
+    }
+
+    /// 来了新基线、或者又交付了一个：没变的那几组把已经加载的接过来，不从头查。
+    pub fn carry(&mut self, old: &SvnLog) {
+        for g in 0..self.groups.len() {
+            let same = |was: &usize| old.span(*was) == self.span(g);
+            let Some(was) = (0..old.groups.len()).find(same) else {
+                continue;
+            };
+            let shown = |e: &&SvnRevEntry| self.hidden.binary_search(&e.rev).is_err();
+            let list = old.loaded[was].iter().filter(shown).cloned().collect();
+            self.loaded[g] = list;
+            self.done[g] = old.complete(was);
+        }
+        self.skip_known();
+    }
+
+    /// 游标越过已经有的。
+    fn skip_known(&mut self) {
+        while let Some(at) = &mut self.cursor {
+            if self.done.get(at.group) != Some(&true) {
+                let last = self.loaded.get(at.group).and_then(|list| list.last());
+                if let Some(last) = last {
+                    at.next_top = at.next_top.min(last.rev.saturating_sub(1));
+                }
+                return;
+            }
+            let group = at.group + 1;
+            self.cursor = self.groups.get(group).map(|g| Cursor {
+                group,
+                peg_path: g.path.clone(),
+                peg_rev: g.file_rev,
+                next_top: g.file_rev,
+            });
+        }
+    }
+
+    /// 一组一组从新到旧查，查到哪一组，前面的就都查完了。
+    fn complete(&self, g: usize) -> bool {
+        self.done[g] || self.cursor.as_ref().is_none_or(|c| c.group > g)
     }
 
     /// 开始查下一页。正在查、或者没有要查的时候是 None。
@@ -116,6 +165,7 @@ impl SvnLog {
         }
         self.cursor = page.cursor;
         self.error = page.error;
+        self.skip_known();
     }
 
     fn group_of(&self, id: &str) -> Option<usize> {
@@ -184,9 +234,7 @@ impl SvnLog {
     pub fn status(&self, id: &str) -> Option<String> {
         let g = self.group_of(id)?;
         let n = self.loaded[g].len();
-        // 一组一组从新到旧查，查到哪一组，前面的就都查完了
-        let complete = self.cursor.as_ref().is_none_or(|c| c.group > g);
-        Some(match (complete, n) {
+        Some(match (self.complete(g), n) {
             // 都由「已交付」的本地提交代表了，或者这个文件不归 SVN 管
             (true, 0) => return None,
             (true, n) => format!("{n} 次 SVN 提交"),

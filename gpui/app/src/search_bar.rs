@@ -39,6 +39,8 @@ pub struct Search {
     /// SVN 那边没读全的原因。有它就不再联网，重新开始搜才再试
     svn_problem: Option<String>,
     reading: Option<Task<()>>,
+    /// 问 revision 改了哪些文件。与上面分开：服务器没响应时，本地的提交照样能按文件搜
+    asking: Option<Task<()>>,
 }
 
 impl Search {
@@ -69,6 +71,7 @@ impl Search {
             problem: None,
             svn_problem: None,
             reading: None,
+            asking: None,
         }
     }
 
@@ -77,6 +80,7 @@ impl Search {
         self.rev_paths.clear();
         self.start_over();
         self.reading = None;
+        self.asking = None;
         self.fetching = 0;
     }
 
@@ -152,7 +156,7 @@ impl JkkWindow {
     fn search_changed(&mut self, cx: &mut Context<Self>) {
         let again = !self.search.active();
         self.search.terms = search::terms(&self.search.input.read(cx).value());
-        if again && self.search.reading.is_none() {
+        if again && self.search.asking.is_none() {
             self.search.start_over();
         }
         self.refresh_search();
@@ -216,6 +220,7 @@ impl JkkWindow {
 
     /// 一批一批读提交改过的文件，读到多少先搜多少。本机没有的 revision 去问服务器。
     pub fn read_paths(&mut self, cx: &mut Context<Self>) {
+        self.ask_rev_paths(cx);
         if self.search.reading.is_some() || !self.search.active() {
             return;
         }
@@ -232,7 +237,7 @@ impl JkkWindow {
             .filter(|id| !self.search.paths.contains_key(*id))
             .map(str::to_string)
             .collect();
-        if missing.is_empty() && self.unknown_revs().is_empty() {
+        if missing.is_empty() {
             return;
         }
         self.search.problem = None;
@@ -274,10 +279,8 @@ impl JkkWindow {
                     break;
                 }
             }
-            Self::read_rev_paths(&this, &repo, cx).await;
             let _ = this.update(cx, |this, cx| {
                 this.search.reading = None;
-                this.search.fetching = 0;
                 // 读的时候图上又多了行
                 if this.search.problem.is_none() {
                     this.read_paths(cx);
@@ -285,6 +288,37 @@ impl JkkWindow {
                 cx.notify();
             });
         }));
+    }
+
+    fn ask_rev_paths(&mut self, cx: &mut Context<Self>) {
+        if self.search.asking.is_some() || !self.search.active() || self.unknown_revs().is_empty() {
+            return;
+        }
+        let Some(repo) = self.repo_path() else { return };
+        self.search.asking = Some(cx.spawn(async move |this, cx| {
+            Self::read_rev_paths(&this, &repo, cx).await;
+            let _ = this.update(cx, |this, cx| {
+                this.search.asking = None;
+                this.search.fetching = 0;
+                // 读的时候图上又多了行
+                this.ask_rev_paths(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    #[cfg(test)]
+    pub fn row_of(&self, id: &str) -> usize {
+        let Load::Loaded(model) = &self.load else {
+            panic!("没有图");
+        };
+        model.commits.iter().position(|c| c.id == id).unwrap()
+    }
+
+    /// 服务器一直不回话，给测试用。
+    #[cfg(test)]
+    pub fn hang_server(&mut self, cx: &mut Context<Self>) {
+        self.search.asking = Some(cx.spawn(async |_, _| std::future::pending().await));
     }
 
     async fn read_rev_paths(this: &WeakEntity<Self>, repo: &str, cx: &mut AsyncApp) {
@@ -364,7 +398,7 @@ impl JkkWindow {
             let at = self.selected_row();
             let at = at.and_then(|row| s.hits.iter().position(|h| *h == row));
             match (s.hits.len(), at) {
-                (0, _) if s.reading.is_some() => "正在找…".to_string(),
+                (0, _) if s.reading.is_some() || s.asking.is_some() => "正在找…".to_string(),
                 (0, _) => "没有找到".to_string(),
                 (n, Some(at)) => format!("{} / {n}", at + 1),
                 (n, None) => format!("{n} 条"),

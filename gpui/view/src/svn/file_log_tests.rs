@@ -177,6 +177,39 @@ fn a_new_local_commit_does_not_throw_away_what_is_loaded() {
 }
 
 #[test]
+fn a_new_baseline_keeps_what_is_loaded_under_the_others() {
+    let mut list = entries();
+    let mut old = SvnLog::new(&list);
+    old.begin();
+    old.took(Ok(page(&[("3", &[30, 25]), ("5", &[10, 7])], cursor(1, 6))));
+    // 来了 r40，r25 又由本地提交代表了
+    list.insert(0, entry("8", base(40, None)));
+    list.insert(0, entry("9", local(DeliveredState::Delivered { rev: 25 })));
+    let mut log = SvnLog::new(&list);
+    log.carry(&old);
+    assert!(log.find(&oid("3"), 30).is_some());
+    assert!(log.find(&oid("3"), 25).is_none());
+    assert!(log.find(&oid("5"), 7).is_some());
+    assert_eq!(log.status(&oid("3")).as_deref(), Some("1 次 SVN 提交"));
+    // 先查新的那组，查完直接接着最老那组没查的往下
+    let ask = log.begin().unwrap().cursor.unwrap();
+    assert_eq!((ask.group, ask.next_top), (0, 40));
+    log.took(Ok(page(&[("8", &[40])], cursor(1, 30))));
+    let ask = log.begin().unwrap().cursor.unwrap();
+    assert_eq!((ask.group, ask.next_top), (2, 6));
+    log.took(Ok(page(&[("5", &[2])], None)));
+    assert_eq!(log.status(&oid("5")).as_deref(), Some("3 次 SVN 提交"));
+
+    // 两条基线之间插进一条：范围变了的那组要重查
+    let mut list = entries();
+    list.insert(4, entry("7", base(20, None)));
+    let mut log = SvnLog::new(&list);
+    log.carry(&old);
+    assert_eq!(log.find(&oid("3"), 30), None);
+    assert!(log.find(&oid("5"), 7).is_some());
+}
+
+#[test]
 fn a_revision_clicked_in_blame_goes_to_the_closest_thing_listed() {
     let list = entries();
     let mut log = SvnLog::new(&list);

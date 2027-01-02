@@ -146,6 +146,26 @@ fn blame_names_the_real_revision_of_baseline_lines(cx: &mut TestAppContext) {
     });
 }
 
+/// `svn blame` 可能要几十秒，这期间每存一次都不能再起一个。
+#[gpui_kit::test]
+fn saving_while_svn_blame_runs_does_not_start_another(cx: &mut TestAppContext) {
+    let svn = old_file("file-blame-busy");
+    let _config = Config::opened("file-blame-busy", &[&svn.wc]);
+    let (_, history, cx) = open(Tab::History, cx);
+    let pane = history.read_with(cx, |h, _| h.blame_pane());
+    pane.update(cx, |p, cx| p.show(cx));
+    // 走到正在查、还没查完的那一刻
+    while pane.read_with(cx, |p, _| p.notes().is_empty()) {
+        assert!(cx.executor().tick());
+    }
+    let pending = "0".repeat(40);
+    svn.wc.write("Code/A.cs", b"new\na1\nsecond\nthird\n");
+    history.update(cx, |h, cx| h.changed(false, cx));
+    cx.run_until_parked();
+    assert_eq!(who(&history, cx), [&pending, "r1", "r2", "r3"]);
+    assert_eq!(pane.read_with(cx, |p, _| p.lookups), 1);
+}
+
 #[gpui_kit::test]
 fn blame_without_the_server_keeps_the_baseline_and_says_why(cx: &mut TestAppContext) {
     let svn = old_file("file-blame-offline");
@@ -205,4 +225,17 @@ fn searching_without_the_server_says_what_is_missing(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     let selected = view.read_with(cx, |v, _| v.selected.clone());
     assert_eq!(selected.as_deref(), Some("svn:2"));
+}
+
+#[gpui_kit::test]
+fn a_silent_server_does_not_stop_the_search_in_local_commits(cx: &mut TestAppContext) {
+    let svn = SvnRepo::new("rev-search-hang");
+    let mine = svn.work("a2\n", "mine");
+    svn.mate_writes("Code/Art/图 1.prefab", "one");
+    let _config = Config::opened("rev-search-hang", &[&svn.wc]);
+    let (shell, cx) = window(cx);
+    let view = current(&shell, cx);
+    view.update(cx, |v, cx| v.hang_server(cx));
+    search("a.cs", cx);
+    assert!(!view.read_with(cx, |v, _| v.search.misses(v.row_of(&mine))));
 }

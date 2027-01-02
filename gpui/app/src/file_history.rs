@@ -160,8 +160,9 @@ impl FileHistory {
                     Ok(log) => Read::Ready(Rc::new(log)),
                     Err(e) => Read::Failed(e.message),
                 };
-                let svn = SvnLog::new(this.entries());
+                let mut svn = SvnLog::new(this.entries());
                 if !this.svn.same_question(&svn) {
+                    svn.carry(&this.svn);
                     this.svn = svn;
                     this.svn_task = None;
                     this.load_svn(cx);
@@ -246,11 +247,15 @@ impl FileHistory {
 
     /// 从列表里现找，不另存：重读之后原来选中的那条可能不在了。
     fn current(&self) -> Option<Pick> {
-        let there = |pick: &&Pick| match pick {
-            Pick::Commit(id) => self.entry(id).is_some(),
-            Pick::Revision { baseline, rev } => self.svn.find(baseline, *rev).is_some(),
-        };
-        self.picked.as_ref().filter(there).cloned().or_else(|| {
+        let picked = self.picked.as_ref().and_then(|pick| match pick {
+            Pick::Commit(id) => self.entry(id).map(|_| pick.clone()),
+            Pick::Revision { baseline, rev } => match self.svn.find(baseline, *rev) {
+                Some(_) => Some(pick.clone()),
+                // 刚由本地提交代表了，或者它那一组要重新加载
+                None => self.svn.pick_for(*rev, baseline, self.entries()),
+            },
+        });
+        picked.or_else(|| {
             let first = initial_entry(self.entries(), &self.target.focus)?;
             Some(Pick::Commit(first.id.clone()))
         })
@@ -274,8 +279,10 @@ impl FileHistory {
     }
 
     fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
-        if self.current().as_ref() != Some(&pick) {
-            self.picked = Some(pick);
+        let same = self.current().as_ref() == Some(&pick);
+        // 一样也要记下：现在显示的可能只是替它顶着的
+        self.picked = Some(pick);
+        if !same {
             self.show_diff(cx);
             cx.notify();
         }
