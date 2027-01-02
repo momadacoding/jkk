@@ -4,17 +4,30 @@
 //! 开发版 `com.momadacoding.jkk.dev`，开发时不碰安装版的配置。
 //! 读写失败都不报错：开关记不住可以接受，diff 面板因此打不开不行。
 
+use crate::dev_profile;
 use jkk_core::engine::app_settings;
 use jkk_view::diff::prefs::DiffPrefs;
 use jkk_view::shell::layout::Layout;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const INSTALLED: &str = "com.momadacoding.jkk";
+
 pub const APP_DIR: &str = if cfg!(debug_assertions) {
     "com.momadacoding.jkk.dev"
 } else {
-    "com.momadacoding.jkk"
+    INSTALLED
 };
+
+/// 开发版头一次启动时从安装版带配置过来。要赶在别的代码建出配置目录之前。
+pub fn seed_dev() -> std::io::Result<usize> {
+    match config_dir() {
+        Some(dir) if APP_DIR != INSTALLED => {
+            dev_profile::seed(&dir.join(INSTALLED), &dir.join(APP_DIR))
+        }
+        _ => Ok(0),
+    }
+}
 
 #[cfg(test)]
 thread_local! {

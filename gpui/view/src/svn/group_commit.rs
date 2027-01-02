@@ -401,6 +401,7 @@ pub fn with_follow(said: Said, after: Said) -> Said {
     if let Some(more) = after.sheet {
         sheet.gap().add(Style::Heading, &after.title);
         sheet.lines.extend(more.lines);
+        sheet.ask_user = more.ask_user;
     }
     Said {
         attention: said.attention || after.attention,

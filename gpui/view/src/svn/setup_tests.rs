@@ -168,7 +168,7 @@ fn the_last_page_says_only_what_happened() {
     ];
     let notes = done_notes(&r);
     assert!(notes[1].detail.contains("old → new") && notes[1].detail.contains("改回原名"));
-    assert!(notes[2].detail.contains("Code/pin → r1") && notes[2].detail.contains("递归"));
+    assert!(notes[2].detail.contains("Code/pin → r1") && notes[2].detail.contains("单独更新"));
     assert!(
         notes[3].title.contains("1 分 37 秒") && notes[3].detail == "one  1.2 秒\ntwo  1 分 35 秒"
     );

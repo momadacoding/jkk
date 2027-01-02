@@ -1,10 +1,14 @@
-//! `.gitattributes` 要用的 merge driver 在本机没配好时，右边顶部的横幅。
+//! 右边顶部的横幅：`.gitattributes` 要用的 merge driver 在本机没配好，或者有目录被
+//! `svn:externals` 钉在旧版本。
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jkk_core::engine::merge_drivers::check_merge_drivers;
+use jkk_core::engine::svn_init::pinned_externals;
+use jkk_core::engine::svn_sync::SyncVerdict;
 use jkk_view::refs::merge_risk::{driver_notes, DriverNote};
+use jkk_view::svn::baseline::pinned_note;
 
 use crate::icons::icon;
 use crate::{copied, theme, JkkWindow};
@@ -15,6 +19,8 @@ pub struct Drivers {
     /// 展开着看说明和示例
     open: bool,
     checking: Option<Task<()>>,
+    pinned: Option<DriverNote>,
+    finding_pinned: Option<Task<()>>,
     /// 上一次看时正在暂存、提交
     writing: bool,
 }
@@ -38,6 +44,32 @@ impl JkkWindow {
         }));
     }
 
+    /// 打开 SVN 仓库时查一次：要问遍整个工作副本，不能每次变化都跑。
+    pub fn check_pinned(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.repo_path() else { return };
+        // 读不出来就不说：它只是提醒
+        let work = cx
+            .background_executor()
+            .spawn(async move { pinned_note(&pinned_externals(&path).unwrap_or_default()) });
+        self.drivers.finding_pinned = Some(cx.spawn(async move |this, cx| {
+            let note = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.drivers.pinned = note;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn top_notes(&self) -> Vec<DriverNote> {
+        // 已经被拽回去时，侧栏的横幅正在说这件事
+        let reset = matches!(
+            &self.svn_state.facts.status,
+            Some(s) if matches!(s.verdict, SyncVerdict::PinnedReset { .. })
+        );
+        let pinned = self.drivers.pinned.iter().filter(|_| !reset);
+        self.drivers.notes.iter().chain(pinned).cloned().collect()
+    }
+
     /// 在这里暂存完不会重读图，可暂存进来的可能正好是第一个要用 driver 的文件。
     pub fn drivers_after_write(&mut self, cx: &mut Context<Self>) {
         let writing = self.local.read(cx).busy();
@@ -47,8 +79,8 @@ impl JkkWindow {
     }
 
     pub fn driver_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let Drivers { notes, open, .. } = &self.drivers;
-        let (first, more, open) = (notes.first()?, notes.len() - 1, *open);
+        let (notes, open) = (self.top_notes(), self.drivers.open);
+        let (first, more) = (notes.first()?, notes.len() - 1);
         let (bg, color, mark) = if first.severe {
             (theme::WARN_BG, theme::ERROR, IconName::TriangleAlert)
         } else {

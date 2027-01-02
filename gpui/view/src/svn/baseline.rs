@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use jkk_core::engine::svn_externals::PinnedExternal;
 use jkk_core::engine::svn_health::Health;
 use jkk_core::engine::svn_init::RebuildReport;
 use jkk_core::engine::svn_mismatch::BaselineMismatch;
@@ -13,6 +14,7 @@ use super::health::{describe_health, Tone as HealthTone};
 use super::sheet::{Said, Sheet, Style};
 use super::{Action, Banner, Facts, Sync, Tone};
 use crate::changes::confirm::Confirm;
+use crate::refs::merge_risk::DriverNote;
 
 /// 换行符迁移的横幅该不该挂。被钉回旧 revision 时不挂：迁移就是重建，会把旧内容录成新的。
 pub(super) fn eol_comes_first(facts: &Facts) -> bool {
@@ -156,3 +158,18 @@ pub fn rebuilt(r: &RebuildReport) -> Said {
 #[cfg(test)]
 #[path = "baseline_tests.rs"]
 mod tests;
+
+/// 有目录被钉在旧版本：一直挂着的提醒，不只在初始化时说一次。
+pub fn pinned_note(pinned: &[PinnedExternal]) -> Option<DriverNote> {
+    let first = pinned.first()?;
+    let which = match pinned.len() {
+        1 => first.local_path.clone(),
+        n => format!("{} 等 {n} 个目录", first.local_path),
+    };
+    Some(DriverNote {
+        title: format!("{which} 被 svn:externals 钉在旧版本，jkk 还不能更新这个仓库"),
+        detail: super::setup::pinned_risk(pinned),
+        example: None,
+        severe: false,
+    })
+}

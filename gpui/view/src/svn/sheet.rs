@@ -30,10 +30,27 @@ pub struct Line {
     pub picks: Vec<Pick>,
 }
 
+/// 报告底下要不要问「我的 SVN 用户名」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskUser {
+    IfUnknown,
+    /// 有拿不准的暂存：认出来的名字可能不是提交时用的那个
+    Always,
+}
+
+impl AskUser {
+    pub const WHY: &str = "用来判断「这次 SVN 提交是不是我的」。是我的，分支和暂存里的旧版本才能让位给 SVN 的版本；不知道时一律当成别人的，不会丢东西，只是要多确认几次。";
+
+    pub fn needed(self, known: Option<&str>) -> bool {
+        self == AskUser::Always || known.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Sheet {
     pub title: String,
     pub lines: Vec<Line>,
+    pub ask_user: Option<AskUser>,
 }
 
 impl Sheet {
@@ -41,6 +58,7 @@ impl Sheet {
         Sheet {
             title: title.into(),
             lines: Vec::new(),
+            ask_user: None,
         }
     }
 

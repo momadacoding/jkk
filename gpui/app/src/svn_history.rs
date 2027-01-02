@@ -102,6 +102,7 @@ impl JkkWindow {
         if read.hybrid && !self.svn.started {
             self.svn.started = true;
             self.fetch_svn(false, cx);
+            self.check_pinned(cx);
         } else {
             self.fetch_missing(cx);
         }
