@@ -41,7 +41,13 @@ impl Fx {
             fx.dir.path(),
             &["checkout", "-q", &format!("{url}/trunk"), "wc"],
         );
-        git2::Repository::init(fx.wc()).unwrap();
+        let git = git2::Repository::init(fx.wc()).unwrap();
+        // 不用本机的全局属性：开发机上常写着 `*.png binary`，那样就没有逐行的改动可比
+        let none = fx.dir.path().join("no-attributes");
+        let mut config = git.config().unwrap();
+        config
+            .set_str("core.attributesFile", none.to_str().unwrap())
+            .unwrap();
         fx.track(&["Code/"]);
         fx
     }
@@ -270,7 +276,8 @@ fn a_directory_replaced_by_a_copy_shows_both_sides() {
 #[test]
 fn property_changes_and_changes_elsewhere_are_counted_not_listed_as_edits() {
     let fx = Fx::new();
-    fx.svn(&["propset", "-q", "svn:executable", "*", "trunk/Code/A.cs"]);
+    // 值随便写，svn 都存成 `*`。直接写 `*` 的话，Windows 上的 svn 会把它展开成当前目录的文件名
+    fx.svn(&["propset", "-q", "svn:executable", "yes", "trunk/Code/A.cs"]);
     fx.svn(&["propset", "-q", "svn:ignore", "tmp", "trunk/Code/Sub"]);
     fx.put("other/x.txt", "x2\n");
     fx.ci("r2");
