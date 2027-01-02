@@ -25,7 +25,7 @@ pub fn read_custom_commands(app: AppHandle) -> Result<Vec<custom_config::CustomC
 /// 后端不认识占位符：展开在 `src/engine/customCommands.ts` 里做完了。
 #[tauri::command(async)]
 pub fn run_custom_command(program: String, args: Vec<String>, cwd: Option<String>) -> Result<()> {
-    launcher::spawn_detached(&program, &args, cwd.as_deref())
+    launcher::run_command(&program, &args, cwd.as_deref())
 }
 
 /// 用系统默认程序打开配置文件。

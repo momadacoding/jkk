@@ -80,6 +80,18 @@ pub fn spawn_detached(program: &str, args: &[String], cwd: Option<&str>) -> Resu
     Ok(())
 }
 
+/// 运行一条自定义命令，占位符已经展开。立即返回。
+///
+/// Windows 上的 `explorer <文件夹>` 改走 shell API：直接启动 explorer.exe 的话，
+/// 设成默认文件管理器的 Directory Opus 接管不到；git 给的正斜杠路径它也不认，会打开「文档」。
+pub fn run_command(program: &str, args: &[String], cwd: Option<&str>) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(folder) = crate::engine::reveal::explorer_folder(program, args, cwd) {
+        return crate::engine::reveal::open_folder(folder);
+    }
+    spawn_detached(program, args, cwd)
+}
+
 /// 用系统默认程序打开一个路径。
 ///
 /// Windows 上 `explorer.exe <file>` 会走默认关联程序打开文件；它的退出码

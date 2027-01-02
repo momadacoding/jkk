@@ -422,6 +422,13 @@ cd src-tauri && cargo check
 可用占位符：`$WORKTREE`（当前 worktree 绝对路径）、`$BRANCH`、`$HEAD`（完整 oid）。
 未知占位符原样保留。
 
+### Windows 上的 `explorer`
+
+`explorer` 后面只跟一个文件夹时（默认预设的 Explorer 就是这样），用系统默认的文件管理器打开它：
+装了 Directory Opus 并开启「Explorer Replacement」，就在 Opus 里打开。
+一定要用 Windows 资源管理器的话，把 `program` 写成完整路径 `C:/Windows/explorer.exe`，
+但从 worktree 列表打开的标签页给它的路径是正斜杠，它会打开「文档」。
+
 ### `args` 必须逐项拆开
 
 参数以数组形式直接传给系统，**不经过 shell 解释**。因此 `args` 的**每个元素就是一个

@@ -2,6 +2,8 @@
 //! 「在文件管理器中打开」：选中哪个路径。
 //! 不真的弹出文件管理器窗口，只测到启动之前。
 
+#[cfg(windows)]
+use app_lib::engine::reveal::explorer_folder;
 use app_lib::engine::reveal::{reveal_target, unix_command, Reveal};
 use std::fs;
 
@@ -144,4 +146,72 @@ fn opening_a_folder_never_runs_a_script_with_the_same_name() {
         !marker.exists(),
         "运行了 tools.bat，而不是打开 tools 文件夹"
     );
+}
+
+#[cfg(windows)]
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| a.to_string()).collect()
+}
+
+/// 工具栏默认预设的「Explorer」。git 给的 worktree 路径是正斜杠，explorer.exe 不认，会打开「文档」。
+#[cfg(windows)]
+#[test]
+fn explorer_command_with_a_folder_is_recognised() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("我的 repo & test");
+    fs::create_dir(&folder).unwrap();
+    let back = folder.to_str().unwrap();
+    let forward = back.replace('\\', "/");
+
+    for program in ["explorer", "explorer.exe", "Explorer.EXE"] {
+        for arg in [back, &forward, &format!("{forward}/")] {
+            let found = explorer_folder(program, &strings(&[arg]), None).unwrap();
+            // 比字符串：Path 相等不区分两种斜杠
+            assert_eq!(found.to_str().unwrap(), back, "{program} {arg}");
+        }
+    }
+    // 相对路径按命令的工作目录算
+    let parent = dir.path().to_str();
+    let relative = strings(&["我的 repo & test"]);
+    assert_eq!(
+        explorer_folder("explorer", &relative, parent),
+        Some(folder.clone())
+    );
+    assert_eq!(
+        explorer_folder("explorer", &strings(&["."]), Some(&forward)),
+        Some(folder)
+    );
+}
+
+/// 其余写法照原样启动：带开关的、打开文件的、别的程序，以及写了完整路径指定要用资源管理器的。
+#[cfg(windows)]
+#[test]
+fn other_commands_are_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let file = dir.path().join("a.txt");
+    fs::write(&file, "x").unwrap();
+    let file = file.to_str().unwrap();
+    let select = format!("/select,{file}");
+
+    for (program, args) in [
+        ("explorer", vec![]),
+        ("explorer", vec![""]),
+        ("explorer", vec![file]),
+        ("explorer", vec!["/e"]),
+        ("explorer", vec!["/"]),
+        ("explorer", vec![&select]),
+        ("explorer", vec!["/n", root]),
+        ("explorer", vec![r"C:\definitely\not\here"]),
+        ("explorer", vec!["shell:Downloads"]),
+        ("code", vec![root]),
+        (r"C:\Windows\explorer.exe", vec![root]),
+        ("C:/Windows/explorer.exe", vec![root]),
+    ] {
+        assert_eq!(
+            explorer_folder(program, &strings(&args), Some(root)),
+            None,
+            "{program} {args:?}"
+        );
+    }
 }

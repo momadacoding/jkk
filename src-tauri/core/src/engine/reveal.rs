@@ -57,6 +57,32 @@ pub fn unix_command(target: &Reveal, macos: bool) -> (&'static str, Vec<String>)
     }
 }
 
+/// 自定义命令里的 `explorer <文件夹>` 指的是哪个文件夹；不是这种写法时为 None。
+///
+/// 只认裸的程序名：写了 `C:\Windows\explorer.exe` 这样的完整路径，就是指定要用那一个。
+#[cfg(windows)]
+pub fn explorer_folder(program: &str, args: &[String], cwd: Option<&str>) -> Option<PathBuf> {
+    let bare = ["explorer", "explorer.exe"]
+        .iter()
+        .any(|name| program.eq_ignore_ascii_case(name));
+    let [arg] = args else { return None };
+    let arg = Path::new(arg);
+    // `/e` 这类是 explorer 的开关，不是当前盘根下的文件夹；`//server/share` 算绝对路径，不受影响
+    let switch = arg.has_root() && !arg.is_absolute();
+    if !bare || arg.as_os_str().is_empty() || switch {
+        return None;
+    }
+    let folder = std::path::absolute(Path::new(cwd.unwrap_or_default()).join(arg)).ok()?;
+    // 逐段重组去掉末尾的斜杠。必须是文件夹：用 shell 打开一个文件会运行它
+    folder.is_dir().then(|| folder.components().collect())
+}
+
+/// 用系统默认的文件管理器打开一个文件夹，不等窗口关闭。
+#[cfg(windows)]
+pub fn open_folder(folder: PathBuf) -> Result<()> {
+    windows_shell::show(Reveal::Open(folder))
+}
+
 /// 在文件管理器里定位 `root` 下的 `rel`，不等窗口关闭。
 pub fn reveal_in_file_manager(root: &str, rel: &str) -> Result<()> {
     let target = reveal_target(root, rel)?;
