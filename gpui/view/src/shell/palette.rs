@@ -60,6 +60,8 @@ pub enum Act {
     SvnUpdate,
     SvnGroupCommit,
     SvnCheck,
+    SvnExtend,
+    SvnHooks,
     /// 先选一个文件，再看它的历史或 Blame
     PickFile(Tab),
     File(Tab, String),
@@ -154,6 +156,8 @@ pub struct Scope<'a> {
     pub svn: Option<bool>,
     /// 现在不该体检基线的原因
     pub svn_check: Option<&'static str>,
+    /// 现在不能纳入扩展名的原因
+    pub svn_extend: Option<&'static str>,
     /// 还没有提交
     pub unborn: bool,
     pub commands: &'a [CustomCommand],
@@ -213,6 +217,20 @@ pub fn scope_entries(s: &Scope) -> Vec<Entry> {
         );
         e.blocked = s.svn_check;
         out.push(e);
+        let mut e = Entry::command(
+            "svn-extend",
+            "纳入更多扩展名…",
+            "svn extensions",
+            Act::SvnExtend,
+        );
+        e.blocked = s.svn_extend;
+        out.push(e);
+        out.push(Entry::command(
+            "svn-hooks",
+            "TortoiseSVN 钩子…",
+            "hooks",
+            Act::SvnHooks,
+        ));
     }
     for action in visible(&s.caps) {
         for ctrl in [false, true] {
@@ -543,6 +561,7 @@ mod tests {
             busy,
             svn,
             svn_check: None,
+            svn_extend: None,
             unborn: false,
             commands: &[command.clone(), command],
         })
@@ -599,6 +618,33 @@ mod tests {
         assert!(!list.iter().any(|e| e.act == Act::SvnCheck));
     }
 
+    /// 挂钩子不看基线跟没跟上：钩子坏了的时候更要能进去。
+    #[test]
+    fn extensions_wait_for_the_baseline_but_hooks_do_not() {
+        let entries = |svn| {
+            scope_entries(&Scope {
+                refs: &[],
+                head: None,
+                worktrees: &[],
+                path: "",
+                caps: Capabilities::all(),
+                busy: false,
+                svn,
+                svn_check: None,
+                svn_extend: Some("先跟进"),
+                unborn: false,
+                commands: &[],
+            })
+        };
+        let list = entries(Some(false));
+        let blocked = |act: Act| list.iter().find(|e| e.act == act).unwrap().blocked;
+        assert_eq!(blocked(Act::SvnExtend), Some("先跟进"));
+        assert_eq!(blocked(Act::SvnHooks), None);
+        let plain = entries(None);
+        let any = |act: Act| plain.iter().any(|e| e.act == act);
+        assert!(!any(Act::SvnExtend) && !any(Act::SvnHooks));
+    }
+
     #[test]
     fn an_svn_repo_has_no_remote_or_worktree_entries() {
         let caps = Capabilities {
@@ -647,6 +693,7 @@ mod tests {
                 busy: false,
                 svn: None,
                 svn_check: None,
+                svn_extend: None,
                 unborn,
                 commands: &[],
             });

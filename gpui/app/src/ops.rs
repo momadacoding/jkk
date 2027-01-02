@@ -648,9 +648,10 @@ impl JkkWindow {
     }
 
     /// 正在做换行符迁移。
-    pub fn migrating(&self) -> bool {
-        self.running_here()
-            .any(|r| r.op == Op::Svn(SvnOp::MigrateEol))
+    pub fn half_way(&self) -> Option<String> {
+        let mut running = self.running_here();
+        let op = running.find(|r| matches!(r.op, Op::Svn(SvnOp::MigrateEol | SvnOp::Extend(_))))?;
+        Some(format!("正在{}…", op.op.what()))
     }
 
     /// 工具栏上那句「正在…」。

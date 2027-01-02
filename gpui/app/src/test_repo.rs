@@ -135,7 +135,8 @@ impl SvnRepo {
         let path = mate.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
-        run(&mate, "svn", &["add", "-q", "--force", "--parents", file]);
+        // 不把文件名放进命令行：svn.exe 按系统代码页收参数，西文系统上收不了中文
+        run(&mate, "svn", &["add", "-q", "--force", "."]);
         run(&mate, "svn", &["commit", "-q", "-m", content]);
     }
 

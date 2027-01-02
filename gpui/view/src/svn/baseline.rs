@@ -8,6 +8,7 @@ use jkk_core::engine::svn_init::RebuildReport;
 use jkk_core::engine::svn_mismatch::BaselineMismatch;
 use jkk_core::engine::svn_sync::SyncVerdict;
 
+use super::audit::{held, HELD};
 use super::health::{describe_health, Tone as HealthTone};
 use super::sheet::{Said, Sheet, Style};
 use super::{Action, Banner, Facts, Sync, Tone};
@@ -75,6 +76,9 @@ pub fn check_blocked(facts: &Facts) -> Option<&'static str> {
     }
     if eol_comes_first(facts) {
         return Some("基线是在旧的行尾设置下录的，先按顶部横幅重建，体检的结论才可信");
+    }
+    if held(facts).is_some() {
+        return Some(HELD);
     }
     let verdict = facts.status.as_ref().map(|s| &s.verdict);
     // 用旧基线去比，新内容必然被报成「不符」

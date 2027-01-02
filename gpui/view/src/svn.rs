@@ -2,14 +2,17 @@
 //! 移植自 `src/engine/svnSync.ts`、`svnJournal.ts`、`svnCommitGuard.ts`、`syncRecovery.ts`，
 //! 每条规则的来历写在那边。没收尾的交付让用户到正式版里处理。
 
+pub mod audit;
 pub mod auto;
 pub mod baseline;
 pub mod conflicts;
+pub mod extensions;
 #[cfg(test)]
 mod flow_tests;
 pub mod follow;
 pub mod group_commit;
 pub mod health;
+pub mod hooks;
 pub mod local_only;
 pub mod setup;
 pub mod sheet;
@@ -25,6 +28,8 @@ use jkk_core::engine::svn_sync::{ExternalChange, SyncStatus, SyncVerdict};
 use jkk_core::engine::svn_sync_in::WipWhere;
 
 use crate::changes::confirm::Confirm;
+
+use audit::{Held, Lost};
 
 /// 同步锁，和上次没收尾的记录。
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -56,6 +61,8 @@ pub struct Facts {
     pub skip: Option<auto::Skip>,
     /// jkk 说改了、SVN 说没改的文件。基线可能记错了
     pub mismatch: Option<BaselineMismatch>,
+    /// 服务器上有、本地没有的文件。没有，或者还没问到时为 None
+    pub lost: Option<Lost>,
 }
 
 /// 工作区停在服务器原版上：用户看不到自己的改动，会以为丢了。
@@ -177,7 +184,24 @@ pub fn banner(facts: &Facts, now: u64) -> Option<Banner> {
         }
     }
     match (&facts.status, &facts.problem) {
-        (Some(status), _) => out_of_step(status, facts.skip.as_ref()),
+        (Some(status), _) => {
+            let held = audit::held(facts);
+            // 没有新内容，只是本地缺文件：那一行提醒已经说了
+            if held == Some(Held::All) {
+                return None;
+            }
+            let status = if held.is_some() {
+                &audit::without_missing(facts, status)
+            } else {
+                status
+            };
+            let mut b = out_of_step(status, facts.skip.as_ref())?;
+            if held.is_some() {
+                b.todo = "先把缺的文件更新回来，才能跟进".to_string();
+                b.actions.clear();
+            }
+            Some(b)
+        }
         (None, Some(why)) => Some(Banner::new(
             Tone::Quiet,
             "没能核对 SVN 状态",
@@ -545,9 +569,9 @@ pub fn before_commit(staged: &[String], status: &SyncStatus) -> Option<Confirm> 
         lines.push(format!("  …还有 {} 个", hits.len() - LISTED));
     }
     Some(Confirm {
-        title: "先跟进再提交".to_string(),
+        title: "先处理 SVN 侧的变化再提交".to_string(),
         message: format!(
-            "已暂存的这些文件里，有当前分支还没跟进的 SVN 新内容：\n{}\n\n建议先取消，点顶部的「跟进」，再提交你自己的改动。",
+            "已暂存的这些文件里，有 SVN 带来的变化，不是你改的：\n{}\n\n建议先取消，按顶部的提醒跟进，或者先把缺的文件更新回来，再提交你自己的改动。",
             lines.join("\n")
         ),
         warning: Some(
